@@ -3,15 +3,31 @@ import { resolve } from "node:path";
 import { expect, test as base } from "@playwright/test";
 
 type Mode = "member" | "locked" | "unauthorized" | "admin";
+type NativeMode = "off" | "available" | "stale" | "scope-changed" | "inactive";
+const nativePath = "/api/channels/C123/native-mcp";
+const nativeId = "ca86bd9b-839b-4ed6-941e-dab82e555001";
+const approvalId = "ca86bd9b-839b-4ed6-941e-dab82e555002";
+const savedGrant = "ca86bd9b-839b-4ed6-941e-dab82e555003";
+const competingGrant = "ca86bd9b-839b-4ed6-941e-dab82e555004";
+const oauthId = "ca86bd9b-839b-4ed6-941e-dab82e555005";
+const blockedId = "ca86bd9b-839b-4ed6-941e-dab82e555006";
+const blockedApproval = "ca86bd9b-839b-4ed6-941e-dab82e555007";
+const outdatedId = "ca86bd9b-839b-4ed6-941e-dab82e555008";
 
-const test = base.extend<{ mode: Mode; writes: unknown[]; initiallyBlockNetwork: boolean }>({
+const test = base.extend<{
+  mode: Mode;
+  writes: unknown[];
+  initiallyBlockNetwork: boolean;
+  nativeMode: NativeMode;
+}>({
   mode: "member",
   initiallyBlockNetwork: [false, { option: true }],
+  nativeMode: ["off", { option: true }],
   writes: async ({ browserName }, use) => {
     void browserName;
     await use([]);
   },
-  page: async ({ page, baseURL, mode, writes, initiallyBlockNetwork }, use) => {
+  page: async ({ page, baseURL, mode, writes, initiallyBlockNetwork, nativeMode }, use) => {
     const origin = new URL(baseURL!).origin;
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
@@ -26,6 +42,9 @@ const test = base.extend<{ mode: Mode; writes: unknown[]; initiallyBlockNetwork:
     let networkOrigins: string[] = [];
     const approvedOrigins = ["https://api.linear.app", "https://api.github.com"];
     const blockedOrigin = "https://metrics.example.com";
+    let nativeGrant: { id: string; approval: string; connection: string } | null = null;
+    let conflict = nativeMode === "stale" || nativeMode === "scope-changed";
+    let nativeScope: number | null = nativeMode === "inactive" ? null : 12;
     let grants: Record<string, "disabled" | "read" | "write"> = {
       linear: "read",
       github: "read",
@@ -33,7 +52,7 @@ const test = base.extend<{ mode: Mode; writes: unknown[]; initiallyBlockNetwork:
     const detail = () => ({
       id: "C123",
       name: "engineering",
-      active: true,
+      active: nativeMode !== "inactive",
       mode: "mentions",
       sleep_after_seconds: 604800,
       last_engagement_at: "2026-12-16T10:00:00Z",
@@ -255,6 +274,92 @@ const test = base.extend<{ mode: Mode; writes: unknown[]; initiallyBlockNetwork:
           revision += 1;
         }
         return route.fulfill({ json: { ...detail(), mode: body.mode ?? "mentions" } });
+      }
+      if (path === nativePath) {
+        if (nativeMode === "off")
+          return route.fulfill({ status: 404, json: { error: "Unavailable" } });
+        if (currentMode !== "admin")
+          return route.fulfill({ status: 403, json: { error: "Administrator required." } });
+        if (req.method() === "GET")
+          return route.fulfill({ json: { scope_revision: nativeScope, grant: nativeGrant } });
+        const body = req.postDataJSON();
+        writes.push({ nativeMcp: body });
+        expect.soft(req.headers()["x-csrf-token"]).toBe("test-csrf");
+        if (conflict) {
+          conflict = false;
+          if (nativeMode === "scope-changed") nativeScope = (nativeScope ?? 12) + 1;
+          else nativeGrant = { id: competingGrant, approval: approvalId, connection: nativeId };
+          return route.fulfill({ status: 409, json: { error: "Channel grant or scope changed." } });
+        }
+        if (
+          body.expected_scope_revision !== nativeScope ||
+          body.expected_grant !== (nativeGrant?.id ?? null)
+        )
+          return route.fulfill({ status: 409, json: { error: "Channel grant or scope changed." } });
+        nativeGrant =
+          body.approval === null
+            ? null
+            : { id: savedGrant, approval: approvalId, connection: nativeId };
+        return route.fulfill({ json: { scope_revision: nativeScope, grant: nativeGrant } });
+      }
+      if (nativeMode !== "off" && path === "/api/apps/mcp-connections") {
+        return route.fulfill({
+          json: {
+            connections: [
+              {
+                id: nativeId,
+                revision: 4,
+                display_name: "Engineering docs",
+                endpoint: "https://api.linear.app/mcp",
+                auth: { kind: "headers", names: ["authorization"] },
+                status: "saved",
+              },
+              {
+                id: oauthId,
+                revision: 4,
+                display_name: "Private OAuth connection",
+                endpoint: "https://api.linear.app/mcp",
+                auth: { kind: "oauth_app" },
+                status: "authorized",
+              },
+              {
+                id: blockedId,
+                revision: 4,
+                display_name: "Restricted metrics",
+                endpoint: blockedOrigin + "/mcp",
+                auth: { kind: "none" },
+                status: "saved",
+              },
+              {
+                id: outdatedId,
+                revision: 4,
+                display_name: "Stale approval",
+                endpoint: "https://api.linear.app/mcp",
+                auth: { kind: "headers" },
+                status: "saved",
+              },
+            ],
+          },
+        });
+      }
+      if (
+        nativeMode !== "off" &&
+        path.startsWith("/api/apps/mcp-connections/") &&
+        path.endsWith("/approval")
+      ) {
+        expect.soft(path).not.toContain(oauthId);
+        const id = path.split("/").at(-2);
+        return route.fulfill({
+          json: {
+            approval: {
+              id: id === blockedId ? blockedApproval : approvalId,
+              revision: id === outdatedId ? 3 : 4,
+              read_count: 2,
+              tool_count: 3,
+              fingerprint: "a".repeat(64),
+            },
+          },
+        });
       }
       if (path === "/api/channels/C456/access" || path === "/api/channels/C789/access")
         return route.fulfill({ json: { entries: [] } });
@@ -1062,4 +1167,144 @@ test("channel members see reference information without admin lock controls", as
   await expect(page.getByRole("heading", { name: "Workspace guidance" })).toBeVisible();
   await expect(page.getByRole("region", { name: "Channel information" })).toBeVisible();
   await expect(page.getByRole("checkbox", { name: /Lock .* for members/ })).toHaveCount(0);
+});
+
+test.describe("native MCP channel grants", () => {
+  test.use({ nativeMode: "available" });
+  test("enables one reviewed shared server and disables it without editing network rules", async ({
+    page,
+    writes,
+  }) => {
+    await page.setViewportSize(desktopViewport);
+    await page.goto("/?channel=C123&tab=access&test-mode=admin");
+    const rules = page.getByRole("region", { name: "Network policy" });
+    const native = page.getByRole("region", { name: "Hosted MCP reads" });
+    await expect(rules).toBeVisible();
+    const choice = native.getByRole("radio", { name: /Engineering docs/ });
+    await expect(choice).not.toBeChecked();
+    const blocked = native.getByRole("radio", { name: /Restricted metrics/ });
+    await expect(blocked).toBeDisabled();
+    await expect(
+      native.getByText("Blocked by workspace network rules", { exact: true }),
+    ).toBeVisible();
+    await expect(native.getByText("Private OAuth connection")).toHaveCount(0);
+    await expect(native.getByText("Stale approval")).toHaveCount(0);
+    const enable = native.getByRole("button", { name: "Enable hosted MCP reads" });
+    await expect(enable).toBeDisabled();
+    await choice.check();
+    expect(writes).not.toContainEqual({
+      nativeMcp: { expected_scope_revision: 12, expected_grant: null, approval: approvalId },
+    });
+    if (process.env.HOOT_NATIVE_MCP_CHANNEL_CHOOSE_SHOT) {
+      await native.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: process.env.HOOT_NATIVE_MCP_CHANNEL_CHOOSE_SHOT });
+    }
+    await enable.click();
+    await expect(native.getByText("Read access configured", { exact: true })).toBeVisible();
+    await expect(
+      native.getByText("Permitted by current network rules", { exact: true }),
+    ).toBeVisible();
+    expect(writes).toContainEqual({
+      nativeMcp: { expected_scope_revision: 12, expected_grant: null, approval: approvalId },
+    });
+    if (process.env.HOOT_NATIVE_MCP_CHANNEL_CONFIGURED_SHOT) {
+      await native.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: process.env.HOOT_NATIVE_MCP_CHANNEL_CONFIGURED_SHOT });
+    }
+    await native.getByRole("button", { name: "Disable hosted MCP reads" }).click();
+    await expect(native.getByText("Not configured", { exact: true })).toBeVisible();
+    expect(writes).toContainEqual({
+      nativeMcp: { expected_scope_revision: 12, expected_grant: savedGrant, approval: null },
+    });
+    expect(
+      writes.some((entry) => typeof entry === "object" && entry !== null && "network" in entry),
+    ).toBe(false);
+  });
+
+  test("a channel member does not load the administrator's native MCP inventory", async ({
+    page,
+  }) => {
+    const requests: string[] = [];
+    page.on("request", (request) => {
+      const pathname = new URL(request.url()).pathname;
+      if (pathname.includes("/native-mcp") || pathname.startsWith("/api/apps/mcp-connections"))
+        requests.push(pathname);
+    });
+    await page.goto("/?channel=C123&tab=access&test-mode=member");
+    await expect(page.getByRole("region", { name: "Tools and access" })).toBeVisible();
+    await expect(page.getByRole("region", { name: "Hosted MCP reads" })).toHaveCount(0);
+    expect(requests).toEqual([]);
+  });
+});
+
+test.describe("stale native MCP channel grants", () => {
+  test.use({ nativeMode: "stale" });
+  test("refreshes a stale grant before allowing a new write", async ({ page, writes }) => {
+    await page.goto("/?channel=C123&tab=access&test-mode=admin");
+    const native = page.getByRole("region", { name: "Hosted MCP reads" });
+    await native.getByRole("radio", { name: /Engineering docs/ }).check();
+    await native.getByRole("button", { name: "Enable hosted MCP reads" }).click();
+    await expect(native.getByRole("alert")).toContainText("changed elsewhere");
+    await expect(native.getByText("Access not verified", { exact: true })).toBeVisible();
+    await expect(native.getByRole("button", { name: "Enable hosted MCP reads" })).toHaveCount(0);
+    await native.getByRole("button", { name: "Refresh MCP access" }).click();
+    await expect(native.getByText("Read access configured", { exact: true })).toBeVisible();
+    await native.getByRole("button", { name: "Disable hosted MCP reads" }).click();
+    await expect(native.getByText("Not configured", { exact: true })).toBeVisible();
+    expect(writes).toContainEqual({
+      nativeMcp: { expected_scope_revision: 12, expected_grant: competingGrant, approval: null },
+    });
+  });
+});
+
+test.describe("native MCP channel scope changes", () => {
+  test.use({ nativeMode: "scope-changed" });
+  test("an empty scope cannot grant reads in a different empty scope without refresh", async ({
+    page,
+    writes,
+  }) => {
+    await page.goto("/?channel=C123&tab=access&test-mode=admin");
+    const native = page.getByRole("region", { name: "Hosted MCP reads" });
+    const choice = native.getByRole("radio", { name: /Engineering docs/ });
+    const enable = native.getByRole("button", { name: "Enable hosted MCP reads" });
+    await choice.check();
+    await enable.click();
+    await expect(native.getByRole("alert")).toContainText("changed elsewhere");
+    await expect(native.getByText("Access not verified", { exact: true })).toBeVisible();
+    await expect(enable).toHaveCount(0);
+    expect(writes).toContainEqual({
+      nativeMcp: { expected_scope_revision: 12, expected_grant: null, approval: approvalId },
+    });
+    await native.getByRole("button", { name: "Refresh MCP access" }).click();
+    await expect(native.getByText("Not configured", { exact: true })).toBeVisible();
+    await expect(choice).not.toBeChecked();
+    await expect(enable).toBeDisabled();
+    await choice.check();
+    await enable.click();
+    await expect(native.getByText("Read access configured", { exact: true })).toBeVisible();
+    expect(writes).toContainEqual({
+      nativeMcp: { expected_scope_revision: 13, expected_grant: null, approval: approvalId },
+    });
+  });
+});
+
+test.describe("inactive native MCP channel", () => {
+  test.use({ nativeMode: "inactive" });
+  test("does not offer native reads or load the catalog when the channel scope is absent", async ({
+    page,
+  }) => {
+    const catalog: string[] = [];
+    page.on("request", (request) => {
+      const pathname = new URL(request.url()).pathname;
+      if (pathname.startsWith("/api/apps/mcp-connections")) catalog.push(pathname);
+    });
+    await page.goto("/?channel=C123&tab=access&test-mode=admin");
+    const native = page.getByRole("region", { name: "Hosted MCP reads" });
+    await expect(native.getByText("Channel inactive", { exact: true })).toBeVisible();
+    await expect(
+      native.getByText("Activate this channel before enabling hosted MCP reads."),
+    ).toBeVisible();
+    await expect(native.getByRole("button", { name: "Enable hosted MCP reads" })).toHaveCount(0);
+    expect(catalog).toEqual([]);
+  });
 });

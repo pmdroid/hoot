@@ -352,3 +352,26 @@ test("the emitted host bundle asks for a team before any mutation can be planned
     },
   });
 });
+
+test("explicit Paws delegation cannot fall back to the shared Linear workflow", () => {
+  const input = {
+    team: team.key,
+    project: project.id,
+    title: "Synthetic handoff",
+    delegate_to_paws: true,
+  };
+  const target = {
+    team: team.key,
+    team_id: team.id,
+    project: project.id,
+    project_name: project.name,
+  };
+  expect(() => run("Create", input, [], target)).toThrow();
+  const data = plugin.run({
+    operation: "presentation",
+    args: { action: { Create: input }, current: target },
+    results: [],
+  }).done.data;
+  expect(data.text).toContain("using your Linear account and delegate it to Paws");
+  expect(data.receipt).toContain("runner not confirmed");
+});

@@ -1,0 +1,552 @@
+import { expect, test, type Page } from "@playwright/test";
+import { resolve } from "node:path";
+
+const path = "/api/apps/mcp-connections";
+const id = "89115c67-ecc6-4c04-9ad7-3cae62563458";
+const saved = {
+  id,
+  revision: 1,
+  display_name: "Example search",
+  endpoint: "https://mcp.exa.ai/mcp",
+  auth: { kind: "headers", names: ["x-api-key"] },
+  status: "saved",
+};
+
+const approvalPath = path + "/" + id + "/approval";
+const approvalId = "89115c67-ecc6-4c04-9ad7-3cae62563459";
+const previewHash = "a".repeat(64);
+
+async function dashboard(
+  page: Page,
+  available = true,
+  withOAuth = false,
+  catalog?: { conflict?: boolean },
+) {
+  const errors: string[] = [];
+  const apps: unknown[] = [];
+  let nativeOAuth:
+    | {
+        id: string;
+        revision: number;
+        timestamp?: string;
+        display_name: string;
+        endpoint: string;
+        auth: object;
+        status: string;
+      }
+    | undefined;
+  let persisted: typeof nativeOAuth;
+  let receipt: {
+    id: string;
+    revision: number;
+    fingerprint: string;
+    tool_count: number;
+    read_count: number;
+  } | null = null;
+  let conflict = catalog?.conflict;
+  const oauthPath = "/api/apps/mcp-oauth-apps";
+  const writes: { path: string; body: unknown }[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.route("**/*", async (route) => {
+    const request = route.request();
+    const { origin, pathname } = new URL(request.url());
+    if (
+      withOAuth &&
+      origin === "https://oauth.example.test" &&
+      pathname === "/authorize" &&
+      nativeOAuth?.status === "needs_authorization"
+    ) {
+      nativeOAuth.status = "authorized";
+      return route.fulfill({
+        contentType: "text/html",
+        body: '<meta http-equiv="refresh" content="0;url=https://hoot.local/?connections&native_mcp_oauth=connected">',
+      });
+    }
+    if (origin !== "https://hoot.local") {
+      errors.push("Unexpected external request " + origin);
+      return route.abort();
+    }
+    if (pathname === "/" || /^\/assets\/[\w-]+\.(css|png|js)$/.test(pathname)) {
+      const file =
+        pathname === "/"
+          ? "../assets/index.html"
+          : pathname === "/assets/app.js"
+            ? "dist/app.js"
+            : ".." + pathname;
+      return route.fulfill({ path: resolve(file) });
+    }
+    if (pathname === "/api/session")
+      return route.fulfill({
+        json: {
+          actor: "U123",
+          name: "Maya Chen",
+          role: "owner",
+          team_id: "T123",
+          team: "Northstar",
+          csrf: "fixture-csrf",
+          slack_role: "Workspace owner",
+          admins: [],
+        },
+      });
+    if (pathname === "/api/settings")
+      return route.fulfill({
+        json: {
+          revision: 1,
+          active: true,
+          openrouter: null,
+          sentry: null,
+          channel: "C123",
+        },
+      });
+    if (pathname === "/api/apps/installs")
+      return route.fulfill({ json: { installed: [], pending: [], workers: [] } });
+    if (pathname === "/api/apps/setup")
+      return route.fulfill({ json: { version: 1, connection: "shared", plugins: [] } });
+    if (pathname === oauthPath) {
+      if (!withOAuth) return route.fulfill({ status: 404, json: { error: "Unavailable" } });
+      const template = "https://hoot.local/auth/mcp/{id}/callback";
+      if (request.method() === "GET")
+        return route.fulfill({ json: { redirect_uri_template: template, applications: apps } });
+      const draft = request.postDataJSON();
+      writes.push({ path: pathname, body: draft });
+      expect.soft(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
+      const record = {
+        id: draft.id,
+        revision: 1,
+        display_name: draft.display_name,
+        resource: draft.resource,
+        redirect_uri: template.replace("{id}", draft.id),
+      };
+      apps.push(record);
+      return route.fulfill({ json: record });
+    }
+    if (pathname === path && request.method() === "GET") {
+      return available
+        ? route.fulfill({
+            json: { connections: persisted ? [persisted] : nativeOAuth ? [nativeOAuth] : [] },
+          })
+        : route.fulfill({ status: 404, json: { error: "Unavailable" } });
+    }
+    if (catalog && pathname === approvalPath && request.method() === "GET")
+      return route.fulfill({ json: { approval: receipt } });
+    if (
+      catalog &&
+      request.method() === "POST" &&
+      (pathname === approvalPath || pathname === approvalPath + "/revoke")
+    ) {
+      const body = request.postDataJSON();
+      writes.push({ path: pathname, body });
+      expect.soft(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
+      if (pathname.endsWith("/revoke")) {
+        if (body.id !== receipt?.id)
+          return route.fulfill({ status: 409, json: { error: "Stale" } });
+        receipt = null;
+        return route.fulfill({ json: { revoked: true } });
+      }
+      if (conflict || receipt || body.revision !== 1 || body.fingerprint !== previewHash) {
+        conflict = false;
+        return route.fulfill({ status: 409, json: { error: "Catalog changed" } });
+      }
+      receipt = {
+        id: approvalId,
+        revision: 1,
+        fingerprint: previewHash,
+        tool_count: body.selection.mode === "all" ? 2 : body.selection.names.length,
+        read_count: body.read_only.length,
+      };
+      return route.fulfill({ json: { approval: receipt } });
+    }
+    if (withOAuth && pathname === path + "/" + id + "/oauth" && request.method() === "POST") {
+      writes.push({ path: pathname, body: request.postDataJSON() });
+      expect.soft(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
+      if (nativeOAuth) nativeOAuth.revision++;
+      return route.fulfill({
+        json: {
+          url: "https://oauth.example.test/authorize?state=synthetic",
+          revision: nativeOAuth?.revision,
+        },
+      });
+    }
+    if (
+      request.method() === "POST" &&
+      (pathname === path ||
+        pathname === path + "/" + id + "/disconnect" ||
+        pathname === path + "/" + id + "/discover")
+    ) {
+      writes.push({ path: pathname, body: request.postDataJSON() });
+      expect.soft(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
+      if (pathname.endsWith("/discover"))
+        return route.fulfill({
+          json: {
+            fingerprint: previewHash,
+            tools: [
+              {
+                name: "search_docs",
+                description: "Search the synthetic documentation index.",
+                input_schema: { type: "object", properties: { query: { type: "string" } } },
+              },
+              {
+                name: "lookup_page",
+                description: "<script>do_not_run()</script>",
+                input_schema: { type: "object", properties: { page_id: { type: "string" } } },
+              },
+            ],
+          },
+        });
+      if (pathname !== path) return route.fulfill({ json: { disconnected: true } });
+      const { display_name, endpoint, auth } = request.postDataJSON();
+      const connection = {
+        id,
+        revision: 1,
+        display_name,
+        endpoint,
+        auth,
+        status: auth.kind === "oauth_app" ? "needs_authorization" : "saved",
+      };
+      if (auth.kind === "oauth_app") nativeOAuth = connection;
+      if (catalog) persisted = connection;
+      return route.fulfill({ json: { connection } });
+    }
+    errors.push("Unexpected request " + request.method() + " " + pathname);
+    return route.abort();
+  });
+  await page.setViewportSize({ width: 1440, height: 985 });
+  await page.goto("/?connections");
+  await expect(page.getByRole("heading", { name: "Connections", level: 1 })).toBeVisible();
+  return { errors, writes };
+}
+
+async function directory(page: Page) {
+  await page.getByRole("button", { name: "Add connection", exact: true }).click();
+  await page.getByRole("button", { name: "MCP server", exact: true }).click();
+  return page.getByRole("dialog", { name: "Add MCP server" });
+}
+
+test("opens the Apps directory, reuses a starter, and saves without activating tools", async ({
+  page,
+}) => {
+  const log = await dashboard(page);
+  const dialog = await directory(page);
+  for (const name of ["Linear", "Datadog", "Sentry", "GitHub", "Exa"]) {
+    const item = dialog.getByRole("button", { name: "Set up " + name });
+    await expect(item).toBeVisible();
+    await expect(item.locator("svg")).toHaveCount(1);
+  }
+  if (process.env.HOOT_MCP_DIRECTORY_SHOT)
+    await page.screenshot({ path: process.env.HOOT_MCP_DIRECTORY_SHOT });
+  await dialog.getByRole("searchbox", { name: "Search MCP servers" }).fill("exa");
+  await expect(dialog.getByRole("button", { name: "Set up Linear" })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Set up Exa" }).click();
+  await expect(dialog.getByLabel("Server URL")).toHaveValue(saved.endpoint);
+  await expect(dialog.getByRole("option", { name: /OAuth.*not available/i })).toBeDisabled();
+  if (process.env.HOOT_MCP_SETUP_SHOT)
+    await page.screenshot({ path: process.env.HOOT_MCP_SETUP_SHOT });
+  await dialog.getByLabel("Connection name").fill(saved.display_name);
+  await dialog.locator('input[type="password"]').fill("synthetic-key");
+  await dialog.getByRole("button", { name: "Save server settings" }).click();
+  await expect(dialog).toHaveCount(0);
+  const row = page.getByRole("article", { name: saved.display_name });
+  await expect(row.getByText("Saved, not tested")).toBeVisible();
+  await expect(
+    page.getByText("Saved server settings do not grant tools or channel access."),
+  ).toBeVisible();
+  await expect(page.getByText("synthetic-key")).toHaveCount(0);
+  expect(log.writes).toEqual([
+    {
+      path,
+      body: {
+        display_name: saved.display_name,
+        endpoint: saved.endpoint,
+        auth: { kind: "headers", names: ["x-api-key"] },
+        credentials: { "x-api-key": "synthetic-key" },
+      },
+    },
+  ]);
+  await row.getByRole("button", { name: "Discover tools", exact: true }).click();
+  const preview = row.getByRole("region", { name: "Discovered tool preview" });
+  await expect(preview.getByText("2 tools discovered")).toBeVisible();
+  await expect(preview.getByText("Preview only")).toBeVisible();
+  await expect(preview.getByText("Not available in channels yet.", { exact: false })).toBeVisible();
+  await expect(preview.locator("pre")).toContainText('"query"');
+  if (process.env.HOOT_MCP_PREVIEW_SHOT)
+    await page.screenshot({ path: process.env.HOOT_MCP_PREVIEW_SHOT });
+  await preview.getByLabel("Tool metadata").selectOption({ label: "lookup_page" });
+  await expect(preview.getByText("<script>do_not_run()</script>", { exact: true })).toBeVisible();
+  await expect(preview.locator("script")).toHaveCount(0);
+  await row.getByRole("button", { name: "Disconnect", exact: true }).click();
+  expect(log.writes).toHaveLength(2);
+  expect(log.writes[1]).toEqual({ path: path + "/" + id + "/discover", body: { revision: 1 } });
+  await row.getByRole("button", { name: "Confirm disconnect" }).click();
+  await expect(page.getByText("MCP server disconnected.")).toBeVisible();
+  await expect(row).toHaveCount(0);
+  expect(log.writes[2]).toEqual({ path: path + "/" + id + "/disconnect", body: { revision: 1 } });
+  expect(log.errors).toEqual([]);
+});
+
+test("custom setup sends only validated inputs and clears secrets if the destination changes", async ({
+  page,
+}) => {
+  const log = await dashboard(page);
+  const dialog = await directory(page);
+  await dialog.getByRole("searchbox").fill("not-in-starters");
+  await expect(dialog.getByText("No starter server matches.")).toBeVisible();
+  await dialog.getByRole("button", { name: "Add a custom MCP server" }).click();
+  await expect(dialog.getByRole("heading", { name: "Custom MCP server" })).toBeFocused();
+  await dialog.getByLabel("Connection name").fill("Example tools");
+  await dialog.getByLabel("Server URL").fill("https://example.test/mcp?token=unsafe");
+  await dialog.getByRole("button", { name: "Save server settings" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("HTTPS server URL");
+  expect(log.writes).toHaveLength(0);
+  await dialog.getByLabel("Server URL").fill("https://example.test/mcp");
+  await dialog.getByLabel("Authentication").selectOption("headers");
+  await dialog.getByLabel("Header name 1").fill("Host");
+  await dialog.getByLabel("Header value 1").fill("synthetic-old");
+  await dialog.getByRole("button", { name: "Save server settings" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("Reserved headers");
+  await dialog.getByLabel("Server URL").fill("https://example.invalid/servers/mcp");
+  await expect(dialog.getByLabel("Header value 1")).toHaveValue("");
+  await dialog.getByLabel("Header name 1").fill("Authorization");
+  await dialog.getByLabel("Header value 1").fill("Bearer synthetic-new");
+  await dialog.getByRole("button", { name: "Add header" }).click();
+  await dialog.getByLabel("Header name 2").fill("x-application-key");
+  await dialog.getByLabel("Header value 2").fill("synthetic-second");
+  if (process.env.HOOT_MCP_CUSTOM_SHOT) {
+    await dialog.getByLabel("Header value 1").clear();
+    await dialog.getByLabel("Header value 2").clear();
+    await page.screenshot({ path: process.env.HOOT_MCP_CUSTOM_SHOT });
+    await dialog.getByLabel("Header value 1").fill("Bearer synthetic-new");
+    await dialog.getByLabel("Header value 2").fill("synthetic-second");
+  }
+  await dialog.getByRole("button", { name: "Save server settings" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(log.writes).toEqual([
+    {
+      path,
+      body: {
+        display_name: "Example tools",
+        endpoint: "https://example.invalid/servers/mcp",
+        auth: { kind: "headers", names: ["authorization", "x-application-key"] },
+        credentials: {
+          authorization: "Bearer synthetic-new",
+          "x-application-key": "synthetic-second",
+        },
+      },
+    },
+  ]);
+  expect(log.errors).toEqual([]);
+});
+
+test("can browse older servers without advertising a working form", async ({ page }) => {
+  const log = await dashboard(page, false);
+  const dialog = await directory(page);
+  await dialog.getByRole("button", { name: "Set up Datadog" }).click();
+  await expect(dialog.getByLabel("Endpoint region")).toBeVisible();
+  await expect(
+    dialog.getByText("Saving MCP server settings isn’t available right now."),
+  ).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Save server settings" })).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Add connection", exact: true })).toBeFocused();
+  expect(log.writes).toEqual([]);
+  expect(log.errors).toEqual([]);
+});
+
+test("regional Datadog and its two header presets stay distinct", async ({ page }) => {
+  const log = await dashboard(page);
+  const dialog = await directory(page);
+  await dialog.getByRole("searchbox").fill("observability");
+  await expect(dialog.getByRole("button", { name: "Set up Sentry" })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Set up Linear" })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Set up Datadog" }).click();
+  await dialog.getByLabel("Endpoint region").selectOption({ label: "EU1" });
+  await dialog.getByLabel("Authentication").selectOption("legacy-keys");
+  await dialog.getByLabel("Datadog API key", { exact: true }).fill("synthetic-dd-api");
+  await dialog.getByLabel("Datadog application key", { exact: true }).fill("synthetic-dd-app");
+  await expect(dialog.locator('input[type="password"]')).toHaveCount(2);
+  await dialog.getByRole("button", { name: "Save server settings" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(log.writes).toEqual([
+    {
+      path,
+      body: {
+        display_name: "Datadog",
+        endpoint: "https://mcp.datadoghq.eu/v1/mcp",
+        auth: { kind: "headers", names: ["dd-api-key", "dd-application-key"] },
+        credentials: { "dd-api-key": "synthetic-dd-api", "dd-application-key": "synthetic-dd-app" },
+      },
+    },
+  ]);
+  expect(log.errors).toEqual([]);
+});
+
+test("registers a public OAuth app, then authorizes only the matching native connection", async ({
+  page,
+}) => {
+  const log = await dashboard(page, true, true);
+  const plainDialog = await directory(page);
+  await plainDialog.getByRole("button", { name: "Manage MCP OAuth apps" }).click();
+  const manage = page.getByRole("dialog", { name: "MCP OAuth apps" });
+  await manage.getByRole("button", { name: "Register OAuth app" }).click();
+  const redirect = await manage.getByLabel("Redirect URI").inputValue();
+  expect(redirect).toMatch(/^https:\/\/hoot\.local\/auth\/mcp\/[a-f0-9-]+\/callback$/);
+  const appId = redirect.split("/").at(-2)!;
+  await manage.getByLabel("OAuth app name").fill("Example public client");
+  await manage.getByLabel("MCP resource URL").fill("https://example.test/mcp");
+  await manage.getByLabel("Issuer URL").fill("https://oauth.example.test");
+  await manage.getByLabel("Authorization endpoint").fill("https://oauth.example.test/authorize");
+  await manage.getByLabel("Token endpoint").fill("https://oauth.example.test/token");
+  await manage.getByLabel("Public client ID").fill("example-public-client");
+  await manage.getByLabel("Scopes", { exact: true }).fill("read:docs");
+  if (process.env.HOOT_MCP_OAUTH_REGISTRATION_SHOT)
+    await page.screenshot({ path: process.env.HOOT_MCP_OAUTH_REGISTRATION_SHOT });
+  await manage.getByRole("button", { name: "Save OAuth app" }).click();
+  await expect(manage.getByText("App registered", { exact: true })).toBeVisible();
+  await manage.getByRole("button", { name: "← MCP servers" }).click();
+
+  const configure = page.getByRole("dialog", { name: "Add MCP server" });
+  await configure.getByRole("button", { name: "Add a custom MCP server" }).click();
+  await configure.getByLabel("Connection name").fill("Example OAuth");
+  await configure.getByLabel("Server URL").fill("https://other.example.test/mcp");
+  await expect(
+    configure.getByRole("option", { name: "OAuth (registration needed)" }),
+  ).toBeDisabled();
+  await configure.getByLabel("Server URL").fill("https://example.test/mcp");
+  await configure.getByLabel("Authentication").selectOption("oauth");
+  await expect(configure.getByLabel("Registered OAuth app")).toHaveValue(appId);
+  await expect(configure.locator('input[type="password"]')).toHaveCount(0);
+  await configure.getByRole("button", { name: "Save server settings" }).click();
+  const row = page.getByRole("article", { name: "Example OAuth" });
+  await expect(row.getByText("Needs authorization")).toBeVisible();
+  await expect(row.getByRole("button", { name: "Discover tools" })).toHaveCount(0);
+  expect(log.writes).toHaveLength(2);
+  expect(log.writes[0]).toEqual({
+    path: "/api/apps/mcp-oauth-apps",
+    body: {
+      id: appId,
+      display_name: "Example public client",
+      resource: "https://example.test/mcp",
+      application: {
+        issuer: "https://oauth.example.test",
+        authorization_endpoint: "https://oauth.example.test/authorize",
+        token_endpoint: "https://oauth.example.test/token",
+        client_id: "example-public-client",
+        scopes: ["read:docs"],
+      },
+    },
+  });
+  expect(log.writes[1]).toEqual({
+    path,
+    body: {
+      display_name: "Example OAuth",
+      endpoint: "https://example.test/mcp",
+      auth: { kind: "oauth_app", app_id: appId },
+    },
+  });
+  await row.getByRole("button", { name: "Authorize with OAuth" }).click();
+  await expect(row.getByText("Authorized, not tested")).toBeVisible();
+  await expect(row.getByRole("button", { name: "Discover tools" })).toBeEnabled();
+  if (process.env.HOOT_MCP_OAUTH_AUTHORIZED_SHOT)
+    await page.screenshot({ path: process.env.HOOT_MCP_OAUTH_AUTHORIZED_SHOT });
+  expect(log.writes[2]).toEqual({ path: path + "/" + id + "/oauth", body: { revision: 1 } });
+  expect(log.writes).toHaveLength(3);
+  expect(log.errors).toEqual([]);
+});
+
+async function saveForReview(page: Page) {
+  const dialog = await directory(page);
+  await dialog.getByRole("button", { name: "Add a custom MCP server" }).click();
+  await dialog.getByLabel("Connection name").fill("Example approval");
+  await dialog.getByLabel("Server URL").fill("https://example.test/mcp");
+  await dialog.getByRole("button", { name: "Save server settings" }).click();
+  const row = page.getByRole("article", { name: "Example approval" });
+  await expect(row).toBeVisible();
+  return row;
+}
+
+test("explicitly reviews native tools, classifies one read and revokes without new discovery", async ({
+  page,
+}) => {
+  const log = await dashboard(page, true, false, {});
+  const row = await saveForReview(page);
+  await row.getByRole("button", { name: "Discover tools", exact: true }).click();
+  await expect(row.getByText("Preview only")).toBeVisible();
+  expect(log.writes.map((item) => item.path)).toEqual([path, path + "/" + id + "/discover"]);
+  await row.getByRole("button", { name: "Review catalog", exact: true }).click();
+  const review = row.getByRole("region", { name: "MCP catalog review" });
+  await expect(review.getByText("2 selected · 0 marked read-only")).toBeVisible();
+  await expect(review.getByRole("button", { name: "Approve catalog" })).toBeDisabled();
+  await review.getByLabel("Mark search_docs read-only").check();
+  await expect(review.getByLabel("Mark lookup_page read-only")).not.toBeChecked();
+  await expect(review.getByRole("button", { name: "Approve catalog" })).toBeDisabled();
+  await review
+    .getByLabel("I reviewed the selected tools and verified any read-only classifications.")
+    .check();
+  await review.scrollIntoViewIfNeeded();
+  if (process.env.HOOT_MCP_REVIEW_SHOT)
+    await page.screenshot({ path: process.env.HOOT_MCP_REVIEW_SHOT });
+  await review.getByRole("button", { name: "Approve catalog" }).click();
+  await expect(review.getByText("2 approved · 1 marked read-only")).toBeVisible();
+  await expect(review.getByText("Catalog approved", { exact: true })).toBeVisible();
+  await expect(
+    review.getByText("does not make tools callable or grant channel access.", { exact: false }),
+  ).toBeVisible();
+  await review.scrollIntoViewIfNeeded();
+  if (process.env.HOOT_MCP_APPROVED_SHOT)
+    await page.screenshot({ path: process.env.HOOT_MCP_APPROVED_SHOT });
+  expect(log.writes[2]).toEqual({
+    path: approvalPath,
+    body: {
+      revision: 1,
+      fingerprint: previewHash,
+      selection: { mode: "all" },
+      read_only: ["search_docs"],
+    },
+  });
+  await page.reload();
+  await row.getByRole("button", { name: "Review catalog", exact: true }).click();
+  await expect(review.getByText("2 approved · 1 marked read-only")).toBeVisible();
+  await expect(row.getByText("Preview only")).toHaveCount(0);
+  await review.getByRole("button", { name: "Revoke catalog approval" }).click();
+  expect(log.writes).toHaveLength(3);
+  await review.getByRole("button", { name: "Confirm revoke" }).click();
+  await expect(review.getByText("Catalog approval revoked.")).toBeVisible();
+  expect(log.writes[3]).toEqual({ path: approvalPath + "/revoke", body: { id: approvalId } });
+  expect(log.writes).toHaveLength(4);
+  expect(log.errors).toEqual([]);
+});
+
+test("requires fresh discovery before retrying a stale native catalog review", async ({ page }) => {
+  const log = await dashboard(page, true, false, { conflict: true });
+  const row = await saveForReview(page);
+  await row.getByRole("button", { name: "Review catalog", exact: true }).click();
+  const review = row.getByRole("region", { name: "MCP catalog review" });
+  await review.getByRole("button", { name: "Discover for review" }).click();
+  await review.getByLabel("Tools to approve").selectOption("subset");
+  await expect(review.getByLabel("Mark search_docs read-only")).toBeDisabled();
+  await review.getByLabel("Include search_docs").check();
+  await review.getByLabel("Mark search_docs read-only").check();
+  await review
+    .getByLabel("I reviewed the selected tools and verified any read-only classifications.")
+    .check();
+  await review.getByRole("button", { name: "Approve catalog" }).click();
+  await expect(
+    review.getByText("The connection or catalog changed.", { exact: false }),
+  ).toBeVisible();
+  await expect(row.getByText("Preview only")).toHaveCount(0);
+  await expect(review.getByRole("button", { name: "Approve catalog" })).toHaveCount(0);
+  expect(log.writes[2]).toEqual({
+    path: approvalPath,
+    body: {
+      revision: 1,
+      fingerprint: previewHash,
+      selection: { mode: "subset", names: ["search_docs"] },
+      read_only: ["search_docs"],
+    },
+  });
+  await review.getByRole("button", { name: "Discover for review" }).click();
+  await expect(review.getByText("2 selected · 0 marked read-only")).toBeVisible();
+  await expect(review.getByRole("button", { name: "Approve catalog" })).toBeDisabled();
+  expect(log.writes).toHaveLength(4);
+  expect(log.errors).toEqual([]);
+});

@@ -10,11 +10,12 @@ const PAGES: u32 = 16;
 const TOOLS: usize = 512;
 const BYTES: usize = 2 * MAX_RESPONSE;
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Tool {
-    name: String,
-    description: String,
-    input_schema: Value,
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) input_schema: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     output_schema: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -87,12 +88,32 @@ pub(crate) async fn list(mut transport: impl ApprovedTransport) -> Result<Vec<To
                 .is_some_and(|v| { v.iter().any(|item| item == super::SDK_VERSION) }),
         "server has not negotiated MCP tools"
     );
+    list_pages(&mut StatelessPages(&mut transport)).await
+}
+
+/// A page source is negotiated and credential-bound before entering the
+/// shared budget, schema and pagination checks.
+#[async_trait::async_trait]
+pub(super) trait PageSource: Send {
+    async fn next(&mut self, cursor: Option<&str>, id: u32) -> Result<Value>;
+}
+
+struct StatelessPages<'a, T>(&'a mut T);
+
+#[async_trait::async_trait]
+impl<T: ApprovedTransport> PageSource for StatelessPages<'_, T> {
+    async fn next(&mut self, cursor: Option<&str>, id: u32) -> Result<Value> {
+        complete(self.0, Request::ToolList(cursor), id).await
+    }
+}
+
+pub(super) async fn list_pages(pages: &mut impl PageSource) -> Result<Vec<Tool>> {
     let mut tools = BTreeMap::new();
     let mut cursors = BTreeSet::new();
     let mut cursor = None;
     let mut bytes = 0;
     for id in 2..=PAGES + 1 {
-        let result = complete(&mut transport, Request::ToolList(cursor.as_deref()), id).await?;
+        let result = pages.next(cursor.as_deref(), id).await?;
         let page = result["tools"]
             .as_array()
             .context("invalid MCP tool list")?;

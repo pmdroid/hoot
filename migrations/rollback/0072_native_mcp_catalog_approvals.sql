@@ -1,0 +1,3 @@
+DROP VIEW native_mcp_catalog_current_approvals;
+DROP VIEW native_mcp_catalog_current_connections;
+DROP TABLE native_mcp_catalog_approvals;

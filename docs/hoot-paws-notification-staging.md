@@ -1,6 +1,6 @@
 # Test Paws notification setup in staging
 
-Use the Paws setup branch ([Paws #3605](https://github.com/pmdroid/paws-app/pull/3605)), this
+Use the Paws setup branch ([Paws #3608](https://github.com/pmdroid/paws-app/pull/3608)), this
 Hoot change, and the Paws app archive built from the same Hoot checkout. This is a staging
 check, not a production cutover. Use disposable Paws, Hoot, Linear and Slack workspaces;
 do not copy production credentials or data.
@@ -9,7 +9,7 @@ do not copy production credentials or data.
 
 1. Run the Paws branch using its [README](https://github.com/pmdroid/paws-app#readme)
    and its own staging database. Sign into a test workspace as an admin and make sure Paws
-   can see the synthetic Linear project you want to select.
+   can see two synthetic Linear projects. Workspace setup does not require selecting a project.
 2. In the Hoot setup checkout, from the repository root:
 
    ```sh
@@ -18,7 +18,7 @@ do not copy production credentials or data.
    ```
 
    Start that Hoot build with its [installation configuration](installation.md), its own
-   staging database/migrations, and `HOOT_PUBLIC_URL` set to the public HTTPS origin that
+   staging database and migrations through the workspace webhook migration, and `HOOT_PUBLIC_URL` set to the public HTTPS origin that
    Paws can reach on port 443. Leave the legacy `HOOT_PAWS_WEBHOOK_*` variables unset.
    Paws normally rejects private or loopback callback destinations; use a staging hostname, not
    localhost or a private VPN hostname. No production action is needed.
@@ -30,19 +30,25 @@ do not copy production credentials or data.
 
 ## Pair and verify
 
-1. In Paws, open **Workspace → Webhooks**. Create a one-time setup code for the synthetic
-   project. Select **Blocking question opened**, **Blocking question answered**, and
+1. In Paws, open **Workspace → Webhooks**. Create a one-time setup code for **All projects**.
+   Previously issued project-specific codes remain supported. Select **Blocking question opened**, **Blocking question answered**, and
    **Pull request ready** to exercise Hoot's notification types. An admin may also select other
    Paws events; pairing still works, and Hoot acknowledges but ignores unhandled event types.
 2. In Hoot, open **Connections → Paws → Paws notifications**. Paste the code and select
    **Connect notifications**. Paws sends a signed test challenge before enabling the standard
-   project webhook. Verify **Connected** appears, reload the page, and check that the code is
-   gone while the status remains. In Paws confirm exactly one enabled, verified subscription
-   exists for that project and the callback is on the configured Hoot origin.
+   webhook. Verify **Connected** and the all-project scope appear, reload the page, and
+   check that both persist without displaying the code. In Paws confirm exactly one enabled,
+   verified subscription exists for the expected scope, and the callback is on the configured
+   Hoot origin. Repeat with the same unexpired code only if the result is unclear. A retry should
+   return the same subscription, not create another one.
 3. In the synthetic project, start a harmless run that raises a blocking question, or produces
    a pull request eligible for review. Check the subscription's delivery history for a successful
-   event. A valid event without a verified local Hoot origin **must not send a Slack message**.
-   This change does not implement the production Linear handoff that writes such a receipt.
+   event. Repeat from a second project and verify Paws reports both deliveries against the same
+   all-project subscription. Compare any preexisting project-scoped subscription: it must not
+   receive events from the second project. A projectless event or one without a matching
+   verified local origin (same project and issue UUID) **must not send a Slack message**.
+   This change does not implement the production Linear handoff that writes that receipt;
+   the existing project-scoped environment receiver and direct Paws integration are unchanged.
    For the positive recipient path, the seeded PostgreSQL test exercises a signed event and
    a fake Slack adapter:
    ```sh
@@ -58,3 +64,6 @@ do not copy production credentials or data.
    events are not delivered. Removing the Hoot app also invalidates its local receiver. Hoot
    does not yet present live remote status, rotate the signer, or disconnect the remote
    subscription; use Paws for those controls.
+
+Roll out the compatible Hoot receiver before making the Paws all-project setup
+visible. These checks do not verify live Linear OAuth or Slack delivery.

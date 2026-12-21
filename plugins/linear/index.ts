@@ -261,6 +261,9 @@ function mutate(operation, input, target, response) {
   check(Object.prototype.hasOwnProperty.call(target, "project"));
   let step;
   if (operation === "Create") {
+    // The reviewed host route is the only recipient of this intent. A shared
+    // workflow must never silently turn it into an ordinary app-actor issue.
+    check(input.delegate_to_paws !== true);
     check(input.team == null || input.team === target.team);
     const fields = {
       teamId: uuid(target.team_id),
@@ -319,8 +322,20 @@ function presentation({ action, current, previous }) {
           ") for team " +
           label(current.team);
     return done({
-      receipt: "Created Linear issue",
-      text: "Create a Linear issue " + destination + "\n" + title + "\n" + (description ?? ""),
+      receipt:
+        action.Create.delegate_to_paws === true
+          ? "Delegated to Paws (runner not confirmed)"
+          : "Created Linear issue",
+      text:
+        "Create a Linear issue " +
+        destination +
+        (action.Create.delegate_to_paws === true
+          ? " using your Linear account and delegate it to Paws"
+          : "") +
+        "\n" +
+        title +
+        "\n" +
+        (description ?? ""),
     });
   }
   if (action.Comment || action.Status)

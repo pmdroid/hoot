@@ -154,7 +154,7 @@ fn choice_source(app: &App, call: &crate::tools::Invocation) -> bool {
         || (app.tools.registry.get(&call.plugin).is_ok() && app.tools.workflow(call).is_some())
 }
 
-async fn plugin_scope(
+pub(crate) async fn plugin_scope(
     app: &App,
     job: &Job,
     call: &crate::tools::Invocation,
@@ -231,6 +231,9 @@ pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Resul
             );
             anyhow::bail!("access denied")
         }
+    }
+    if ops.contains(&Operation::Deliver) && job.stage == Stage::Send {
+        crate::settings::native_mcp_channel::check_delivery(app, job).await?;
     }
     crate::recall::recheck(app, job).await
 }

@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { ApiError, client } from "./api";
 import { Memory } from "./Memory";
+import { NativeMcpChannelAccess } from "./NativeMcpChannelAccess";
 import { Heading, PluginMark } from "./shared";
 import { Shell, rememberChannel, rememberedChannels, type ShellChannel } from "./Shell";
 import { SaveBar, useDraft } from "./controls";
@@ -1567,6 +1568,14 @@ function AccessTab({
         />
       )}
       {networkNotice && <p role="status">{networkNotice}</p>}
+      {admin && (
+        <NativeMcpChannelAccess
+          channel={channel}
+          csrf={csrf}
+          policy={data?.unknown ? undefined : data?.policy}
+          onDenied={onDenied}
+        />
+      )}
       <AppAccess entries={entries}>
         {admin && settings?.plugins?.some((plugin) => plugin.connection != null) && (
           <div className="stack channel-app-manage">

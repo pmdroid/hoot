@@ -1,16 +1,14 @@
-import { useEffect, useEffectEvent, useRef } from "react";
-import { useLocation, useNavigationType } from "react-router";
+import { useEffect, useEffectEvent } from "react";
 
-// The router owns browser history. Existing screens keep their local form
-// state and update their selected destination on Back/Forward only.
+// Read the browser's traversal directly. React Router still owns history
+// writes, but its concurrent render can defer or coalesce POP locations.
 export function useBrowserTraversal(onPop: () => void) {
-  const { key } = useLocation();
-  const type = useNavigationType();
-  const prior = useRef(key);
   const notify = useEffectEvent(onPop);
   useEffect(() => {
-    const moved = prior.current !== key;
-    prior.current = key;
-    if (moved && type === "POP") notify();
-  }, [key, type]);
+    function onTraversal() {
+      notify();
+    }
+    window.addEventListener("popstate", onTraversal);
+    return () => window.removeEventListener("popstate", onTraversal);
+  }, []);
 }
