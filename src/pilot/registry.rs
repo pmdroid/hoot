@@ -2098,6 +2098,8 @@ async fn installed_exa_mcp_uses_only_reviewed_search(db: PgPool) -> Result<()> {
     let base = format!("http://{}", listener.local_addr()?);
     let calls = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let seen = calls.clone();
+    let take_calls = || std::mem::take(&mut *calls.lock().unwrap());
+    let fixed_probe = json!({"query":"W3C Web standards documentation","numResults":1});
     let server = axum::Router::new().route("/mcp", any(move |method: Method, headers: HeaderMap, uri: axum::http::Uri, bytes: axum::body::Bytes| {
         let seen = seen.clone();
         async move {
@@ -2140,11 +2142,20 @@ async fn installed_exa_mcp_uses_only_reviewed_search(db: PgPool) -> Result<()> {
         json!({"schema_revision":schema,"auth":"exa","fields":{"api_key":"fixture-exa-mcp-key"}}),
     ).await?;
     assert_eq!(tested["ok"], true);
+    assert_eq!(
+        take_calls(),
+        [fixed_probe.clone()],
+        "test uses one fixed probe"
+    );
     p.post(
         "/api/apps/setup/exa/save",
         json!({"revision":0,"schema_revision":schema,"auth":"exa","candidate":tested["candidate"]}),
     )
     .await?;
+    assert!(
+        take_calls().is_empty(),
+        "save consumes the tested candidate"
+    );
     let broker = view.installed["exa"]
         .broker(&p.app, "exa", None)
         .with_rewrite(&base);
@@ -2153,10 +2164,15 @@ async fn installed_exa_mcp_uses_only_reviewed_search(db: PgPool) -> Result<()> {
             "exa",
             "shared",
             "search",
-            json!({"query":"public test topic"}),
+            json!({"query":"public broker test topic"}),
             None,
         )
         .await?;
+    assert_eq!(
+        take_calls(),
+        [json!({"query":"public broker test topic","numResults":5})],
+        "the saved-key broker search makes one bounded request"
+    );
     let link = "https://www.example.org/docs";
     assert_eq!(
         result,
@@ -2174,6 +2190,13 @@ async fn installed_exa_mcp_uses_only_reviewed_search(db: PgPool) -> Result<()> {
         .expect("saved Exa connection is available in channel settings");
     assert_eq!(plugin["connection"], 1);
     p.post("/api/settings/activate",json!({"revision":paused["revision"],"channel":"C1","sources":[],"plugins":[{"id":"exa","revision":plugin["revision"],"connection":plugin["connection"],"access":"read"}]})).await?;
+    // Channel activation independently verifies the saved credential before
+    // granting access, using exactly the reviewed fixed setup operation.
+    assert_eq!(
+        take_calls(),
+        [fixed_probe],
+        "channel activation revalidates once"
+    );
     let reference = &digest(link.as_bytes())[..16];
     p.providers.choices.lock().unwrap().extend([
         batch(&[("load_skill", json!({"id":"exa/public_web_search"}))]),
@@ -2190,12 +2213,9 @@ async fn installed_exa_mcp_uses_only_reviewed_search(db: PgPool) -> Result<()> {
             .any(|row| row.3.contains(&format!("<{link}>")))
     );
     assert_eq!(
-        *calls.lock().unwrap(),
-        vec![
-            json!({"query":"W3C Web standards documentation","numResults":1}),
-            json!({"query":"public test topic","numResults":5}),
-            json!({"query":"public test topic","numResults":5}),
-        ]
+        take_calls(),
+        [json!({"query":"public test topic","numResults":5})],
+        "Slack makes one bounded request with its own search query"
     );
     mock.abort();
     Ok(())

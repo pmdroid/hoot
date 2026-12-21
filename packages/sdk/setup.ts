@@ -515,13 +515,11 @@ function condition(raw: unknown, what: string): Out {
   }
   const c = only(raw, ["field", "equals"], `${what} visibleWhen`);
   const v = c.equals;
-  if (
-    !(
-      typeof v === "string" ||
-      typeof v === "boolean" ||
-      (typeof v === "number" && Number.isFinite(v))
-    )
-  )
+  if (!(
+    typeof v === "string" ||
+    typeof v === "boolean" ||
+    (typeof v === "number" && Number.isFinite(v))
+  ))
     fail(`${what} visibleWhen needs equals, oneOf or auth`);
   return { field: c.field, equals: v };
 }
