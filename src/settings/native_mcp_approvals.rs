@@ -567,7 +567,8 @@ mod tests {
                 .fetch_one(&db)
                 .await?;
         assert_eq!(grants, 0);
-        assert_eq!(page_reads.load(Ordering::SeqCst), 3);
+        // Nonempty preview, empty preview, post-policy refresh, stale approval, successful approval.
+        assert_eq!(page_reads.load(Ordering::SeqCst), 5);
 
         let available = request(&app, "U1", &catalog, "GET", None, false).await?;
         assert_eq!(available.status(), StatusCode::OK);
