@@ -216,13 +216,17 @@ export function McpConnectionDetails({
   const [disconnect, setDisconnect] = useState<string>();
   const [message, setMessage] = useState("");
   const [snapshot, setSnapshot] = useState<Discovery>();
-  const [discovering, setDiscovering] = useState(false);
+  const [discovery, setDiscovery] = useState<{ key: string; error?: string }>();
   const [attempt, setAttempt] = useState(0);
   const row = model.connections.find((entry) => entry.id === connectionId);
   const revision = row?.revision;
   const canDiscover = revision !== undefined && row?.status !== "needs_authorization";
+  const discoveryKey = JSON.stringify([connectionId, revision, session.actor, attempt]);
+  const discovering = canDiscover && discovery?.key !== discoveryKey;
+  const discoveryError = discovery?.key === discoveryKey ? discovery.error : undefined;
 
   function refreshTools() {
+    setMessage("");
     setSnapshot(undefined);
     setAttempt((n) => n + 1);
   }
@@ -230,8 +234,6 @@ export function McpConnectionDetails({
   useEffect(() => {
     if (!canDiscover || revision === undefined) return;
     const controller = new AbortController();
-    setMessage("");
-    setDiscovering(true);
     request<{ tools: unknown; fingerprint: unknown }>(
       api + "/" + encodeURIComponent(connectionId) + "/discover",
       { revision },
@@ -244,25 +246,26 @@ export function McpConnectionDetails({
         if (new Set(tools.map((tool) => tool.name)).size !== tools.length)
           throw new Error("Duplicate tool names");
         setSnapshot({ actor: session.actor, revision, fingerprint, tools });
+        setDiscovery({ key: discoveryKey });
       })
       .catch((error) => {
         if (!controller.signal.aborted)
-          setMessage(
-            error instanceof ApiError && error.status === 404
-              ? "Tool discovery isn’t available on this Hoot server."
-              : "Hoot could not load tools. Check the server URL and authentication, then retry.",
-          );
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setDiscovering(false);
+          setDiscovery({
+            key: discoveryKey,
+            error:
+              error instanceof ApiError && error.status === 404
+                ? "Tool discovery isn’t available on this Hoot server."
+                : "Hoot could not load tools. Check the server URL and authentication, then retry.",
+          });
       });
     return () => controller.abort();
-  }, [attempt, canDiscover, connectionId, request, revision, session.actor]);
+  }, [canDiscover, connectionId, discoveryKey, request, revision, session.actor]);
 
   if (!row) return null;
   return (
     <div className="stack">
       {message && <p role="status">{message}</p>}
+      {discoveryError && <p role="status">{discoveryError}</p>}
       {(() => {
         const preview =
           snapshot?.revision === row.revision &&
