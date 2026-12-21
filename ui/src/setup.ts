@@ -96,6 +96,14 @@ export type OptionSource = {
 export type ActionId = "connect" | "test" | "rotate" | "disconnect";
 export type Action = { id: ActionId; label: string; operation?: string; confirm?: string };
 export type PluginIcon = string | { path: string; color: string };
+export type NotificationSetup = {
+  protocol: "paws_project_webhook_v1";
+  origin_operation: string;
+  title: string;
+  description: string;
+  instructions: string;
+  action_credentials_label?: string;
+};
 export type PluginEntry = {
   id: string;
   revision: string;
@@ -108,6 +116,7 @@ export type PluginEntry = {
   sections: Section[];
   sources: OptionSource[];
   actions: Action[];
+  notification_setup?: NotificationSetup;
 };
 export type SetupManifest = { version: number; plugins: PluginEntry[] };
 
@@ -132,6 +141,7 @@ export type SavedSettings = {
   credentials: Record<string, boolean>;
 };
 export type AppState = {
+  mcp_skill_preview?: boolean;
   callback?: string;
   connected?: boolean;
   forms?: import("./types").CredentialForm[];

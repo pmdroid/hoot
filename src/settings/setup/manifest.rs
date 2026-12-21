@@ -228,6 +228,47 @@ enum Category {
     Other,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum NotificationProtocol {
+    PawsProjectWebhookV1,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NotificationSetup {
+    pub protocol: NotificationProtocol,
+    pub origin_operation: String,
+    title: String,
+    description: String,
+    instructions: String,
+    action_credentials_label: Option<String>,
+}
+
+impl NotificationSetup {
+    fn check(&self) -> Result<()> {
+        fn plain(raw: &str, max: usize) -> bool {
+            !raw.trim().is_empty()
+                && raw.chars().count() <= max
+                && !raw
+                    .chars()
+                    .any(|ch| ch.is_control() || matches!(ch, '<' | '>'))
+        }
+        ensure!(
+            id_like(&self.origin_operation, 64, true)
+                && plain(&self.title, 80)
+                && plain(&self.description, 300)
+                && plain(&self.instructions, 300)
+                && self
+                    .action_credentials_label
+                    .as_deref()
+                    .is_none_or(|v| plain(v, 80)),
+            "invalid notification setup declaration"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawEntry {
@@ -246,6 +287,7 @@ struct RawEntry {
     sections: Vec<RawSection>,
     sources: Vec<Source>,
     actions: Vec<Action>,
+    notification_setup: Option<NotificationSetup>,
 }
 
 /// One validated plugin entry. `raw` is served unchanged to the renderer.
@@ -258,6 +300,7 @@ pub(crate) struct Entry {
     pub fields: Vec<Field>,
     pub sources: Vec<Source>,
     pub actions: Vec<Action>,
+    pub notification_setup: Option<NotificationSetup>,
 }
 
 impl Entry {
@@ -516,6 +559,9 @@ fn entry(raw: Value) -> Result<Entry> {
             None => {}
         }
     }
+    if let Some(notification) = &parsed.notification_setup {
+        notification.check()?;
+    }
     Ok(Entry {
         id: parsed.id,
         revision: parsed.revision,
@@ -524,6 +570,7 @@ fn entry(raw: Value) -> Result<Entry> {
         fields,
         sources: parsed.sources,
         actions: parsed.actions,
+        notification_setup: parsed.notification_setup,
     })
 }
 

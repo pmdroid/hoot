@@ -126,7 +126,7 @@ pub(crate) async fn observed_plugin(
     } else {
         ProgressPhase::Researching
     });
-    if app.tools.registry.get(&call.plugin).is_ok() {
+    let result = if app.tools.registry.get(&call.plugin).is_ok() {
         Box::pin(http::run(app, job, &live, call, commit, reads)).await
     } else {
         let mut result = app
@@ -137,7 +137,21 @@ pub(crate) async fn observed_plugin(
             app.tools.flag_output_limit(call, &live, &mut result.data);
         }
         Ok(result)
+    }?;
+    if commit.is_none()
+        && choice_source(app, call)
+        && resume::offer_choices(app, job, call, &result.data).await?
+    {
+        return Err(Failure::Revoked);
     }
+    Ok(result)
+}
+
+/// A Workflow preview always uses its reader credential, even for a
+/// write-shaped tool. Other write-shaped calls may already have committed.
+fn choice_source(app: &App, call: &crate::tools::Invocation) -> bool {
+    !call.writes
+        || (app.tools.registry.get(&call.plugin).is_ok() && app.tools.workflow(call).is_some())
 }
 
 async fn plugin_scope(
@@ -145,7 +159,9 @@ async fn plugin_scope(
     job: &Job,
     call: &crate::tools::Invocation,
 ) -> Result<crate::Workspace, Failure> {
-    if (job.scheduled || job.watch_parent.is_some()) && call.writes {
+    if job.paused.load(std::sync::atomic::Ordering::Acquire)
+        || ((job.scheduled || job.watch_parent.is_some()) && call.writes)
+    {
         return Err(Failure::Revoked);
     }
     let access = if call.writes && !app.tools.watch(call) {

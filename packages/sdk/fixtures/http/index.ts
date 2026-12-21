@@ -32,7 +32,20 @@ export default defineHttpPlugin("http_fixture", {
       pages.at(-1)?.next
         ? { params: { project: text(args.project) }, query: { id: text(pages.at(-1).next) } }
         : null,
-    project: (_, _args, pages) => ({ title: text(pages.at(-1).title) }),
+    project: (_, _args, pages) => ({ title: text(pages.at(-1)?.title) }),
+  },
+  chooseTeam: {
+    plan: (args) => ({ params: { project: text(args.project) } }),
+    project: (data) => {
+      if (!Array.isArray(data?.choices)) throw new Error("Invalid team choices");
+      return {
+        clarification: text(data.clarification),
+        choices: data.choices.map((row: any) => ({
+          label: text(row.label),
+          value: text(row.value),
+        })),
+      };
+    },
   },
   log: {
     plan: (args) => ({ params: { project: text(args.project) } }),

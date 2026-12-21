@@ -1,9 +1,11 @@
+import { McpSkillsReview } from "./McpSkillsReview";
 import { AppDetailsDialog } from "./AppDetailsDialog";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { RegistrationDetails } from "./RegistrationDetails";
 import { ApiError } from "./api";
 import { CredentialInput } from "./CredentialForms";
 import { OptionPicker } from "./OptionPicker";
+import { NotificationSetup } from "./NotificationSetup";
 import { Badge, PluginMark, Notice, useDashboard } from "./shared";
 import {
   CATEGORY_LABELS,
@@ -199,7 +201,26 @@ export function AppSetup({ id, compact = false }: { id: string; compact?: boolea
       </div>
     );
   return (
-    <SetupForm state={state!} entry={entry} connection={connectionOf(state!)} compact={compact} />
+    <div className="stack">
+      {entry.notification_setup && (
+        <NotificationSetup plugin={entry.id} declaration={entry.notification_setup} />
+      )}
+      {(!entry.notification_setup || entry.auth.length > 0 || entry.sections.length > 0) && (
+        <SetupForm
+          state={state!}
+          entry={entry}
+          connection={connectionOf(state!)}
+          compact={compact}
+        />
+      )}
+      {state?.mcp_skill_preview && connectionOf(state) && !state.needs_review && (
+        <McpSkillsReview
+          key={entry.id + entry.revision}
+          plugin={entry.id}
+          revision={entry.revision}
+        />
+      )}
+    </div>
   );
 }
 
@@ -539,7 +560,9 @@ function SetupForm({
       >
         <section className="panel pad stack" aria-labelledby="app-connection">
           {compact ? (
-            <h4 id="app-connection">Sign-in settings</h4>
+            <h4 id="app-connection">
+              {entry.notification_setup?.action_credentials_label ?? "Sign-in settings"}
+            </h4>
           ) : (
             <div className="between">
               <div className="row">
@@ -553,6 +576,9 @@ function SetupForm({
             </div>
           )}
           <Details state={compact ? { ...state, channels: undefined } : state} />
+          {entry.notification_setup && (
+            <p>These credentials are separate from notification setup.</p>
+          )}
           {auth?.oauth && (
             <>
               {connection && !editing ? (

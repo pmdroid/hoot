@@ -1069,6 +1069,25 @@ impl Slack for Client {
         read(self.api_post("chat.postEphemeral").json(&body)).await?;
         Ok(())
     }
+    async fn choice_prompt(&self, job: &Job, dm: &str, blocks: &Value) -> Delivery {
+        if !valid_id(&job.channel, "C") || !valid_id(dm, "D") || !timestamp(&job.root) {
+            return Delivery::Rejected;
+        }
+        let Some(mut blocks) = blocks.as_array().cloned() else {
+            return Delivery::Rejected;
+        };
+        let root = job.root.replace('.', "");
+        blocks.push(json!({"type":"context","elements":[{"type":"mrkdwn",
+            "text":format!("<https://app.slack.com/archives/{}/p{root}|Original request>",job.channel)}]}));
+        let send = self.api_post("chat.postMessage").json(&json!({
+            "channel":dm,"text":"Hoot needs your choice to continue.","unfurl_links":false,
+            "unfurl_media":false,"blocks":blocks
+        }));
+        match request(send).await {
+            Ok((status, body)) => delivery(status, &body, dm),
+            Err(_) => Delivery::Uncertain,
+        }
+    }
     async fn ephemeral(
         &self,
         channel: &str,
