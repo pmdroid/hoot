@@ -1,5 +1,5 @@
 import { AppDetailsDialog } from "./AppDetailsDialog";
-import { McpDirectory, McpSavedConnections, useMcpConnections } from "./McpConnections";
+import { McpConnectionDetails, McpDirectory, useMcpConnections } from "./McpConnections";
 import { McpOAuthApps, useNativeMcpOAuth } from "./McpOAuthApps";
 import { useBrowserTraversal } from "./navigation";
 import { useNavigate } from "react-router";
@@ -7,7 +7,7 @@ import { useEffect, useRef, useState } from "react";
 import { AppCards, AppSetup, useApps } from "./AppSetup";
 import { GrantEditor, type GrantEditorProps } from "./Channels";
 import { SearchField, StatusPill } from "./controls";
-import { appName, appSource } from "./appPresentation";
+import { appName } from "./appPresentation";
 import { Guide, Heading, Mark, Notice, PluginMark, useDashboard } from "./shared";
 import {
   CATEGORY_LABELS,
@@ -51,7 +51,8 @@ export type ConnectionRow = {
   icon?: PluginEntry["icon"];
   auth: string;
   health: Health;
-  channels: number;
+  channels: number | null;
+  hostedConnection?: string;
   writes: boolean;
   connection: number | null;
   hasSetup: boolean;
@@ -121,7 +122,7 @@ function installedRow(
     key: item.connection != null ? "connection:" + item.connection : "plugin:" + item.plugin,
     plugin: item.plugin,
     name: entry?.display_name || item.name || branding?.name || appName(item.plugin),
-    summary: entry?.summary ?? appSource(item.source) + " installed in this workspace.",
+    summary: entry?.summary ?? "Manage this connection and its channel access.",
     account: state?.account,
     icon: entry?.icon ?? item.icon ?? branding?.icon,
     auth: authOf(entry, state, item),
@@ -161,7 +162,7 @@ export function connectionRows(
     if (existing && existing.connection == null) {
       existing.key = key;
       existing.connection = item.connection;
-      existing.channels = Math.max(existing.channels, item.channels.length);
+      existing.channels = Math.max(existing.channels ?? 0, item.channels.length);
       existing.version = item.version;
       existing.writes = item.writes;
       existing.connected = existing.connected || item.connection != null;
@@ -340,7 +341,28 @@ export function Connections() {
       pendingAccess: false,
     },
   ];
-  const rows = [...core, ...connectionRows(apps.data, installs.data)];
+  const hosted: ConnectionRow[] = mcp.connections.map((row) => ({
+    key: "mcp:" + row.id,
+    plugin: "",
+    name: row.display_name,
+    summary: new URL(row.endpoint).hostname,
+    auth: "",
+    health:
+      row.status === "needs_authorization"
+        ? { label: "Needs authorization", tone: "warn" }
+        : row.status === "verified"
+          ? { label: "Verified", tone: "good" }
+          : { label: "Saved, not tested", tone: "neutral" },
+    channels: null,
+    hostedConnection: row.id,
+    writes: false,
+    connection: null,
+    hasSetup: false,
+    available: true,
+    connected: true,
+    pendingAccess: false,
+  }));
+  const rows = [...core, ...connectionRows(apps.data, installs.data), ...hosted];
   const needle = query.trim().toLowerCase();
   const matches = needle
     ? rows.filter((row) =>
@@ -459,7 +481,7 @@ export function Connections() {
           onChange={setQuery}
           placeholder="Find a connection"
         />
-        {!apps.data && !installs.data && apps.loading ? (
+        {!apps.data && !installs.data && apps.loading && !hosted.length ? (
           <p role="status">Loading connections…</p>
         ) : matches.length === 0 ? (
           <div className="panel pad stack">
@@ -485,7 +507,9 @@ export function Connections() {
                   )}
                 </div>
                 <small>
-                  {row.channels} {row.channels === 1 ? "channel" : "channels"}
+                  {row.channels === null
+                    ? "Access set per channel"
+                    : `${row.channels} ${row.channels === 1 ? "channel" : "channels"}`}
                 </small>
                 <StatusPill tone={row.health.tone}>{row.health.label}</StatusPill>
                 <div className="actions">
@@ -497,11 +521,13 @@ export function Connections() {
                         row.page ? navigate(row.page) : select(row.key, event.currentTarget)
                       }
                     >
-                      {row.hasSetup
-                        ? row.connected
-                          ? "Manage"
-                          : (row.connectLabel ?? "Set up")
-                        : "Manage install"}
+                      {row.hostedConnection
+                        ? "Manage"
+                        : row.hasSetup
+                          ? row.connected
+                            ? "Manage"
+                            : (row.connectLabel ?? "Set up")
+                          : "Manage"}
                     </button>
                   )}
                   {guides.has(row.plugin) && (
@@ -516,7 +542,14 @@ export function Connections() {
         )}
       </div>
       {mcpMessage && <p role="status">{mcpMessage}</p>}
-      <McpSavedConnections model={mcp} hasOAuth={!!mcpOAuth.data} />
+      {mcp.state === "error" && (
+        <div className="between panel pad">
+          <span>Some connections could not be loaded.</span>
+          <button className="button" onClick={mcp.refresh}>
+            Retry loading connections
+          </button>
+        </div>
+      )}
       {pendingAccess && (
         <div className="between divider">
           <p>New channel access needs review before it is shared.</p>
@@ -555,7 +588,18 @@ export function Connections() {
               <p>{drawerRow.summary}</p>
               {drawerRow.account && !drawerRow.hasSetup && <p>Account · {drawerRow.account}</p>}
               <div className="drawer-body">
-                {drawerRow.hasSetup ? (
+                {drawerRow.hostedConnection ? (
+                  <McpConnectionDetails
+                    key={drawerRow.key}
+                    model={mcp}
+                    connectionId={drawerRow.hostedConnection}
+                    hasOAuth={!!mcpOAuth.data}
+                    onDisconnect={() => {
+                      close();
+                      setMcpMessage("Connection disconnected.");
+                    }}
+                  />
+                ) : drawerRow.hasSetup ? (
                   <AppSetup key={drawerRow.key} id={drawerRow.plugin} compact />
                 ) : (
                   <p>Manage this app’s settings from Installed apps.</p>
@@ -565,48 +609,58 @@ export function Connections() {
             <div className="connections-drawer-section">
               <h3>Channel access</h3>
               <p>Changes apply to everyone in the selected channel.</p>
-              {(settings.channels ?? []).map((channel) => (
-                <div className="connections-drawer-row" key={channel.id}>
-                  <div className="between">
-                    <strong>#{channel.name}</strong>
-                    <div className="actions">
-                      <span className="muted">
-                        {savedGrants?.write_channels.includes(channel.id)
-                          ? "Read & write"
-                          : savedGrants?.channels.includes(channel.id)
-                            ? "Read only"
-                            : "Off"}
-                      </span>
-                      <AppDetailsDialog
-                        title={"Edit access for #" + channel.name}
-                        triggerLabel="Edit access"
-                        closeLabel="Close access editor"
-                      >
-                        <ConnectionChannelAccess channel={channel.id} row={drawerRow} />
-                      </AppDetailsDialog>
+              {drawerRow.hostedConnection && (
+                <p>
+                  Open a channel’s Tools &amp; access to share reviewed tools from this connection.
+                </p>
+              )}
+              {!drawerRow.hostedConnection &&
+                (settings.channels ?? []).map((channel) => (
+                  <div className="connections-drawer-row" key={channel.id}>
+                    <div className="between">
+                      <strong>#{channel.name}</strong>
+                      <div className="actions">
+                        <span className="muted">
+                          {savedGrants?.write_channels.includes(channel.id)
+                            ? "Read & write"
+                            : savedGrants?.channels.includes(channel.id)
+                              ? "Read only"
+                              : "Off"}
+                        </span>
+                        <AppDetailsDialog
+                          title={"Edit access for #" + channel.name}
+                          triggerLabel="Edit access"
+                          closeLabel="Close access editor"
+                        >
+                          <ConnectionChannelAccess channel={channel.id} row={drawerRow} />
+                        </AppDetailsDialog>
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
-              {!settings.channels?.length && <p>No channels are available.</p>}
+                ))}
+              {!drawerRow.hostedConnection && !settings.channels?.length && (
+                <p>No channels are available.</p>
+              )}
             </div>
-            <div className="connections-drawer-section">
-              <button
-                type="button"
-                className="button"
-                onClick={() => {
-                  close();
-                  navigate("plugins");
-                }}
-              >
-                Manage installation
-              </button>
-              <AppDetailsDialog title="Technical details">
-                <p>App ID · {drawerRow.plugin}</p>
-                <p>{drawerRow.version ? "Version " + drawerRow.version : "Bundled with Hoot"}</p>
-                <p>Sign-in · {drawerRow.auth}</p>
-              </AppDetailsDialog>
-            </div>
+            {!drawerRow.hostedConnection && (
+              <div className="connections-drawer-section">
+                <button
+                  type="button"
+                  className="button"
+                  onClick={() => {
+                    close();
+                    navigate("plugins");
+                  }}
+                >
+                  Manage installation
+                </button>
+                <AppDetailsDialog title="Technical details">
+                  <p>App ID · {drawerRow.plugin}</p>
+                  <p>{drawerRow.version ? "Version " + drawerRow.version : "Bundled with Hoot"}</p>
+                  <p>Sign-in · {drawerRow.auth}</p>
+                </AppDetailsDialog>
+              </div>
+            )}
           </aside>
         </div>
       )}
