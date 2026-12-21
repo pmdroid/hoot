@@ -408,6 +408,12 @@ async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
                             ]})))
                             .into_response()
                         }
+                        Some("tools/call") if rpc["params"]["name"] == LOOKUP => {
+                            Json(reply(json!({"content":[
+                                {"type":"text","text":"Synthetic note NOTE-3 already exists."}
+                            ]})))
+                            .into_response()
+                        }
                         Some("tools/call") => {
                             assert_eq!(rpc["params"]["name"], NOTE, "no unapproved call");
                             writes.lock().unwrap().push(rpc["params"]["arguments"].clone());
@@ -638,6 +644,71 @@ async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
     assert!(conversation.contains("NOTE-7"));
     assert!(!conversation.contains("AAAA") && !conversation.contains(KEY));
 
+    // A look-up and then a create in the same turn: the write is still
+    // offered, but after the read it waits for the requester even though
+    // the channel exempts this tool.
+    let lookup = alias(connection, LOOKUP);
+    let read_then_write = |n: u32, args: Value| {
+        let (p, lookup, note) = (&p, lookup.clone(), note.clone());
+        async move {
+            {
+                let mut choices = p.providers.choices.lock().unwrap();
+                choices.clear();
+                choices.extend([
+                    batch(&[(&lookup, json!({"title":"Synthetic note"})), (&note, args)]),
+                    smart_reply("Waiting for confirmation."),
+                ]);
+            }
+            p.ask(
+                n,
+                "U1",
+                &format!("Look up fixture_lookup_note, then {NOTE_TEXT} titled Synthetic note"),
+            )
+            .await
+        }
+    };
+    let after_read = read_then_write(20, args.clone()).await?;
+    let stored = proposal(after_read)
+        .await?
+        .expect("an exempted write after a read still asks");
+    assert_eq!(stored["action"]["Native"]["tool"], NOTE);
+    assert_eq!(stored["action"]["Native"]["args"], args);
+    assert!(
+        stored["target"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("\"Synthetic note\""),
+        "the card shows the exact call"
+    );
+    assert_eq!(
+        writes.lock().unwrap().len(),
+        3,
+        "nothing ran before confirmation"
+    );
+    assert!(
+        p.providers.prompts.lock().unwrap().last().unwrap()["messages"]
+            .to_string()
+            .contains("NOTE-3"),
+        "the read ran in the same turn"
+    );
+    p.ask(21, "U1", &format!("confirm {after_read}")).await?;
+    assert_eq!(
+        writes.lock().unwrap().len(),
+        4,
+        "the confirmed write runs once"
+    );
+    assert_eq!(receipt(after_read).await?.as_deref(), Some("succeeded"));
+    // A write the connection policy denies stays denied after a read.
+    let denied_after_read =
+        read_then_write(22, json!({"title":"Synthetic note","team":"OPS"})).await?;
+    assert!(proposal(denied_after_read).await?.is_none());
+    assert_eq!(writes.lock().unwrap().len(), 4);
+    assert!(
+        p.providers.prompts.lock().unwrap().last().unwrap()["messages"]
+            .to_string()
+            .contains("connection policy")
+    );
+
     // A revoked approval stops a pending write without a server call.
     let review = p
         .post("/api/channel/actions", json!({"channel":"C1"}))
@@ -655,7 +726,7 @@ async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
     )
     .await?;
     p.ask(13, "U1", &format!("confirm {revoked}")).await?;
-    assert_eq!(writes.lock().unwrap().len(), 3);
+    assert_eq!(writes.lock().unwrap().len(), 4);
     assert_eq!(receipt(revoked).await?, None);
     task.abort();
     Ok(())

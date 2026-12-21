@@ -60,7 +60,8 @@ impl Context {
             return self.wait(wait).await;
         }
         if let Action::Native(call) = action {
-            return Ok(self.native_write(call).await);
+            // Without knowing what entered the run, always confirm.
+            return Ok(self.native_write(call, true).await);
         }
         let mut direct = false;
         let result = if let Action::Plugin(call) = &action {
@@ -184,11 +185,26 @@ impl Context {
 }
 
 impl Context {
+    /// A native write proposed by the model. `outside` says that native MCP
+    /// or other outside content already entered this run.
+    pub(super) async fn invoke_native(
+        &self,
+        call: NativeWrite,
+        outside: bool,
+    ) -> Result<ToolOutput, Failure> {
+        if self.failure.get().is_some() || !call.valid() {
+            return Err(Failure::Model);
+        }
+        Ok(self.native_write(call, outside).await)
+    }
+
     /// An approved native MCP write, run as the connection's shared account.
     /// The channel write policy decides, as for a plugin write, whether it
     /// runs now or waits for the requester's confirmation on the exact
-    /// preview. Every refusal is data for the model, never a retry.
-    async fn native_write(&self, call: NativeWrite) -> ToolOutput {
+    /// preview. After outside content entered the run, it always waits,
+    /// whatever the policy exempts. Every refusal is data for the model,
+    /// never a retry.
+    async fn native_write(&self, call: NativeWrite, outside: bool) -> ToolOutput {
         use crate::settings::native_mcp_channel::{self as native, WriteRefusal, Written};
         let text = |status: &str, note: &str| {
             ToolOutput::text(json!({"status":status,"note":note}).to_string())
@@ -212,7 +228,13 @@ impl Context {
                 );
             }
         };
-        match crate::settings::approvals::reserve_native(app, job, &call, &target).await {
+        let reserved = if outside {
+            // Content the model read may have shaped these arguments.
+            Ok(None)
+        } else {
+            crate::settings::approvals::reserve_native(app, job, &call, &target).await
+        };
+        match reserved {
             Ok(Some(receipt)) => {
                 native::log_write(&call, "approved", "channel");
                 return match native::execute_write(self.scope.clone(), &call, &target, receipt)

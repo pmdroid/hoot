@@ -438,6 +438,11 @@ async fn live(app: &App, job: &Job, expected: Uuid, with_headers: bool) -> Resul
     if !eligible(job) {
         return Ok(None);
     }
+    pinned(app, job, expected, with_headers).await
+}
+
+/// The database's own checks only: the lease, stage, scope and the grant.
+async fn pinned(app: &App, job: &Job, expected: Uuid, with_headers: bool) -> Result<Option<Live>> {
     Ok(
         sqlx::query_as("SELECT * FROM public.hoot_native_mcp_live_read($1,$2,$3,$4,$5)")
             .bind(job.id)
@@ -1135,8 +1140,10 @@ pub(crate) async fn check_delivery(app: &App, job: &Job) -> Result<()> {
             .await?;
     let used = used.context("delivery lease lost")?;
     // Every connection whose data reached the answer must still be shared.
+    // This includes an answer that ends in a write proposal, or the result
+    // of a confirmed one, so only the database's checks apply here.
     for id in used {
-        let pin = live(app, job, id, false)
+        let pin = pinned(app, job, id, false)
             .await?
             .context("native MCP access was revoked")?;
         // The worker has separately verified the base channel authorization

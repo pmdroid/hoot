@@ -152,6 +152,13 @@ impl Offer {
         self.native_used.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Whether `name` is an offered native MCP write.
+    pub(in crate::agent) fn native_write(&self, name: &str) -> bool {
+        self.native
+            .lock()
+            .is_ok_and(|native| native.get(name).is_some_and(|route| route.write))
+    }
+
     pub(super) fn native_effect(&self, name: &str, raw: &str) -> Option<Effect> {
         let selected = self.native.lock().ok()?.get(name)?.clone();
         let args = serde_json::from_str::<Arguments>(raw).ok()?.0;
@@ -181,7 +188,7 @@ impl Offer {
             let run = ctx.scope.clone();
             if route.write {
                 let description = format!(
-                    "Run the administrator-approved write {} / {}. It acts as the connection's shared account and may need the requester's confirmation.",
+                    "Run the administrator-approved write {} / {}. It acts as the connection's shared account and may need the requester's confirmation. After any MCP data entered this turn, it always does.",
                     route.display, route.name
                 );
                 let ctx = ctx.clone();
@@ -193,7 +200,11 @@ impl Offer {
                                 return Err(ToolExecutionError::from_error(Failure::Model));
                             }
                             let call = route.scope.write(&route.name, args);
-                            let output = ctx.invoke(Action::Native(call)).await;
+                            // Outside content already in this run (a native
+                            // read or write result, or an imported reference)
+                            // means the write always waits for confirmation.
+                            let outside = offer.native_used() || offer.imported_used();
+                            let output = ctx.invoke_native(call, outside).await;
                             // A write's answer is provider data too. Don't
                             // chain it into another write or approval.
                             offer

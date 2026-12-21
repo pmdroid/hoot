@@ -448,7 +448,8 @@ export function NativeMcpChannelAccess({
                   </strong>
                   <small className="muted">
                     Writes run as the connection’s shared account. This channel’s write policy
-                    decides which ones need the requester’s confirmation.
+                    decides which ones need the requester’s confirmation. After a turn has read MCP
+                    data, every write asks.
                   </small>
                 </div>
                 <button

@@ -130,8 +130,13 @@ a keyless server), never as the person who asked.
   connection has **Allow approved writes** turned on. Existing grants have it
   off. A channel that shares several connections has one grant, and one
   switch, per connection.
-- It runs only for a person's request, not a scheduled or watch run, and not
-  in a turn that has already read native MCP data.
+- It runs only for a person's request, not a scheduled or watch run.
+- In a turn where outside content has already entered the run (a native MCP
+  read or write result, or an imported MCP reference), the write can still be
+  proposed, so a look-up and a create work in one turn. It then always waits
+  for the requester to confirm the exact call on a card, even if the channel's
+  write policy exempts that tool. Plugin writes, visuals and staged changes
+  stay unavailable in such a turn.
 - The channel's write policy (**Channel actions**) decides whether it needs
   the requester's confirmation, exactly as for plugin writes. When the policy
   allows all writes, which is the default for a channel that has never saved

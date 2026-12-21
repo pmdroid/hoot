@@ -473,8 +473,13 @@ where
         let host = scope.clone();
         Arc::new(move |name: &str, raw: &str| {
             let effect = offer.validate(name, raw)?;
+            // Once outside content entered the run, nothing it may have
+            // steered runs without a person. A native write may still be
+            // proposed: it then always waits for the requester to confirm
+            // the exact call (see `Context::native_write`).
             if (offer.imported_used() || offer.native_used())
                 && matches!(effect, Effect::Draft | Effect::Stage | Effect::Render)
+                && !(effect == Effect::Draft && offer.native_write(name))
             {
                 return None;
             }
