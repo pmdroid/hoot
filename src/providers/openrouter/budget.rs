@@ -245,6 +245,33 @@ const ARTIFACT_OUTPUT: u64 = 4000;
 const ARTIFACT_RETRY_OUTPUT: u64 = 8000;
 const ARTIFACT_CREATE: &str = "artifact_create_html";
 const ARTIFACT_RENDER: &str = "artifact_render_png";
+const ARTIFACT_REVISE: &str = "artifact_revise";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArtifactStep {
+    Create,
+    Revise,
+    ReviseOrCreate,
+    Render,
+}
+
+impl ArtifactStep {
+    fn selected(self) -> Option<&'static str> {
+        match self {
+            Self::Create => Some(ARTIFACT_CREATE),
+            Self::Revise => Some(ARTIFACT_REVISE),
+            Self::Render => Some(ARTIFACT_RENDER),
+            Self::ReviseOrCreate => None,
+        }
+    }
+
+    fn accepts(self, name: &str) -> bool {
+        self.selected().map_or_else(
+            || matches!(name, ARTIFACT_REVISE | ARTIFACT_CREATE),
+            |selected| name == selected,
+        )
+    }
+}
 
 pub(super) const PER_REQUEST: u64 = 720_000;
 
@@ -339,7 +366,7 @@ impl Budget {
         }
     }
 
-    fn artifact_next(&self, body: &Value) -> Option<&'static str> {
+    fn artifact_next(&self, body: &Value) -> Option<ArtifactStep> {
         if !self.artifact_requested || !self.tools {
             return None;
         }
@@ -351,14 +378,19 @@ impl Budget {
         if !offered(ARTIFACT_CREATE) || !offered(ARTIFACT_RENDER) {
             return None;
         }
-        let mut next = ARTIFACT_CREATE;
+        let mut next = if offered(ARTIFACT_REVISE) {
+            ArtifactStep::ReviseOrCreate
+        } else {
+            ArtifactStep::Create
+        };
         for message in body["messages"].as_array().into_iter().flatten() {
             if message["role"] != "assistant" {
                 continue;
             }
             for call in message["tool_calls"].as_array().into_iter().flatten() {
                 match call["function"]["name"].as_str() {
-                    Some(ARTIFACT_CREATE) => next = ARTIFACT_RENDER,
+                    Some(ARTIFACT_REVISE) => next = ArtifactStep::Create,
+                    Some(ARTIFACT_CREATE) => next = ArtifactStep::Render,
                     Some(ARTIFACT_RENDER) => return None,
                     _ => {}
                 }
@@ -367,8 +399,15 @@ impl Budget {
         // Respect a previously forced tool choice; this is not a way for a
         // visual request to override a separate, scoped host decision.
         let choice = &body["tool_choice"];
-        (choice.is_null() || choice == "auto" || choice["function"]["name"] == next)
-            .then_some(next)
+        if choice.is_null() || choice == "auto" || choice == "required" {
+            return Some(next);
+        }
+        match choice["function"]["name"].as_str().filter(|name| next.accepts(name))? {
+            ARTIFACT_CREATE => Some(ArtifactStep::Create),
+            ARTIFACT_REVISE => Some(ArtifactStep::Revise),
+            ARTIFACT_RENDER => Some(ArtifactStep::Render),
+            _ => None,
+        }
     }
 
     pub fn record(&self, name: &str, result: String) {
@@ -761,10 +800,13 @@ impl Budget {
                 record.remove("parallel_tool_calls");
             }
             if matches!(length_retry, Some(LengthRetry::Artifact(_))) {
-                let Some(name) = artifact_next else {
+                let Some(step) = artifact_next else {
                     return Err(Failure::Model);
                 };
-                request["tool_choice"] = json!({"type":"function","function":{"name":name}});
+                request["tool_choice"] = step.selected().map_or_else(
+                    || json!("required"),
+                    |name| json!({"type":"function","function":{"name":name}}),
+                );
             }
             let phase = length_retry
                 .map(LengthRetry::phase)
@@ -877,7 +919,8 @@ impl Budget {
                             let calls = &data["choices"][0]["message"]["tool_calls"];
                             let required = artifact_next.ok_or_else(|| refuse("artifact_retry_tool_required"))?;
                             if !calls.as_array().is_some_and(|calls| {
-                                calls.len() == 1 && calls[0]["function"]["name"] == required
+                                calls.len() == 1 && calls[0]["function"]["name"].as_str()
+                                    .is_some_and(|name| required.accepts(name))
                             }) {
                                 return Err(refuse("artifact_retry_tool_required"));
                             }
@@ -2003,4 +2046,27 @@ async fn long_answer_retry_timeout_is_scoped_and_clamps_to_run_deadline() {
         assert_eq!(super::chat_attempt_timeout(Duration::from_secs(45)), Duration::from_secs(90));
     }).await;
     assert_eq!(super::chat_attempt_timeout(Duration::from_secs(45)), Duration::from_secs(45));
+}
+
+#[test]
+fn visual_artifact_retry_never_bypasses_an_offered_revision_step() {
+    let limits = crate::limits::Policy::default().resolve("deep dive");
+    let mut budget = Budget::new(limits, Instant::now() + limits.duration, true, Arc::default());
+    budget.artifact_requested = true;
+    let mut body = json!({
+        "tools":[{"function":{"name":ARTIFACT_CREATE}},
+                 {"function":{"name":ARTIFACT_RENDER}},
+                 {"function":{"name":ARTIFACT_REVISE}}]
+    });
+    let pending = budget.artifact_next(&body).unwrap();
+    assert_eq!(pending, ArtifactStep::ReviseOrCreate);
+    assert!(pending.accepts(ARTIFACT_CREATE) && pending.accepts(ARTIFACT_REVISE));
+    assert!(!pending.accepts("linear_create_issue") && !pending.accepts(ARTIFACT_RENDER));
+    body["tool_choice"] = json!({"type":"function","function":{"name":ARTIFACT_REVISE}});
+    assert_eq!(budget.artifact_next(&body), Some(ArtifactStep::Revise));
+    body["tool_choice"] = json!("auto");
+    body["messages"] = json!([{"role":"assistant","tool_calls":[{"function":{"name":ARTIFACT_REVISE}}]}]);
+    assert_eq!(budget.artifact_next(&body), Some(ArtifactStep::Create));
+    body["messages"] = json!([{"role":"assistant","tool_calls":[{"function":{"name":ARTIFACT_CREATE}}]}]);
+    assert_eq!(budget.artifact_next(&body), Some(ArtifactStep::Render));
 }
