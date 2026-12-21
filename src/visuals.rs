@@ -30,7 +30,8 @@ pub const REGENERATE: &str = "hoot_visual_regenerate";
 pub const BLOCK: &str = "hoot_visual";
 
 pub const RENDER_FAILED: &str = "I couldn’t render the image.";
-pub const MOCKUPS_OFF: &str = "Mockups are off in this channel. A Hoot admin can turn them on in the dashboard.";
+pub const MOCKUPS_OFF: &str =
+    "Mockups are off in this channel. A Hoot admin can turn them on in the dashboard.";
 pub const NO_MARKUP: &str = "I couldn’t render the visual. I can try again with a smaller version.";
 pub const MOCK_NOT_RENDERED: &str =
     "I couldn’t render the mock. Try a smaller, single-screen version.";
@@ -95,9 +96,7 @@ fn source_requested(text: &str) -> bool {
 }
 
 fn page_intent(words: &[String]) -> bool {
-    let has = |candidates: &[&str]| {
-        words.iter().any(|word| candidates.contains(&word.as_str()))
-    };
+    let has = |candidates: &[&str]| words.iter().any(|word| candidates.contains(&word.as_str()));
     let is_paired = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
     let mockup = has(&["mockup", "mock-up", "wireframe"]) || is_paired("mock", "up");
     // A bare “mock” can mean a test double. Only interpret it as a visual
@@ -130,32 +129,32 @@ pub(crate) fn requested(text: &str) -> bool {
     page_intent(&words)
         || words.windows(2).any(|w| w[0] == "mock" && w[1] == "up")
         || words.iter().map(String::as_str).any(|word| {
-                [
-                    "mockup",
-                    "mock-up",
-                    "mockups",
-                    "diagram",
-                    "diagrams",
-                    "wireframe",
-                    "wireframes",
-                    "visual",
-                    "visualize",
-                    "visualise",
-                    "visualization",
-                    "visualisation",
-                    "sketch",
-                    "draw",
-                    "render",
-                    "image",
-                    "picture",
-                    "png",
-                    "chart",
-                    "flowchart",
-                    "illustrate",
-                    "illustration",
-                ]
-                .contains(&word)
-            })
+            [
+                "mockup",
+                "mock-up",
+                "mockups",
+                "diagram",
+                "diagrams",
+                "wireframe",
+                "wireframes",
+                "visual",
+                "visualize",
+                "visualise",
+                "visualization",
+                "visualisation",
+                "sketch",
+                "draw",
+                "render",
+                "image",
+                "picture",
+                "png",
+                "chart",
+                "flowchart",
+                "illustrate",
+                "illustration",
+            ]
+            .contains(&word)
+        })
 }
 
 /// A visual is only made for someone talking to Hoot. Ambient posts in Smart
@@ -234,7 +233,10 @@ pub(crate) async fn render_once(
                 json!({"rendered":false,"reason":"A proposal is already pending in this message. Ask for the visual in a separate message."}),
             );
         }
-        (staged.ok_or(Failure::App("HTML mockup"))?, n.visual.is_some())
+        (
+            staged.ok_or(Failure::App("HTML mockup"))?,
+            n.visual.is_some(),
+        )
     };
     notes.lock().unwrap().renders += 1;
     match renderer.render(&staged.page).await {
@@ -244,7 +246,9 @@ pub(crate) async fn render_once(
             if let Some(facts) = shot.facts {
                 result["layout"] = facts.report();
                 if !fix && (facts.overflows() || facts.cut_off()) {
-                    result["next"] = json!("The layout facts show a problem. You may stage one corrected page with artifact_create_html and render it once more. Hoot posts only the last picture.");
+                    result["next"] = json!(
+                        "The layout facts show a problem. You may stage one corrected page with artifact_create_html and render it once more. Hoot posts only the last picture."
+                    );
                 }
             }
             let mut n = notes.lock().unwrap();

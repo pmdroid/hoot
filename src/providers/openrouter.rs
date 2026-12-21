@@ -38,7 +38,9 @@ tokio::task_local! {
 }
 
 pub(super) fn chat_attempt_timeout(default: std::time::Duration) -> std::time::Duration {
-    CHAT_ATTEMPT_TIMEOUT.try_with(|timeout| *timeout).unwrap_or(default)
+    CHAT_ATTEMPT_TIMEOUT
+        .try_with(|timeout| *timeout)
+        .unwrap_or(default)
 }
 use crate::limits::Limits;
 
@@ -905,7 +907,9 @@ fn validate_priced(
     // sent to the router, which also disallow a per-request charge.
     let estimated = usage["cost"].is_null();
     let cost = if estimated {
-        input.saturating_mul(prompt_rate).saturating_add(output.saturating_mul(output_rate)) as f64
+        input
+            .saturating_mul(prompt_rate)
+            .saturating_add(output.saturating_mul(output_rate)) as f64
             / 1_000_000_000.0
     } else {
         usage["cost"]
@@ -2105,9 +2109,11 @@ mod tests {
 
 #[test]
 fn account_catalog_price_bound_rounds_up_and_rejects_incomplete_or_expensive_quotes() {
-    let quote = |prompt, completion, request| json!({
-        "prompt":prompt, "completion":completion, "request":request
-    });
+    let quote = |prompt, completion, request| {
+        json!({
+            "prompt":prompt, "completion":completion, "request":request
+        })
+    };
     assert_eq!(
         catalog_prices(&quote("0.0000001001", "0.0000004", "0")),
         Some([101, 400])

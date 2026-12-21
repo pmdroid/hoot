@@ -1234,7 +1234,11 @@ async fn opening_a_stored_mockup_is_offered_to_people_only_and_once_per_run() {
 
     let offer = Offer::default();
     assert!(offer.validate("artifact_revise", "{}") == Some(Effect::BoundedLocal(1)));
-    assert!(offer.validate("artifact_revise", r#"{"version":1}"#).is_none());
+    assert!(
+        offer
+            .validate("artifact_revise", r#"{"version":1}"#)
+            .is_none()
+    );
 }
 
 #[tokio::test]

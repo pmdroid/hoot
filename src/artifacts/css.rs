@@ -25,9 +25,7 @@ fn number(value: &str, max: f32) -> bool {
 
 fn integer(value: &str, min: i32, max: i32) -> bool {
     value.len() <= 5
-        && value
-            .parse::<i32>()
-            .is_ok_and(|n| (min..=max).contains(&n))
+        && value.parse::<i32>().is_ok_and(|n| (min..=max).contains(&n))
         && !value.starts_with('+')
 }
 
@@ -108,7 +106,11 @@ fn leading(value: &str) -> bool {
 }
 
 fn sized(value: &str) -> bool {
-    length(value) || matches!(value, "auto" | "min-content" | "max-content" | "fit-content")
+    length(value)
+        || matches!(
+            value,
+            "auto" | "min-content" | "max-content" | "fit-content"
+        )
 }
 
 fn line(words: &[&str]) -> bool {
@@ -158,7 +160,8 @@ fn tracks(value: &str) -> bool {
                 }
                 ["repeat", "(", times, ",", tail @ ..]
                     if !nested
-                        && (integer(times, 1, 24) || matches!(*times, "auto-fill" | "auto-fit")) =>
+                        && (integer(times, 1, 24)
+                            || matches!(*times, "auto-fill" | "auto-fit")) =>
                 {
                     match list(tail, true)? {
                         [")", tail @ ..] => tail,
@@ -213,7 +216,14 @@ fn declaration(key: &str, value: &str) -> bool {
     match key {
         "display" => matches!(
             value,
-            "flex" | "block" | "inline" | "inline-block" | "inline-flex" | "grid" | "inline-grid" | "none"
+            "flex"
+                | "block"
+                | "inline"
+                | "inline-block"
+                | "inline-flex"
+                | "grid"
+                | "inline-grid"
+                | "none"
         ),
         "flex-direction" => matches!(value, "row" | "column" | "row-reverse" | "column-reverse"),
         "flex-wrap" => matches!(value, "wrap" | "nowrap"),
@@ -244,7 +254,10 @@ fn declaration(key: &str, value: &str) -> bool {
                 | "space-around"
                 | "space-evenly"
         ),
-        "text-align" => matches!(value, "center" | "left" | "right" | "justify" | "start" | "end"),
+        "text-align" => matches!(
+            value,
+            "center" | "left" | "right" | "justify" | "start" | "end"
+        ),
         "color" | "background" | "background-color" | "border-color" => color(value),
         "border" | "border-top" | "border-bottom" | "border-left" | "border-right" | "outline" => {
             line(&words)
@@ -304,8 +317,9 @@ fn declaration(key: &str, value: &str) -> bool {
                     && sides.next().is_none()
             }
         }
-        "grid-template-columns" | "grid-template-rows" | "grid-auto-columns"
-        | "grid-auto-rows" => tracks(value),
+        "grid-template-columns" | "grid-template-rows" | "grid-auto-columns" | "grid-auto-rows" => {
+            tracks(value)
+        }
         "grid-column" | "grid-row" => placement(value),
         "grid-auto-flow" => matches!(
             value,
@@ -377,7 +391,9 @@ fn pseudo(value: &str) -> bool {
 
 /// An element or `*`, then classes, then pseudo-classes: `li.item:last-child`.
 fn compound(value: &str) -> bool {
-    let (head, pseudos) = value.split_once(':').map_or((value, None), |(h, p)| (h, Some(p)));
+    let (head, pseudos) = value
+        .split_once(':')
+        .map_or((value, None), |(h, p)| (h, Some(p)));
     let mut classes = head.split('.');
     let element = classes.next().unwrap_or_default();
     let classes: Vec<_> = classes.collect();
@@ -658,7 +674,10 @@ mod tests {
             declarations(" Display : grid ; grid-template-columns : 1fr 2fr ").as_deref(),
             Some("display:grid;grid-template-columns:1fr 2fr")
         );
-        assert_eq!(declarations("margin:0 auto;width:min-content").as_deref(), Some("margin:0 auto;width:min-content"));
+        assert_eq!(
+            declarations("margin:0 auto;width:min-content").as_deref(),
+            Some("margin:0 auto;width:min-content")
+        );
         for bad in [
             "color:red!important",
             "background:url(x)",

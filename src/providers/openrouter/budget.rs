@@ -52,8 +52,12 @@ fn output_guidance(
     retry: Option<LengthRetry>,
     artifact_pending: bool,
 ) -> String {
-    let planning = (if artifact_pending { ARTIFACT_OUTPUT } else { MAX_OUTPUT })
-        .min(limits.model_output);
+    let planning = (if artifact_pending {
+        ARTIFACT_OUTPUT
+    } else {
+        MAX_OUTPUT
+    })
+    .min(limits.model_output);
     let answer = limits.final_tokens.max(MAX_OUTPUT).min(limits.model_output);
     // A rough English estimate, not a promise for code or other languages.
     let words = |n: u64| n.saturating_mul(3) / 4;
@@ -105,10 +109,8 @@ impl Limits {
             .min(self.context.saturating_sub(MAX_OUTPUT as usize + FRAMING))
     }
     fn rates(self) -> [u64; 2] {
-        self.price_nanos.unwrap_or([
-            PROMPT_USD_PER_MILLION * 1000,
-            OUTPUT_USD_PER_MILLION * 1000,
-        ])
+        self.price_nanos
+            .unwrap_or([PROMPT_USD_PER_MILLION * 1000, OUTPUT_USD_PER_MILLION * 1000])
     }
 
     /// Answer and bounded-price planning requests must afford the output floor.
@@ -155,9 +157,10 @@ impl Limits {
             ..self
         };
         let bytes = baseline.phase_cap(true, false);
-        self.debit(bytes, MAX_OUTPUT).saturating_add(
-            self.debit(bytes, self.final_tokens.max(MAX_OUTPUT).min(self.model_output)),
-        )
+        self.debit(bytes, MAX_OUTPUT).saturating_add(self.debit(
+            bytes,
+            self.final_tokens.max(MAX_OUTPUT).min(self.model_output),
+        ))
     }
     /// Remaining input after `used` run tokens, framing, schemas, output
     /// and, for planning turns, the held-back synthesis.
@@ -194,7 +197,9 @@ impl Limits {
     ) -> Result<(u64, &'static str), &'static str> {
         let room = |n: usize| n.checked_sub(input).map_or(0, |n| n as u64);
         let [prompt, output] = self.rates();
-        let remaining = self.per_request.saturating_mul(1000)
+        let remaining = self
+            .per_request
+            .saturating_mul(1000)
             .checked_sub((input as u64).saturating_mul(prompt));
         let cost = remaining.map_or(0, |n| n.checked_div(output).unwrap_or(u64::MAX));
         let terms = [
@@ -202,7 +207,14 @@ impl Limits {
             ("model_output", self.model_output),
             ("context", room(self.context)),
             ("run_tokens", room(tokens)),
-            ("cost", if priced || self.price_nanos.is_some() { cost } else { u64::MAX }),
+            (
+                "cost",
+                if priced || self.price_nanos.is_some() {
+                    cost
+                } else {
+                    u64::MAX
+                },
+            ),
         ];
         let (binding, output) = terms.into_iter().min_by_key(|t| t.1).unwrap();
         // Never round up past a binding constraint to reach the floor.
@@ -371,9 +383,9 @@ impl Budget {
             return None;
         }
         let offered = |name: &str| {
-            body["tools"].as_array().is_some_and(|tools| {
-                tools.iter().any(|def| def["function"]["name"] == name)
-            })
+            body["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|def| def["function"]["name"] == name))
         };
         if !offered(ARTIFACT_CREATE) || !offered(ARTIFACT_RENDER) {
             return None;
@@ -402,7 +414,10 @@ impl Budget {
         if choice.is_null() || choice == "auto" || choice == "required" {
             return Some(next);
         }
-        match choice["function"]["name"].as_str().filter(|name| next.accepts(name))? {
+        match choice["function"]["name"]
+            .as_str()
+            .filter(|name| next.accepts(name))?
+        {
             ARTIFACT_CREATE => Some(ArtifactStep::Create),
             ARTIFACT_REVISE => Some(ArtifactStep::Revise),
             ARTIFACT_RENDER => Some(ArtifactStep::Render),
@@ -575,7 +590,8 @@ impl Budget {
         let (output, binding) = self
             .limits
             .output(estimated, available, target, price_output)?;
-        if matches!(length_retry, Some(LengthRetry::Planning(previous) | LengthRetry::Artifact(previous)) if output <= previous) {
+        if matches!(length_retry, Some(LengthRetry::Planning(previous) | LengthRetry::Artifact(previous)) if output <= previous)
+        {
             return Err("no_larger_output_cap");
         }
         body["max_tokens"] = json!(output);
@@ -873,9 +889,12 @@ impl Budget {
             } else {
                 ProgressPhase::Reviewing
             });
-            let reply = timeout_at(end, CHAT_ATTEMPT_TIMEOUT.scope(attempt_timeout, send(request.clone())))
-                .await
-                .unwrap_or(Err(Failure::Stopped(cause)));
+            let reply = timeout_at(
+                end,
+                CHAT_ATTEMPT_TIMEOUT.scope(attempt_timeout, send(request.clone())),
+            )
+            .await
+            .unwrap_or(Err(Failure::Stopped(cause)));
             retrying_timeout = false;
             // Even an error or malformed reply can report a larger bill.
             if let Ok(data) = &reply {
@@ -908,39 +927,42 @@ impl Budget {
                     self.limits.per_request,
                     self.limits.rates(),
                 )
-                    .and_then(|cost| {
-                        let mut state = self.state.lock().unwrap();
-                        let used = self.limits.check_usage(&data, grant.debit, grant.output)?;
-                        state.tokens = state.tokens.saturating_sub(grant.debit - used);
-                        state.spent_micros = state
-                            .spent_micros
-                            .saturating_sub(self.limits.per_request.saturating_sub(cost));
-                        if matches!(length_retry, Some(LengthRetry::Artifact(_))) {
-                            let calls = &data["choices"][0]["message"]["tool_calls"];
-                            let required = artifact_next.ok_or_else(|| refuse("artifact_retry_tool_required"))?;
-                            if !calls.as_array().is_some_and(|calls| {
-                                calls.len() == 1 && calls[0]["function"]["name"].as_str()
+                .and_then(|cost| {
+                    let mut state = self.state.lock().unwrap();
+                    let used = self.limits.check_usage(&data, grant.debit, grant.output)?;
+                    state.tokens = state.tokens.saturating_sub(grant.debit - used);
+                    state.spent_micros = state
+                        .spent_micros
+                        .saturating_sub(self.limits.per_request.saturating_sub(cost));
+                    if matches!(length_retry, Some(LengthRetry::Artifact(_))) {
+                        let calls = &data["choices"][0]["message"]["tool_calls"];
+                        let required =
+                            artifact_next.ok_or_else(|| refuse("artifact_retry_tool_required"))?;
+                        if !calls.as_array().is_some_and(|calls| {
+                            calls.len() == 1
+                                && calls[0]["function"]["name"]
+                                    .as_str()
                                     .is_some_and(|name| required.accepts(name))
-                            }) {
-                                return Err(refuse("artifact_retry_tool_required"));
-                            }
+                        }) {
+                            return Err(refuse("artifact_retry_tool_required"));
                         }
-                        let Some(batch) = data["choices"][0]["message"]["tool_calls"]
-                            .as_array_mut()
-                            .filter(|b| !b.is_empty())
-                        else {
-                            return Ok(repair::Decision::Dispatch);
-                        };
-                        let decision = state.ledger.prepare(
-                            batch,
-                            &offered,
-                            check,
-                            &mut body["messages"],
-                            self.limits,
-                        )?;
-                        state.batches += 1;
-                        Ok(decision)
-                    }) {
+                    }
+                    let Some(batch) = data["choices"][0]["message"]["tool_calls"]
+                        .as_array_mut()
+                        .filter(|b| !b.is_empty())
+                    else {
+                        return Ok(repair::Decision::Dispatch);
+                    };
+                    let decision = state.ledger.prepare(
+                        batch,
+                        &offered,
+                        check,
+                        &mut body["messages"],
+                        self.limits,
+                    )?;
+                    state.batches += 1;
+                    Ok(decision)
+                }) {
                     Ok(repair::Decision::Dispatch) => {
                         call.log(attempt, start, "ok", None, Some(&data), (None, None));
                         if !final_round {
@@ -1108,7 +1130,11 @@ impl Budget {
                 }
                 _ => return Err(err),
             };
-            if final_round || answer_retry || matches!(length_retry, Some(LengthRetry::Artifact(_))) || grant.left <= usize::from(self.tools) {
+            if final_round
+                || answer_retry
+                || matches!(length_retry, Some(LengthRetry::Artifact(_)))
+                || grant.left <= usize::from(self.tools)
+            {
                 if !final_round && self.tools && !retrying_timeout {
                     self.stop("request_limit");
                 }
@@ -1954,13 +1980,19 @@ async fn exact_catalog_price_allows_large_context_with_bounded_router_and_missin
     let sent = sent.expect("discounted exact-model route must reach the provider");
     assert!(result.is_ok());
     assert_eq!(sent["max_tokens"], 8000);
-    assert_eq!(sent["provider"]["max_price"], json!({
-        "prompt":"0.100","completion":"0.400","request":"0"
-    }));
+    assert_eq!(
+        sent["provider"]["max_price"],
+        json!({
+            "prompt":"0.100","completion":"0.400","request":"0"
+        })
+    );
     assert_eq!(sent["provider"]["allow_fallbacks"], false);
     assert_eq!(sent["messages"][1], body["messages"][1]);
 
-    let unknown = Limits { price_nanos: None, ..limits };
+    let unknown = Limits {
+        price_nanos: None,
+        ..limits
+    };
     let (sent, result) = wire(&budget(unknown), body.clone(), true, usage.clone(), "stop").await;
     assert!(sent.is_none() && result.is_err());
 
@@ -1987,7 +2019,12 @@ async fn visual_artifact_length_retry_keeps_tools_and_accepts_valid_html_dispatc
     let mut limits = crate::limits::Policy::default().resolve("deep dive");
     limits.per_request = 3_600_000;
     limits.micros = limits.per_request * 3;
-    let mut budget = Budget::new(limits, Instant::now() + limits.duration, true, Arc::default());
+    let mut budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
     budget.artifact_requested = crate::visuals::requested("Build a mockup of the dashboard");
     let body = json!({
         "model":"provider/test",
@@ -1999,10 +2036,10 @@ async fn visual_artifact_length_retry_keeps_tools_and_accepts_valid_html_dispatc
         json!({"usage":{"prompt_tokens":50,"completion_tokens":4000,"cost":0.01},
                "choices":[{"finish_reason":"length","message":{"role":"assistant","content":"UNFINISHED_MOCK_HTML"}}]}),
         json!({"usage":{"prompt_tokens":60,"completion_tokens":4200,"cost":0.01},
-               "choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
-                   {"id":"create-1","type":"function","function":{"name":ARTIFACT_CREATE,
-                    "arguments":r#"{"html":"<div><h1>Build overview</h1></div>"}"#}}
-               ]}}]})
+        "choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
+            {"id":"create-1","type":"function","function":{"name":ARTIFACT_CREATE,
+             "arguments":r#"{"html":"<div><h1>Build overview</h1></div>"}"#}}
+        ]}}]}),
     ];
     let sent = Mutex::new(Vec::new());
     let checked = Mutex::new(0);
@@ -2012,46 +2049,95 @@ async fn visual_artifact_length_retry_keeps_tools_and_accepts_valid_html_dispatc
         requests.push(value);
         std::future::ready(Ok(reply))
     };
-    let reply = budget.exchange(body, "provider/test".into(), &send, &|name, raw| {
-        *checked.lock().unwrap() += 1;
-        (name == ARTIFACT_CREATE && agent::valid_arguments(name, raw))
-            .then_some(agent::Effect::Stage)
-    }, false).await.unwrap();
-    assert_eq!(reply["choices"][0]["message"]["tool_calls"][0]["id"], "create-1");
+    let reply = budget
+        .exchange(
+            body,
+            "provider/test".into(),
+            &send,
+            &|name, raw| {
+                *checked.lock().unwrap() += 1;
+                (name == ARTIFACT_CREATE && agent::valid_arguments(name, raw))
+                    .then_some(agent::Effect::Stage)
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reply["choices"][0]["message"]["tool_calls"][0]["id"],
+        "create-1"
+    );
     assert_eq!(*checked.lock().unwrap(), 1);
     let requests = sent.into_inner().unwrap();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0]["max_tokens"], 4000);
     assert_eq!(requests[1]["max_tokens"], 8000);
     assert_eq!(requests[0]["tools"], requests[1]["tools"]);
-    assert_eq!(requests[1]["tool_choice"]["function"]["name"], ARTIFACT_CREATE);
+    assert_eq!(
+        requests[1]["tool_choice"]["function"]["name"],
+        ARTIFACT_CREATE
+    );
     assert!(!requests[1].to_string().contains("UNFINISHED_MOCK_HTML"));
-    assert!(requests[1]["messages"][0]["content"].as_str().unwrap()
-        .contains("previous generation was cut off and discarded"));
+    assert!(
+        requests[1]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("previous generation was cut off and discarded")
+    );
 }
 
 #[tokio::test]
 async fn long_answer_retry_timeout_is_scoped_and_clamps_to_run_deadline() {
     let mut limits = crate::limits::Policy::default().resolve("deep dive");
     limits.chat_timeout = Duration::from_secs(45);
-    let budget = Budget::new(limits, Instant::now() + Duration::from_secs(70), true, Arc::default());
+    let budget = Budget::new(
+        limits,
+        Instant::now() + Duration::from_secs(70),
+        true,
+        Arc::default(),
+    );
     let upgraded = budget.attempt_timeout(Some(LengthRetry::Answer(1800)), 8000);
     assert_eq!(upgraded, Duration::from_secs(90));
     assert_eq!(budget.attempt_timeout(None, 8000), Duration::from_secs(45));
-    assert_eq!(budget.attempt_timeout(Some(LengthRetry::Artifact(4000)), 8000), Duration::from_secs(45));
-    assert_eq!(budget.attempt_timeout(Some(LengthRetry::Answer(1800)), 1800), Duration::from_secs(45));
-    assert_eq!(budget.attempt_deadline_with(true, upgraded), (budget.deadline, Gap::Deadline));
-    assert_eq!(budget.attempt_deadline_with(false, upgraded), (budget.cutoff(), Gap::Deadline));
-    CHAT_ATTEMPT_TIMEOUT.scope(upgraded, async {
-        assert_eq!(super::chat_attempt_timeout(Duration::from_secs(45)), Duration::from_secs(90));
-    }).await;
-    assert_eq!(super::chat_attempt_timeout(Duration::from_secs(45)), Duration::from_secs(45));
+    assert_eq!(
+        budget.attempt_timeout(Some(LengthRetry::Artifact(4000)), 8000),
+        Duration::from_secs(45)
+    );
+    assert_eq!(
+        budget.attempt_timeout(Some(LengthRetry::Answer(1800)), 1800),
+        Duration::from_secs(45)
+    );
+    assert_eq!(
+        budget.attempt_deadline_with(true, upgraded),
+        (budget.deadline, Gap::Deadline)
+    );
+    assert_eq!(
+        budget.attempt_deadline_with(false, upgraded),
+        (budget.cutoff(), Gap::Deadline)
+    );
+    CHAT_ATTEMPT_TIMEOUT
+        .scope(upgraded, async {
+            assert_eq!(
+                super::chat_attempt_timeout(Duration::from_secs(45)),
+                Duration::from_secs(90)
+            );
+        })
+        .await;
+    assert_eq!(
+        super::chat_attempt_timeout(Duration::from_secs(45)),
+        Duration::from_secs(45)
+    );
 }
 
 #[test]
 fn visual_artifact_retry_never_bypasses_an_offered_revision_step() {
     let limits = crate::limits::Policy::default().resolve("deep dive");
-    let mut budget = Budget::new(limits, Instant::now() + limits.duration, true, Arc::default());
+    let mut budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
     budget.artifact_requested = true;
     let mut body = json!({
         "tools":[{"function":{"name":ARTIFACT_CREATE}},
@@ -2065,8 +2151,10 @@ fn visual_artifact_retry_never_bypasses_an_offered_revision_step() {
     body["tool_choice"] = json!({"type":"function","function":{"name":ARTIFACT_REVISE}});
     assert_eq!(budget.artifact_next(&body), Some(ArtifactStep::Revise));
     body["tool_choice"] = json!("auto");
-    body["messages"] = json!([{"role":"assistant","tool_calls":[{"function":{"name":ARTIFACT_REVISE}}]}]);
+    body["messages"] =
+        json!([{"role":"assistant","tool_calls":[{"function":{"name":ARTIFACT_REVISE}}]}]);
     assert_eq!(budget.artifact_next(&body), Some(ArtifactStep::Create));
-    body["messages"] = json!([{"role":"assistant","tool_calls":[{"function":{"name":ARTIFACT_CREATE}}]}]);
+    body["messages"] =
+        json!([{"role":"assistant","tool_calls":[{"function":{"name":ARTIFACT_CREATE}}]}]);
     assert_eq!(budget.artifact_next(&body), Some(ArtifactStep::Render));
 }

@@ -20,8 +20,8 @@ mod plugins;
 #[doc(hidden)]
 pub use plugins::plugin_worker;
 mod recall;
-mod review;
 pub mod registry;
+mod review;
 pub use agent::plugin::archive;
 mod notification_setup;
 mod paws_links;

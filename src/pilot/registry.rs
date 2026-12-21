@@ -61,9 +61,11 @@ async fn rebuild_registry(db: &PgPool) -> Result<()> {
     sqlx::raw_sql(include_str!("../../migrations/0040_mcp_discovery.sql"))
         .execute(db)
         .await?;
-    sqlx::raw_sql(include_str!("../../migrations/0083_archive_release_identity.sql"))
-        .execute(db)
-        .await?;
+    sqlx::raw_sql(include_str!(
+        "../../migrations/0083_archive_release_identity.sql"
+    ))
+    .execute(db)
+    .await?;
     Ok(())
 }
 

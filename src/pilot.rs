@@ -1583,7 +1583,11 @@ async fn slow_turns_show_thread_status_without_affecting_delivery(db: PgPool) ->
         let at = |busy| ("C1".to_owned(), "100.000001".to_owned(), busy);
         assert!(statuses.len() >= 2, "{statuses:?}");
         assert_eq!(statuses.last(), Some(&at(false)));
-        assert!(statuses[..statuses.len() - 1].iter().all(|s| *s == at(true)));
+        assert!(
+            statuses[..statuses.len() - 1]
+                .iter()
+                .all(|s| *s == at(true))
+        );
     }
     assert_eq!(p.slack.sent.lock().unwrap().len(), 3);
     p.app.policy = Arc::new(Deny(Operation::Deliver));

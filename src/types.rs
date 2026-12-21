@@ -440,7 +440,11 @@ pub trait Providers: Send + Sync {
     /// The optional pair is the exact model's prompt/output ceilings in nano-USD per token.
     async fn model_budget(&self, key: &str, model: &str) -> anyhow::Result<ModelBudget> {
         let (context, output) = self.model_limits(key, model).await?;
-        Ok(ModelBudget { context, output, price_nanos: None })
+        Ok(ModelBudget {
+            context,
+            output,
+            price_nanos: None,
+        })
     }
     async fn models(&self, key: &str) -> anyhow::Result<Vec<Model>>;
     async fn test_smart(&self, key: &str, model: &Model) -> anyhow::Result<()>;
