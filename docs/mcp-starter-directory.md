@@ -48,3 +48,9 @@ Existing catalog approval and channel access checks still apply.
 - Sentry: [Hosted MCP token authentication](https://github.com/getsentry/toolkit#remote-with-an-explicit-sentry-token) and [brand assets](https://sentry.io/branding/).
 - GitHub: [Remote server configuration](https://github.com/github/github-mcp-server/blob/main/docs/server-configuration.md), [PAT and OAuth setup](https://docs.github.com/en/copilot/how-tos/copilot-in-your-ide/customize-copilot/extend-copilot-with-tools-and-context/set-up-the-github-mcp-server), and [logo guidelines](https://brand.github.com/foundations/logo).
 - Exa: [MCP setup](https://exa.ai/mcp) and [brand guide](https://exa.ai/brand).
+
+## Native OAuth app setup
+
+When the Hoot server exposes OAuth app settings, open **Connections → Add connection → MCP server → Manage MCP OAuth apps**. Register a public client at the provider using the redirect URI shown by Hoot, then enter the exact MCP resource URL, provider endpoints, public client ID, and minimum requested scopes. Hoot only offers that registration on a connection for the same resource URL. Select **Authorize with OAuth** on the saved connection and complete consent at the provider.
+
+Registration is not authorization, and authorization is not catalog approval. An authorized connection may preview tools, but does not make tools callable or grant channel access. This flow does not store a refresh token; authorize again after the short-lived credential expires.

@@ -1,5 +1,6 @@
 import { AppDetailsDialog } from "./AppDetailsDialog";
 import { McpDirectory, McpSavedConnections, useMcpConnections } from "./McpConnections";
+import { McpOAuthApps, useNativeMcpOAuth } from "./McpOAuthApps";
 import { useBrowserTraversal } from "./navigation";
 import { useNavigate } from "react-router";
 import { useEffect, useRef, useState } from "react";
@@ -287,9 +288,11 @@ export function Connections() {
   );
   const [adding, setAdding] = useState(false);
   const [addingMcp, setAddingMcp] = useState(false);
+  const [managingMcpOAuth, setManagingMcpOAuth] = useState(false);
   const [mcpMessage, setMcpMessage] = useState("");
   const canManageMcp = session.role === "owner" || session.role === "admin";
   const mcp = useMcpConnections(canManageMcp);
+  const mcpOAuth = useNativeMcpOAuth(canManageMcp && mcp.state === "ready");
   const addDrawer = useRef<HTMLElement>(null);
   const addButton = useRef<HTMLButtonElement>(null);
   const restore = useRef<HTMLElement | null>(null);
@@ -357,6 +360,7 @@ export function Connections() {
     setDrawer(key);
     setAdding(false);
     setAddingMcp(false);
+    setManagingMcpOAuth(false);
   }
   function close() {
     const params = new URLSearchParams(location.search);
@@ -369,6 +373,7 @@ export function Connections() {
   function closeAdd() {
     setAdding(false);
     setAddingMcp(false);
+    setManagingMcpOAuth(false);
     addButton.current?.focus();
     requestAnimationFrame(() => addButton.current?.focus());
   }
@@ -511,7 +516,7 @@ export function Connections() {
         )}
       </div>
       {mcpMessage && <p role="status">{mcpMessage}</p>}
-      <McpSavedConnections model={mcp} />
+      <McpSavedConnections model={mcp} hasOAuth={!!mcpOAuth.data} />
       {pendingAccess && (
         <div className="between divider">
           <p>New channel access needs review before it is shared.</p>
@@ -617,10 +622,18 @@ export function Connections() {
             className="drawer"
             role="dialog"
             aria-modal="true"
-            aria-label={addingMcp ? "Add MCP server" : "Add connection"}
+            aria-label={
+              managingMcpOAuth ? "MCP OAuth apps" : addingMcp ? "Add MCP server" : "Add connection"
+            }
           >
             <div className="between connections-drawer-title">
-              <h2>{addingMcp ? "Add MCP server" : "Add connection"}</h2>
+              <h2>
+                {managingMcpOAuth
+                  ? "MCP OAuth apps"
+                  : addingMcp
+                    ? "Add MCP server"
+                    : "Add connection"}
+              </h2>
               <button
                 type="button"
                 className="link"
@@ -631,13 +644,21 @@ export function Connections() {
                 ×
               </button>
             </div>
-            {addingMcp ? (
+            {managingMcpOAuth ? (
+              <McpOAuthApps model={mcpOAuth} onBack={() => setManagingMcpOAuth(false)} />
+            ) : addingMcp ? (
               <McpDirectory
                 available={mcp.state === "ready"}
+                oauthApps={mcpOAuth.data?.applications}
+                onManageOAuth={() => setManagingMcpOAuth(true)}
                 onBack={() => setAddingMcp(false)}
                 onSave={(row) => {
                   mcp.add(row);
-                  setMcpMessage("MCP settings saved. No channel access was granted.");
+                  setMcpMessage(
+                    row.status === "needs_authorization"
+                      ? "MCP settings saved. Authorize this server in the list below."
+                      : "MCP settings saved. No channel access was granted.",
+                  );
                   closeAdd();
                 }}
               />

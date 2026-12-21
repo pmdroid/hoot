@@ -2,10 +2,10 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError } from "./api";
 import { SearchField, StatusPill } from "./controls";
 import { mcpDirectory, type McpStarter } from "./mcp-directory";
+import { httpsOAuthUrl, nativeId, type OAuthApp } from "./McpOAuthApps";
 import { Mark, PluginMark, useDashboard } from "./shared";
 
 const api = "apps/mcp-connections";
-const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const headerName = /^[A-Za-z][A-Za-z0-9-]{0,63}$/;
 const maxHeaders = 4;
 const pageSize = 12;
@@ -40,7 +40,7 @@ type Saved = {
   revision: number;
   display_name: string;
   endpoint: string;
-  status: "saved" | "needs_authorization" | "verified";
+  status: "saved" | "needs_authorization" | "authorized" | "verified";
 };
 
 function savedConnection(value: unknown): Saved {
@@ -48,7 +48,7 @@ function savedConnection(value: unknown): Saved {
   const row = value as Partial<Saved>;
   if (
     typeof row.id !== "string" ||
-    !uuid.test(row.id) ||
+    !nativeId.test(row.id) ||
     typeof row.revision !== "number" ||
     !Number.isSafeInteger(row.revision) ||
     row.revision < 0 ||
@@ -57,7 +57,10 @@ function savedConnection(value: unknown): Saved {
     row.display_name.length > 100 ||
     typeof row.endpoint !== "string" ||
     !mcpEndpoint(row.endpoint) ||
-    (row.status !== "saved" && row.status !== "needs_authorization" && row.status !== "verified")
+    (row.status !== "saved" &&
+      row.status !== "needs_authorization" &&
+      row.status !== "authorized" &&
+      row.status !== "verified")
   )
     throw new Error("Invalid connection");
   return {
@@ -95,8 +98,18 @@ export function useMcpConnections(enabled: boolean) {
       });
     return () => abort.abort();
   }, [enabled, request, retry]);
+  useEffect(() => {
+    if (!enabled) return;
+    const recheck = (event: PageTransitionEvent) => {
+      if (event.persisted) setRetry((n) => n + 1);
+    };
+    window.addEventListener("pageshow", recheck);
+    return () => window.removeEventListener("pageshow", recheck);
+  }, [enabled]);
   const refresh = () => {
-    setOptions({ state: "loading", connections: [] });
+    setOptions((current) =>
+      current.state === "ready" ? current : { state: "loading", connections: [] },
+    );
     setRetry((n) => n + 1);
   };
   return {
@@ -104,6 +117,13 @@ export function useMcpConnections(enabled: boolean) {
     refresh,
     add: (next: Saved) =>
       setOptions(({ connections }) => ({ state: "ready", connections: [...connections, next] })),
+    advance: (id: string, expected: number, revision: number) =>
+      setOptions((current) => ({
+        ...current,
+        connections: current.connections.map((row) =>
+          row.id === id && row.revision === expected ? { ...row, revision } : row,
+        ),
+      })),
     remove: (id: string) =>
       setOptions(({ connections }) => ({
         state: "ready",
@@ -174,7 +194,13 @@ function ToolPreviewResults({ tools }: { tools: ToolPreview[] }) {
   );
 }
 
-export function McpSavedConnections({ model }: { model: ReturnType<typeof useMcpConnections> }) {
+export function McpSavedConnections({
+  model,
+  hasOAuth,
+}: {
+  model: ReturnType<typeof useMcpConnections>;
+  hasOAuth: boolean;
+}) {
   const { request, write, busy } = useDashboard();
   const [disconnect, setDisconnect] = useState<string>();
   const [message, setMessage] = useState("");
@@ -192,9 +218,16 @@ export function McpSavedConnections({ model }: { model: ReturnType<typeof useMcp
   if (!model.connections.length && !message) return null;
   return (
     <section className="panel pad stack" aria-label="MCP servers">
-      <div className="stack mcp-intro">
-        <h2>MCP servers</h2>
-        <p>Saved server settings do not grant tools or channel access.</p>
+      <div className="between actions">
+        <div className="stack mcp-intro">
+          <h2>MCP servers</h2>
+          <p>Saved server settings do not grant tools or channel access.</p>
+        </div>
+        {hasOAuth && model.connections.length > 0 && (
+          <button className="button" disabled={busy} onClick={model.refresh}>
+            Refresh MCP status
+          </button>
+        )}
       </div>
       {message && <p role="status">{message}</p>}
       {model.connections.map((row) => (
@@ -215,8 +248,41 @@ export function McpSavedConnections({ model }: { model: ReturnType<typeof useMcp
                     ? "Needs authorization"
                     : previews[row.id]
                       ? "Previewed, not enabled"
-                      : "Saved, not tested"}
+                      : row.status === "authorized"
+                        ? "Authorized, not tested"
+                        : "Saved, not tested"}
               </StatusPill>
+              {disconnect !== row.id && row.status === "needs_authorization" && hasOAuth && (
+                <button
+                  className="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setMessage("");
+                    void write(async () => {
+                      const { url, revision } = await request<{ url: unknown; revision: unknown }>(
+                        api + "/" + encodeURIComponent(row.id) + "/oauth",
+                        { revision: row.revision },
+                      );
+                      const target = httpsOAuthUrl(url, true);
+                      if (
+                        !target ||
+                        typeof revision !== "number" ||
+                        !Number.isSafeInteger(revision) ||
+                        revision !== row.revision + 1
+                      )
+                        throw new Error("Invalid OAuth authorization receipt");
+                      model.advance(row.id, row.revision, revision);
+                      window.location.assign(target);
+                    }).catch(() =>
+                      setMessage(
+                        "Hoot could not start OAuth sign-in. Review the registered app and try again.",
+                      ),
+                    );
+                  }}
+                >
+                  Authorize with OAuth
+                </button>
+              )}
               {disconnect !== row.id && row.status !== "needs_authorization" && (
                 <button
                   className="button"
@@ -317,11 +383,13 @@ const customAuth: ReadonlyArray<{
 function ConfigureServer({
   starter,
   available,
+  oauthApps,
   onBack,
   onSave,
 }: {
   starter: DraftSelection;
   available: boolean;
+  oauthApps?: OAuthApp[];
   onBack: () => void;
   onSave: (row: Saved) => void;
 }) {
@@ -334,6 +402,14 @@ function ConfigureServer({
     () => choices.find((choice) => choice.kind !== "oauth")?.id ?? "",
   );
   const auth = choices.find((choice) => choice.id === authId)?.kind ?? "oauth";
+  const reviewed = mcpEndpoint(endpoint);
+  const oauthCandidates =
+    oauthApps?.filter((app) => reviewed && new URL(app.resource).href === new URL(reviewed).href) ??
+    [];
+  const [oauthSelection, setOAuthSelection] = useState("");
+  const oauthApp =
+    oauthCandidates.find((app) => app.id === oauthSelection) ??
+    (oauthCandidates.length === 1 ? oauthCandidates[0] : undefined);
   const [headers, setHeaders] = useState<Header[]>([{ key: 0, name: "", label: "Header value 1" }]);
   const [message, setMessage] = useState("");
   const nextHeader = useRef(1);
@@ -350,7 +426,7 @@ function ConfigureServer({
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!available || auth === "oauth" || busy) return;
+    if (!available || (auth === "oauth" && !oauthApp) || busy) return;
     setMessage("");
     const form = event.currentTarget;
     const values = new FormData(form);
@@ -390,7 +466,9 @@ function ConfigureServer({
     const input =
       auth === "none"
         ? { display_name, endpoint: location, auth: { kind: "none" } }
-        : { display_name, endpoint: location, auth: { kind: "headers", names }, credentials };
+        : auth === "oauth"
+          ? { display_name, endpoint: location, auth: { kind: "oauth_app", app_id: oauthApp?.id } }
+          : { display_name, endpoint: location, auth: { kind: "headers", names }, credentials };
     for (const control of form.querySelectorAll<HTMLInputElement>('input[type="password"]'))
       control.value = "";
     void write(async () => {
@@ -464,14 +542,44 @@ function ConfigureServer({
           Authentication
           <select value={authId} onChange={(e) => setAuthId(e.target.value)}>
             {choices.map((item) => (
-              <option key={item.id} value={item.id} disabled={item.kind === "oauth"}>
+              <option
+                key={item.id}
+                value={item.id}
+                disabled={item.kind === "oauth" && !oauthCandidates.length}
+              >
                 {item.label}
-                {item.kind === "oauth" ? " (not available yet)" : ""}
+                {item.kind === "oauth" && !oauthCandidates.length
+                  ? oauthApps === undefined
+                    ? " (not available yet)"
+                    : " (registration needed)"
+                  : ""}
               </option>
             ))}
           </select>
         </label>
-        {acceptsOAuth && <small>OAuth sign-in for MCP servers is not available in Hoot yet.</small>}
+        {acceptsOAuth && oauthApps === undefined && (
+          <small>OAuth sign-in for MCP servers is not available on this Hoot server.</small>
+        )}
+        {acceptsOAuth && oauthApps !== undefined && !oauthCandidates.length && (
+          <small>Register an OAuth app for this exact server URL before choosing OAuth.</small>
+        )}
+        {auth === "oauth" && oauthCandidates.length > 0 && (
+          <label>
+            Registered OAuth app
+            <select
+              value={oauthApp?.id ?? ""}
+              required
+              onChange={(event) => setOAuthSelection(event.target.value)}
+            >
+              {!oauthApp && <option value="">Choose an app</option>}
+              {oauthCandidates.map((app) => (
+                <option key={app.id} value={app.id}>
+                  {app.display_name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         {preset?.help && <small>{preset.help}</small>}
         {auth === "headers" &&
           fields.map((field, index) => (
@@ -542,7 +650,7 @@ function ConfigureServer({
         </p>
         {message && <p role="alert">{message}</p>}
         {!available && <p role="status">Saving MCP server settings isn’t available right now.</p>}
-        <button className="button primary" disabled={!available || auth === "oauth"}>
+        <button className="button primary" disabled={!available || (auth === "oauth" && !oauthApp)}>
           Save server settings
         </button>
       </fieldset>
@@ -552,10 +660,14 @@ function ConfigureServer({
 
 export function McpDirectory({
   available,
+  oauthApps,
+  onManageOAuth,
   onBack,
   onSave,
 }: {
   available: boolean;
+  oauthApps?: OAuthApp[];
+  onManageOAuth: () => void;
   onBack: () => void;
   onSave: (row: Saved) => void;
 }) {
@@ -571,6 +683,7 @@ export function McpDirectory({
       <ConfigureServer
         starter={selection}
         available={available}
+        oauthApps={oauthApps}
         onBack={() => setSelection(undefined)}
         onSave={onSave}
       />
@@ -634,6 +747,11 @@ export function McpDirectory({
         <span>Add a custom MCP server</span>
         <span aria-hidden="true">›</span>
       </button>
+      {oauthApps !== undefined && (
+        <button className="link mcp-back" type="button" onClick={onManageOAuth}>
+          Manage MCP OAuth apps
+        </button>
+      )}
     </section>
   );
 }

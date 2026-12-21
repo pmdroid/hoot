@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{Body, Bundle, parse};
+use super::{Body, Bundle, native_mcp_oauth, parse};
 use crate::{
     ApiError, App, audit, auth,
     broker::{
@@ -71,14 +71,14 @@ struct Connection {
 }
 
 impl Connection {
-    fn public(&self) -> Value {
+    fn public(&self, status: &str) -> Value {
         json!({
             "id": self.id,
             "revision": self.revision,
             "display_name": self.display_name,
             "endpoint": self.endpoint,
             "auth": self.auth,
-            "status": "saved"
+            "status": status
         })
     }
 
@@ -97,7 +97,7 @@ impl Connection {
 }
 
 async fn list(State(app): State<App>, headers: HeaderMap) -> Private {
-    auth::require(&app, &headers, false).await?;
+    let admin = auth::require(&app, &headers, false).await?;
     let rows = sqlx::query_as::<_, Connection>(
         "SELECT c.id,c.revision,c.display_name,c.endpoint,c.auth
          FROM native_mcp_connections c JOIN workspace w USING(team_id,generation)
@@ -108,7 +108,32 @@ async fn list(State(app): State<App>, headers: HeaderMap) -> Private {
     .bind(LIMIT)
     .fetch_all(&app.db)
     .await?;
-    private(json!({"connections":rows.iter().map(Connection::public).collect::<Vec<_>>()}))
+    let mut connections = Vec::with_capacity(rows.len());
+    for row in rows {
+        let stored: AuthDraft =
+            serde_json::from_value(row.auth.clone()).map_err(anyhow::Error::from)?;
+        let status = match stored {
+            AuthDraft::OauthApp { app_id } => {
+                if native_mcp_oauth::oauth_authorized(
+                    &app,
+                    &admin,
+                    row.id,
+                    row.revision,
+                    &row.endpoint,
+                    app_id,
+                )
+                .await?
+                {
+                    "authorized"
+                } else {
+                    "needs_authorization"
+                }
+            }
+            _ => "saved",
+        };
+        connections.push(row.public(status));
+    }
+    private(json!({"connections":connections}))
 }
 
 async fn save(State(app): State<App>, headers: HeaderMap, body: Body<Save>) -> Private {
@@ -122,16 +147,24 @@ async fn save(State(app): State<App>, headers: HeaderMap, body: Body<Save>) -> P
     let validated = draft
         .validate()
         .map_err(|_| ApiError::bad("Invalid MCP server settings."))?;
-    if matches!(validated.auth(), AuthDraft::OauthApp { .. }) {
-        return Err(ApiError::bad(
-            "Native MCP OAuth authorization is not available yet.",
-        ));
-    }
     let credentials = canonical_credentials(input.credentials)?;
     let metadata = serde_json::to_value(validated.auth()).map_err(anyhow::Error::from)?;
-    validated
-        .headers(&credentials)
-        .map_err(|_| ApiError::bad("Enter values for exactly the configured MCP headers."))?;
+    let oauth_app_id = match validated.auth() {
+        AuthDraft::OauthApp { app_id } => {
+            if !credentials.is_empty() {
+                return Err(ApiError::bad(
+                    "Do not submit header credentials for an OAuth connection.",
+                ));
+            }
+            Some(*app_id)
+        }
+        _ => {
+            validated.headers(&credentials).map_err(|_| {
+                ApiError::bad("Enter values for exactly the configured MCP headers.")
+            })?;
+            None
+        }
+    };
     let row = Connection {
         id: Uuid::new_v4(),
         revision: 1,
@@ -154,6 +187,9 @@ async fn save(State(app): State<App>, headers: HeaderMap, body: Body<Save>) -> P
     };
     let mut tx = app.db.begin().await?;
     auth::check_write(&mut tx, &admin).await?;
+    if let Some(app_id) = oauth_app_id {
+        native_mcp_oauth::check_binding(&mut tx, &app, app_id, &row.endpoint).await?;
+    }
     // check_write serializes on the workspace; two concurrent saves cannot
     // jointly exceed the scoped connection cap.
     let accepted = sqlx::query_scalar::<_, Uuid>(
@@ -191,7 +227,12 @@ async fn save(State(app): State<App>, headers: HeaderMap, body: Body<Save>) -> P
     )
     .await?;
     tx.commit().await?;
-    private(json!({"connection":row.public()}))
+    let status = if oauth_app_id.is_some() {
+        "needs_authorization"
+    } else {
+        "saved"
+    };
+    private(json!({"connection":row.public(status)}))
 }
 
 type Credentials = BTreeMap<String, Zeroizing<String>>;
@@ -326,6 +367,18 @@ async fn for_discovery(
                 &connection.purpose(app.config.generation)?,
             )?);
             serde_json::from_str(&raw).context("Invalid saved MCP credentials")?
+        }
+        (AuthDraft::OauthApp { app_id }, None, None, None) => {
+            let headers = native_mcp_oauth::oauth_headers(
+                app,
+                admin,
+                id,
+                revision,
+                draft.endpoint().as_str(),
+                *app_id,
+            )
+            .await?;
+            return Ok(PreviewPin { draft, headers });
         }
         _ => anyhow::bail!("Native MCP auth is not authorized"),
     };
@@ -594,7 +647,10 @@ mod tests {
             true,
         )
         .await?;
-        assert_eq!(oauth.status(), StatusCode::BAD_REQUEST);
+        assert!(matches!(
+            oauth.status(),
+            StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
+        ));
         Ok(())
     }
 }

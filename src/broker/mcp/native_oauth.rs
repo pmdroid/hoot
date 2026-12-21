@@ -34,7 +34,7 @@ pub(crate) struct Scope {
     pub team: String,
     pub generation: i64,
     pub actor: String,
-    pub dashboard_session: Uuid,
+    pub dashboard_session: String,
     pub connection: Uuid,
     pub connection_revision: i64,
     pub application: Uuid,
@@ -363,7 +363,7 @@ mod tests {
             team: "W".into(),
             generation: 2,
             actor: "U".into(),
-            dashboard_session: Uuid::new_v4(),
+            dashboard_session: Uuid::new_v4().to_string(),
             connection: Uuid::new_v4(),
             connection_revision: 3,
             application: Uuid::new_v4(),
@@ -523,7 +523,7 @@ mod tests {
         stale.application_revision += 1;
         assert!(redeem(&stale, &state, Some(ISSUER), 20).is_err());
         stale = fixture.clone();
-        stale.dashboard_session = Uuid::new_v4();
+        stale.dashboard_session = Uuid::new_v4().to_string();
         assert!(redeem(&stale, &state, Some(ISSUER), 20).is_err());
         assert!(redeem(&fixture, &"x".repeat(43), Some(ISSUER), 20).is_err());
         assert!(redeem(&fixture, &state, Some(ISSUER), 620).is_err());

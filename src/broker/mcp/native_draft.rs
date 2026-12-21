@@ -264,6 +264,15 @@ impl PinnedTarget {
         Ok(StreamableHttpClientTransport::with_client(client, config))
     }
 
+    pub(crate) async fn oauth_json(
+        &self,
+        form: Option<&str>,
+    ) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+        let client =
+            self.build_client(mcp_http::header::HeaderMap::new(), Duration::from_secs(8))?;
+        oauth_json_response(&client, self.endpoint(), form).await
+    }
+
     fn build_client(&self, credentials: HeaderMap, timeout: Duration) -> Result<mcp_http::Client> {
         ensure!(!timeout.is_zero(), "MCP transport timeout is invalid");
         ensure!(
@@ -294,6 +303,54 @@ impl PinnedTarget {
             .build()
             .context("could not create pinned MCP transport")?)
     }
+}
+
+async fn oauth_json_response(
+    client: &mcp_http::Client,
+    endpoint: &Url,
+    form: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let limit = 32 * 1024;
+    let mut response = match form {
+        None => client.get(endpoint.clone()),
+        Some(form) => client
+            .post(endpoint.clone())
+            .header(
+                mcp_http::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(form.to_owned()),
+    }
+    .header(mcp_http::header::ACCEPT, "application/json")
+    .send()
+    .await
+    .map_err(|_| anyhow::anyhow!("OAuth transport failed"))?;
+    ensure!(
+        response.status() == mcp_http::StatusCode::OK
+            && response
+                .content_length()
+                .is_none_or(|size| size <= limit as u64)
+            && response
+                .headers()
+                .get(mcp_http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(';').next())
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json")),
+        "Invalid or oversized OAuth response"
+    );
+    let mut body = Zeroizing::new(Vec::new());
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| anyhow::anyhow!("OAuth response failed"))?
+    {
+        ensure!(
+            body.len() + chunk.len() <= limit,
+            "OAuth response exceeds budget"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn public_address(ip: IpAddr) -> bool {
@@ -491,4 +548,108 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn native_oauth_wire_is_bounded_and_does_not_follow_redirects() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+
+    use axum::{
+        Router,
+        extract::Request,
+        response::{IntoResponse, Redirect},
+        routing::any,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let seen = std::sync::Arc::new(AtomicUsize::new(0));
+    let unexpected = seen.clone();
+    let router = Router::new()
+        .route(
+            "/metadata",
+            any(|req: Request| async move {
+                assert_eq!(req.method(), axum::http::Method::GET);
+                assert!(
+                    !req.headers()
+                        .contains_key(axum::http::header::AUTHORIZATION)
+                );
+                (
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        "application/json; charset=utf-8",
+                    )],
+                    r#"{"issuer":"https://fixtures.example.org/"}"#,
+                )
+            }),
+        )
+        .route(
+            "/token",
+            any(|req: Request| async move {
+                assert_eq!(req.method(), axum::http::Method::POST);
+                assert_eq!(
+                    req.headers()[axum::http::header::CONTENT_TYPE],
+                    "application/x-www-form-urlencoded"
+                );
+                assert!(
+                    !req.headers()
+                        .contains_key(axum::http::header::AUTHORIZATION)
+                );
+                let data = axum::body::to_bytes(req.into_body(), 200).await.unwrap();
+                assert_eq!(data.as_ref(), b"code=fixture-code");
+                Redirect::temporary("/unexpected")
+            }),
+        )
+        .route(
+            "/oversize",
+            any(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    " ".repeat(32 * 1024 + 1),
+                )
+            }),
+        )
+        .route(
+            "/unexpected",
+            any(move || {
+                let unexpected = unexpected.clone();
+                async move {
+                    unexpected.fetch_add(1, Ordering::Relaxed);
+                    axum::http::StatusCode::OK.into_response()
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = mcp_http::Client::builder()
+        .no_proxy()
+        .retry(mcp_http::retry::never())
+        .redirect(mcp_http::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    assert!(
+        oauth_json_response(&client, &base.join("metadata").unwrap(), None)
+            .await
+            .is_ok()
+    );
+    assert!(
+        oauth_json_response(
+            &client,
+            &base.join("token").unwrap(),
+            Some("code=fixture-code")
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        oauth_json_response(&client, &base.join("oversize").unwrap(), None)
+            .await
+            .is_err()
+    );
+    assert_eq!(seen.load(Ordering::Relaxed), 0);
+    task.abort();
 }
