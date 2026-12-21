@@ -107,7 +107,9 @@ pub(crate) async fn local(
             }
             json!({"model":w.model,"reply_mode":w.reply_mode,"apps":apps})
         }
-        Behavior(m) if matches!(m.mode.as_str(), "quiet" | "resume") => json!({}),
+        Behavior(m) if matches!(m.mode.as_str(), "quiet" | "resume") => {
+            json!({"preview_text": thread_behavior_text(m.mode == "quiet", false)})
+        }
         Behavior(m) if m.mode == "inspect" => crate::channels::slack_inspect(app, j)
             .await
             .map_err(Failure::App)?,
@@ -236,6 +238,9 @@ pub(crate) async fn stage_run(
             "Disconnect {}, delete the stored credentials and pause Hoot. Reactivate in the dashboard. This stops Slack replies immediately.",
             m.provider
         ),
+        Action::Behavior(m) if matches!(m.mode.as_str(), "quiet" | "resume") => {
+            thread_behavior_text(m.mode == "quiet", false).into()
+        }
         Action::Behavior(_) => target["preview_text"]
             .as_str()
             .unwrap_or("Update channel behavior.")
@@ -293,19 +298,44 @@ pub(crate) async fn stage_run(
     ))
 }
 
+fn thread_behavior_text(quiet: bool, applied: bool) -> &'static str {
+    match (quiet, applied) {
+        (true, _) => {
+            "This thread only: I’ll reply only when mentioned. To undo, mention Hoot and say `resume` in this thread."
+        }
+        (false, false) => {
+            "This thread only: I’ll follow the channel’s reply mode again. To undo, mention Hoot and say `quiet` in this thread."
+        }
+        (false, true) => {
+            "This thread only: I’m following the channel’s reply mode again. To undo, mention Hoot and say `quiet` in this thread."
+        }
+    }
+}
+
 async fn mute(app: &App, j: &Job, quiet: bool) -> Result<String> {
     worker::authorized(app, j, &[Operation::Configure]).await?;
     let mut tx = app.db.begin().await?;
     lock_admin(&mut tx, j).await?;
-    sqlx::query("UPDATE queue_threads SET muted=$1 WHERE team_id=$2 AND generation=$3 AND channel=$4 AND root=$5 AND scope_revision=$6")
+    let result = sqlx::query("UPDATE queue_threads SET muted=$1 WHERE team_id=$2 AND generation=$3 AND channel=$4 AND root=$5 AND scope_revision=$6")
  .bind(quiet).bind(&j.team_id).bind(j.generation).bind(&j.channel).bind(&j.root).bind(j.scope_revision).execute(&mut *tx).await?;
+    ensure!(result.rows_affected() == 1, "thread scope changed");
     tx.commit().await?;
-    Ok(if quiet {
-        "I’ll stay quiet in this thread unless mentioned."
-    } else {
-        "This thread follows the channel response mode again."
+    Ok(thread_behavior_text(quiet, true).into())
+}
+
+#[cfg(test)]
+#[test]
+fn thread_settings_name_scope_effect_and_inverse() {
+    for applied in [false, true] {
+        let quiet = thread_behavior_text(true, applied);
+        let resume = thread_behavior_text(false, applied);
+        assert!(quiet.starts_with("This thread only:"));
+        assert!(quiet.contains("only when mentioned"));
+        assert!(quiet.contains("`resume` in this thread"));
+        assert!(resume.starts_with("This thread only:"));
+        assert!(resume.contains("channel’s reply mode"));
+        assert!(resume.contains("`quiet` in this thread"));
     }
-    .into())
 }
 
 async fn replay(app: &App, action: &Value) -> Result<Action> {
@@ -486,6 +516,9 @@ pub(crate) enum Outcome {
         at: chrono::DateTime<chrono::Utc>,
     },
     Configured,
+    BehaviorConfigured {
+        summary: String,
+    },
     Started,
     Succeeded {
         label: Option<String>,
@@ -655,8 +688,12 @@ async fn apply_inner(
         );
     }
     let Action::Plugin(call) = &a else {
-        configure(app, j, &a, target).await?;
-        return Ok(Outcome::Configured);
+        let summary = configure(app, j, &a, target).await?;
+        return Ok(if matches!(a, Action::Behavior(_)) {
+            Outcome::BehaviorConfigured { summary }
+        } else {
+            Outcome::Configured
+        });
     };
     let fresh = match worker::query(app, j, &a, None).await {
         Ok(row) => row,
