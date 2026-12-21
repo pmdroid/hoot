@@ -1,4 +1,4 @@
-import starters from "./mcp-starters.json";
+import starters from "./mcp-starters.json" with { type: "json" };
 
 // Reviewed form presets, not installed integrations or network authority.
 // Endpoint, credentials, tool approval and channel grants are checked by the host.
