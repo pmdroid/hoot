@@ -11,7 +11,7 @@ type Evidence = {
   integrity?: string;
   reference?: string;
   notes?: string;
-  pawsTemplateDigest?: string;
+  templateDigest?: string;
 };
 type Installed = {
   update?: { failed: boolean; version?: string; digest?: string; notes?: string };
@@ -108,7 +108,7 @@ type Review = Pending & {
   priorSource: string | null;
   evidence?: Evidence | null;
   saved: boolean;
-  pawsDestinationRequired?: boolean;
+  destinationField?: { label: string } | null;
 };
 
 function accessLabel(access: string) {
@@ -165,14 +165,14 @@ function permissions(r: Release) {
 function ReviewDetails({
   review,
   onApprove,
-  onSetPawsDestination,
+  onSetDestination,
   onCancel,
   name,
 }: {
   review: Review;
   name: string;
   onApprove: () => void;
-  onSetPawsDestination: (origin: string) => void;
+  onSetDestination: (origin: string) => void;
   onCancel: () => void;
 }) {
   const { candidate, prior } = review;
@@ -218,32 +218,32 @@ function ReviewDetails({
     Object.values(candidate.access.operations).some((operation) => operation.access === "write");
   const fields = candidate.access.credential.fields ?? [];
   const credential = candidate.access.credential;
-  if (review.pawsDestinationRequired) {
+  if (review.destinationField) {
     return (
       <form
         className="panel pad stack"
         aria-labelledby="plugin-review-title"
         onSubmit={(event) => {
           event.preventDefault();
-          onSetPawsDestination(String(new FormData(event.currentTarget).get("origin")));
+          onSetDestination(String(new FormData(event.currentTarget).get("origin")));
         }}
       >
         <h1 id="plugin-review-title" ref={heading} tabIndex={-1}>
-          Configure the Paws destination
+          Configure the destination
         </h1>
-        {review.saved && <p>Disconnect Paws before approving a different server.</p>}
+        {review.saved && <p>Disconnect this app before approving a different server.</p>}
         <p>
-          Enter your Paws control plane’s HTTPS URL. Hoot will show the exact destination and
-          permissions before installing.
+          Enter the server’s HTTPS URL. Hoot will show the exact destination and permissions before
+          installing.
         </p>
         <label>
-          Paws server URL
+          {review.destinationField.label}
           <input
             type="url"
             name="origin"
             required
             maxLength={181}
-            placeholder="https://paws.example.com"
+            placeholder="https://service.example.com"
             defaultValue={prior?.access.origins[0]}
           />
         </label>
@@ -291,7 +291,7 @@ function ReviewDetails({
         {review.evidence?.integrity
           ? "npm integrity and bundle hashes checked."
           : "Bundle hashes checked."}{" "}
-        Compare the {review.evidence?.pawsTemplateDigest ? "original archive " : ""}SHA-256 with a
+        Compare the {review.evidence?.templateDigest ? "original archive " : ""}SHA-256 with a
         trusted copy before approving.
       </div>
       {incompatible && (
@@ -487,18 +487,16 @@ function ReviewDetails({
               Copy fingerprint
             </button>
           </div>
-          {review.evidence?.pawsTemplateDigest && (
+          {review.evidence?.templateDigest && (
             <div className="between actions install-review-fingerprint">
               <div className="tight">
                 <small>Original archive SHA-256</small>
-                <code>{review.evidence.pawsTemplateDigest}</code>
+                <code>{review.evidence.templateDigest}</code>
               </div>
               <button
                 className="button"
                 type="button"
-                onClick={() =>
-                  void copy("Original fingerprint", review.evidence!.pawsTemplateDigest!)
-                }
+                onClick={() => void copy("Original fingerprint", review.evidence!.templateDigest!)}
               >
                 Copy original fingerprint
               </button>
@@ -616,12 +614,12 @@ export function InstallApps() {
             review={review}
             name={review.candidate.name || nameFor(review.plugin)}
             onCancel={() => setReview(undefined)}
-            onSetPawsDestination={(origin) =>
+            onSetDestination={(origin) =>
               void run(async () => {
                 setReview(
                   await request<Review>("apps/review", {
                     id: review.id,
-                    paws_destination: { origin, digest: review.digest },
+                    destination: { origin, digest: review.digest },
                   }),
                 );
                 setInventory(await request<Inventory>("apps/installs"));

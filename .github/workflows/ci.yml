@@ -149,12 +149,52 @@ jobs:
         run: cargo test --locked --all-features --lib -- --ignored requester_choice_continues_same_run_but_does_not_approve_the_write plugin_choice_fallback_stays_private linear_preview_keeps_project_choice_while_waiting_for_team
       - name: Check channel network restrictions against PostgreSQL
         run: cargo test --locked --all-features --lib -- --ignored network_restrictions
+      - name: Check isolated Linear member authorization
+        run: |
+          bun test plugins/linear
+          cargo test --locked --all-features --lib settings::personal_oauth::tests
+          cargo test --locked --all-features --lib -- --ignored personal_grants_are_encrypted_bound_and_single_use personal_write_spends_receipt_once_and_binds_exact_operation member_start_is_distinct_from_shared_admin_and_callback_is_private staged_linear_handoff_uses_personal_actor_and_records_verified_origin
       - name: Check plugin review identity and permissions
         run: cargo test --locked --all-features --lib package_review_uses_candidate_branding_and_keeps_exact_permissions
       - name: Check admin MCP skill discovery and preview
         run: |
           cargo test --locked --test mcp_skill_review
           cargo test --locked --all-features --lib admin_skill_transport_reads_one_reviewed_endpoint_and_stops_on_key_change
+      - name: Verify native MCP settings and discovery
+        run: |
+          cargo test --locked --all-features --lib -- native_draft::tests native_oauth::tests native_catalog_
+          cargo test --locked --all-features --lib -- --ignored native_mcp_settings_save_redact_and_disconnect
+          cargo test --locked --all-features --lib native_oauth
+          cargo test --locked --all-features --lib -- --ignored native_oauth_apps_route_denies_unchosen_egress_and_stale_callback
+      - name: Check shared MCP read transport
+        run: cargo test --locked --all-features --lib -- runtime_frame_is_exactly_once native_reviewed_read_rechecks_catalog
+      - name: Verify native MCP catalog review and revocation
+        run: |
+          cargo test --locked --all-features --lib -- --ignored native_mcp_catalog_admin_can_review_and_revoke_exact_receipt
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_catalog'
+          db="${DATABASE_URL%/*}/hoot_native_catalog"
+          for migration in migrations/*.sql; do
+            psql "$db" -v ON_ERROR_STOP=1 -f "$migration"
+            if [ "$migration" = migrations/0072_native_mcp_catalog_approvals.sql ]; then break; fi
+          done
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-catalog-approvals.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0072_native_mcp_catalog_approvals.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0072_native_mcp_catalog_approvals.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-catalog-approvals.sql
+      - name: Verify hosted MCP tools through channel dispatch
+        run: |
+          cargo test --locked --all-features --lib -- native_read_projects_only_bounded_plain_text native_schema_accepts_only_known_dialect_and_reviewed_arguments
+          cargo test --locked --all-features --lib -- --ignored hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_channel_runtime'
+          db="${DATABASE_URL%/*}/hoot_native_channel_runtime"
+          for migration in migrations/*.sql; do
+            psql "$db" -v ON_ERROR_STOP=1 -f "$migration"
+            if [ "$migration" = migrations/0078_native_mcp_channel_reads.sql ]; then break; fi
+          done
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-reads.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0078_native_mcp_channel_reads.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0078_native_mcp_channel_reads.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-reads.sql
       - name: Verify reviewed MCP catalog approval and revocation
         run: |
           cargo test --locked --all-features --lib broker::mcp::catalog_review::tests
@@ -176,7 +216,11 @@ jobs:
       - name: Check the Paws plugin from install to confirmed write
         run: |
           extensions/paws/build.sh
+          cargo test --locked --all-features --lib generic_destination_
+          cargo test --locked --all-features --lib -- --ignored generic_destination_installs_queue
           git diff --exit-code -- extensions/paws/paws.hoot
           cargo test --locked --all-features --lib -- --ignored installed_paws_confirms_issue_creation_and_reports_status
           cargo test --locked --all-features --lib paws_webhooks::tests
-          cargo test --locked --all-features --lib paws_webhooks::setup::tests
+          cargo test --locked --all-features --lib -- paws_webhooks::setup::tests paws_webhooks::handoff_origin::tests paws_webhooks::handoff_origin::tests
+      - name: Check that only the sign-in surface answers without a login
+        run: cargo test --locked --all-features --lib -- --ignored nothing_but_the_sign_in_surface_answers_without_a_login embedded_dashboard_starts_at_slack_sign_in

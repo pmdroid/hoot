@@ -1,6 +1,6 @@
 //! Rig sees a native tool. Only the original, granted dispatcher can run it.
 //! An offer is local to one run, including approval pauses.
-mod rank;
+pub(super) mod rank;
 
 use super::*;
 use broker::mcp::reads::Reads;
@@ -189,12 +189,25 @@ impl VectorStoreIndex for Index {
             })
             .collect();
         let words = rank::tokens(&req.query().chars().take(4096).collect::<String>());
-        for (id, _, score) in self.0.ranked(&words, limit) {
+        let routes = self.0.remote.lock().unwrap();
+        let native = self.0.native.lock().unwrap();
+        let documents = routes
+            .iter()
+            .map(|(id, route)| (id.as_str(), &route.document))
+            .chain(
+                native
+                    .iter()
+                    .map(|(id, route)| (id.as_str(), &route.document)),
+            );
+        for (id, score) in rank::rank(&words, documents, limit) {
             if result.len() >= limit {
                 break;
             }
             if !result.iter().any(|item| item.id == id) {
-                result.push(VectorSearchIdResult { id, score });
+                result.push(VectorSearchIdResult {
+                    id: id.to_owned(),
+                    score,
+                });
             }
         }
         Ok(result)

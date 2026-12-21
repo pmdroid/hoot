@@ -95,6 +95,7 @@ type Post = {
 type Api = {
   apps: AppsResponse;
   pawsNotifications: "available" | "pending" | "connected" | "server_managed";
+  pawsNotificationProject?: string | null;
   set: (state: AppState) => void;
   /** Queue an expected POST. Every queued POST must arrive, in order, with this body. */
   expect: (post: Partial<Post> & { path: string; body: object | null }) => void;
@@ -178,6 +179,9 @@ const test = base.extend<{ api: Api }>({
         return route.fulfill({
           json: { revision: 1, active: true, openrouter: null, sentry: null, channel: "C123" },
         });
+      if (path === "/api/apps/mcp-oauth-apps")
+        return route.fulfill({ status: 404, json: { error: "Unavailable" } });
+      if (path === "/api/apps/mcp-connections") return route.fulfill({ json: { connections: [] } });
       if (path === "/api/apps/installs")
         return route.fulfill({ json: { installed: [], pending: [], workers: [] } });
       if (path === "/api/apps/setup") return route.fulfill({ json: api.apps });
@@ -186,7 +190,9 @@ const test = base.extend<{ api: Api }>({
       if (/^\/api\/apps\/setup\/[^/]+\/mcp-skills\/approved$/.test(path))
         return route.fulfill({ json: { approved: [] } });
       if (/^\/api\/apps\/(?:paws|queue)\/notifications$/.test(path))
-        return route.fulfill({ json: { state: api.pawsNotifications } });
+        return route.fulfill({
+          json: { state: api.pawsNotifications, projectId: api.pawsNotificationProject },
+        });
       return reject();
     });
     await use(api);
@@ -250,12 +256,13 @@ test("Paws connects notifications using only a one-time code and reloads status"
     body: { setupToken: token },
     response: {
       workspaceId: "workspace",
-      projectId: "project",
+      projectId: null,
       subscriptionId: "subscription",
       revision: 2,
     },
     after: () => {
       api.pawsNotifications = "connected";
+      api.pawsNotificationProject = null;
     },
   });
   await notifications.getByRole("button", { name: "Retry connection" }).click();
@@ -264,7 +271,8 @@ test("Paws connects notifications using only a one-time code and reloads status"
   await page.reload();
   await expect(notifications.getByText("Connected", { exact: true })).toBeVisible();
   await expect(code).toHaveCount(0);
-  await shot(page, "paws-notifications-connected");
+  await expect(notifications.getByText(/all projects.*linked work/)).toBeVisible();
+  await shot(page, "paws-notifications-workspace-connected");
 });
 
 test("a second reviewed declaration reuses notification setup without Paws naming", async ({
@@ -1683,115 +1691,120 @@ test("customer app views prioritize branding, usage and named channel access", a
   await app.getByRole("button", { name: "Save channel access" }).click();
 });
 
-test("configure and review the exact Paws server before installing a reusable archive", async ({
-  page,
-  api,
-}) => {
-  const bytes = Buffer.from("portable Paws archive fixture");
-  const origin = "https://paws.example.test";
-  const template = {
-    id: "raw",
-    source: "Local archive",
-    plugin: "paws",
-    digest: createHash("sha256").update(bytes).digest("hex"),
-    action: "install",
-    pawsDestinationRequired: true,
-    candidate: {
-      version: "1.3.0",
-      access: {
-        origins: ["https://paws-configure.invalid"],
-        operations: {},
-        credential: { kind: "api_key", fields: [] },
-      },
-      tools: [],
-      skills: [],
-      auth: [],
-    },
-    prior: null,
-  };
-  const writeTool = {
-    name: "paws_create_issue",
-    description: "File a new issue in the approved project.",
-    access: "write",
-    capabilities: ["issues"],
-    operation: "create_issue",
-  };
-  const bound = {
-    ...template,
-    id: "bound",
-    digest: createHash("sha256").update(bytes).update(origin).digest("hex"),
-    pawsDestinationRequired: false,
-    evidence: { pawsTemplateDigest: template.digest },
-    candidate: {
-      ...template.candidate,
-      access: {
-        ...template.candidate.access,
-        origins: [origin],
-        credential: { kind: "api_key", fields: [{ name: "secret", label: "Service key" }] },
-        operations: {
-          create_issue: { access: "write", method: "POST", route: "/issue", origin },
+for (const [plugin, label] of [
+  ["paws", "Paws server URL"],
+  ["queue", "Queue service URL"],
+]) {
+  test(`configure and review the exact ${plugin} destination before installing a reusable archive`, async ({
+    page,
+    api,
+  }) => {
+    const bytes = Buffer.from(`portable ${plugin} archive fixture`);
+    const origin = `https://${plugin}.example.test`;
+    const template = {
+      id: "raw",
+      source: "Local archive",
+      plugin,
+      digest: createHash("sha256").update(bytes).digest("hex"),
+      action: "install",
+      destinationField: { label },
+      candidate: {
+        version: "1.3.0",
+        access: {
+          origins: ["https://plugin-destination.invalid"],
+          operations: {},
+          credential: { kind: "api_key", fields: [] },
         },
+        tools: [],
+        skills: [],
+        auth: [],
       },
-      tools: [writeTool],
-    },
-  };
-  await page.goto("/");
-  await page.getByRole("link", { name: "Connections" }).click();
-  await button(page, "Add connection").click();
-  await button(page, "Manage plugins").click();
-  await page.getByLabel("Package source").selectOption("local");
-  await page.getByLabel("Local .hoot file").setInputFiles({
-    name: "paws.hoot",
-    mimeType: "application/octet-stream",
-    buffer: bytes,
-  });
-  api.expect({
-    path: "apps/stage",
-    body: { kind: "local", bytes: bytes.toString("base64") },
-    response: { id: template.id },
-  });
-  api.expect({ path: "apps/review", body: { id: template.id }, response: template });
-  await button(page, "Review package").click();
-  await expect(button(page, "Approve install")).toHaveCount(0);
-  await page.getByLabel("Paws server URL").fill(origin);
-  if (process.env.PAWS_SETUP_SCREENSHOT)
-    await page.screenshot({ path: process.env.PAWS_SETUP_SCREENSHOT, animations: "disabled" });
-  api.expect({
-    path: "apps/review",
-    body: { id: template.id, paws_destination: { origin, digest: template.digest } },
-    response: bound,
-  });
-  await button(page, "Review destination").click();
-  const destinations = page.getByRole("region", { name: "Destinations and credentials" });
-  await expect(destinations.getByText(origin, { exact: true })).toHaveCount(1);
-  await expect(destinations.getByText("Service key", { exact: true })).toBeVisible();
-  await expect(destinations.getByText("Create Issue · Can make changes")).toBeVisible();
-  await expect(
-    page
-      .getByRole("region", { name: "What the plugin can do" })
-      .getByText("Can make changes")
-      .first(),
-  ).toBeVisible();
-  await expect(page.getByText("Original archive SHA-256", { exact: true })).toBeVisible();
-  if (process.env.INSTALL_REVIEW_WRITE_SCREENSHOT) {
-    await page.setViewportSize({ width: 1440, height: 1080 });
-    await page.screenshot({
-      path: process.env.INSTALL_REVIEW_WRITE_SCREENSHOT,
-      fullPage: true,
-      animations: "disabled",
+      prior: null,
+    };
+    const writeTool = {
+      name: `${plugin}_create_issue`,
+      description: "File a new issue in the approved project.",
+      access: "write",
+      capabilities: ["issues"],
+      operation: "create_issue",
+    };
+    const bound = {
+      ...template,
+      id: "bound",
+      digest: createHash("sha256").update(bytes).update(origin).digest("hex"),
+      destinationField: null,
+      evidence: { templateDigest: template.digest },
+      candidate: {
+        ...template.candidate,
+        access: {
+          ...template.candidate.access,
+          origins: [origin],
+          credential: { kind: "api_key", fields: [{ name: "secret", label: "Service key" }] },
+          operations: {
+            create_issue: { access: "write", method: "POST", route: "/issue", origin },
+          },
+        },
+        tools: [writeTool],
+      },
+    };
+    await page.goto("/");
+    await page.getByRole("link", { name: "Connections" }).click();
+    await button(page, "Add connection").click();
+    await button(page, "Manage plugins").click();
+    await page.getByLabel("Package source").selectOption("local");
+    await page.getByLabel("Local .hoot file").setInputFiles({
+      name: `${plugin}.hoot`,
+      mimeType: "application/octet-stream",
+      buffer: bytes,
     });
-  }
+    api.expect({
+      path: "apps/stage",
+      body: { kind: "local", bytes: bytes.toString("base64") },
+      response: { id: template.id },
+    });
+    api.expect({ path: "apps/review", body: { id: template.id }, response: template });
+    await button(page, "Review package").click();
+    await expect(button(page, "Approve install")).toHaveCount(0);
+    await page.getByLabel(label).fill(origin);
+    if (plugin === "paws" && process.env.PAWS_SETUP_SCREENSHOT)
+      await page.screenshot({ path: process.env.PAWS_SETUP_SCREENSHOT, animations: "disabled" });
+    api.expect({
+      path: "apps/review",
+      body: { id: template.id, destination: { origin, digest: template.digest } },
+      response: bound,
+    });
+    await button(page, "Review destination").click();
+    const destinations = page.getByRole("region", { name: "Destinations and credentials" });
+    await expect(destinations.getByText(origin, { exact: true })).toHaveCount(1);
+    await expect(destinations.getByText("Service key", { exact: true })).toBeVisible();
+    await expect(destinations.getByText("Create Issue · Can make changes")).toBeVisible();
+    await expect(
+      page
+        .getByRole("region", { name: "What the plugin can do" })
+        .getByText("Can make changes")
+        .first(),
+    ).toBeVisible();
+    await expect(page.getByText("Original archive SHA-256", { exact: true })).toBeVisible();
+    if (plugin === "paws" && process.env.INSTALL_REVIEW_WRITE_SCREENSHOT) {
+      await page.setViewportSize({ width: 1440, height: 1080 });
+      await page.screenshot({
+        path: process.env.INSTALL_REVIEW_WRITE_SCREENSHOT,
+        fullPage: true,
+        animations: "disabled",
+      });
+    }
 
-  await expect(button(page, "Approve install")).toBeDisabled();
-  await page.getByLabel(/I approve these capabilities/).check();
-  api.expect({
-    path: "apps/installs",
-    body: { id: bound.id, digest: bound.digest, action: "approve", approve_capabilities: true },
-    response: { revision: 1 },
+    await expect(button(page, "Approve install")).toBeDisabled();
+    await page.getByLabel(/I approve these capabilities/).check();
+    api.expect({
+      path: "apps/installs",
+      body: { id: bound.id, digest: bound.digest, action: "approve", approve_capabilities: true },
+      response: { revision: 1 },
+    });
+    await button(page, "Approve install").click();
+    await expect(button(page, "Approve install")).toHaveCount(0);
   });
-  await button(page, "Approve install").click();
-  await expect(button(page, "Approve install")).toHaveCount(0);
-});
+}
 
 test("admin approves exact MCP skill text with an existing read prerequisite, then revokes", async ({
   page,

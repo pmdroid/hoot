@@ -22,7 +22,10 @@ const MAX_GUIDANCE_BYTES: usize = 32 * 1024;
 pub(crate) fn routes() -> Router<App> {
     Router::new()
         .route("/api/channels", get(list))
-        .route("/api/workspace/request-limits", get(request_limits::get_limits).post(request_limits::save_limits))
+        .route(
+            "/api/workspace/request-limits",
+            get(request_limits::get_limits).post(request_limits::save_limits),
+        )
         .route(
             "/api/channels/workspace-guidance",
             get(get_workspace_guidance).post(update_workspace_guidance),
@@ -2701,11 +2704,15 @@ mod plugin_identity_tests {
         assert_eq!(icon["color"], "#181717");
         assert!(icon["path"].as_str().is_some());
 
-        let installed = json!({"name":"Reviewed Git App","icon":{"color":"#123456","path":"M0 0 Z"}});
+        let installed =
+            json!({"name":"Reviewed Git App","icon":{"color":"#123456","path":"M0 0 Z"}});
         assert_eq!(
             plugin_identity("github", Some(&installed), &setup),
             ("Reviewed Git App", installed["icon"].clone())
         );
-        assert_eq!(plugin_identity("unknown", None, &setup), ("unknown", Value::Null));
+        assert_eq!(
+            plugin_identity("unknown", None, &setup),
+            ("unknown", Value::Null)
+        );
     }
 }

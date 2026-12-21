@@ -1,12 +1,12 @@
-import { credential, defineAccess, http } from "@pmdroid/hoot/access";
-// This non-routable marker is replaced only in Hoot’s administrator review.
-const origin = "https://paws-configure.invalid";
+import { credential, defineAccess, DESTINATION_ORIGIN, http } from "@pmdroid/hoot/access";
+const origin = DESTINATION_ORIGIN;
 
 const base = "/api/integrations/hoot/v1";
 
 export default defineAccess({
   plugin: "paws",
   origins: [origin],
+  destination: { label: "Paws server URL" },
   credential: credential.apiKey({
     fields: [{ name: "api_key", kind: "secret", label: "Paws integration token", max_bytes: 256 }],
     headers: [{ name: "Authorization", field: "api_key", prefix: "Bearer " }],

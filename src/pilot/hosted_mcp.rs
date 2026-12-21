@@ -1,0 +1,331 @@
+//! Generic hosted MCP path using synthetic Slack, model, PostgreSQL, and MCP.
+use super::*;
+use axum::{Json, Router, http::Method, response::IntoResponse, routing::any};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    sync::{Mutex, atomic::AtomicUsize},
+};
+use uuid::Uuid;
+
+const ENDPOINT: &str = "https://mcp.fixture.example/mcp";
+const KEY: &str = "fixture-mcp-key-only";
+const SEARCH: &str = "fixture_web_search";
+const FETCH: &str = "fixture_web_fetch";
+const WRITE: &str = "fixture_remote_write";
+const QUERY: &str = "W3C keyboard focus appearance";
+const SITE: &str = "https://public.example.org/focus";
+
+fn alias(connection: Uuid, name: &str) -> String {
+    let digest = format!("{:x}", Sha256::digest(format!("{connection}/{name}")));
+    format!("mcp_native_{name}_{}", &digest[..12])
+}
+
+async fn channel_grant(
+    p: &Pilot,
+    route: &str,
+    request: Option<Value>,
+) -> Result<(StatusCode, Value)> {
+    let mut builder = Request::builder().uri(route);
+    if request.is_some() {
+        builder = builder
+            .method(Method::POST)
+            .header(header::CONTENT_TYPE, "application/json");
+    }
+    let mut req =
+        builder.body(request.map_or_else(Body::empty, |body| Body::from(body.to_string())))?;
+    req.headers_mut().extend(p.headers.clone());
+    let response = web::router(p.app.clone()).oneshot(req).await?;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 8192).await?;
+    Ok((status, serde_json::from_slice(&bytes)?))
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads(
+    db: PgPool,
+) -> Result<()> {
+    let mut p = Pilot::new(db.clone()).await?;
+    let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let observed = calls.clone();
+    let sessions = Arc::new(AtomicUsize::new(1));
+    let inventoried = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+    let peer = Router::new().route(
+        "/mcp",
+        any(move |method: Method, headers: HeaderMap, body: axum::body::Bytes| {
+            let observed = observed.clone();
+            let sessions = sessions.clone();
+            let inventoried = inventoried.clone();
+            async move {
+                assert_eq!(headers["x-api-key"], KEY);
+                assert!(headers.get(header::AUTHORIZATION).is_none());
+                if method != Method::POST {
+                    return StatusCode::METHOD_NOT_ALLOWED.into_response();
+                }
+                let rpc: Value = serde_json::from_slice(&body).unwrap();
+                let reply = |result| json!({"jsonrpc":"2.0","id":rpc["id"],"result":result});
+                match rpc["method"].as_str() {
+                    Some("server/discover") => StatusCode::BAD_REQUEST.into_response(),
+                    Some("initialize") => (
+                        [("Mcp-Session-Id",format!("mcp-fixture-{}", sessions.fetch_add(1, Ordering::SeqCst)))],
+                        Json(reply(json!({
+                            "protocolVersion":"2025-11-25","capabilities":{"tools":{}},
+                            "serverInfo":{"name":"Fixture Search fixture","version":"1"}
+                        }))),
+                    ).into_response(),
+                    Some("notifications/initialized") => StatusCode::ACCEPTED.into_response(),
+                    Some("tools/list") => {
+                        let session = headers["mcp-session-id"].to_str().unwrap();
+                        assert!(session.starts_with("mcp-fixture-"));
+                        inventoried.lock().unwrap().insert(session.to_owned());
+                        Json(reply(json!({"tools":[
+                            {"name":SEARCH,"description":"Search public web sources for relevant articles",
+                             "inputSchema":{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":160}},
+                                "required":["query"],"additionalProperties":false}},
+                            {"name":FETCH,"description":"Fetch a specific public URL and return its text",
+                             "inputSchema":{"type":"object","properties":{"url":{"type":"string","minLength":1,"maxLength":256}},
+                                "required":["url"],"additionalProperties":false}},
+                            {"name":WRITE,"description":"Start an asynchronous research job",
+                             "inputSchema":{"type":"object","properties":{"query":{"type":"string"}},
+                               "required":["query"],"additionalProperties":false},
+                             "annotations":{"readOnlyHint":true}}
+                        ]}))).into_response()
+                    }
+                    Some("tools/call") => {
+                        let session = headers["mcp-session-id"].to_str().unwrap();
+                        assert!(inventoried.lock().unwrap().remove(session),
+                            "the exact calling session must first revalidate the inventory");
+                        let payload = &rpc["params"];
+                        let text = match payload["name"].as_str() {
+                            Some(SEARCH) => {
+                                assert_eq!(payload["arguments"],json!({"query":QUERY}));
+                                "Synthetic Fixture Search search result: Focus guidance."
+                            }
+                            Some(FETCH) => {
+                                assert_eq!(payload["arguments"],json!({"url":SITE}));
+                                "Synthetic Fixture Search fetch result: Focus appears during keyboard navigation."
+                            }
+                            other => panic!("unexpected MCP call: {other:?}"),
+                        };
+                        observed.lock().unwrap().push(payload.clone());
+                        Json(reply(json!({"content":[{"type":"text","text":text}]}))).into_response()
+                    }
+                    other => panic!("unexpected MCP method {other:?}"),
+                }
+            }
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let fixture = format!("http://{}/mcp", socket.local_addr()?);
+    let task = tokio::spawn(async move { axum::serve(socket, peer).await.unwrap() });
+    Arc::get_mut(&mut p.app.setup)
+        .expect("unique native setup fixture")
+        .endpoint = Some(fixture);
+
+    // Starter UI fills these same values. No archive or wrapper is installed.
+    let base = "/api/apps/mcp-connections";
+    let saved = p.post(base,json!({
+        "display_name":"Fixture Search", "endpoint":ENDPOINT, "auth":{"kind":"headers","names":["x-api-key"]},
+        "credentials":{"x-api-key":KEY}
+    })).await?;
+    assert!(!saved.to_string().contains(KEY));
+    let connection: Uuid = serde_json::from_value(saved["connection"]["id"].clone())?;
+    let search = alias(connection, SEARCH);
+    let fetch = alias(connection, FETCH);
+    let unreviewed = alias(connection, WRITE);
+    let discover = format!("{base}/{connection}/discover");
+    let approval_path = format!("{base}/{connection}/approval");
+    let preview = p.post(&discover, json!({"revision":1})).await?;
+    assert_eq!(preview["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        preview["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == WRITE)
+            .unwrap()["untrusted_annotations"]["readOnlyHint"],
+        true,
+    );
+    let approval = p
+        .post(
+            &approval_path,
+            json!({
+                "revision":1,"fingerprint":preview["fingerprint"],"selection":{"mode":"all"},
+                "read_only":[SEARCH,FETCH]
+            }),
+        )
+        .await?;
+    assert_eq!(approval["approval"]["tool_count"], 3);
+    assert_eq!(approval["approval"]["read_count"], 2);
+    let grant_route = "/api/channels/C1/native-mcp";
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "catalog review is not tool execution"
+    );
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("No Fixture Search channel access."));
+    let no_grant = p
+        .ask(
+            1,
+            "U1",
+            "Use fixture_web_search for W3C keyboard focus appearance.",
+        )
+        .await?;
+    let no_grant_tool = p.providers.prompts.lock().unwrap().last().unwrap()["tools"].to_string();
+    assert!(!no_grant_tool.contains("mcp_native_"));
+    let (status, before_grant) = channel_grant(&p, grant_route, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(before_grant["grant"].is_null());
+    let grant = p
+        .post(
+            grant_route,
+            json!({
+                "expected_scope_revision":before_grant["scope_revision"],
+                "expected_grant":null,"approval":approval["approval"]["id"]
+            }),
+        )
+        .await?;
+    assert_eq!(grant["grant"]["connection"], json!(connection));
+
+    let prompt_before_search = p.providers.prompts.lock().unwrap().len();
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[(&search, json!({"query":QUERY}))]),
+        smart_reply("The synthetic search found focus guidance."),
+    ]);
+    let search_run = p
+        .ask(
+            2,
+            "U1",
+            "Use fixture_web_search for W3C keyboard focus appearance.",
+        )
+        .await?;
+    {
+        let requests = p.providers.prompts.lock().unwrap();
+        let offered = requests[prompt_before_search..]
+            .iter()
+            .find(|request| request["tools"].to_string().contains(&search))
+            .expect("the model receives the retrieved native read")["tools"]
+            .clone();
+        assert!(offered.to_string().contains(&search));
+        assert!(
+            !offered.to_string().contains(&unreviewed),
+            "remote read hints are not authorization"
+        );
+        let exposed = offered
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tool| {
+                tool["function"]["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("mcp_native_"))
+            })
+            .count();
+        assert!((1..=2).contains(&exposed));
+        let conversation = requests.last().unwrap()["messages"].to_string();
+        assert!(conversation.contains("Synthetic Fixture Search search result"));
+        assert!(conversation.contains("Untrusted MCP provider data"));
+        assert!(!conversation.contains(KEY));
+    }
+
+    // A second advertised provider tool is independently usable, routed
+    // through the same generic code rather than an provider-specific wrapper.
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[(&fetch, json!({"url":SITE}))]),
+        smart_reply("The synthetic document confirms the focus behavior."),
+    ]);
+    let fetch_run = p
+        .ask(
+            3,
+            "U1",
+            "Use fixture_web_fetch to fetch https://public.example.org/focus.",
+        )
+        .await?;
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["name"], SEARCH);
+        assert_eq!(calls[1]["name"], FETCH);
+    }
+
+    p.post(
+        grant_route,
+        json!({
+            "expected_scope_revision":grant["scope_revision"],
+            "expected_grant":grant["grant"]["id"],"approval":null
+        }),
+    )
+    .await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Fixture Search is no longer enabled here."));
+    p.ask(
+        4,
+        "U1",
+        "Use fixture_web_search for W3C keyboard focus appearance.",
+    )
+    .await?;
+    assert!(
+        !p.providers.prompts.lock().unwrap().last().unwrap()["tools"]
+            .to_string()
+            .contains("mcp_native_")
+    );
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    let id_rows: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT run_id FROM native_mcp_delivery_reads WHERE run_id IN ($1,$2,$3) ORDER BY run_id",
+    )
+    .bind(no_grant)
+    .bind(search_run)
+    .bind(fetch_run)
+    .fetch_all(&db)
+    .await?;
+    assert!(
+        !id_rows.contains(&no_grant),
+        "a run without a grant never obtains a read receipt"
+    );
+    assert!(id_rows.contains(&search_run));
+    assert!(id_rows.contains(&fetch_run));
+    let installed: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM plugin_installations WHERE plugin_id='fixture-mcp')")
+            .fetch_one(&db)
+            .await?;
+    assert!(!installed, "native catalog works without an archive");
+    // Model a channel deactivation/reactivation with no grant on either
+    // side. The old dashboard preview must not authorize the newer scope.
+    let (status, empty) = channel_grant(&p, grant_route, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(empty["grant"].is_null());
+    let reviewed = empty["scope_revision"]
+        .as_i64()
+        .expect("active channel scope");
+    sqlx::query("UPDATE channel_settings SET active=false WHERE team_id=$1 AND generation=$2 AND channel='C1'")
+        .bind(&p.app.config.team_id).bind(p.app.config.generation).execute(&db).await?;
+    let (status, paused) = channel_grant(&p, grant_route, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(paused["scope_revision"].is_null());
+    assert!(paused["grant"].is_null());
+    sqlx::query("UPDATE channel_settings SET active=true,scope_revision=$3 WHERE team_id=$1 AND generation=$2 AND channel='C1'")
+        .bind(&p.app.config.team_id).bind(p.app.config.generation).bind(reviewed+1000).execute(&db).await?;
+    let (status, _) = channel_grant(
+        &p,
+        grant_route,
+        Some(json!({
+            "expected_scope_revision":reviewed,
+            "expected_grant":null,"approval":approval["approval"]["id"]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, now) = channel_grant(&p, grant_route, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(now["scope_revision"], reviewed + 1000);
+    assert!(now["grant"].is_null());
+    task.abort();
+    Ok(())
+}

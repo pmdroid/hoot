@@ -61,6 +61,10 @@ async fn build(db: &mut PgConnection, team: &str, key: Key) -> Result<Snapshot> 
         .fetch_one(&mut *db)
         .await?;
         let data = v.validate()?;
+        ensure!(
+            v.source == "embedded" || !destination::unresolved(&data),
+            "unconfigured plugin destination"
+        );
         let m = &data["manifest.json"];
         providers.extend(
             m["tools"]["providers"]

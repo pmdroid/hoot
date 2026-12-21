@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { accessManifest, credential, defineAccess, http } from "./access";
+import { accessManifest, credential, defineAccess, DESTINATION_ORIGIN, http } from "./access";
 import { defineHttpPlugin } from "./index";
 import fixtures, { keys, oauth, signed } from "./fixtures/http/access";
 import planner from "./fixtures/http/index";
@@ -614,4 +614,23 @@ test("note link templates can only add display destinations", () => {
   ]) {
     expect(() => defineAccess({ ...base, noteLinks: { [bad]: "Item" } })).toThrow();
   }
+});
+
+test("configurable HTTP destination is explicit and cannot add secondary targets", () => {
+  const base = declare({ items: http.get(API, "/items") });
+  const { version: _version, ...withoutVersion } = base;
+  const sample = {
+    ...withoutVersion,
+    destination: { label: "Queue service URL" },
+    origins: [DESTINATION_ORIGIN],
+    operations: { items: http.get(DESTINATION_ORIGIN, "/items") },
+  };
+  expect(JSON.parse(accessManifest([defineAccess(sample)])).plugins[0].destination).toEqual({
+    label: "Queue service URL",
+  });
+  expect(() => defineAccess({ ...sample, destination: undefined })).toThrow();
+  expect(() => defineAccess({ ...sample, origins: [DESTINATION_ORIGIN, API] })).toThrow();
+  expect(() =>
+    defineAccess({ ...sample, destination: { label: "Service URL", extra: "ignored" } as any }),
+  ).toThrow();
 });
