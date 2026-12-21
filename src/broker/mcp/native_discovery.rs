@@ -374,6 +374,11 @@ mod tests {
         headers: HeaderMap,
         guard: Arc<dyn Guard>,
     ) -> StreamableHttpClientTransport<GuardedHttp> {
+        // Loopback tests bypass the production client builder.
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            #[allow(deprecated)]
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
         let http = mcp_http::Client::builder()
             .no_proxy()
             .redirect(mcp_http::redirect::Policy::none())
