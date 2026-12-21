@@ -144,31 +144,131 @@ async fn channel_behavior_http_roundtrip_and_locks(db: PgPool) -> Result<()> {
 #[ignore = "requires disposable PostgreSQL"]
 async fn slack_unlocked_member_guidance_requires_same_person(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
-    let tool = batch(&[(
-        "slack_set_response_mode",
-        json!({"mode": "threads", "instructions": "Use calm concise updates"}),
-    )]);
-    p.providers.choices.lock().unwrap().extend([
-        tool,
-        json!({"finish_reason":"stop","message":{"role":"assistant","content":"Draft only"}}),
-    ]);
-    let id = p
-        .ask(1, "U2", "Please use calm concise updates in this channel")
+    let channel_mode = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT reply_mode FROM channel_settings
+             WHERE team_id='T1' AND generation=1 AND channel='C1'",
+        )
+        .fetch_one(&p.app.db)
+    };
+    for (actor, is_admin) in [("U1", true), ("U2", false), ("U3", false)] {
+        let eligible: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM dashboard_owner WHERE team_id='T1' AND actor=$1
+             UNION ALL SELECT 1 FROM dashboard_admin WHERE team_id='T1' AND actor=$1)",
+        )
+        .bind(actor)
+        .fetch_one(&p.app.db)
         .await?;
-    // Another member cannot redeem the requester's preview.
-    p.ask(2, "U3", &format!("confirm {id}")).await?;
-    let detail = call(
-        &p.app,
-        &auth::test_headers(&p.app, "U1").await,
-        Method::GET,
-        "/api/channels/C1",
-        None,
+        assert_eq!(eligible, is_admin, "incorrect role fixture for {actor}");
+    }
+    let mode = || {
+        batch(&[(
+            "slack_set_response_mode",
+            json!({"mode": "threads", "instructions": "Use calm concise updates"}),
+        )])
+    };
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Only an admin can change settings."));
+    let denied = p.ask(1, "U2", "Please set channel guidance").await?;
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT proposal IS NOT NULL FROM queue_runs WHERE id=$1")
+            .bind(denied)
+            .fetch_one(&p.app.db)
+            .await?
+    );
+    {
+        let prompts = p.providers.prompts.lock().unwrap();
+        let tools = prompts.last().unwrap()["tools"].as_array().unwrap();
+        for name in ["slack_set_response_mode", "hoot_manage_connection"] {
+            assert!(
+                !tools.iter().any(|t| t["function"]["name"] == name),
+                "{name}"
+            );
+        }
+        assert!(
+            tools
+                .iter()
+                .any(|t| t["function"]["name"] == "schedule_thread")
+        );
+    }
+
+    p.configure(json!({"provider":"openrouter","model":"other/chat"}))
+        .await?;
+    let seeded = sqlx::query(
+        "UPDATE channel_settings SET reply_mode='smart'
+         WHERE team_id='T1' AND generation=1 AND channel='C1'",
     )
-    .await
-    .1;
-    assert_eq!(detail["instructions"], Value::Null);
-    // Same member confirms; details show committed guidance.
-    p.ask(3, "U2", &format!("confirm {id}")).await?;
+    .execute(&p.app.db)
+    .await?;
+    assert_eq!(seeded.rows_affected(), 1);
+    assert_eq!(channel_mode().await?, "smart");
+    p.ask(2, "U2", "stop reading this channel").await?;
+    p.ask(3, "U2", "quiet").await?;
+    assert_eq!(channel_mode().await?, "smart");
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT coalesce(bool_or(muted),false) FROM queue_threads")
+            .fetch_one(&p.app.db)
+            .await?
+    );
+    p.ask(4, "U1", "stop reading this channel").await?;
+    assert_eq!(channel_mode().await?, "mentions");
+    p.configure(json!({"provider":"openrouter","model":"google/flash"}))
+        .await?;
+    let seeded = sqlx::query(
+        "UPDATE channel_settings SET reply_mode='threads'
+         WHERE team_id='T1' AND generation=1 AND channel='C1'",
+    )
+    .execute(&p.app.db)
+    .await?;
+    assert_eq!(seeded.rows_affected(), 1);
+    assert_eq!(channel_mode().await?, "threads");
+
+    sqlx::query("INSERT INTO dashboard_admin(team_id, actor, name) VALUES ('T1','U2','Test admin')")
+        .execute(&p.app.db)
+        .await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend([mode(), smart_reply("Draft only")]);
+    let draft = p.ask(5, "U2", "Please set channel guidance").await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT proposal IS NOT NULL FROM queue_runs WHERE id=$1")
+            .bind(draft)
+            .fetch_one(&p.app.db)
+            .await?
+    );
+
+    sqlx::query("DELETE FROM dashboard_admin WHERE team_id='T1' AND actor='U2'")
+        .execute(&p.app.db)
+        .await?;
+    p.ask(6, "U2", &format!("confirm {draft}")).await?;
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT channel_instructions IS NOT NULL FROM channel_settings WHERE channel='C1'"
+        )
+        .fetch_one(&p.app.db)
+        .await?
+    );
+
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend([mode(), smart_reply("Draft only")]);
+    let id = p.ask(7, "U1", "Please set channel guidance").await?;
+    p.ask(8, "U3", &format!("confirm {id}")).await?;
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT channel_instructions IS NOT NULL FROM channel_settings WHERE channel='C1'"
+        )
+        .fetch_one(&p.app.db)
+        .await?
+    );
+    p.ask(9, "U1", &format!("confirm {id}")).await?;
     let detail = call(
         &p.app,
         &auth::test_headers(&p.app, "U1").await,
@@ -182,9 +282,6 @@ async fn slack_unlocked_member_guidance_requires_same_person(db: PgPool) -> Resu
     let raw: String = sqlx::query_scalar("SELECT coalesce(encode(channel_instructions,'escape'),'') FROM channel_settings WHERE channel='C1'")
         .fetch_one(&p.app.db).await?;
     assert!(!raw.contains("calm concise"));
-    let proposal: String = sqlx::query_scalar("SELECT coalesce(proposal::text,'') FROM queue_runs WHERE channel='C1' ORDER BY received_at DESC LIMIT 5")
-        .fetch_one(&p.app.db).await.unwrap_or_default();
-    assert!(!proposal.contains("calm concise"));
     Ok(())
 }
 

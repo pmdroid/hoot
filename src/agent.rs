@@ -543,7 +543,10 @@ where
                     plan: None,
                     review,
                 };
-                builder = extra::register(builder, &ctx);
+                let admin = crate::actions::is_admin(&ctx.scope.0, &ctx.scope.1)
+                    .await
+                    .unwrap_or(false);
+                builder = extra::register(builder, &ctx, admin);
                 remote_dispatch = Some(plugin::Dispatch::Host(ctx.clone()));
                 builder = offer.register(builder, plugin::Dispatch::Host(ctx));
             }
