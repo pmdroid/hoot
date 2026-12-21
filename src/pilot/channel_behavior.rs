@@ -144,6 +144,23 @@ async fn channel_behavior_http_roundtrip_and_locks(db: PgPool) -> Result<()> {
 #[ignore = "requires disposable PostgreSQL"]
 async fn slack_unlocked_member_guidance_requires_same_person(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
+    let channel_mode = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT reply_mode FROM channel_settings
+             WHERE team_id='T1' AND generation=1 AND channel='C1'",
+        )
+        .fetch_one(&p.app.db)
+    };
+    for (actor, is_admin) in [("U1", true), ("U2", false), ("U3", false)] {
+        let eligible: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM dashboard_owner WHERE team_id='T1' AND actor=$1
+             UNION ALL SELECT 1 FROM dashboard_admin WHERE team_id='T1' AND actor=$1)",
+        )
+        .bind(actor)
+        .fetch_one(&p.app.db)
+        .await?;
+        assert_eq!(eligible, is_admin, "incorrect role fixture for {actor}");
+    }
     let mode = || {
         batch(&[(
             "slack_set_response_mode",
@@ -180,24 +197,34 @@ async fn slack_unlocked_member_guidance_requires_same_person(db: PgPool) -> Resu
 
     p.configure(json!({"provider":"openrouter","model":"other/chat"}))
         .await?;
-    sqlx::query("UPDATE channel_settings SET reply_mode='smart' WHERE channel='C1'")
-        .execute(&p.app.db)
-        .await?;
+    let seeded = sqlx::query(
+        "UPDATE channel_settings SET reply_mode='smart'
+         WHERE team_id='T1' AND generation=1 AND channel='C1'",
+    )
+    .execute(&p.app.db)
+    .await?;
+    assert_eq!(seeded.rows_affected(), 1);
+    assert_eq!(channel_mode().await?, "smart");
     p.ask(2, "U2", "stop reading this channel").await?;
     p.ask(3, "U2", "quiet").await?;
-    assert_eq!(workspace(&p.app).await?.reply_mode, "smart");
+    assert_eq!(channel_mode().await?, "smart");
     assert!(
         !sqlx::query_scalar::<_, bool>("SELECT coalesce(bool_or(muted),false) FROM queue_threads")
             .fetch_one(&p.app.db)
             .await?
     );
     p.ask(4, "U1", "stop reading this channel").await?;
-    assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
+    assert_eq!(channel_mode().await?, "mentions");
     p.configure(json!({"provider":"openrouter","model":"google/flash"}))
         .await?;
-    sqlx::query("UPDATE channel_settings SET reply_mode='threads' WHERE channel='C1'")
-        .execute(&p.app.db)
-        .await?;
+    let seeded = sqlx::query(
+        "UPDATE channel_settings SET reply_mode='threads'
+         WHERE team_id='T1' AND generation=1 AND channel='C1'",
+    )
+    .execute(&p.app.db)
+    .await?;
+    assert_eq!(seeded.rows_affected(), 1);
+    assert_eq!(channel_mode().await?, "threads");
 
     sqlx::query("INSERT INTO dashboard_admin(team_id, actor, name) VALUES ('T1','U2','Test admin')")
         .execute(&p.app.db)
