@@ -19,7 +19,6 @@
 //!
 //! No provider-specific code lives here. A new provider adds an access
 //! declaration, a planner and an approval entry.
-#![cfg_attr(not(test), allow(dead_code))]
 
 pub(crate) mod connection;
 mod credential;
@@ -731,6 +730,13 @@ impl Broker {
     /// Send a planned request with the credential of `principal` and let the
     /// plugin project the response. The principal is resolved by the host
     /// from the verified channel, so a plan can never pick another one.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "broker tests drive the engine through this entry point"
+        )
+    )]
     pub async fn execute(
         &self,
         planned: Planned,
@@ -917,6 +923,13 @@ impl Broker {
     }
 
     /// Convenience for reads: plan and execute.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "broker tests drive reads through this entry point"
+        )
+    )]
     pub async fn read_operation(
         &self,
         principal: &Principal,

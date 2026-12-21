@@ -17,6 +17,13 @@ use anyhow::{Context, Result, bail, ensure};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Mode {
     Channel,
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "refused until personal tokens exist; a test pins the refusal"
+        )
+    )]
     Personal,
 }
 
@@ -70,6 +77,10 @@ impl Principal {
     pub(crate) fn access(&self) -> Access {
         self.access
     }
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "only broker tests read the resolved channel")
+    )]
     pub(crate) fn channel(&self) -> &str {
         &self.channel
     }
