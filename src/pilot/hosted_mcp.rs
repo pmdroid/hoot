@@ -232,6 +232,21 @@ async fn hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads(
         assert!(!conversation.contains(KEY));
     }
 
+    {
+        let replies = p.slack.sent.lock().unwrap();
+        let answer = replies
+            .iter()
+            .find(|(id, ..)| *id == search_run)
+            .expect("the native-search answer was delivered");
+        assert!(
+            answer
+                .3
+                .contains("Sources (Hoot): `fixture_web_search` (1 returned data)")
+        );
+        assert!(!answer.3.contains(KEY));
+        assert!(!answer.3.contains(QUERY));
+    }
+
     // A second advertised provider tool is independently usable, routed
     // through the same generic code rather than an provider-specific wrapper.
     p.providers.choices.lock().unwrap().extend([
@@ -291,10 +306,11 @@ async fn hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads(
     );
     assert!(id_rows.contains(&search_run));
     assert!(id_rows.contains(&fetch_run));
-    let installed: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT FROM plugin_installations WHERE plugin_id='fixture-mcp')")
-            .fetch_one(&db)
-            .await?;
+    let installed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM plugin_installations WHERE plugin_id='fixture-mcp')",
+    )
+    .fetch_one(&db)
+    .await?;
     assert!(!installed, "native catalog works without an archive");
     // Model a channel deactivation/reactivation with no grant on either
     // side. The old dashboard preview must not authorize the newer scope.
