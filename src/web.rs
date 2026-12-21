@@ -8,17 +8,23 @@ use axum::{
     routing::get,
 };
 
-#[derive(Debug)]
-pub struct ApiError(StatusCode, &'static str);
+#[derive(Debug, Clone)]
+pub struct ApiError(
+    StatusCode,
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<String>,
+);
 impl ApiError {
     pub fn new(status: StatusCode, message: &'static str) -> Self {
-        Self(status, message)
+        Self(status, message, "dashboard_api", "internal_error", None)
     }
     pub fn bad(message: &'static str) -> Self {
-        Self(StatusCode::BAD_REQUEST, message)
+        Self::new(StatusCode::BAD_REQUEST, message)
     }
     pub fn forbidden() -> Self {
-        Self(
+        Self::new(
             StatusCode::FORBIDDEN,
             "You do not have permission for this action.",
         )
@@ -27,24 +33,60 @@ impl ApiError {
         self.0
     }
     pub fn internal() -> Self {
-        Self(
+        Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Hoot could not complete that request.",
         )
     }
+    pub(crate) fn database(error: &sqlx::Error) -> Self {
+        let mut response = Self::internal();
+        (response.3, response.4) = crate::telemetry::database(error);
+        response
+    }
+
+    pub(crate) fn native_mcp_preview(mut self) -> Self {
+        self.2 = "native_mcp_preview";
+        self
+    }
 }
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.1)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
 impl From<anyhow::Error> for ApiError {
-    fn from(_: anyhow::Error) -> Self {
-        Self::internal()
+    fn from(error: anyhow::Error) -> Self {
+        match error.downcast::<ApiError>() {
+            Ok(error) if error.status().is_server_error() => error,
+            Ok(_) => Self::internal(),
+            Err(error) => error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<sqlx::Error>())
+                .map_or_else(Self::internal, Self::database),
+        }
     }
 }
 impl From<sqlx::Error> for ApiError {
-    fn from(_: sqlx::Error) -> Self {
-        Self::internal()
+    fn from(error: sqlx::Error) -> Self {
+        Self::database(&error)
     }
 }
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if self.0.is_server_error() {
+            tracing::warn!(
+                parent: None,
+                event = "dashboard.api_error",
+                operation = self.2,
+                reason = self.3,
+                code = self.4.as_deref(),
+                "Dashboard request failed"
+            );
+        }
         (self.0, Json(serde_json::json!({"error":self.1}))).into_response()
     }
 }
