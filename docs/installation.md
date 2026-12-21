@@ -729,9 +729,9 @@ Stop newer replicas before `migrations/rollback/0061_structured_plugin_choices.s
 rollback cancels pending choices and preserves ordinary URL sign-in continuations.
 
 
-### Queue wake-ups (0089)
+### Queue wake-ups (0094)
 
-Apply migration 0089 before starting this build. It needs no new runtime grants. Triggers on `queue_runs`, `queue_plans` and `thread_wakes` notify the PostgreSQL channel `hoot_queue` when work appears, and each process that runs workers listens on it. The payload is the workspace ID and its generation, never message content. Any role that can connect to the database can listen on or notify this channel, so a notification only prompts the normal claim and authorizes nothing.
+Apply migration 0094 before starting this build. It needs no new runtime grants. Triggers on `queue_runs`, `queue_plans` and `thread_wakes` notify the PostgreSQL channel `hoot_queue` when work appears, and each process that runs workers listens on it. The payload is the workspace ID and its generation, never message content. Any role that can connect to the database can listen on or notify this channel, so a notification only prompts the normal claim and authorizes nothing.
 
 A listening worker wakes on a notification, at the time delayed work becomes due (a retry, a scheduled reply, an expired lease or proposal, a paced plan update) and every 5 seconds as a fallback. Idle workers no longer query PostgreSQL every 400 ms.
 
@@ -739,7 +739,7 @@ The listener keeps one PostgreSQL connection per process, outside the pool of at
 
 Notifications need a session-level connection. A transaction-pooling proxy, such as PgBouncer in transaction mode, accepts `LISTEN` and then delivers nothing. Every 30 seconds Hoot sends a notification through the pool and expects it at the listener within 5 seconds. Until the first one arrives, and whenever the listener is disconnected or stops hearing them, workers poll every 400 ms as before and the listener reconnects with a backoff of up to 30 seconds. After reconnecting, one claim pass covers the notifications it missed. Check `queue.listen` in the logs: `outcome="listening"` means wake-ups work, and a lasting `outcome="polling" reason="probe_timeout"` means `DATABASE_URL` goes through a proxy that cannot deliver them.
 
-To roll back, stop every replica of the newer build. Then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0089_queue_notify.sql) with `psql -1` as the migration role before you start the older binary. Older binaries poll and never listen.
+To roll back, stop every replica of the newer build. Then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0094_queue_notify.sql) with `psql -1` as the migration role before you start the older binary. Older binaries poll and never listen.
 
 ### Native MCP follow-up tool suggestions
 

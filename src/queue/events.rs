@@ -1,4 +1,4 @@
-//! Queue wake-ups. Triggers (migration 0089) notify when queue work appears
+//! Queue wake-ups. Triggers (migration 0094) notify when queue work appears
 //! and one listener per process turns that into worker wake-ups. A
 //! notification is only a hint and never an authorization: a woken worker
 //! runs the same claim as a polling one. Workers also wake for work that
@@ -20,7 +20,7 @@ use tokio::{
 
 use crate::App;
 
-/// The channel the triggers of migration 0089 notify.
+/// The channel the triggers of migration 0094 notify.
 const CHANNEL: &str = "hoot_queue";
 /// The poll interval while this process cannot listen, as before LISTEN.
 pub(crate) const FAST_POLL: Duration = Duration::from_millis(400);
