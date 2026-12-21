@@ -132,9 +132,15 @@ impl Offer {
                         offer.clone(),
                     );
                     Box::pin(async move {
-                        let result =
-                            catalog_runtime::invoke(&app, access.clone(), &scope, &name, args)
-                                .await;
+                        let result = catalog_runtime::invoke(
+                            &app,
+                            &access.0.1,
+                            access.clone(),
+                            &scope,
+                            &name,
+                            args,
+                        )
+                        .await;
                         if let Some(data) = result.ok().and_then(project) {
                             catalog_channel::record_read(&app, &access.0.1, &scope)
                                 .await

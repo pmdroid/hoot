@@ -3,7 +3,7 @@
 use super::catalog_review::{self, Tool};
 use super::skill_host;
 use super::skill_review::{ApprovedTransport, MAX_RESPONSE, Request};
-use crate::{App, agent::plugin::schema::Shape, broker::Guard};
+use crate::{App, Job, agent::plugin::schema::Shape, broker::Guard};
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -119,20 +119,19 @@ impl<C: Connection, A: ChannelAccess> ApprovedTransport for LiveList<'_, C, A> {
 }
 
 struct Host<A> {
-    app: App,
     scope: Scope,
     access: Arc<A>,
 }
 
-async fn load_approval(app: &App, s: &Scope) -> Result<(String, Vec<u8>)> {
+async fn load_approval(app: &App, job: &Job, s: &Scope) -> Result<(String, Vec<u8>)> {
     sqlx::query_as(
-        "SELECT key_id,snapshot FROM mcp_tool_catalog_approvals_current()
-             WHERE id=$1 AND team_id=$2 AND generation=$3 AND plugin_id=$4
-             AND connection_id=$5 AND fingerprint=$6 AND endpoint=$7",
+        "SELECT key_id,snapshot FROM public.hoot_mcp_catalog_run_pins($1,$2,'read',$3)
+             WHERE approval=$4 AND plugin=$5 AND connection=$6 AND fingerprint=$7 AND endpoint=$8",
     )
+    .bind(job.id)
+    .bind(job.token)
+    .bind(s.opt_in)
     .bind(s.approval)
-    .bind(&s.workspace)
-    .bind(s.generation)
     .bind(&s.plugin)
     .bind(&s.connection)
     .bind(&s.fingerprint)
@@ -150,31 +149,18 @@ impl<A: ChannelAccess> ChannelAccess for Host<A> {
         {
             return Ok(None);
         }
-        let live: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM mcp_tool_catalog_approvals_current()
-             WHERE id=$1 AND team_id=$2 AND generation=$3 AND plugin_id=$4
-             AND connection_id=$5 AND fingerprint=$6 AND endpoint=$7)",
-        )
-        .bind(expected.approval)
-        .bind(&expected.workspace)
-        .bind(expected.generation)
-        .bind(&expected.plugin)
-        .bind(&expected.connection)
-        .bind(&expected.fingerprint)
-        .bind(&expected.endpoint)
-        .fetch_one(&self.app.db)
-        .await?;
-        Ok(live.then(|| expected.clone()))
+        Ok(Some(expected.clone()))
     }
 }
 
 pub(super) async fn descriptors(
     app: &App,
+    job: &Job,
     access: &impl ChannelAccess,
     scope: &Scope,
 ) -> Result<Vec<Tool>> {
     current(access, scope).await?;
-    let (key, sealed) = load_approval(app, scope).await?;
+    let (key, sealed) = load_approval(app, job, scope).await?;
     let opened = crate::visuals::open(
         &app.config,
         &key,
@@ -218,6 +204,7 @@ impl<A: ChannelAccess> Guard for ScopedBroker<A> {
 /// result is untrusted provider data, not already model-safe content.
 pub(crate) async fn invoke(
     app: &App,
+    job: &Job,
     access: Arc<impl ChannelAccess + 'static>,
     scope: &Scope,
     name: &str,
@@ -229,12 +216,11 @@ pub(crate) async fn invoke(
             "MCP approval workspace mismatch"
         );
         let host = Arc::new(Host {
-            app: app.clone(),
             scope: scope.clone(),
             access,
         });
         current(host.as_ref(), scope).await?;
-        let (key, sealed) = load_approval(app, scope).await?;
+        let (key, sealed) = load_approval(app, job, scope).await?;
         let approved = crate::visuals::open(
             &app.config,
             &key,
