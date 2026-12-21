@@ -1542,13 +1542,31 @@ async fn linear_discovery_is_live_and_rechecks_creation_destination(db: PgPool) 
             json!({"title":"Fix","description":"Timeout"}),
         ),
     ]));
-    let ambiguous = p.ask(3, "U2", "Create a ticket for the timeout").await?;
-    assert!(p.slack.sent.lock().unwrap()[2].3.contains("Which team key"));
+    // Without a destination nothing is staged. The question goes to the
+    // requester alone and the thread sees no third reply.
+    let mut event = question(3, "U2", "Create a ticket for the timeout");
+    event.ts = "300.000003".into();
+    event.mention = true;
+    assert!(queue::admit(&p.app, &event).await?);
+    let ambiguous = p.take(Stage::Read).await?;
+    worker::process(&p.app, &ambiguous).await?;
+    assert!(queue::claim(&p.app).await?.is_none());
+    assert_eq!(
+        *p.slack.ephemerals.lock().unwrap(),
+        [(
+            "C1".to_owned(),
+            "U2".to_owned(),
+            "Which team key should own the issue? A project is optional.".to_owned()
+        )]
+    );
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
     assert!(
-        sqlx::query_scalar::<_, bool>("SELECT proposal IS NULL FROM queue_runs WHERE id=$1")
-            .bind(ambiguous)
-            .fetch_one(&p.app.db)
-            .await?
+        sqlx::query_scalar::<_, bool>(
+            "SELECT proposal IS NULL AND stage='cancelled' FROM queue_runs WHERE id=$1"
+        )
+        .bind(ambiguous.id)
+        .fetch_one(&p.app.db)
+        .await?
     );
     p.providers.choices.lock().unwrap().push_back(batch(&[
         ("linear_get_project", json!({"project":"Checkout"})),
@@ -1559,7 +1577,7 @@ async fn linear_discovery_is_live_and_rechecks_creation_destination(db: PgPool) 
     ]));
     let id = p.ask(4, "U2", "In Checkout for ENG").await?;
     assert!(
-        p.slack.sent.lock().unwrap()[3]
+        p.slack.sent.lock().unwrap()[2]
             .3
             .contains("Checkout (original) for team ENG")
     );
