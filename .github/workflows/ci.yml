@@ -165,9 +165,7 @@ jobs:
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE ROLE hoot_app NOLOGIN'
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot'
           db="${DATABASE_URL%/*}/hoot"
-          for migration in migrations/*.sql; do
-            psql "$db" -v ON_ERROR_STOP=1 -f "$migration"
-          done
+          MIGRATION_DATABASE_URL="$db" cargo run --locked --all-features --bin hoot -- migrate
           python3 - <<'PY' | psql "$db" -v ON_ERROR_STOP=1
           from pathlib import Path
 
