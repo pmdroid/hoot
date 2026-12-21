@@ -37,6 +37,8 @@ struct Saved {
     schema: String,
     settings_revision: i64,
     credential_revision: i64,
+    settings_instance: String,
+    credential_instance: String,
 }
 
 struct Guard {
@@ -47,12 +49,16 @@ struct Guard {
 
 impl Guard {
     async fn current(app: &App, plugin: &str, expected_schema: &str) -> Result<Saved> {
-        let row: (i64, String, i64, i64, String, String) = sqlx::query_as(
-            "SELECT i.revision,i.digest,s.revision,c.revision,s.schema_revision,s.auth_choice
+        let row: (i64, String, i64, i64, String, String, String, String) = sqlx::query_as(
+            "SELECT i.revision,i.digest,s.revision,c.revision,s.schema_revision,s.auth_choice,
+                    extract(epoch FROM s.updated_at)::text,c.instance
              FROM plugin_installations i JOIN workspace w USING(team_id)
              JOIN plugin_settings s USING(team_id,plugin_id)
              JOIN LATERAL (
-                 SELECT min(p.revision) AS revision FROM plugin_credentials p
+                 SELECT min(p.revision) AS revision,
+                        encode(sha256(convert_to(jsonb_agg(jsonb_build_array(p.field_name,p.key_id,encode(p.nonce,'hex'))
+                          ORDER BY p.field_name)::text,'UTF8')),'hex') AS instance
+                 FROM plugin_credentials p
                  WHERE p.team_id=s.team_id AND p.plugin_id=s.plugin_id AND p.connection_id=s.connection_id
                  HAVING min(p.revision)=max(p.revision)
              ) c ON true
@@ -76,6 +82,8 @@ impl Guard {
             settings_revision: row.2,
             credential_revision: row.3,
             schema: row.4,
+            settings_instance: row.6,
+            credential_instance: row.7,
         })
     }
 }
@@ -169,17 +177,22 @@ async fn open(
     ))
 }
 
-pub(super) async fn catalog(
-    State(app): State<App>,
-    Path(plugin): Path<String>,
-    headers: HeaderMap,
-    body: Body<List>,
-) -> Result<([(header::HeaderName, &'static str); 1], Json<Value>), ApiError> {
-    let actor = read_allowed(&app, &headers).await?;
-    let request = parse(body)?;
-    let catalog = tokio::time::timeout(Duration::from_secs(10), async {
-        let (client, pin) =
-            transport(&app, actor.clone(), &plugin, &request.schema_revision).await?;
+struct Catalog {
+    items: Vec<catalog_review::Tool>,
+    fingerprint: String,
+    endpoint: String,
+    pin: Saved,
+}
+
+async fn fetch_catalog(
+    app: &App,
+    actor: Arc<auth::Session>,
+    plugin: &str,
+    revision: &str,
+) -> Result<Catalog, ApiError> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (client, pin) = transport(app, actor.clone(), plugin, revision).await?;
+        let endpoint = client.endpoint().to_owned();
         let items = catalog_review::list(client).await?;
         let fingerprint = catalog_review::fingerprint(
             &items,
@@ -189,21 +202,224 @@ pub(super) async fn catalog(
                 "setup": pin.schema,
                 "settings_revision": pin.settings_revision,
                 "credential_revision": pin.credential_revision,
+                "settings_instance": pin.settings_instance,
+                "credential_instance": pin.credential_instance,
+                "endpoint": endpoint,
             }),
         )?;
         Guard {
             app: app.clone(),
-            saved: pin,
+            saved: pin.clone(),
             actor,
         }
         .check()
         .await?;
-        Ok::<_, anyhow::Error>(json!({"tools": items, "fingerprint": fingerprint}))
+        Ok::<_, anyhow::Error>(Catalog {
+            items,
+            fingerprint,
+            endpoint,
+            pin,
+        })
     })
     .await
     .map_err(|_| Error::Unavailable)?
-    .map_err(|_| Error::Unavailable)?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(catalog)))
+    .map_err(|_| Error::Unavailable.into())
+}
+
+type PrivateResponse = Result<([(header::HeaderName, &'static str); 1], Json<Value>), ApiError>;
+
+fn private(data: Value) -> PrivateResponse {
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(data)))
+}
+
+pub(super) async fn catalog(
+    State(app): State<App>,
+    Path(plugin): Path<String>,
+    headers: HeaderMap,
+    body: Body<List>,
+) -> PrivateResponse {
+    let actor = read_allowed(&app, &headers).await?;
+    let request = parse(body)?;
+    let catalog = fetch_catalog(&app, actor, &plugin, &request.schema_revision).await?;
+    private(json!({"tools": catalog.items, "fingerprint": catalog.fingerprint}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ApproveTools {
+    schema_revision: String,
+    fingerprint: String,
+    selection: catalog_review::Selection,
+    #[serde(default)]
+    read_only: Vec<String>,
+}
+
+#[derive(serde::Serialize, sqlx::FromRow)]
+struct ToolApproval {
+    id: Uuid,
+    fingerprint: String,
+    tool_count: i32,
+    read_count: i32,
+}
+
+fn tools_changed() -> ApiError {
+    ApiError::new(
+        axum::http::StatusCode::CONFLICT,
+        "The catalog or connection changed. Discover tools again.",
+    )
+}
+
+pub(super) async fn tool_approval(
+    State(app): State<App>,
+    Path(plugin): Path<String>,
+    headers: HeaderMap,
+) -> PrivateResponse {
+    auth::require(&app, &headers, true).await?;
+    let active: Option<ToolApproval> = sqlx::query_as(
+        "SELECT id,fingerprint,tool_count,read_count FROM mcp_tool_catalog_approvals_current()
+         WHERE team_id=$1 AND generation=$2 AND plugin_id=$3",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(plugin)
+    .fetch_optional(&app.db)
+    .await?;
+    private(json!({"approval":active}))
+}
+
+pub(super) async fn approve_tools(
+    State(app): State<App>,
+    Path(plugin): Path<String>,
+    headers: HeaderMap,
+    body: Body<ApproveTools>,
+) -> PrivateResponse {
+    let actor = read_allowed(&app, &headers).await?;
+    let request = parse(body)?;
+    if request.fingerprint.len() != 64
+        || !request
+            .fingerprint
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return Err(ApiError::bad("Invalid tool catalog fingerprint."));
+    }
+    let Catalog {
+        items,
+        fingerprint,
+        endpoint,
+        pin,
+    } = fetch_catalog(&app, actor.clone(), &plugin, &request.schema_revision).await?;
+    if request.fingerprint != fingerprint {
+        return Err(tools_changed());
+    }
+    let (reviewed, read_count) =
+        catalog_review::select(&items, request.selection, request.read_only).map_err(|_| {
+            ApiError::bad(
+                "Choose distinct discovered tools and mark reads only from that selection.",
+            )
+        })?;
+    let id = Uuid::new_v4();
+    let snapshot = serde_json::to_vec(
+        &json!({"endpoint":endpoint,"fingerprint":fingerprint,"tools":reviewed}),
+    )
+    .map_err(anyhow::Error::from)?;
+    let ciphertext = crate::visuals::seal(&app.config, id, "external_mcp_tools/v1", &snapshot)?;
+    let mut tx = app.db.begin().await?;
+    auth::check_write(&mut tx, &actor).await?;
+    sqlx::query(
+        "DELETE FROM mcp_tool_catalog_approvals a
+         WHERE team_id=$1 AND generation=$2 AND plugin_id=$3 AND connection_id='shared'
+           AND NOT EXISTS (SELECT FROM mcp_tool_catalog_approvals_current() c WHERE c.id=a.id)",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(&plugin)
+    .execute(&mut *tx)
+    .await?;
+    let created = sqlx::query(
+        "INSERT INTO mcp_tool_catalog_approvals
+          (id,team_id,generation,plugin_id,connection_id,install_revision,bundle_digest,
+           setup_revision,settings_revision,credential_revision,endpoint,fingerprint,tool_count,
+           read_count,key_id,snapshot,actor,settings_instance,credential_instance)
+         VALUES ($1,$2,$3,$4,'shared',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+         ON CONFLICT(team_id,generation,plugin_id,connection_id) DO NOTHING",
+    )
+    .bind(id)
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(&plugin)
+    .bind(pin.installation.revision)
+    .bind(&pin.digest)
+    .bind(&pin.schema)
+    .bind(pin.settings_revision)
+    .bind(pin.credential_revision)
+    .bind(&endpoint)
+    .bind(&fingerprint)
+    .bind(reviewed.len() as i32)
+    .bind(read_count as i32)
+    .bind(&app.config.key_id)
+    .bind(ciphertext)
+    .bind(&actor.actor)
+    .bind(&pin.settings_instance)
+    .bind(&pin.credential_instance)
+    .execute(&mut *tx)
+    .await?;
+    if created.rows_affected() != 1 {
+        return Err(ApiError::new(
+            axum::http::StatusCode::CONFLICT,
+            "Revoke the existing tool approval before replacing it.",
+        ));
+    }
+    let current: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM mcp_tool_catalog_approvals_current() WHERE id=$1)",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !current {
+        return Err(tools_changed());
+    }
+    sqlx::query("INSERT INTO audit_log(team_id,actor,action) VALUES($1,$2,'mcp_tools.approved')")
+        .bind(&app.config.team_id)
+        .bind(&actor.actor)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    private(json!({"approval":ToolApproval {
+        id, fingerprint, tool_count: reviewed.len() as i32, read_count: read_count as i32,
+    }}))
+}
+
+pub(super) async fn revoke_tools(
+    State(app): State<App>,
+    Path(plugin): Path<String>,
+    headers: HeaderMap,
+    body: Body<Revoke>,
+) -> PrivateResponse {
+    let actor = auth::require(&app, &headers, true).await?;
+    let request = parse(body)?;
+    let mut tx = app.db.begin().await?;
+    auth::check_write(&mut tx, &actor).await?;
+    let edited = sqlx::query(
+        "DELETE FROM mcp_tool_catalog_approvals
+         WHERE id=$1 AND team_id=$2 AND generation=$3 AND plugin_id=$4 AND connection_id='shared'",
+    )
+    .bind(request.id)
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(plugin)
+    .execute(&mut *tx)
+    .await?;
+    if edited.rows_affected() != 1 {
+        return Err(tools_changed());
+    }
+    sqlx::query("INSERT INTO audit_log(team_id,actor,action) VALUES($1,$2,'mcp_tools.revoked')")
+        .bind(&app.config.team_id)
+        .bind(&actor.actor)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    private(json!({"approval":null}))
 }
 
 async fn read_allowed(app: &App, headers: &HeaderMap) -> Result<Arc<auth::Session>, ApiError> {

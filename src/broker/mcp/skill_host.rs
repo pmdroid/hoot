@@ -78,6 +78,10 @@ pub(crate) struct Client {
 }
 
 impl Client {
+    pub(crate) fn endpoint(&self) -> &str {
+        self.target.url.as_str()
+    }
+
     pub(crate) async fn new(broker: Broker, plugin: String) -> Result<Self> {
         let target = target(&broker.registry, &plugin)?;
         let headers = credential::headers_for(

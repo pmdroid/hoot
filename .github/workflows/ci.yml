@@ -153,6 +153,16 @@ jobs:
         run: |
           cargo test --locked --test mcp_skill_review
           cargo test --locked --all-features --lib admin_skill_transport_reads_one_reviewed_endpoint_and_stops_on_key_change
+      - name: Verify reviewed MCP catalog approval and revocation
+        run: |
+          cargo test --locked --all-features --lib broker::mcp::catalog_review::tests
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_mcp_tool_catalog'
+          db="${DATABASE_URL%/*}/hoot_mcp_tool_catalog"
+          for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/mcp-tool-catalog-approval.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0066_mcp_tool_catalog_approvals.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0066_mcp_tool_catalog_approvals.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/mcp-tool-catalog-approval.sql
       - name: Check gated imported skill use and rollback
         run: |
           cargo test --locked --all-features --lib -- overlay_never_registers_a_plugin_operation_or_unlocks_a_guide imported_overlay_does_not_unlock_an_existing_shipped_guide imported_references_and_side_effects_cannot_share_a_run
