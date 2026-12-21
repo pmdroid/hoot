@@ -17,9 +17,10 @@ struct Target {
     limit: usize,
     timeout: Duration,
     prefix: Option<String>,
+    regional: bool,
 }
 
-fn target(registry: &Registry, plugin: &str) -> Result<Target> {
+fn target(registry: &Registry, plugin: &str, saved: Option<&Value>) -> Result<Target> {
     let declaration = registry.get(plugin)?;
     ensure!(
         declaration.connection.is_none()
@@ -34,18 +35,25 @@ fn target(registry: &Registry, plugin: &str) -> Result<Target> {
             || op.method != "POST"
             || !op.body
             || op.argument_path
-            || !op.regions.is_empty()
             || !op.query.is_empty()
             || !manifest::placeholders(&op.route)?.is_empty()
         {
             continue;
         }
-        let url = crate::broker::fill(&op.origin, &op.route, |_| None)?;
+        let regional = !op.regions.is_empty();
+        let origin = if regional {
+            let Some(saved) = saved else { continue };
+            let site = saved["site"]
+                .as_str()
+                .context("missing reviewed MCP site")?;
+            &op.regions.get(site).context("unapproved MCP site")?.origin
+        } else {
+            &op.origin
+        };
+        let url = crate::broker::fill(origin, &op.route, |_| None)?;
         let url = manifest::endpoint(url.as_str())?;
         ensure!(
-            declaration
-                .origins
-                .contains(&url.origin().ascii_serialization()),
+            url.origin().ascii_serialization() == *origin && declaration.origins.contains(origin),
             "unapproved MCP origin"
         );
         if let Some(current) = &mut choice {
@@ -53,6 +61,7 @@ fn target(registry: &Registry, plugin: &str) -> Result<Target> {
                 current.url == url && current.prefix == op.credential_prefix,
                 "ambiguous MCP read endpoint"
             );
+            current.regional |= regional;
             current.limit = current.limit.min(op.max_bytes);
             current.timeout = current.timeout.min(Duration::from_millis(op.timeout_ms));
         } else {
@@ -62,6 +71,7 @@ fn target(registry: &Registry, plugin: &str) -> Result<Target> {
                 limit: op.max_bytes.min(MAX_RESPONSE),
                 timeout: Duration::from_millis(op.timeout_ms).min(Duration::from_secs(5)),
                 prefix: op.credential_prefix.clone(),
+                regional,
             });
         }
     }
@@ -69,7 +79,11 @@ fn target(registry: &Registry, plugin: &str) -> Result<Target> {
 }
 
 pub(crate) fn available(registry: &Registry, plugin: &str) -> bool {
-    target(registry, plugin).is_ok()
+    target(registry, plugin, None).is_ok()
+}
+
+pub(crate) fn catalog_available(registry: &Registry, plugin: &str, saved: &Value) -> bool {
+    target(registry, plugin, Some(saved)).is_ok()
 }
 
 pub(crate) struct Client {
@@ -85,7 +99,23 @@ impl Client {
     }
 
     pub(crate) async fn new(broker: Broker, plugin: String) -> Result<Self> {
-        let target = target(&broker.registry, &plugin)?;
+        Self::connect(broker, plugin, None).await
+    }
+
+    pub(crate) async fn catalog(broker: Broker, plugin: String, saved: &Value) -> Result<Self> {
+        Self::connect(broker, plugin, Some(saved)).await
+    }
+
+    pub(crate) fn approval_available(&self) -> bool {
+        !self.target.regional
+    }
+
+    async fn connect(broker: Broker, plugin: String, saved: Option<&Value>) -> Result<Self> {
+        let target = target(&broker.registry, &plugin, saved)?;
+        ensure!(
+            !target.regional || broker.guard.is_some(),
+            "regional catalog requires a live review guard"
+        );
         let headers = credential::headers_for(
             &broker,
             broker.registry.get(&plugin)?,
@@ -200,5 +230,35 @@ fn contains_secret(data: &Value, credentials: &[(String, Zeroizing<String>)]) ->
             carries_secret(key, credentials) || contains_secret(item, credentials)
         }),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod regional_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn regional_catalog_target_is_exact_and_sentry_uses_only_its_reviewed_prefix() {
+        let registry = Registry::bundled();
+        assert!(target(&registry, "datadog", None).is_err());
+        assert!(target(&registry, "datadog", Some(&json!({}))).is_err());
+        assert!(target(&registry, "datadog", Some(&json!({"site":"unknown.test"}))).is_err());
+        let us = target(&registry, "datadog", Some(&json!({"site":"datadoghq.com"}))).unwrap();
+        let eu = target(&registry, "datadog", Some(&json!({"site":"datadoghq.eu"}))).unwrap();
+        assert_eq!(
+            us.url.as_str(),
+            "https://mcp.datadoghq.com/api/unstable/mcp-server/mcp"
+        );
+        assert_eq!(
+            eu.url.as_str(),
+            "https://mcp.datadoghq.eu/api/unstable/mcp-server/mcp"
+        );
+        assert!(us.regional && eu.regional);
+        assert_eq!(us.prefix, None);
+        let sentry = target(&registry, "sentry", Some(&json!({"site":"datadoghq.eu"}))).unwrap();
+        assert_eq!(sentry.url.as_str(), "https://mcp.sentry.dev/mcp");
+        assert_eq!(sentry.prefix.as_deref(), Some("Sentry-Bearer "));
+        assert!(!sentry.regional);
     }
 }

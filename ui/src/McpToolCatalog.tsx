@@ -9,7 +9,7 @@ type CatalogTool = {
   output_schema?: unknown;
   untrusted_annotations?: unknown;
 };
-type Catalog = { tools: CatalogTool[]; fingerprint: string };
+type Catalog = { tools: CatalogTool[]; fingerprint: string; approval_available?: boolean };
 type Approval = { id: string; fingerprint: string; tool_count: number; read_count: number };
 
 function toggle(names: string[], name: string, checked: boolean) {
@@ -76,13 +76,14 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
     }
   }
 
+  const mayApprove = approval === null && catalog?.approval_available !== false;
   const count = chosen.length;
   const allSelected = !!catalog && count === catalog.tools.length;
 
   async function update(action: "approve" | "revoke") {
     if (
       busy ||
-      (action === "approve" ? !catalog || !confirmed || !count || approval !== null : !approval)
+      (action === "approve" ? !catalog || !confirmed || !count || !mayApprove : !approval)
     )
       return;
     active.current?.abort();
@@ -160,7 +161,10 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
           </button>
         </div>
       )}
-      {approval === null && catalog && (
+      {catalog?.approval_available === false && (
+        <p className="muted">This regional catalog is available for preview only.</p>
+      )}
+      {mayApprove && catalog && (
         <p className="muted">
           {catalog.tools.length
             ? "All discovered tools are selected by default. Uncheck any tool you don’t want to approve."
@@ -182,7 +186,7 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
           <div className="stack">
             <h3>{tool.name}</h3>
             {tool.description && <p className="muted">{tool.description}</p>}
-            {approval === null && (
+            {mayApprove && (
               <div className="stack">
                 <label className="row">
                   <input
@@ -240,7 +244,7 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
           </div>
         </div>
       )}
-      {approval === null && catalog && catalog.tools.length > 0 && (
+      {mayApprove && catalog && catalog.tools.length > 0 && (
         <div className="stack panel pad">
           <strong>
             {count} selected · {reads.length} marked read-only

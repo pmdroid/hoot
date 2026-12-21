@@ -152,7 +152,7 @@ jobs:
       - name: Check admin MCP skill discovery and preview
         run: |
           cargo test --locked --test mcp_skill_review
-          cargo test --locked --all-features --lib admin_skill_transport_reads_one_reviewed_endpoint_and_stops_on_key_change
+          cargo test --locked --all-features --lib -- admin_skill_transport_reads_one_reviewed_endpoint_and_stops_on_key_change regional_catalog_target_is_exact_and_sentry_uses_only_its_reviewed_prefix
       - name: Verify reviewed MCP catalog approval and revocation
         run: |
           cargo test --locked --all-features --lib broker::mcp::catalog_review::tests

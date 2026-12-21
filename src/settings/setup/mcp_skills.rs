@@ -39,6 +39,7 @@ struct Saved {
     credential_revision: i64,
     settings_instance: String,
     credential_instance: String,
+    settings: Value,
 }
 
 struct Guard {
@@ -49,9 +50,9 @@ struct Guard {
 
 impl Guard {
     async fn current(app: &App, plugin: &str, expected_schema: &str) -> Result<Saved> {
-        let row: (i64, String, i64, i64, String, String, String, String) = sqlx::query_as(
+        let row: (i64, String, i64, i64, String, String, String, String, Value) = sqlx::query_as(
             "SELECT i.revision,i.digest,s.revision,c.revision,s.schema_revision,s.auth_choice,
-                    extract(epoch FROM s.updated_at)::text,c.instance
+                    extract(epoch FROM s.updated_at)::text,c.instance,s.settings
              FROM plugin_installations i JOIN workspace w USING(team_id)
              JOIN plugin_settings s USING(team_id,plugin_id)
              JOIN LATERAL (
@@ -84,6 +85,7 @@ impl Guard {
             schema: row.4,
             settings_instance: row.6,
             credential_instance: row.7,
+            settings: row.8,
         })
     }
 }
@@ -115,15 +117,21 @@ pub(super) async fn annotate(app: &App, response: &mut Value) -> Result<(), ApiE
     for entry in entries {
         let id = entry["setup"]["id"].as_str().unwrap_or_default();
         if let Some(installed) = view.installed.get(id)
-            && skill_host::available(&installed.access, id)
             && view
                 .setup
                 .entry(id)
                 .and_then(|setup| setup.choice(id))
                 .is_some_and(|auth| auth.kind == AuthKind::ApiKey)
         {
-            entry["mcp_skill_preview"] = json!(true);
-            entry["mcp_tool_preview"] = json!(true);
+            let skills = skill_host::available(&installed.access, id);
+            let catalog =
+                skill_host::catalog_available(&installed.access, id, &entry["settings"]["values"]);
+            if skills {
+                entry["mcp_skill_preview"] = json!(true);
+            }
+            if catalog {
+                entry["mcp_tool_preview"] = json!(true);
+            }
         }
     }
     Ok(())
@@ -134,6 +142,7 @@ async fn transport(
     actor: Arc<auth::Session>,
     plugin: &str,
     revision: &str,
+    catalog: bool,
 ) -> Result<(skill_host::Client, Saved)> {
     let found = crate::registry::load(app, None).await?;
     let installed = found.installed.get(plugin).context("inactive MCP plugin")?;
@@ -160,7 +169,11 @@ async fn transport(
         Some(endpoint) => broker.with_rewrite(endpoint),
         None => broker,
     };
-    let client = skill_host::Client::new(broker, plugin.into()).await?;
+    let client = if catalog {
+        skill_host::Client::catalog(broker, plugin.into(), &saved.settings).await?
+    } else {
+        skill_host::Client::new(broker, plugin.into()).await?
+    };
     Ok((client, saved))
 }
 
@@ -170,7 +183,7 @@ async fn open(
     plugin: &str,
     revision: &str,
 ) -> Result<(Review<skill_host::Client>, Saved)> {
-    let (client, saved) = transport(app, actor, plugin, revision).await?;
+    let (client, saved) = transport(app, actor, plugin, revision, false).await?;
     Ok((
         Review::negotiate(client, saved.installation.clone()).await?,
         saved,
@@ -182,6 +195,7 @@ struct Catalog {
     fingerprint: String,
     endpoint: String,
     pin: Saved,
+    approval_available: bool,
 }
 
 async fn fetch_catalog(
@@ -191,8 +205,9 @@ async fn fetch_catalog(
     revision: &str,
 ) -> Result<Catalog, ApiError> {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let (client, pin) = transport(app, actor.clone(), plugin, revision).await?;
+        let (client, pin) = transport(app, actor.clone(), plugin, revision, true).await?;
         let endpoint = client.endpoint().to_owned();
+        let approval_available = client.approval_available();
         let items = catalog_review::list(client).await?;
         let fingerprint = catalog_review::fingerprint(
             &items,
@@ -219,6 +234,7 @@ async fn fetch_catalog(
             fingerprint,
             endpoint,
             pin,
+            approval_available,
         })
     })
     .await
@@ -241,7 +257,10 @@ pub(super) async fn catalog(
     let actor = read_allowed(&app, &headers).await?;
     let request = parse(body)?;
     let catalog = fetch_catalog(&app, actor, &plugin, &request.schema_revision).await?;
-    private(json!({"tools": catalog.items, "fingerprint": catalog.fingerprint}))
+    private(
+        json!({"tools": catalog.items, "fingerprint": catalog.fingerprint,
+                   "approval_available": catalog.approval_available}),
+    )
 }
 
 #[derive(Deserialize)]
@@ -308,7 +327,13 @@ pub(super) async fn approve_tools(
         fingerprint,
         endpoint,
         pin,
+        approval_available,
     } = fetch_catalog(&app, actor.clone(), &plugin, &request.schema_revision).await?;
+    if !approval_available {
+        return Err(ApiError::bad(
+            "Regional MCP catalogs are available for preview only.",
+        ));
+    }
     if request.fingerprint != fingerprint {
         return Err(tools_changed());
     }

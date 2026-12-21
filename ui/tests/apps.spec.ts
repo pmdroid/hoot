@@ -1858,3 +1858,30 @@ test("MCP tool approval records an exact subset or all tools with explicit reads
   await approve.click();
   await expect(catalog.getByText("2 approved · 0 marked read-only")).toBeVisible();
 });
+
+test("a regional MCP preview lists tools, but cannot approve a catalog", async ({ page, api }) => {
+  api.set({ ...saved(), mcp_tool_preview: true });
+  await page.goto("/?app=sample_agent");
+  const catalog = page.getByRole("region", { name: "MCP tool catalog" });
+  api.expect({
+    path: "apps/setup/sample_agent/mcp-tools/preview",
+    body: { schema_revision: REV },
+    response: {
+      fingerprint: "f".repeat(64),
+      approval_available: false,
+      tools: [
+        { name: "find_monitor", description: "Find a synthetic monitor.", input_schema: {} },
+        { name: "create_monitor", description: "Create a synthetic monitor.", input_schema: {} },
+      ],
+    },
+  });
+  await catalog.getByRole("button", { name: "Discover tools" }).click();
+  await expect(catalog.getByRole("status")).toHaveText("2 tools discovered");
+  await expect(
+    catalog.getByText("This regional catalog is available for preview only."),
+  ).toBeVisible();
+  await expect(catalog.getByRole("button", { name: "Approve tool catalog" })).toHaveCount(0);
+  await catalog.getByLabel("Inspect a tool").selectOption("create_monitor");
+  await expect(catalog.getByRole("heading", { name: "create_monitor" })).toBeVisible();
+  await catalog.screenshot({ path: "test-results/screenshots/regional-mcp-catalog-preview.png" });
+});
