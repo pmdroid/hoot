@@ -11,8 +11,10 @@ preset for a standard hosted MCP connection, not a plugin archive or a grant.
    test, select only `web_search_exa`, explicitly mark it read-only, and confirm.
    Do not include paid or state-changing tools.
 3. Open **Tools & access → Hosted MCP reads** in the test channel and enable the
-   reviewed connection. Existing workspace and channel network policy must
-   permit that endpoint; this action does not change network rules.
+   reviewed connection. If outbound traffic is restricted, an admin can select
+   the saved server’s origin in workspace network settings, then allow it in
+   the channel if needed. Saving and enabling the connection do not change
+   network rules automatically.
 4. In Slack, ask Hoot: “Use Exa to find the public W3C guide to keyboard focus
    appearance.” Check that the reviewed tool ran. Then disable it and repeat:
    Hoot should no longer be able to call this connection from that channel.

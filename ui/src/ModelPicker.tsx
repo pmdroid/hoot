@@ -16,7 +16,7 @@ type Catalog = {
   unavailable?: string;
 };
 
-export function useModelPicker(savedId?: string) {
+export function useModelPicker(savedId?: string, excludeId?: string) {
   const { request, signal } = useDashboard();
   const [catalog, setCatalog] = useState<Catalog>({});
   const active = useRef<AbortController | null>(null);
@@ -32,12 +32,13 @@ export function useModelPicker(savedId?: string) {
     active.current = controller;
     setCatalog((current) => ({ ...current, open: false, loading: true, error: undefined }));
     try {
-      const { models } = await request<{ models: Model[] }>(
+      const response = await request<{ models: Model[] }>(
         "models",
         key === undefined ? {} : { key },
         controller.signal,
       );
       if (signal.aborted || controller.signal.aborted) return;
+      const models = response.models.filter((model) => model.id !== excludeId);
       const selected = models.find((item) => item.chat && item.id === preferred);
       setCatalog({
         models,
@@ -62,7 +63,7 @@ export function useModelPicker(savedId?: string) {
     if (savedId) void load();
     return () => active.current?.abort();
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- Reload the catalog only when the saved model changes.
-  }, [savedId]);
+  }, [savedId, excludeId]);
 
   function toggle(open: boolean) {
     setCatalog((current) => ({ ...current, open }));
@@ -78,9 +79,10 @@ export function useModelPicker(savedId?: string) {
 type Props = {
   picker: ReturnType<typeof useModelPicker>;
   reload: () => void;
+  showPrimaryGuidance?: boolean;
 };
 
-export function ModelPicker({ picker, reload }: Props) {
+export function ModelPicker({ picker, reload, showPrimaryGuidance = true }: Props) {
   const { models, selected, open, loading, error, unavailable } = picker.catalog;
   const [query, setQuery] = useState("");
   const trigger = useRef<HTMLButtonElement>(null);
@@ -197,7 +199,7 @@ export function ModelPicker({ picker, reload }: Props) {
           </div>
         )}
       </div>
-      {selected && (
+      {selected && showPrimaryGuidance && (
         <div className="tight">
           <strong>{mode(selected.tools)}</strong>
           <p>
