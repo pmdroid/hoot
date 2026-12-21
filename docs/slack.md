@@ -215,6 +215,23 @@ A page mockup may add one stylesheet of up to 8 KB and name a screen: phone (390
 
 PNG capture uses a fresh sandboxed Chromium profile with JavaScript and the network off, at 1200 × 900 for a diagram or at the chosen screen for a page. Hoot stores the request, HTML and PNG encrypted with the installation key for 24 hours. Slack only receives the PNG and an opaque button value. Generated mock HTML never appears in Slack messages or logs. If a mock request ends without a render, Hoot reports that instead of pasting the source. If rendering fails, the host fails the sandbox test, mockups are off in the channel, or `files:write` is missing, Hoot keeps the explanation and includes a text flow from the visual labels in the same reply. Uploaded images follow Slack retention.
 
+## Generated images
+
+Hoot can make a picture from a text prompt, such as an illustration, an icon idea or a hero image, which the mockup renderer cannot draw. Try `@Hoot generate an image of a paper lantern on a desk`. The picture is made by an image model at OpenRouter and every picture is a paid request, so it is off until two switches are set.
+
+- **The image model.** A Hoot owner or admin opens **Apps → OpenRouter → Manage**, selects **Choose an image model**, picks one and selects **Save image model**. Hoot lists only models that can return one square PNG, and saving checks the model's listed price against the price cap. That check is free: Hoot makes no test picture. Picking **Off** turns image generation off for the whole workspace.
+- **The Image generation permission.** A Hoot admin opens **Channels**, picks the channel and turns on **Allow image generation in this channel**. It is off for every channel by default. Members see the state and cannot change it.
+
+The request follows the same rules as a mockup: it mentions Hoot or is a **Threads** follow-up, and the person's own message asks for a visual in words such as image, picture or draw. Scheduled replies and watches never get the tool. Hoot asks for no approval per picture. The person's request and the channel permission are the approval.
+
+Hoot sends OpenRouter the prompt and nothing else: no Slack files, no reference images, and no address, model or size chosen by the model. The prompt is up to 1,000 characters and can carry what the model read during the run, so it goes to the same company that already receives the run's text. The image endpoint has no `data_collection` setting, so the OpenRouter account's [privacy settings](https://openrouter.ai/settings/privacy) decide which providers may serve it. Hoot asks for one 1024 × 1024 PNG from the cheapest provider that lists a price, with fallback off, and never retries the request. One request runs at a time on each Hoot process, with up to 60 seconds, and a run that has less than 15 seconds left is refused instead.
+
+**Spend.** The workspace's OpenRouter key pays. Before each request Hoot reads the provider's listed price and refuses a picture that costs more than `HOOT_IMAGE_MICRO_USD` (USD 0.10 by default) or has no fixed price per picture. A channel gets `HOOT_IMAGES_PER_CHANNEL_DAY` pictures (20 by default) in any 24 hours. Requests the provider refused or failed without billing don't count, and requests that timed out do. After the request Hoot records the cost OpenRouter reported. A picture that cost more than the cap is still posted, because it is already paid for, and the log and the audit log record it. Keep the key's own credit limit as the outer cap.
+
+Hoot keeps the answer only when it is a PNG under 5 MB. It posts the picture in the same thread with a short caption, alt text and one button. **Regenerate** reruns the original request for the person who asked, as a new paid request that counts against both caps. There is no **Download HTML**, because a generated image has no page. The model learns only that a picture was made, never the bytes. One message gets one image request, and one visual, so a mockup and a generated image never come from the same message.
+
+When the provider refuses a prompt, fails or sends something else than a PNG, nothing is posted and Hoot says so with a fixed reason. The provider's own words never reach Slack or the logs. The picture and its prompt are stored encrypted with the installation key for 24 hours, like mockups. The switch, every allowed or refused request and a cost above the cap are written to the audit log, without the prompt. Uploaded images follow Slack retention.
+
 ## Quick checks and waiting
 
 Hoot has two small building tools for runs that a person starts. Scheduled replies and watches get neither.

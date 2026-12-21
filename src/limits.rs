@@ -16,6 +16,10 @@ pub struct Policy {
     tokens: usize,
     micros: usize,
     per_request: usize,
+    /// The most one generated image may cost, in micro-USD.
+    image_micros: usize,
+    /// Images one channel may ask for in any 24 hours.
+    images_per_day: usize,
     profiles: [[usize; 4]; 3],
 }
 
@@ -69,6 +73,16 @@ impl Policy {
         (self.per_request as i32, self.chat_timeout.as_secs() as i32)
     }
 
+    /// The price cap for one generated image, in micro-USD.
+    pub(crate) fn image_price_cap(self) -> u64 {
+        self.image_micros as u64
+    }
+
+    /// Paid image requests one channel may make in any 24 hours.
+    pub(crate) fn images_per_day(self) -> i64 {
+        self.images_per_day as i64
+    }
+
     pub(crate) fn longest(&self) -> Duration {
         Duration::from_secs(self.seconds as u64)
     }
@@ -115,6 +129,8 @@ impl Policy {
                 profile("HOOT_EFFORT_DEEP", [50, 480, 524288, 5000])?,
             ],
             per_request: setting("HOOT_REQUEST_MICRO_USD", 720000, 720000, 3600000)?,
+            image_micros: setting("HOOT_IMAGE_MICRO_USD", 100_000, 1_000, 1_000_000)?,
+            images_per_day: setting("HOOT_IMAGES_PER_CHANNEL_DAY", 20, 1, 1_000)?,
             message_bytes: setting("HOOT_SLACK_MESSAGE_BYTES", 6000, 1, 40000)?,
             calls,
             reads: setting("HOOT_MAX_PROVIDER_READS", calls, 1, calls)?,

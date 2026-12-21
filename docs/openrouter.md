@@ -36,6 +36,10 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 - **Change models.** Open **Apps → OpenRouter → Manage**. Keep **Using saved credential**, select a new ID, test and save. An active channel stays active. New questions use the new model and in-flight questions keep their original selection.
 - **Rotate the key.** Create a replacement with the same limits and restrictions. In **Manage**, select **Replace**, paste the new key, load models, select the ID, test and save. Saving a replacement pauses Hoot. Reactivate, verify an answer, then revoke the old key in OpenRouter. No restart is needed. For a suspected leak, pause Hoot and revoke the exposed key immediately.
 
+## Image model
+
+Generated images use a second model, picked separately from the chat model in **Apps → OpenRouter → Manage → Choose an image model**. The same workspace key pays for them through OpenRouter's image endpoint. Hoot lists the models whose routes can return one square PNG. Saving a model reads its listed price for the longest allowed prompt and refuses a model that costs more than `HOOT_IMAGE_MICRO_USD` per picture (USD 0.10 by default) or lists no price per picture. That check makes no paid request. The chat model's per-token price limits do not apply to images. See Generated images in the [Slack guide](slack.md) for the channel permission, the daily cap and what is sent.
+
 ## Troubleshooting
 
 | Symptom | What to check |

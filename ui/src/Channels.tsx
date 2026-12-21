@@ -5,6 +5,7 @@ import type { FormEvent, ReactNode } from "react";
 import { ApiError, client } from "./api";
 import { Memory } from "./Memory";
 import { NativeMcpChannelAccess } from "./NativeMcpChannelAccess";
+import { ImageGeneration, type ImageGenerationState } from "./ImageGeneration";
 import { Mockups, type MockupsState } from "./Mockups";
 import { QuickChecks, type QuickChecksState } from "./QuickChecks";
 import { Heading, PluginMark } from "./shared";
@@ -1484,6 +1485,7 @@ function AccessTab({
     policy?: NetworkPolicyData;
     quick_checks?: QuickChecksState;
     mockups?: MockupsState;
+    image_generation?: ImageGenerationState;
     admin?: boolean;
     unknown?: boolean;
   }>(csrf, path, null, onDenied);
@@ -1493,6 +1495,7 @@ function AccessTab({
   const [networkNotice, setNetworkNotice] = useState<string>();
   const [checksNotice, setChecksNotice] = useState<string>();
   const [mockupsNotice, setMockupsNotice] = useState<string>();
+  const [imagesNotice, setImagesNotice] = useState<string>();
   const admin = !!data?.admin;
   useEffect(() => {
     if (!admin) return;
@@ -1592,6 +1595,21 @@ function AccessTab({
         />
       )}
       {mockupsNotice && <p role="status">{mockupsNotice}</p>}
+      {data?.image_generation && !data.unknown && (
+        <ImageGeneration
+          key={channel + ":" + data.image_generation.revision}
+          csrf={csrf}
+          channel={channel}
+          state={data.image_generation}
+          admin={admin}
+          onChanged={(notice) => {
+            setImagesNotice(notice);
+            retry();
+          }}
+          onEditing={() => setImagesNotice(undefined)}
+        />
+      )}
+      {imagesNotice && <p role="status">{imagesNotice}</p>}
       <AppAccess entries={entries}>
         {admin && settings?.plugins?.some((plugin) => plugin.connection != null) && (
           <div className="stack channel-app-manage">
