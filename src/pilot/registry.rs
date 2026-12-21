@@ -2173,7 +2173,10 @@ async fn generic_destination_installs_queue_with_its_reviewed_origin(db: PgPool)
 
     // A different source can normalize to the exact same effective bytes.
     // It must not inherit the existing approval just because its digest is known.
-    let altered = serde_json::to_vec_pretty(&package)?;
+    let mut alternative = package.clone();
+    alternative["manifest.json"]["access"]["plugins"][0]["destination"]["label"] =
+        json!("Alternate Queue service URL");
+    let altered = serde_json::to_vec(&alternative)?;
     assert_ne!(digest(&bytes), digest(&altered));
     let imposter = review_origin(&p, &altered, target).await?;
     assert_eq!(imposter["digest"], bound["digest"]);
