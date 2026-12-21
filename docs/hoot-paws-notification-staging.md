@@ -41,7 +41,11 @@ do not copy production credentials or data.
    webhook. Verify **Connected** and the all-project scope appear, reload the page, and
    check that both persist without displaying the code. In Paws confirm exactly one enabled,
    verified subscription exists for the expected scope, and the callback is on the configured
-   Hoot origin. Repeat with the same unexpired code only if the result is unclear. A retry should
+   Hoot origin. If re-pairing, update the personal Linear handoff's
+   `notification_binding` to the final UUID segment of the new verified callback URL,
+   not the Paws subscription ID. Use a fresh synthetic issue: older origin receipts stay
+   tied to the subscription and binding recorded at delegation. Repeat with the same
+   unexpired code only if the result is unclear. A retry should
    return the same subscription, not create another one.
 3. In the synthetic project, start a harmless run that raises a blocking question, or produces
    a pull request eligible for review. Check the subscription's delivery history for a successful
@@ -49,10 +53,10 @@ do not copy production credentials or data.
    all-project subscription. Compare any preexisting project-scoped subscription: it must not
    receive events from the second project. A projectless event or one without a matching
    verified local origin (same project and issue UUID) **must not send a Slack message**.
-   This change does not implement the production Linear handoff that writes that receipt;
-   the existing project-scoped environment receiver and direct Paws integration are unchanged.
-   For the positive recipient path, the seeded PostgreSQL test exercises a signed event and
-   a fake Slack adapter:
+   For the positive recipient path, use the [personal Linear smoke test](personal-linear-handoff-staging.md).
+   Verify an effective independent reviewer different from the primary model before filing.
+   A blocking question already answered by the time Hoot processes it should not send a DM
+   if both events are received. The seeded PostgreSQL test exercises signed events and a fake Slack adapter:
    ```sh
    DATABASE_URL=postgresql://localhost/hoot_test cargo test --locked --lib \
      paws_webhooks::

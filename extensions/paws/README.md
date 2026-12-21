@@ -6,7 +6,7 @@ The Paws app is for signed **Pull request ready** and **Question opened** update
 
 1. Download [paws.hoot](./paws.hoot) using GitHub’s **Download raw file** button.
 2. In Hoot, open **Apps → Manage plugins → Install or update → Local archive**. Upload the archive, enter the exact HTTPS URL of the Paws control plane (no path, credentials, query, or fragment), review the destination, and approve.
-3. In Paws, open **Workspace → Webhooks**, select **Pull request ready** and **Question opened**, and create a Hoot setup code. In Hoot, open **Paws → Paws notifications**, paste the one-time code, and choose **Connect notifications**. Paws verifies the callback before enabling signed delivery.
+3. In Paws, open **Workspace → Webhooks**, select **Pull request ready for review**, **Blocking question opened**, and **Blocking question answered**, and create a Hoot setup code. In Hoot, open **Paws → Paws notifications**, paste the one-time code, and choose **Connect notifications**. Paws verifies the callback before enabling signed delivery. Answered events suppress a pending question notification; they do not send a second DM.
 
 Starting with 1.8.0, upgrading an existing Paws app drops the old issue-action credentials and requires a new notification setup code, even at the same server URL. The signing connection is tied to the reviewed installation revision and is not silently transferred. Workspace and channel access rules still apply.
 
