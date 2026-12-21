@@ -744,7 +744,43 @@ fn visual(file: &str, handle: &str) -> VisualPost {
             "Rulecheck pipeline. 4 sections: Load rules, Scan repository, Cross-file checks, Report."
                 .into(),
         version: 1,
+        generated: false,
     }
+}
+
+#[test]
+fn a_generated_image_posts_with_regenerate_alone() {
+    let handle = "q8U3Sd7Yb0xk1lZ2aV9mHcR4tW6pNe5J";
+    let post = VisualPost {
+        title: "Generated image".into(),
+        caption: "Here is the owl.".into(),
+        alt_text: "An owl carrying a letter".into(),
+        version: 2,
+        generated: true,
+        ..visual("F0IMAGE", handle)
+    };
+    let body = visual_message(Uuid::nil(), "U2", "C1", ROOT, &post).unwrap();
+    assert_eq!(body["text"], "Generated image (version 2)");
+    assert_eq!(
+        body["blocks"][1],
+        json!({"type":"image","slack_file":{"id":"F0IMAGE"},"alt_text":"An owl carrying a letter",
+            "title":{"type":"plain_text","text":"Generated image"}})
+    );
+    // No HTML exists to download, and the cost of a new picture is stated.
+    assert_eq!(
+        body["blocks"][2]["elements"][0]["text"],
+        "Version 2 · Generated image · Regenerate makes a new paid request"
+    );
+    assert_eq!(
+        body["blocks"][3]["elements"],
+        json!([{"type":"button","action_id":"hoot_visual_regenerate","value":handle,
+            "text":{"type":"plain_text","text":"Regenerate"}}])
+    );
+    // A post stored before images existed is a mockup.
+    let old: VisualPost = serde_json::from_value(json!({"file_id":"F1","handle":handle,
+        "title":"t","caption":"c","alt_text":"a","version":1}))
+    .unwrap();
+    assert!(!old.generated);
 }
 
 #[test]

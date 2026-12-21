@@ -2621,6 +2621,7 @@ async fn journal_traces_success_denial_retry_and_silence_without_content(db: PgP
 
 mod grants;
 
+mod images;
 mod recall;
 mod visuals;
 

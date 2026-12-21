@@ -486,6 +486,24 @@ pub(crate) fn visual_message(
     if mention {
         caption.insert_str(0, &format!("<@{actor}> "));
     }
+    let regenerate = json!({"type":"button","action_id":crate::visuals::REGENERATE,"value":v.handle,
+        "text":{"type":"plain_text","text":"Regenerate"}});
+    // A generated image has no HTML source, and each regenerate is paid.
+    let (origin, buttons) = if v.generated {
+        (
+            "Generated image · Regenerate makes a new paid request",
+            json!([regenerate]),
+        )
+    } else {
+        (
+            "PNG rendered from static HTML",
+            json!([
+                {"type":"button","action_id":crate::visuals::DOWNLOAD,"value":v.handle,
+                 "text":{"type":"plain_text","text":"Download HTML"}},
+                regenerate
+            ]),
+        )
+    };
     Some(json!({
         "channel": channel, "thread_ts": root,
         "text": format!("{} (version {})", v.title, v.version),
@@ -495,13 +513,8 @@ pub(crate) fn visual_message(
             {"type":"image","slack_file":{"id":v.file_id},"alt_text":v.alt_text,
              "title":{"type":"plain_text","text":v.title}},
             {"type":"context","elements":[{"type":"plain_text",
-             "text":format!("Version {} · PNG rendered from static HTML", v.version)}]},
-            {"type":"actions","block_id":crate::visuals::BLOCK,"elements":[
-                {"type":"button","action_id":crate::visuals::DOWNLOAD,"value":v.handle,
-                 "text":{"type":"plain_text","text":"Download HTML"}},
-                {"type":"button","action_id":crate::visuals::REGENERATE,"value":v.handle,
-                 "text":{"type":"plain_text","text":"Regenerate"}}
-            ]}
+             "text":format!("Version {} · {origin}", v.version)}]},
+            {"type":"actions","block_id":crate::visuals::BLOCK,"elements":buttons}
         ],
         "unfurl_links":false, "unfurl_media":false, "reply_broadcast":false
     }))
