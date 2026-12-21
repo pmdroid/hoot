@@ -249,10 +249,14 @@ pub struct Cause {
 }
 
 fn sqlstate(code: &str) -> Option<String> {
-    (code.len() == 5 && code.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| code.into())
+    (code.len() == 5
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+    .then(|| code.into())
 }
 
-fn database(error: &sqlx::Error) -> (&'static str, Option<String>) {
+pub(crate) fn database(error: &sqlx::Error) -> (&'static str, Option<String>) {
     use sqlx::Error::*;
     match error {
         PoolTimedOut => ("database_pool_timeout", None),
