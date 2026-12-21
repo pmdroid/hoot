@@ -313,6 +313,8 @@ pub(crate) struct Budget {
     stats: Arc<agent::Stats>,
     pub(crate) history: Option<Arc<crate::worker::Initial>>,
     pub(crate) recall: Option<Arc<(crate::App, crate::Job)>>,
+    /// The run's mark for content the requester did not type.
+    pub(crate) outside: agent::Outside,
     pub(crate) behavior_guidance: Option<String>,
     pub(crate) artifact_requested: bool,
 }
@@ -324,6 +326,7 @@ impl Budget {
             state: Mutex::default(),
             history: None,
             recall: None,
+            outside: Default::default(),
             behavior_guidance: None,
             artifact_requested: false,
             deadline,
@@ -780,6 +783,9 @@ impl Budget {
         } else {
             None
         };
+        if attached_memory.is_some() {
+            self.outside.mark("memory");
+        }
         if let (Some(initial), Some(scope)) = (&self.history, &self.recall) {
             initial.attach_with(&scope.1, &mut body, cap, false, Some(targets.history));
         }

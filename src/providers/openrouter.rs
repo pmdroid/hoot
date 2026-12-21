@@ -1469,6 +1469,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tool_result_or_preloaded_evidence_marks_the_run_as_holding_outside_content() {
+        // What the model writes cannot set the mark, even when it looks like a call.
+        let (_, answer) = exercise(input(true), vec![text()], Ok(evidence())).await;
+        assert!(!answer.unwrap().notes.outside.entered());
+        let (calls, answer) = exercise(
+            input(true),
+            vec![tool(r#"{"minutes":30}"#), text()],
+            Ok(evidence()),
+        )
+        .await;
+        assert_eq!(*calls.reads.lock().unwrap(), [30]);
+        assert!(answer.unwrap().notes.outside.entered());
+        let mut job = input(true);
+        job.explicit = Some(30);
+        let (_, answer) = exercise(job, vec![text()], Ok(evidence())).await;
+        assert!(answer.unwrap().notes.outside.entered());
+    }
+
+    #[tokio::test]
     async fn direct_answers_do_not_execute_tool_looking_text() {
         for tools in [false, true] {
             let (calls, answer) = exercise(input(tools), vec![text()], Ok(evidence())).await;

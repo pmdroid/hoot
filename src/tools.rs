@@ -270,6 +270,28 @@ impl Invocation {
     }
 }
 
+/// The reviewed capability a write tool declares when it starts work in
+/// another agent or spends money.
+pub const DELEGATE: &str = "delegate";
+
+/// Whether a reviewed tool declaration starts paid or delegated work.
+pub(crate) fn delegated(capabilities: &[String]) -> bool {
+    capabilities.iter().any(|c| c == DELEGATE)
+}
+
+impl Invocation {
+    /// Starts paid work or hands work to another agent: the declaration says
+    /// so, or the call asks for the Paws hand-off. The requester confirms
+    /// such a call every time, whatever the channel lets run without asking.
+    pub fn delegates(&self) -> bool {
+        delegated(&self.capabilities)
+            || !matches!(
+                self.args.get("delegate_to_paws"),
+                None | Some(serde_json::Value::Null | serde_json::Value::Bool(false))
+            )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Action {
     SlackSearch(Search),
@@ -354,6 +376,60 @@ impl Action {
             }
             Self::SlackSearch(a) => text(&a.query, 100),
             Self::Plugin(i) => i.valid(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn call(capabilities: &[&str], args: Value) -> Invocation {
+        Invocation {
+            version: INVOCATION_VERSION,
+            plugin: "sample".into(),
+            revision: "0".repeat(64),
+            tool: "sample_write".into(),
+            operation: "write".into(),
+            connection: None,
+            args,
+            capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+            writes: true,
+        }
+    }
+
+    #[test]
+    fn paid_and_delegated_calls_are_recognized_from_reviewed_fields() {
+        assert!(!call(&["writer"], json!({"title":"Plain"})).delegates());
+        assert!(!call(&["writer"], json!({"delegate_to_paws":false})).delegates());
+        assert!(!call(&["writer"], json!({"delegate_to_paws":null})).delegates());
+        assert!(call(&["writer"], json!({"delegate_to_paws":true})).delegates());
+        // Anything but an explicit no counts, whatever a schema lets through.
+        assert!(call(&["writer"], json!({"delegate_to_paws":"yes"})).delegates());
+        assert!(call(&["sample", DELEGATE], json!({})).delegates());
+        // Text a plugin wrote for the model never decides this.
+        assert!(!call(&["writer"], json!({"title":"delegate a billable agent"})).delegates());
+    }
+
+    /// The shipped coding-agent extension must keep declaring its billable
+    /// launches, or they would fall back to the channel's ordinary policy.
+    #[test]
+    fn the_shipped_agent_extension_declares_its_launches() {
+        let archive: Value =
+            serde_json::from_str(include_str!("../extensions/cursor/plugin.hoot")).unwrap();
+        let tools: Vec<&Value> = archive["manifest.json"]["tools"]["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|p| p["tools"].as_array().unwrap())
+            .collect();
+        for operation in ["launch", "followup"] {
+            let tool = tools.iter().find(|t| t["operation"] == operation).unwrap();
+            let capabilities: Vec<String> =
+                serde_json::from_value(tool["capabilities"].clone()).unwrap();
+            assert_eq!(tool["access"], "write", "{operation}");
+            assert!(delegated(&capabilities), "{operation}");
         }
     }
 }

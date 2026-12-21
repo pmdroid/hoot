@@ -132,7 +132,7 @@ For a gateway that lists remote tools, declare one dynamic MCP call operation wi
 - `input` must be a `z.strictObject`. Every field needs `.describe()` and the constraints the host enforces: ranges, patterns, choices and which fields are optional. Transforms, defaults, dates and other values JSON Schema cannot express are rejected.
 - `example` is checked against the schema. The manifest appends `Example arguments: {...}` to the description Rig sends, because models often ignore JSON Schema `examples`.
 - `access` is `read` or `write`. A write still needs the host's confirmation and receipt. Declaring it does not grant it.
-- `capabilities` names the host connections or permissions that enable the tool, such as `datadog` or `writer`.
+- `capabilities` names the host connections or permissions that enable the tool, such as `datadog` or `writer`. Declare `delegate` on every write that starts work in another agent or spends money. Hoot then asks the requester every time, and no channel setting can skip that preview.
 - `operation` binds the tool to a planner operation. It stays stable when the advertised name changes. `defineRestPlugin` lists its operations automatically. A GraphQL plugin passes `operations` to `definePlugin`.
 - `legacy` maps former advertised names to a current local name. The host accepts them from stored proposals and replays but never advertises them.
 - `instructions` are optional, at most 1,500 characters. Older hosts append them when a provider tool is available.

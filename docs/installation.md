@@ -414,6 +414,7 @@ Inside a run, the agent, the bundled plugins and the provider clients log the st
 | --- | --- |
 | `agent.scope` | Capabilities of the channel's approved grants, such as `datadog:datadog,linear:linear,linear:writer`. A missing capability explains a missing tool. |
 | `agent.tools` | Tools offered to the model, or `outcome="none"` with `text_only_route`, `explicit_lookup` or `evidence_preloaded`. |
+| `agent.outside` | Content the requester did not type entered the run, once per run, with the first `reason`: `memory`, `thread`, `tool`, `evidence`, `choice` or `resumed`. Later writes in the run ask first. `channel.approvals` with `outcome="asked"` and `reason="outside_content"` marks a write the channel would otherwise have run without a preview. |
 | `model.call` | Each model attempt: `turn`, `attempt`, `phase`, actual token `output_cap`, `tool_calls`, `finish`, and the budgets left after it: `requests_left` model requests and `calls_left` tool calls. A rejected attempt adds a reason. A local limit is `tool_budget` (too many tool calls), `call_budget` (too many model requests), `token_budget` or `cost_budget`. A reply that stopped early is `truncated_reply` (`finish="length"`), `filtered_reply` or `incomplete_reply`, never a call limit. A refused call is `invalid_arguments`, `unknown_tool`, `repeated_call` or `malformed_call`. `invalid_arguments` adds a fixed `cause`: `malformed_json`, `not_object`, `schema`, or for HTML mockups `unsupported_tag`, `oversize`, `unbalanced`, `unsupported_attribute`, `unsafe_style`, `unsafe_stylesheet`, `oversize_stylesheet`, `screen`, `alt_text`, `too_deep`, `empty` or `no_markup`. Errors use `model_error` or `model_temporary`. |
 | `agent.budget` | A local limit was reached: `limit` (`tool_calls`, `model_requests`, `input_tokens`, `output_tokens` or `cost` in hundredths of a cent), `used`, `max`, the `requests` and `tool_calls` so far, and `outcome="synthesizing"` or `outcome="stopped"`. |
 | `model.synthesis` | Hoot stops tool use. The event records the reason, completed batches and remaining requests and calls. |
@@ -667,6 +668,8 @@ To roll back, drain all workers first. The rollback for 0038 cancels pending aut
 Stop older workers and apply migration 0039 before starting the new binary. Reapply the runtime grants in **Prepare PostgreSQL** as the migration owner.
 
 Drain pending actions before rolling back migration 0039.
+
+Migration 0092 adds the list of tools a channel still runs without a preview after outside content has entered a run (see **Channel write approvals** in the [Slack guide](slack.md)). It starts empty, so channels that allow writes without a preview ask again for runs that have read anything until an admin fills it in. Stop older workers before applying it; the existing grants cover the new column. To roll back, stop every replica of the newer build and run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0092_channel_action_outside.sql) with `psql -1` as the migration role. The exceptions are lost and the older binary goes back to its previous policy.
 
 ### MCP discovery and thread routes (0040)
 

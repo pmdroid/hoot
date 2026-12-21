@@ -40,6 +40,13 @@ pub(crate) struct Saved {
     model: String,
     links: std::collections::BTreeMap<String, String>,
     pins: Vec<(uuid::Uuid, i64)>,
+    /// Outside content had entered the run. A checkpoint from before this
+    /// field existed is read as marked.
+    #[serde(default = "marked")]
+    outside: bool,
+}
+fn marked() -> bool {
+    true
 }
 
 tokio::task_local! {
@@ -66,6 +73,9 @@ impl Saved {
         notes.spare_time = Some(self.spare_time);
         notes.links = self.links;
         notes.completed = self.completed;
+        if self.outside {
+            notes.outside.mark("resumed");
+        }
         Some(self.run)
     }
 }
@@ -272,6 +282,7 @@ pub(super) fn seal(
         question: input.question.into(),
         links: notes.links.clone(),
         pins: j.recalled.lock().ok()?.clone(),
+        outside: notes.outside.entered(),
     };
     let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&saved).ok()?);
     if bytes.len() > 2 * 1024 * 1024 {
@@ -316,6 +327,8 @@ pub(crate) async fn resume(
         None => (None, invocation.tool.clone()),
     };
     saved.declined = data.is_none();
+    // The approved result is a tool result like any other.
+    saved.outside |= data.is_some();
     saved.completed.push(invocation);
     let result = match data {
         Some(value) => json!({"status":"executed","truncated":value["truncated"]==true,"result":value,"note":"Executed after approval. Use this data. Do not repeat this action."}),
@@ -470,4 +483,50 @@ fn same_dispatcher_answers_only_the_bound_id() {
         panic!("missing read")
     };
     assert!(matches!(calls.as_slice(), [PendingToolCall::Execute(c)] if c.id().wire()=="read"));
+}
+
+#[test]
+fn the_outside_mark_survives_a_pause_and_an_older_checkpoint_reads_as_marked() {
+    let limits = crate::limits::Policy::default().resolve("quick");
+    let budget = || {
+        openrouter::Budget::new(
+            limits,
+            Instant::now() + std::time::Duration::from_secs(60),
+            true,
+            Default::default(),
+        )
+    };
+    let offer = Offer::default();
+    let policy = crate::broker::mcp::reads::Policy::default();
+    let restored = |wire: Value| {
+        let notes = Shared::default();
+        serde_json::from_value::<Saved>(wire)
+            .unwrap()
+            .restore(&mut budget(), &notes, &offer, &policy)
+            .unwrap();
+        notes.lock().unwrap().outside.entered()
+    };
+    for outside in [false, true] {
+        let mut wire = serde_json::to_value(Saved {
+            binding: None,
+            run: AgentRun::new("Create it"),
+            completed: vec![],
+            declined: false,
+            budget: budget().snapshot().unwrap(),
+            reads: Value::Null,
+            discovery: offer.discovery_state().unwrap(),
+            limits,
+            spare_time: Default::default(),
+            question: "Create it".into(),
+            model: "google/flash".into(),
+            links: Default::default(),
+            pins: vec![],
+            outside,
+        })
+        .unwrap();
+        assert_eq!(restored(wire.clone()), outside);
+        // Written before the mark existed: nothing says the run was clean.
+        wire.as_object_mut().unwrap().remove("outside");
+        assert!(restored(wire));
+    }
 }

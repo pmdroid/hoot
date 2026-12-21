@@ -688,11 +688,26 @@ impl Catalog {
     }
 
     pub(crate) fn write_names(self: &Arc<Self>, w: &Workspace) -> Vec<String> {
+        self.write_tools(w, |_| true)
+    }
+
+    /// The write tools whose reviewed declaration starts paid or delegated
+    /// work. They ask every time and take no channel exception.
+    pub(crate) fn delegating_names(self: &Arc<Self>, w: &Workspace) -> Vec<String> {
+        self.write_tools(w, |t| crate::tools::delegated(&t.capabilities))
+    }
+
+    fn write_tools(
+        self: &Arc<Self>,
+        w: &Workspace,
+        keep: impl Fn(&Declared) -> bool,
+    ) -> Vec<String> {
         self.scoped_offer(w, |_, _| true)
             .tools
             .iter()
             .filter(|t| {
                 t.writes
+                    && keep(t)
                     && w.grant(&t.provider, crate::Access::Write).is_some()
                     && !matches!(
                         t.host,

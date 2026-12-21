@@ -2053,6 +2053,18 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
     let policy = p
         .post("/api/channel/actions", json!({"channel":"C1"}))
         .await?;
+    // Delegated work asks every time. An older exception is still accepted
+    // and changes nothing, and the outside-content exception cannot name it.
+    assert_eq!(policy["always_ask"], json!(["paws/paws_start_work"]));
+    dashboard(
+        &p.app,
+        &p.headers,
+        "/api/channel/actions",
+        Some(json!({"channel":"C1","version":policy["version"],
+            "tools":["paws/paws_start_work"],"after_outside":["paws/paws_start_work"]})),
+        StatusCode::CONFLICT,
+    )
+    .await?;
     p.post(
         "/api/channel/actions",
         json!({"channel":"C1","version":policy["version"],"tools":["paws/paws_start_work"]}),
@@ -2065,7 +2077,9 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
         )]),
         smart_reply("Paws accepted the new issue."),
     ]);
-    p.ask(5, "U2", "Ask Paws to improve search hints.").await?;
+    let id = p.ask(5, "U2", "Ask Paws to improve search hints.").await?;
+    assert_eq!(starts.lock().unwrap().len(), 1);
+    p.ask(6, "U2", &format!("confirm {id}")).await?;
     assert_eq!(starts.lock().unwrap().len(), 2);
     assert_ne!(starts.lock().unwrap()[1]["request_id"], request_id);
     let unlinked = web::router(p.app.clone())
@@ -2094,7 +2108,7 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
         )]),
         smart_reply("You need to link your Paws account again."),
     ]);
-    p.ask(6, "U2", "Ask Paws to fix placeholder documentation.")
+    p.ask(7, "U2", "Ask Paws to fix placeholder documentation.")
         .await?;
     assert_eq!(starts.lock().unwrap().len(), 2);
 

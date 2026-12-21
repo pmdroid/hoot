@@ -127,7 +127,10 @@ impl Context {
             && call.writes
             && summary.data.get("clarification").is_none()
         {
-            match crate::settings::approvals::reserve(app, job, call, &summary.data).await {
+            // Read before this call's own result can mark the run.
+            let outside = self.notes.lock().unwrap().outside.entered();
+            match crate::settings::approvals::reserve(app, job, call, &summary.data, outside).await
+            {
                 Ok(Some(receipt)) => {
                     let row = worker::plugin(app, job, call, Some((&summary.data, receipt)))
                         .await
