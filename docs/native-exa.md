@@ -19,6 +19,10 @@ provider wrapper, or `mcp-remote` process is needed.
 4. Enable that reviewed connection's reads under **Tools & access** for a
    dedicated channel. The pilot allows one reviewed native connection per
    channel. Explicitly disabling it or revoking approval stops later use.
+   Existing workspace and channel network rules still apply. Native destinations
+   are not added to the network picker by this pilot. Use an isolated test
+   workspace whose existing policy permits this origin; do not relax production
+   network restrictions to try the pilot.
 
 Keep queries public: remove names, private URLs, internal issue details and
 private Slack content before sending them to Exa. Requests can consume credits.
