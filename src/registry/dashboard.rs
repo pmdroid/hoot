@@ -15,6 +15,7 @@ pub(crate) fn routes() -> Router<App> {
     Router::new()
         .route("/api/apps/installs", get(list).post(commit))
         .route("/api/apps/review", post(review))
+        .route("/api/apps/retired", post(super::retired::uninstall))
         .route(
             "/api/apps/stage",
             post(stage).layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
@@ -70,14 +71,19 @@ async fn list(State(app): State<App>, headers: HeaderMap) -> Response {
             'tools',coalesce(json_array_length(m#>'{tools,providers,0,tools}'),0))
             FROM manifests ORDER BY plugin_id,release")
         .bind(team).bind(app.config.generation).fetch_all(&app.db).await?;
-    // A retired bundle's rows stay for older builds but get no card here.
+    // A bundle this build no longer embeds keeps its rows until an admin
+    // uninstalls it; `retired` below lists it, so it gets no card here.
     discovery.retain(|card| {
-        card["source"] != "embedded" || card["plugin"].as_str().is_some_and(super::ships)
+        card["source"] != "embedded"
+            || card["plugin"]
+                .as_str()
+                .is_some_and(|id| super::embedded(id).is_some())
     });
     let workers:Vec<Option<Value>>=sqlx::query_scalar("SELECT revisions FROM plugin_workers WHERE team_id=$1 AND seen>now()-interval '90 seconds'")
     .bind(team).fetch_all(&app.db).await?;
+    let retired = super::retired::list(&app).await?;
     Ok(Json(
-        json!({"sources":*release::SOURCES,"discovery":discovery,"pending":pending,"installed":installed,"workers":workers}),
+        json!({"sources":*release::SOURCES,"discovery":discovery,"pending":pending,"installed":installed,"retired":retired,"workers":workers}),
     ))
 }
 
@@ -89,6 +95,12 @@ fn release_conflict() -> ApiError {
 }
 
 fn install_error(error: anyhow::Error) -> ApiError {
+    if error.downcast_ref::<DestinationConnected>().is_some() {
+        return ApiError::new(
+            StatusCode::CONFLICT,
+            "This version changes where the app connects. Disconnect the app first, then approve the update and connect it again.",
+        );
+    }
     if error
         .downcast_ref::<sqlx::Error>()
         .and_then(sqlx::Error::as_database_error)

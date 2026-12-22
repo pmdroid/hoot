@@ -18,6 +18,7 @@ use crate::{
 mod budget;
 pub(crate) mod compact;
 pub(crate) mod history;
+pub(crate) mod images;
 mod repair;
 pub(crate) use budget::Budget;
 
@@ -38,7 +39,9 @@ tokio::task_local! {
 }
 
 pub(super) fn chat_attempt_timeout(default: std::time::Duration) -> std::time::Duration {
-    CHAT_ATTEMPT_TIMEOUT.try_with(|timeout| *timeout).unwrap_or(default)
+    CHAT_ATTEMPT_TIMEOUT
+        .try_with(|timeout| *timeout)
+        .unwrap_or(default)
 }
 use crate::limits::Limits;
 
@@ -559,7 +562,7 @@ fn triage_cap(limits: Limits) -> usize {
 }
 
 // Rig owns OpenRouter chat encoding, decoding, call IDs and tool-result replay.
-#[allow(dead_code)]
+#[cfg(test)]
 fn preamble(guidance: Option<&str>, tools: bool) -> String {
     preamble_within(guidance, None, tools, usize::MAX)
 }
@@ -905,7 +908,9 @@ fn validate_priced(
     // sent to the router, which also disallow a per-request charge.
     let estimated = usage["cost"].is_null();
     let cost = if estimated {
-        input.saturating_mul(prompt_rate).saturating_add(output.saturating_mul(output_rate)) as f64
+        input
+            .saturating_mul(prompt_rate)
+            .saturating_add(output.saturating_mul(output_rate)) as f64
             / 1_000_000_000.0
     } else {
         usage["cost"]
@@ -967,6 +972,17 @@ mod tests {
     use super::*;
 
     use tokio::time::{Duration, Instant, sleep};
+
+    #[test]
+    fn default_system_target_keeps_provider_notes_and_guidance() {
+        let max =
+            crate::recall::Targets::bytes(crate::recall::Targets::for_model(200_000, 0).system);
+        let behavior = format!("channel-guidance-marker {}", "g".repeat(4_000));
+        let prompt = preamble_within(Some("provider-notes-marker"), Some(&behavior), true, max);
+        assert!(prompt.contains("provider-notes-marker"));
+        assert!(prompt.contains(&behavior));
+        assert!(prompt.len() <= max);
+    }
 
     #[test]
     fn default_system_target_keeps_the_reviewed_skill_index() {
@@ -1079,7 +1095,7 @@ mod tests {
             match reason {
                 "cost_limit" => job.limits.micros = 2 * budget::PER_REQUEST,
                 // One ~7.5k planning turn fits beside the synthesis reserve, a second does not.
-                "token_limit" => job.limits.tokens = job.limits.synthesis_debit() + 10_000,
+                "token_limit" => job.limits.tokens = 20_000,
                 _ => job.limits.reads = 1,
             }
             let replies = if reason == "tool_budget" {
@@ -2105,9 +2121,11 @@ mod tests {
 
 #[test]
 fn account_catalog_price_bound_rounds_up_and_rejects_incomplete_or_expensive_quotes() {
-    let quote = |prompt, completion, request| json!({
-        "prompt":prompt, "completion":completion, "request":request
-    });
+    let quote = |prompt, completion, request| {
+        json!({
+            "prompt":prompt, "completion":completion, "request":request
+        })
+    };
     assert_eq!(
         catalog_prices(&quote("0.0000001001", "0.0000004", "0")),
         Some([101, 400])

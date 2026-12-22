@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { ImageModelSettings } from "./ImageModel";
 import { ModelPicker, mode, useModelPicker } from "./ModelPicker";
 import { RequestLimits } from "./RequestLimits";
 import { Guide, Notice, names, useDashboard } from "./shared";
@@ -232,6 +233,7 @@ export function OpenRouter({ inSettings = false }: { inSettings?: boolean }) {
       {inSettings ? (
         <>
           <IndependentReviewSettings />
+          <ImageModelSettings />
           <RequestLimits />
         </>
       ) : (

@@ -95,6 +95,11 @@ export type Settings = {
     effective_model: string | null;
     default_model: string | null;
   };
+  image_generation?: {
+    model: string | null;
+    price_cap_micro_usd: number;
+    per_channel_per_day: number;
+  };
   openrouter: { model: string; tools: boolean; review_model?: string | null } | null;
 };
 export type Model = { id: string; name: string; tools: boolean; chat: boolean };

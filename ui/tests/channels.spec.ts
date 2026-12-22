@@ -13,6 +13,9 @@ const oauthId = "ca86bd9b-839b-4ed6-941e-dab82e555005";
 const blockedId = "ca86bd9b-839b-4ed6-941e-dab82e555006";
 const blockedApproval = "ca86bd9b-839b-4ed6-941e-dab82e555007";
 const outdatedId = "ca86bd9b-839b-4ed6-941e-dab82e555008";
+const trackerId = "ca86bd9b-839b-4ed6-941e-dab82e555009";
+const trackerApproval = "ca86bd9b-839b-4ed6-941e-dab82e555010";
+const trackerGrant = "ca86bd9b-839b-4ed6-941e-dab82e555011";
 
 const test = base.extend<{
   mode: Mode;
@@ -42,7 +45,8 @@ const test = base.extend<{
     let networkOrigins: string[] = [];
     const approvedOrigins = ["https://api.linear.app", "https://api.github.com"];
     const blockedOrigin = "https://metrics.example.com";
-    let nativeGrant: { id: string; approval: string; connection: string } | null = null;
+    type NativeGrant = { id: string; approval: string; connection: string; writes: boolean };
+    let nativeGrants: NativeGrant[] = [];
     let conflict = nativeMode === "stale" || nativeMode === "scope-changed";
     let nativeScope: number | null = nativeMode === "inactive" ? null : 12;
     let grants: Record<string, "disabled" | "read" | "write"> = {
@@ -281,26 +285,44 @@ const test = base.extend<{
         if (currentMode !== "admin")
           return route.fulfill({ status: 403, json: { error: "Administrator required." } });
         if (req.method() === "GET")
-          return route.fulfill({ json: { scope_revision: nativeScope, grant: nativeGrant } });
+          return route.fulfill({ json: { scope_revision: nativeScope, grants: nativeGrants } });
         const body = req.postDataJSON();
         writes.push({ nativeMcp: body });
         expect.soft(req.headers()["x-csrf-token"]).toBe("test-csrf");
         if (conflict) {
           conflict = false;
           if (nativeMode === "scope-changed") nativeScope = (nativeScope ?? 12) + 1;
-          else nativeGrant = { id: competingGrant, approval: approvalId, connection: nativeId };
+          else
+            nativeGrants = [
+              { id: competingGrant, approval: approvalId, connection: nativeId, writes: false },
+            ];
           return route.fulfill({ status: 409, json: { error: "Channel grant or scope changed." } });
         }
+        // One grant per connection; a change names the grant it replaces.
+        const replaced = nativeGrants.find((grant) => grant.id === body.expected_grant);
         if (
           body.expected_scope_revision !== nativeScope ||
-          body.expected_grant !== (nativeGrant?.id ?? null)
+          (body.expected_grant !== null && !replaced) ||
+          nativeGrants.some(
+            (grant) => grant.approval === body.approval && grant.id !== body.expected_grant,
+          )
         )
           return route.fulfill({ status: 409, json: { error: "Channel grant or scope changed." } });
-        nativeGrant =
+        nativeGrants = nativeGrants.filter((grant) => grant.id !== body.expected_grant);
+        const tracker = body.approval === trackerApproval;
+        const grant =
           body.approval === null
             ? null
-            : { id: savedGrant, approval: approvalId, connection: nativeId };
-        return route.fulfill({ json: { scope_revision: nativeScope, grant: nativeGrant } });
+            : {
+                id: tracker ? trackerGrant : savedGrant,
+                approval: body.approval,
+                connection: tracker ? trackerId : nativeId,
+                writes: body.writes === true,
+              };
+        if (grant) nativeGrants = [...nativeGrants, grant];
+        return route.fulfill({
+          json: { scope_revision: nativeScope, grant, grants: nativeGrants },
+        });
       }
       if (nativeMode !== "off" && path === "/api/apps/mcp-connections") {
         return route.fulfill({
@@ -331,6 +353,14 @@ const test = base.extend<{
                 status: "saved",
               },
               {
+                id: trackerId,
+                revision: 4,
+                display_name: "Issue tracker",
+                endpoint: "https://api.linear.app/tracker/mcp",
+                auth: { kind: "headers", names: ["authorization"] },
+                status: "saved",
+              },
+              {
                 id: outdatedId,
                 revision: 4,
                 display_name: "Stale approval",
@@ -352,7 +382,12 @@ const test = base.extend<{
         return route.fulfill({
           json: {
             approval: {
-              id: id === blockedId ? blockedApproval : approvalId,
+              id:
+                id === blockedId
+                  ? blockedApproval
+                  : id === trackerId
+                    ? trackerApproval
+                    : approvalId,
               revision: id === outdatedId ? 3 : 4,
               read_count: 2,
               tool_count: 3,
@@ -1221,6 +1256,42 @@ test.describe("native MCP channel grants", () => {
     ).toBe(false);
   });
 
+  test("shares two reviewed servers and removing one keeps the other", async ({ page, writes }) => {
+    await page.goto("/?channel=C123&tab=access&test-mode=admin");
+    const native = page.getByRole("region", { name: "Hosted MCP reads" });
+    const enable = native.getByRole("button", { name: "Enable hosted MCP reads" });
+    await native.getByRole("radio", { name: /Engineering docs/ }).check();
+    await enable.click();
+    await expect(native.getByText("Read access configured", { exact: true })).toBeVisible();
+    // A shared server leaves the list of choices; the other stays available.
+    await expect(native.getByRole("radio", { name: /Engineering docs/ })).toHaveCount(0);
+    await native.getByRole("radio", { name: /Issue tracker/ }).check();
+    await enable.click();
+    await expect(
+      native.getByRole("button", { name: "Disable hosted MCP reads for Engineering docs" }),
+    ).toBeVisible();
+    await expect(
+      native.getByRole("button", { name: "Disable hosted MCP reads for Issue tracker" }),
+    ).toBeVisible();
+    expect(writes).toContainEqual({
+      nativeMcp: { expected_scope_revision: 12, expected_grant: null, approval: trackerApproval },
+    });
+    await native
+      .getByRole("button", { name: "Disable hosted MCP reads for Engineering docs" })
+      .click();
+    expect(writes).toContainEqual({
+      nativeMcp: { expected_scope_revision: 12, expected_grant: savedGrant, approval: null },
+    });
+    await expect(
+      native.getByRole("button", { name: "Disable hosted MCP reads for Issue tracker" }),
+    ).toBeVisible();
+    await expect(
+      native.getByRole("button", { name: "Disable hosted MCP reads for Engineering docs" }),
+    ).toHaveCount(0);
+    await expect(native.getByText("Read access configured", { exact: true })).toBeVisible();
+    await expect(native.getByRole("radio", { name: /Engineering docs/ })).toBeVisible();
+  });
+
   test("a channel member does not load the administrator's native MCP inventory", async ({
     page,
   }) => {
@@ -1418,4 +1489,61 @@ test("a member sees the mockups state without a switch", async ({ page }) => {
   await expect(mockups.getByText("has not passed the sandbox test")).toBeVisible();
   await expect(mockups.getByText("Only a Hoot admin can change this.")).toBeVisible();
   await expect(mockups.getByRole("checkbox")).toHaveCount(0);
+});
+
+test("an admin turns image generation on for one channel", async ({ page }) => {
+  let state = { enabled: false, revision: 4, available: true };
+  const saves: unknown[] = [];
+  await page.route("**/api/channels/C123/access", (route) =>
+    route.fulfill({ json: { entries: [], admin: true, image_generation: state } }),
+  );
+  await page.route("**/api/channels/C123/image-generation", (route) => {
+    const body = route.request().postDataJSON() as { revision: number; enabled: boolean };
+    saves.push(body);
+    if (body.revision !== state.revision)
+      return route.fulfill({
+        status: 409,
+        json: { error: "Image generation changed. Reload and try again." },
+      });
+    state = { ...state, enabled: body.enabled, revision: state.revision + 1 };
+    return route.fulfill({ json: state });
+  });
+  await page.goto("/?channel=C123&tab=access&test-mode=admin");
+  const images = page.getByRole("region", { name: "Image generation" });
+  await expect(images.getByText("Off", { exact: true })).toBeVisible();
+  await expect(images.getByText("Each picture is a paid request")).toBeVisible();
+  const allow = images.getByRole("checkbox", { name: "Allow image generation in this channel" });
+  await expect(allow).not.toBeChecked();
+  await expect(images.getByRole("button", { name: "Save image generation" })).toBeDisabled();
+  await allow.check();
+  await images.getByRole("button", { name: "Save image generation" }).click();
+  await expect(page.getByText("Image generation is on for this channel.")).toBeVisible();
+  expect(saves).toEqual([{ revision: 4, enabled: true }]);
+  await expect(images.getByText("On", { exact: true })).toBeVisible();
+  await expect(allow).toBeChecked();
+
+  // A change made elsewhere is reported and nothing is overwritten.
+  state = { ...state, revision: 9 };
+  await allow.uncheck();
+  await images.getByRole("button", { name: "Save image generation" }).click();
+  await expect(images.getByRole("alert")).toContainText("Image generation changed.");
+  expect(state.enabled).toBe(true);
+});
+
+test("a member sees the image generation state without a switch", async ({ page }) => {
+  await page.route("**/api/channels/C123/access", (route) =>
+    route.fulfill({
+      json: {
+        entries: [],
+        admin: false,
+        image_generation: { enabled: true, revision: 2, available: false },
+      },
+    }),
+  );
+  await page.goto("/?channel=C123&tab=access");
+  const images = page.getByRole("region", { name: "Image generation" });
+  await expect(images.getByText("Unavailable", { exact: true })).toBeVisible();
+  await expect(images.getByText("No image model is picked for this workspace")).toBeVisible();
+  await expect(images.getByText("Only a Hoot admin can change this.")).toBeVisible();
+  await expect(images.getByRole("checkbox")).toHaveCount(0);
 });

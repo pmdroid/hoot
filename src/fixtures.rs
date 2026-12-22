@@ -448,6 +448,21 @@ pub struct FakeProviders {
     pub fail_unexpected: AtomicBool,
     pub fail_logs: AtomicBool,
     pub external: Mutex<Vec<String>>,
+    pub images: Mutex<FakeImages>,
+}
+
+/// The image provider as a test sets it up. Nothing is requested for real.
+#[derive(Default)]
+pub struct FakeImages {
+    /// The listed price of one picture. `None` means no price can be read.
+    pub listed_micro_usd: Option<u64>,
+    /// What each request answers, in order: the cost the provider reports
+    /// with a valid PNG, or a failure. An empty queue fails the test.
+    pub(crate) answers: std::collections::VecDeque<Result<Option<u64>, crate::diag::Fault>>,
+    /// Model, pinned provider, prompt and timeout of every request made.
+    pub requests: Vec<(String, String, String, std::time::Duration)>,
+    /// Price lookups, as model and prompt bytes.
+    pub lookups: Vec<(String, usize)>,
 }
 #[async_trait]
 impl Providers for FakeProviders {
@@ -638,6 +653,61 @@ impl Providers for FakeProviders {
         Ok(providers::apps::Summary {
             data: json!({"state":"OK"}),
             link: format!("https://example.org/{}", target.provider()),
+        })
+    }
+    async fn image_models(&self, key: &str) -> Result<Vec<crate::ImageModel>> {
+        ensure!(key != "bad", "invalid key");
+        Ok(["maker/painter", "maker/dear"]
+            .into_iter()
+            .map(|id| crate::ImageModel {
+                id: id.into(),
+                name: id.into(),
+            })
+            .collect())
+    }
+    async fn image_route(
+        &self,
+        _key: &str,
+        model: &str,
+        prompt_bytes: usize,
+    ) -> Result<crate::ImageRoute> {
+        let mut images = self.images.lock().unwrap();
+        images.lookups.push((model.into(), prompt_bytes));
+        let micro_usd = images.listed_micro_usd.ok_or_else(|| {
+            crate::diag::Fault::new(crate::diag::Class::Rejected, "no priced PNG route")
+        })?;
+        Ok(crate::ImageRoute {
+            provider: "studio".into(),
+            // The test model "maker/dear" always lists above the default cap.
+            micro_usd: if model == "maker/dear" {
+                900_000
+            } else {
+                micro_usd
+            },
+            resolution: true,
+        })
+    }
+    async fn image(
+        &self,
+        _key: &str,
+        request: &crate::ImageRequest<'_>,
+    ) -> Result<crate::ImageMade> {
+        let mut images = self.images.lock().unwrap();
+        images.requests.push((
+            request.model.into(),
+            request.route.provider.clone(),
+            request.prompt.into(),
+            request.timeout,
+        ));
+        let answer = images
+            .answers
+            .pop_front()
+            .expect("unexpected paid image request");
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(b"generated picture bytes");
+        Ok(crate::ImageMade {
+            png,
+            cost_micro_usd: answer?,
         })
     }
     async fn chat(&self, _key: &str, request: &Value) -> Result<Value> {

@@ -553,17 +553,13 @@ async fn a_mock_page_gets_layout_facts_and_posts_only_its_corrected_render(
     first["message"]["tool_calls"][0]["id"] = json!("first-page");
     first["message"]["tool_calls"][1]["id"] = json!("first-render");
     let fixed = page(".card{padding:16px}@media (max-width:400px){.go{width:100%}}");
-    p.providers
-        .choices
-        .lock()
-        .unwrap()
-        .extend([first, fixed, smart_reply("Here is the sign-up screen.")]);
-    p.mention(
-        1,
-        "U1",
-        "Make me an HTML mock of a phone sign-up screen",
-    )
-    .await?;
+    p.providers.choices.lock().unwrap().extend([
+        first,
+        fixed,
+        smart_reply("Here is the sign-up screen."),
+    ]);
+    p.mention(1, "U1", "Make me an HTML mock of a phone sign-up screen")
+        .await?;
 
     // Two renders, one upload and one post: only the corrected page is shown.
     assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 2);
@@ -672,7 +668,8 @@ async fn a_channel_without_the_mockups_permission_gets_the_text_diagram(db: PgPo
     Ok(())
 }
 
-const SIGN_UP: &str = "<main class=\"card\"><h1>Sign up</h1><label>Email</label><p class=\"go\">Continue</p></main>";
+const SIGN_UP: &str =
+    "<main class=\"card\"><h1>Sign up</h1><label>Email</label><p class=\"go\">Continue</p></main>";
 
 /// One staged page and its render, as the model would call them.
 fn mock(html: &str, css: &str, screen: &str, alt: &str) -> Value {
@@ -719,7 +716,12 @@ async fn a_second_person_changes_the_mockup_and_gets_the_next_version(db: PgPool
 
     // 1. U1 asks for a phone mockup.
     p.providers.choices.lock().unwrap().extend([
-        mock(SIGN_UP, ".card{padding:16px}", "phone", "Phone sign-up screen."),
+        mock(
+            SIGN_UP,
+            ".card{padding:16px}",
+            "phone",
+            "Phone sign-up screen.",
+        ),
         smart_reply("Here is the sign-up screen."),
     ]);
     p.mention(1, "U1", "Mock up a phone sign-up screen for me")
@@ -772,7 +774,11 @@ async fn a_second_person_changes_the_mockup_and_gets_the_next_version(db: PgPool
         assert!(!run[0].to_string().contains("untrusted_mockup"));
     }
     // The page never reaches Slack as text, in the picture post or a reply.
-    assert!(!posts.iter().any(|post| crate::artifacts::has_markup(&post.to_string())));
+    assert!(
+        !posts
+            .iter()
+            .any(|post| crate::artifacts::has_markup(&post.to_string()))
+    );
     {
         let sent = p.slack.sent.lock().unwrap();
         assert!(!sent.iter().any(|s| crate::artifacts::has_markup(&s.3)));
@@ -801,7 +807,10 @@ async fn a_second_person_changes_the_mockup_and_gets_the_next_version(db: PgPool
     .await?;
     assert_eq!(decisions.len(), 3);
     assert!(decisions.iter().all(|d| d.0 == "access.allow"));
-    assert_eq!((decisions[1].2.as_str(), decisions[2].2.as_str()), ("U2", "U2"));
+    assert_eq!(
+        (decisions[1].2.as_str(), decisions[2].2.as_str()),
+        ("U2", "U2")
+    );
 
     // 3. The new version's buttons belong to U2. Version 1 is no longer the
     // newest, so its Regenerate button is stale.
@@ -813,7 +822,13 @@ async fn a_second_person_changes_the_mockup_and_gets_the_next_version(db: PgPool
     .await?;
     slack::commit(
         &p.app,
-        &click(crate::visuals::DOWNLOAD, &second_handle, "U2", &second_message, "1.1.a"),
+        &click(
+            crate::visuals::DOWNLOAD,
+            &second_handle,
+            "U2",
+            &second_message,
+            "1.1.a",
+        ),
     )
     .await?;
     p.step(Stage::Read).await?;
@@ -821,18 +836,33 @@ async fn a_second_person_changes_the_mockup_and_gets_the_next_version(db: PgPool
     {
         let direct = p.slack.direct.lock().unwrap();
         assert_eq!(direct.len(), 1);
-        assert_eq!((direct[0].0.as_str(), direct[0].1.as_str()), ("U2", "visual-v2.html"));
+        assert_eq!(
+            (direct[0].0.as_str(), direct[0].1.as_str()),
+            ("U2", "visual-v2.html")
+        );
         let doc = std::str::from_utf8(&direct[0].2)?;
         assert!(doc.contains("Terms apply") && doc.contains("max-width:480px"));
     }
     slack::commit(
         &p.app,
-        &click(crate::visuals::DOWNLOAD, &second_handle, "U1", &second_message, "1.1.b"),
+        &click(
+            crate::visuals::DOWNLOAD,
+            &second_handle,
+            "U1",
+            &second_message,
+            "1.1.b",
+        ),
     )
     .await?;
     slack::commit(
         &p.app,
-        &click(crate::visuals::REGENERATE, &first_handle, "U1", "200.000001", "1.1.c"),
+        &click(
+            crate::visuals::REGENERATE,
+            &first_handle,
+            "U1",
+            "200.000001",
+            "1.1.c",
+        ),
     )
     .await?;
     p.idle().await?;
@@ -857,8 +887,15 @@ async fn a_second_person_changes_the_mockup_and_gets_the_next_version(db: PgPool
     {
         let prompts = p.providers.prompts.lock().unwrap();
         let run = &prompts[asked..];
-        assert!(run[1].to_string().contains("There is no mockup in this thread"));
-        assert!(!run.iter().any(|r| r.to_string().contains("untrusted_mockup")));
+        assert!(
+            run[1]
+                .to_string()
+                .contains("There is no mockup in this thread")
+        );
+        assert!(
+            !run.iter()
+                .any(|r| r.to_string().contains("untrusted_mockup"))
+        );
     }
 
     // 5. Without the Mockups permission the stored page is not opened.
@@ -873,7 +910,11 @@ async fn a_second_person_changes_the_mockup_and_gets_the_next_version(db: PgPool
     p.mention(4, "U2", "Make the mockup blue").await?;
     {
         let prompts = p.providers.prompts.lock().unwrap();
-        assert!(!prompts[asked..].iter().any(|r| r.to_string().contains("untrusted_mockup")));
+        assert!(
+            !prompts[asked..]
+                .iter()
+                .any(|r| r.to_string().contains("untrusted_mockup"))
+        );
     }
     let reply = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
     assert!(reply.contains(crate::visuals::MOCKUPS_OFF));
@@ -882,7 +923,10 @@ async fn a_second_person_changes_the_mockup_and_gets_the_next_version(db: PgPool
     )
     .fetch_one(&p.app.db)
     .await?;
-    assert_eq!(denied, ("access.deny".into(), "mockups_off".into(), "U2".into()));
+    assert_eq!(
+        denied,
+        ("access.deny".into(), "mockups_off".into(), "U2".into())
+    );
     sqlx::query("UPDATE channel_settings SET mockups=true WHERE channel='C1'")
         .execute(&p.app.db)
         .await?;
@@ -897,7 +941,11 @@ async fn a_second_person_changes_the_mockup_and_gets_the_next_version(db: PgPool
     p.mention(5, "U2", "Make it blue").await?;
     {
         let prompts = p.providers.prompts.lock().unwrap();
-        assert!(!prompts[asked..].iter().any(|r| r.to_string().contains("untrusted_mockup")));
+        assert!(
+            !prompts[asked..]
+                .iter()
+                .any(|r| r.to_string().contains("untrusted_mockup"))
+        );
     }
 
     // 7. After the channel's access changed, versions made before it stay
@@ -914,8 +962,15 @@ async fn a_second_person_changes_the_mockup_and_gets_the_next_version(db: PgPool
     {
         let prompts = p.providers.prompts.lock().unwrap();
         let run = &prompts[asked..];
-        assert!(run[1].to_string().contains("There is no mockup in this thread"));
-        assert!(!run.iter().any(|r| r.to_string().contains("untrusted_mockup")));
+        assert!(
+            run[1]
+                .to_string()
+                .contains("There is no mockup in this thread")
+        );
+        assert!(
+            !run.iter()
+                .any(|r| r.to_string().contains("untrusted_mockup"))
+        );
     }
     assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 2);
     assert_eq!(p.posted().len(), 2);
@@ -1052,7 +1107,13 @@ async fn changes_at_the_same_time_keep_their_parent_and_only_posted_versions_cou
     .await?;
     assert_eq!(
         delivered,
-        [(1, None), (2, Some(1)), (3, Some(1)), (4, Some(3)), (5, Some(4))]
+        [
+            (1, None),
+            (2, Some(1)),
+            (3, Some(1)),
+            (4, Some(3)),
+            (5, Some(4))
+        ]
     );
 
     // 4. A renderer that fails posts no version.
@@ -1111,15 +1172,21 @@ async fn clipped_html_mock_posts_the_png_instead_of_the_partial_markup(db: PgPoo
                "screen":"desktop","alt":"Issues overview with a ready item."}),
     )]);
     p.providers.choices.lock().unwrap().extend([
-        clipped, create, batch(&[("artifact_render_png", json!({}))]),
+        clipped,
+        create,
+        batch(&[("artifact_render_png", json!({}))]),
         smart_reply("Here is the issues screen."),
     ]);
-    p.mention(1, "U1", "Make me an HTML mock of the issues screen").await?;
+    p.mention(1, "U1", "Make me an HTML mock of the issues screen")
+        .await?;
     assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 1);
     assert_eq!(p.slack.files.lock().unwrap().len(), 1);
     let posts = p.posted();
     assert_eq!(posts.len(), 1);
-    assert_eq!(posts[0]["blocks"][1]["alt_text"], "Issues overview with a ready item.");
+    assert_eq!(
+        posts[0]["blocks"][1]["alt_text"],
+        "Issues overview with a ready item."
+    );
     assert!(!crate::artifacts::has_markup(&posts[0].to_string()));
     let prompts = p.providers.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 4);

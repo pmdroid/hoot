@@ -4,11 +4,13 @@ const SIZE: &str = "Keep both the original and normalized fragment within 16384 
 const TAG: &str =
     "Use only the listed static elements. Use div boxes and text arrows instead of SVG.";
 const BALANCE: &str = "Close each element in order. Only br and hr are void.";
-const ATTR: &str = "Use one quoted class list and one quoted inline style per element. Omit other attributes.";
+const ATTR: &str =
+    "Use one quoted class list and one quoted inline style per element. Omit other attributes.";
 const CSS: &str = "Use simple inline colors, spacing and typography, e.g. font:14px/1.4 sans-serif. Omit functions and URLs.";
 const SHEET: &str = "Use class, element, :first-child, :last-child and :nth-child selectors, the same simple declarations as inline styles, flexbox, grid and @media (min-width or max-width). Omit ids, attribute selectors, quotes, !important, variables, functions other than repeat and minmax, and URLs.";
 const SHEET_SIZE: &str = "Keep the stylesheet within 8192 bytes.";
-const ALT: &str = "Describe the picture in one plain sentence of up to 300 characters, without markup or URLs.";
+const ALT: &str =
+    "Describe the picture in one plain sentence of up to 300 characters, without markup or URLs.";
 const SCREEN: &str = "Set screen to phone or desktop, or leave it out for a diagram.";
 const TEXT: &str = "Use plain labels without URLs, control characters or external references.";
 

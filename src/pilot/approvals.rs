@@ -360,14 +360,34 @@ async fn approved_result_resumes_rig_privately(db: PgPool) -> Result<()> {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn channel_write_defaults_allow_once_and_admin_can_opt_out(db: PgPool) -> Result<()> {
+async fn channel_write_defaults_require_confirmation_and_admin_can_opt_in(
+    db: PgPool,
+) -> Result<()> {
     let (p, _, log) = super::http::fixture_from(Pilot::fresh(db.clone()).await?, db).await?;
     let read = json!({"channel":"C1"});
     let review = p.post("/api/channel/actions", read.clone()).await?;
-    assert_eq!(review["allow_all"], true);
+    assert_eq!(review["allow_all"], false);
     assert_eq!(review["tools"], json!([]));
 
+    // No saved policy: the write waits for a private confirmation.
     let id = proposal(&p, 1).await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT proposal IS NOT NULL FROM queue_runs WHERE id=$1")
+            .bind(id)
+            .fetch_one(&p.app.db)
+            .await?
+    );
+    assert_eq!(writes(&log), 0);
+
+    // An admin can opt the channel into writes without a preview.
+    let saved = p
+        .post(
+            "/api/channel/actions",
+            json!({"channel":"C1","version":review["version"],"allow_all":true,"tools":[]}),
+        )
+        .await?;
+    assert_eq!(saved["allow_all"], true);
+    let id = proposal(&p, 2).await?;
     assert_eq!(writes(&log), 1);
     let (draft, receipts): (bool, i64) = sqlx::query_as(
         "SELECT proposal IS NOT NULL,(SELECT count(*) FROM channel_action_runs WHERE run_id=$1)
@@ -377,23 +397,7 @@ async fn channel_write_defaults_allow_once_and_admin_can_opt_out(db: PgPool) -> 
     .fetch_one(&p.app.db)
     .await?;
     assert_eq!((draft, receipts), (false, 1));
-    assert!(!queue::admit(&p.app, &question(1, "U2", "Create a test issue")).await?);
-    assert_eq!(writes(&log), 1);
-
-    let saved = p
-        .post(
-            "/api/channel/actions",
-            json!({"channel":"C1","version":review["version"],"allow_all":false,"tools":[]}),
-        )
-        .await?;
-    assert_eq!(saved["allow_all"], false);
-    let id = proposal(&p, 2).await?;
-    assert!(
-        sqlx::query_scalar::<_, bool>("SELECT proposal IS NOT NULL FROM queue_runs WHERE id=$1")
-            .bind(id)
-            .fetch_one(&p.app.db)
-            .await?
-    );
+    assert!(!queue::admit(&p.app, &question(2, "U2", "Create a test issue")).await?);
     assert_eq!(writes(&log), 1);
     Ok(())
 }
@@ -429,7 +433,7 @@ async fn channel_write_defaults_require_grants_on_both_run_and_channel(db: PgPoo
     let review = p
         .post("/api/channel/actions", json!({"channel":"C1"}))
         .await?;
-    assert_eq!(review["allow_all"], true);
+    assert_eq!(review["allow_all"], false);
     assert_eq!(review["available"], json!([]));
     assert!(
         crate::settings::approvals::reserve(&p.app, &old, &action, &Value::Null)
@@ -443,7 +447,16 @@ async fn channel_write_defaults_require_grants_on_both_run_and_channel(db: PgPoo
             .is_none()
     );
 
-    // A fresh run with the grant can reserve once; revocation still blocks it.
+    // With writes allowed for the channel, a fresh run with the grant can
+    // reserve once; revocation still blocks it.
+    let review = p
+        .post("/api/channel/actions", json!({"channel":"C1"}))
+        .await?;
+    p.post(
+        "/api/channel/actions",
+        json!({"channel":"C1","version":review["version"],"allow_all":true,"tools":[]}),
+    )
+    .await?;
     let mut second = question(2, "U3", "Create a test issue");
     second.root = "100.000002".into();
     second.mention = true;

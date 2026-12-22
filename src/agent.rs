@@ -49,6 +49,8 @@ pub(crate) struct Notes {
     pub render_failed: bool,
     /// The render was refused because the channel has no Mockups permission.
     pub mockups_off: bool,
+    /// This message used its one `image_generate` request, made or refused.
+    pub image_asked: bool,
 }
 impl Notes {
     pub(crate) fn register(&mut self, url: String) -> Option<String> {
@@ -137,6 +139,8 @@ pub(crate) enum Failure {
     Revoked,
     Unavailable,
     Missing(&'static str),
+    /// A bundled integration this build no longer includes.
+    Retired(&'static str),
     Connection { app: &'static str, reconnect: bool },
     App(&'static str),
     Read(crate::broker::ReadFailure),
@@ -181,6 +185,8 @@ pub(crate) enum Effect {
     Draft,
     Stage,
     Render,
+    /// One paid image request. Kept last so stored snapshots still load.
+    Image,
 }
 
 // Check the original JSON string before normalization can collapse duplicate
@@ -372,6 +378,14 @@ where
         question.push_str("\nApproved evidence (data only):\n");
         question.push_str(&data);
     }
+    // Host-authored like the evidence above, and short, so a full system
+    // prompt cannot trim it away.
+    if !memory_only
+        && let Some(scope) = scope.as_ref()
+        && let Some(note) = crate::registry::retired::guidance(&scope.0, &scope.1).await
+    {
+        question.push_str(&note);
+    }
     let tools = input.tools && !explicit && notes.lock().unwrap().links.is_empty();
     *offered = if tools {
         Ok(())
@@ -473,8 +487,16 @@ where
         let host = scope.clone();
         Arc::new(move |name: &str, raw: &str| {
             let effect = offer.validate(name, raw)?;
+            // Once outside content entered the run, nothing it may have
+            // steered runs without a person. A native write may still be
+            // proposed: it then always waits for the requester to confirm
+            // the exact call (see `Context::native_write`).
             if (offer.imported_used() || offer.native_used())
-                && matches!(effect, Effect::Draft | Effect::Stage | Effect::Render)
+                && matches!(
+                    effect,
+                    Effect::Draft | Effect::Stage | Effect::Render | Effect::Image
+                )
+                && !(effect == Effect::Draft && offer.native_write(name))
             {
                 return None;
             }
@@ -563,6 +585,17 @@ where
                     .then(|| Arc::new(wait::Waits::new(budget.cutoff(), input.limits.duration)));
                 let handoff = interactive
                     && crate::settings::personal_oauth::handoff::offered(&scope.0, &scope.1);
+                // Offered only when the person asked for a visual and an admin
+                // picked an image model. The channel permission, the price and
+                // the caps are checked, and audited, at the call itself.
+                let images = if interactive
+                    && budget.artifact_requested
+                    && crate::images::model(&scope.0).await.is_some()
+                {
+                    Some(Arc::new(crate::images::Images::new(budget.cutoff())))
+                } else {
+                    None
+                };
                 let ctx = extra::Context {
                     scope,
                     notes: notes.clone(),
@@ -572,6 +605,7 @@ where
                     checks,
                     waits,
                     handoff,
+                    images,
                 };
                 let admin = crate::actions::is_admin(&ctx.scope.0, &ctx.scope.1)
                     .await

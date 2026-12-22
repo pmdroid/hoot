@@ -13,6 +13,7 @@ use std::{
 pub(crate) mod dashboard;
 pub(crate) mod npm;
 mod release;
+pub(crate) mod retired;
 pub(crate) mod updates;
 pub use updates::scheduler;
 mod destination;
@@ -110,23 +111,13 @@ fn embedded(id: &str) -> Option<&'static Vec<u8>> {
     found
 }
 
-/// An embedded release of a bundle this build no longer ships. Hoot keeps
-/// its rows untouched and loads nothing from it.
-fn retired(v: &Version) -> bool {
-    v.source == "embedded" && !ships(&v.plugin_id)
-}
-
-/// Whether this build embeds a bundle with this identity.
-fn ships(id: &str) -> bool {
-    embedded(id).is_some()
-}
-
 fn reserved(id: &str) -> bool {
     static AUTH: LazyLock<Vec<Value>> = LazyLock::new(|| {
         serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/auth.json"))).unwrap()
     });
     matches!(id, "slack" | "openrouter" | "hoot")
         || DEFAULTS.contains_key(id)
+        || retired::listed(id)
         || AUTH.iter().any(|form| form["id"] == id)
         || DEFAULTS.values().any(|bytes| {
             let data: Value = serde_json::from_slice(bytes).unwrap();
@@ -182,6 +173,7 @@ pub(crate) async fn seed(app: &App, tx: &mut Tx<'_>) -> Result<()> {
     // Both hashes cover the plugin identity, planner, tools, setup and skills.
     // Never auto-upgrade an archive or an unreviewed pair of builds.
     let upgrades = upgrades::reviewed()?;
+    retired::reconcile(tx, team).await?;
     for (id, payload) in DEFAULTS.iter() {
         let installed: Option<(String, i64, String, bool)> = sqlx::query_as(
             "SELECT i.digest,i.revision,i.state,v.source='embedded' AND v.reviewed AND v.publisher='embedded'
@@ -284,6 +276,19 @@ async fn record(tx: &mut Tx<'_>, team: &str, v: &Version, c: Change<'_>) -> Resu
 // Previous effective releases are retained, but their authority must never
 // address a different origin. The workspace and review transaction lock the
 // install decision before this reset and the new revision commit together.
+/// Saved credentials stay bound to the destination they were entered for, so
+/// a connected app must be disconnected before its destination changes.
+#[derive(Debug)]
+pub(crate) struct DestinationConnected;
+
+impl std::fmt::Display for DestinationConnected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("disconnect before changing the plugin destination")
+    }
+}
+
+impl std::error::Error for DestinationConnected {}
+
 async fn reset_destination_connection(tx: &mut Tx<'_>, team: &str, plugin: &str) -> Result<()> {
     for sql in [
         "DELETE FROM plugin_credentials WHERE team_id=$1 AND plugin_id IN ($2, $2 || ':settings')",
@@ -473,10 +478,9 @@ async fn change(team: &str, mut tx: Tx<'_>, r: Request, upload: Option<Vec<u8>>)
                     .bind(id)
                     .fetch_one(&mut *tx)
                     .await?;
-                    ensure!(
-                        !connected,
-                        "disconnect before changing the plugin destination"
-                    );
+                    if connected {
+                        return Err(DestinationConnected.into());
+                    }
                 }
                 reset_destination_connection(&mut tx, team, id).await?;
             }

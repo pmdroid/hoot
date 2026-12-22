@@ -1,0 +1,6 @@
+[
+  { "id": "datadog", "name": "Datadog", "starter": "datadog" },
+  { "id": "github", "name": "GitHub", "starter": "github" },
+  { "id": "linear", "name": "Linear", "starter": "linear" },
+  { "id": "sentry", "name": "Sentry", "starter": "sentry" }
+]
