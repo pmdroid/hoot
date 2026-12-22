@@ -546,15 +546,36 @@ async fn cached_schemas_require_the_same_connection_and_dispatcher_grant() -> Re
             )
             .run();
         let host = Host::new(live);
+        // A route that ran earlier in the thread, as the host recorded it.
+        let used = [
+            (
+                "other".to_owned(),
+                "example_call → Gmail.SendEmail".to_owned(),
+            ),
+            (
+                "example".to_owned(),
+                "example_call → Gmail.SendEmail".to_owned(),
+            ),
+        ];
         let _refresh = remote::Refresh::new(
             server.clone(),
             offer.clone(),
             Some(Dispatch::Fake(host.clone())),
             Default::default(),
             &cached,
+            &used,
         );
         assert!(server.tool_defs(None).await.unwrap().is_empty());
+        // The follow-up shares no words with the tool, yet keeps it offered.
+        let followup = server
+            .tool_defs(Some("and the other thread?".into()))
+            .await
+            .unwrap();
         let defs = server.tool_defs(Some("send email".into())).await.unwrap();
+        assert_eq!(
+            followup.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>()
+        );
         if mode == "approved" {
             assert_eq!(defs.len(), 1);
             let alias = defs[0].name.as_str();
@@ -679,7 +700,14 @@ async fn rig_retrieves_bounded_matches_from_all_pages() -> Result<()> {
     )?;
     let rig = offer.register(builder, dispatch.clone()).build();
     let server = rig.tool_server_handle().clone();
-    let _refresh = remote::Refresh::new(server.clone(), offer.clone(), Some(dispatch), reads, &[]);
+    let _refresh = remote::Refresh::new(
+        server.clone(),
+        offer.clone(),
+        Some(dispatch),
+        reads,
+        &[],
+        &[],
+    );
     let count = server
         .toolset()
         .names()

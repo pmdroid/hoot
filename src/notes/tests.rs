@@ -45,6 +45,34 @@ fn plain_memory_edit_is_exact_and_keeps_markdown() {
     assert_eq!(validate(&"x".repeat(MAX_BYTES + 1)), Err(Error::Invalid));
 }
 
+// Declared noteLinks are display metadata, not a memory filter: a channel
+// document keeps a matching URL without checking grants or plugin state.
+#[test]
+fn plain_memory_keeps_declared_note_links_without_grants() {
+    let registry = crate::broker::Registry::bundled();
+    let mut checked = 0;
+    for declaration in registry.declarations() {
+        for template in declaration.note_links.keys() {
+            let url: String = template
+                .split('/')
+                .map(|segment| match segment.split_once('{') {
+                    Some((prefix, _)) => format!("{prefix}42"),
+                    None => segment.to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            let note = format!("- Tracker: {url}\n");
+            assert_eq!(
+                changed("", Change::Append(&note)).unwrap(),
+                note,
+                "{template}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "bundled plugins declare note links");
+}
+
 async fn request(
     app: &App,
     headers: &HeaderMap,
@@ -215,4 +243,23 @@ async fn plain_memory_dm_is_verified_private_and_deduplicated(pool: PgPool) -> a
         Some(format!("Your private MEMORY.md:\n\n{markdown}"))
     );
     Ok(())
+}
+
+#[test]
+fn project_and_thread_erasure_is_not_a_memory_edit() {
+    for text in [
+        "forget this project",
+        "Forget the project.",
+        "please forget this thread",
+        "forget our project history",
+    ] {
+        assert!(!requested(text), "{text}");
+    }
+    for text in [
+        "forget that I prefer short replies",
+        "forget the project note in MEMORY.md",
+        "remember the project codename is Owl",
+    ] {
+        assert!(requested(text), "{text}");
+    }
 }

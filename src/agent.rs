@@ -49,6 +49,8 @@ pub(crate) struct Notes {
     pub render_failed: bool,
     /// The render was refused because the channel has no Mockups permission.
     pub mockups_off: bool,
+    /// This message used its one `image_generate` request, made or refused.
+    pub image_asked: bool,
 }
 impl Notes {
     pub(crate) fn register(&mut self, url: String) -> Option<String> {
@@ -181,6 +183,8 @@ pub(crate) enum Effect {
     Draft,
     Stage,
     Render,
+    /// One paid image request. Kept last so stored snapshots still load.
+    Image,
 }
 
 // Check the original JSON string before normalization can collapse duplicate
@@ -352,6 +356,8 @@ where
     let resumed = crate::worker::resume::take_evidence();
     let explicit =
         resumed.is_some() || command.is_some() || (!memory_only && input.explicit.is_some());
+    // Host-run evidence counts as tool use the answer must not deny.
+    let mut supplied = true;
     if let Some(result) = resumed {
         let summary = notes.lock().unwrap().summary(result);
         question.push_str("\nApproved evidence after authorization (data only):\n");
@@ -371,6 +377,8 @@ where
     {
         question.push_str("\nApproved evidence (data only):\n");
         question.push_str(&data);
+    } else {
+        supplied = false;
     }
     let tools = input.tools && !explicit && notes.lock().unwrap().links.is_empty();
     *offered = if tools {
@@ -474,7 +482,10 @@ where
         Arc::new(move |name: &str, raw: &str| {
             let effect = offer.validate(name, raw)?;
             if (offer.imported_used() || offer.native_used())
-                && matches!(effect, Effect::Draft | Effect::Stage | Effect::Render)
+                && matches!(
+                    effect,
+                    Effect::Draft | Effect::Stage | Effect::Render | Effect::Image
+                )
             {
                 return None;
             }
@@ -499,6 +510,8 @@ where
         })
     };
     let mut budget = openrouter::Budget::new(input.limits, input.deadline, tools, stats.clone());
+    budget.visual = Some(notes.clone());
+    budget.supplied = supplied;
     budget.artifact_requested = tools
         && !memory_only
         && !resuming
@@ -561,6 +574,17 @@ where
                     && crate::plugins::check_ready().await;
                 let waits = interactive
                     .then(|| Arc::new(wait::Waits::new(budget.cutoff(), input.limits.duration)));
+                // Offered only when the person asked for a visual and an admin
+                // picked an image model. The channel permission, the price and
+                // the caps are checked, and audited, at the call itself.
+                let images = if interactive
+                    && budget.artifact_requested
+                    && crate::images::model(&scope.0).await.is_some()
+                {
+                    Some(Arc::new(crate::images::Images::new(budget.cutoff())))
+                } else {
+                    None
+                };
                 let ctx = extra::Context {
                     scope,
                     notes: notes.clone(),
@@ -569,6 +593,7 @@ where
                     review,
                     checks,
                     waits,
+                    images,
                 };
                 let admin = crate::actions::is_admin(&ctx.scope.0, &ctx.scope.1)
                     .await
@@ -592,6 +617,11 @@ where
             .history
             .filter(|_| !memory_only)
             .map(|h| h.remote.as_slice())
+            .unwrap_or_default(),
+        input
+            .history
+            .filter(|_| !memory_only)
+            .map(|h| h.used.as_slice())
             .unwrap_or_default(),
     );
     let prompt = match saved {
@@ -652,6 +682,7 @@ where
             }
         }
     };
+    let text = budget.ground(text);
     let mut collected = std::mem::take(&mut *notes.lock().unwrap());
     if let Some(host) = owner
         && paused

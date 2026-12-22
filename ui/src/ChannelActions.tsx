@@ -17,7 +17,7 @@ export function ChannelActions({ channel }: { channel: Channel }) {
 function Editor({ channel }: { channel: Channel }) {
   const { request, busy } = useDashboard();
   const [review, setReview] = useState<Review>();
-  const [allowAll, setAllowAll] = useState(true);
+  const [allowAll, setAllowAll] = useState(false);
   const [tools, setTools] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);

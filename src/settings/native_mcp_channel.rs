@@ -33,6 +33,7 @@ use crate::{
 };
 
 type Private = Result<([(header::HeaderName, &'static str); 1], Json<Value>), ApiError>;
+type Candidate = (Option<i64>, Option<Uuid>, Option<Uuid>, Option<Uuid>);
 
 pub(super) fn routes() -> Router<App> {
     Router::new().route("/api/channels/{channel}/native-mcp", get(active).post(set))
@@ -65,9 +66,8 @@ async fn active(
 ) -> Private {
     let actor = auth::require(&app, &headers, false).await?;
     channel_member(&app, &actor.actor, &channel).await?;
-    let candidate: Option<(Option<i64>, Option<Uuid>, Option<Uuid>, Option<Uuid>)> =
-        sqlx::query_as(
-            "SELECT CASE WHEN cs.active AND w.active THEN cs.scope_revision END,
+    let candidate: Option<Candidate> = sqlx::query_as(
+        "SELECT CASE WHEN cs.active AND w.active THEN cs.scope_revision END,
                     x.id,x.approval,x.connection
              FROM channel_settings cs JOIN workspace w USING(team_id,generation)
              LEFT JOIN LATERAL (
@@ -80,12 +80,12 @@ async fn active(
                  AND a.oauth_actor IS NULL
              ) x ON cs.active AND w.active
              WHERE cs.team_id=$1 AND cs.generation=$2 AND cs.channel=$3",
-        )
-        .bind(&app.config.team_id)
-        .bind(app.config.generation)
-        .bind(channel)
-        .fetch_optional(&app.db)
-        .await?;
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(channel)
+    .fetch_optional(&app.db)
+    .await?;
     let (scope_revision, id, approval, connection) = candidate.unwrap_or_default();
     let grant = match (id, approval, connection) {
         (Some(id), Some(approval), Some(connection)) => Some(Grant {
@@ -206,6 +206,7 @@ async fn set(
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct Scope {
     grant: Uuid,
     approval: Uuid,
@@ -389,7 +390,7 @@ pub(crate) async fn recent_tools(app: &App, job: &Job, scope: &Scope) -> Vec<Str
     if job.ts == job.root || job.scheduled || job.watch_parent.is_some() {
         return Vec::new();
     }
-    tokio::time::timeout(
+    let found = tokio::time::timeout(
         std::time::Duration::from_millis(350),
         sqlx::query_scalar::<_, Vec<String>>(
             "SELECT public.hoot_native_mcp_recent_tools($1,$2,$3)",
@@ -401,8 +402,19 @@ pub(crate) async fn recent_tools(app: &App, job: &Job, scope: &Scope) -> Vec<Str
     )
     .await
     .ok()
-    .and_then(|result| result.ok())
-    .unwrap_or_default()
+    .and_then(|result| result.ok());
+    // Counts only. A missing optional privilege or a slow query falls back to BM25.
+    tracing::info!(
+        event = "native_mcp.recent",
+        outcome = if found.is_some() {
+            "read"
+        } else {
+            "unavailable"
+        },
+        hints = found.as_ref().map_or(0, Vec::len),
+        "follow-up tool hints"
+    );
+    found.unwrap_or_default()
 }
 
 pub(crate) async fn record_tool_hint(run: &(App, Job), scope: &Scope, name: &str) {

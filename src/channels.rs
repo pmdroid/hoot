@@ -1,5 +1,6 @@
 //! Membership-scoped Slack channel directory, versioned behavior service,
 //! effective access read model and read-only channel tabs.
+pub(crate) mod images;
 pub(crate) mod mockups;
 pub(crate) mod quick_checks;
 mod request_limits;
@@ -48,6 +49,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/channels/{id}/access", get(access))
         .route("/api/channels/{id}/quick-checks", post(quick_checks::save))
         .route("/api/channels/{id}/mockups", post(mockups::save))
+        .route("/api/channels/{id}/image-generation", post(images::save))
         .route("/api/channels/{id}/activity", get(activity))
         .route("/api/channels/{id}/artifacts", get(artifacts))
         .route(
@@ -1128,12 +1130,14 @@ async fn access(
     });
     let quick_checks = quick_checks::state(&app, &id).await?;
     let mockups = mockups::state(&app, &id).await?;
+    let image_generation = images::state(&app, &id).await?;
     Ok(Json(json!({
         "channel": id,
         "behavior_revision": channel.behavior_revision,
         "access_revision": channel.scope_revision,
         "quick_checks": quick_checks,
         "mockups": mockups,
+        "image_generation": image_generation,
         "entries": entries,
         "destinations": request_destinations,
         "links": links,
@@ -2122,14 +2126,17 @@ fn declared_network_origins(app: &App) -> BTreeSet<String> {
 // not egress grants. The projection has no credential or tool access.
 async fn approved_network_origins(app: &App) -> Result<BTreeSet<String>, sqlx::Error> {
     let mut origins = declared_network_origins(app);
-    let configured: Vec<String> = sqlx::query_scalar(
-        "SELECT * FROM public.hoot_configured_mcp_origins($1,$2)",
-    )
-    .bind(&app.config.team_id)
-    .bind(app.config.generation)
-    .fetch_all(&app.db)
-    .await?;
-    origins.extend(configured.iter().filter_map(|origin| canonical_network_origin(origin)));
+    let configured: Vec<String> =
+        sqlx::query_scalar("SELECT * FROM public.hoot_configured_mcp_origins($1,$2)")
+            .bind(&app.config.team_id)
+            .bind(app.config.generation)
+            .fetch_all(&app.db)
+            .await?;
+    origins.extend(
+        configured
+            .iter()
+            .filter_map(|origin| canonical_network_origin(origin)),
+    );
     Ok(origins)
 }
 
@@ -2590,7 +2597,10 @@ async fn get_channel_network(
     load_channel(&app, &id).await?.ok_or_else(forbidden)?;
     let network = channel_network_snapshot(&app, &id).await?;
     let mode = network.mode();
-    let available = effective_network(&network.workspace_origins, &approved_network_origins(&app).await?);
+    let available = effective_network(
+        &network.workspace_origins,
+        &approved_network_origins(&app).await?,
+    );
     let effective = mode.effective(&network.channel_origins, &available);
     Ok(Json(json!({
         "ownership": "channel",

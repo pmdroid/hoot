@@ -66,21 +66,6 @@ Every eligible channel participant can propose and confirm their own changes. Tr
 
 With either authentication method, try `@Hoot follow ENG-42` and confirm. Hoot polls Linear about every five minutes for up to 24 hours. It posts changes in state and GitHub pull request URLs found among the first 20 attachments. Tracking ends on completion, cancellation, scope change or `@Hoot unfollow ENG-42` from the requester. The Linear integration must attach the PR for Hoot to see it. Review and merge remain human steps in GitHub.
 
-## Hosted MCP reads
-
-Reads for issue lookup, project listing, team listing and project detail use Linear's read-only hosted MCP endpoint at `https://mcp.linear.app/mcp/readonly` with the existing workspace OAuth grant or read API key as `Authorization: Bearer`. Hoot's broker still owns the credential, workspace/team scope, channel grants and confirmations; the plugin only names reviewed remote tools and projects validated fields.
-
-| Hoot tool | Remote tool | Inputs | Notes |
-| --- | --- | --- | --- |
-| `linear_get_issue` | `get_issue` | `id`, fixed `fields` list | Verifies identifier, UUID, canonical `linear.app` URL, project ID and status. |
-| `linear_list_projects` | `list_projects` | `limit`, `cursor`, optional `query` | Uses the `uuid` field for the public project ID; maps team keys and status. |
-| `linear_list_teams` | `list_teams` | `limit`, `cursor`, optional `query` | Returns team UUID, name and key with `next_cursor`. |
-| `linear_get_project` | `get_project` | `query` | Verifies the returned project matches the requested name or ID and keeps start/target dates. |
-
-Retained GraphQL operations are `setup_teams`, workspace `access`, open-issue listing, title search, target resolution and confirmed writes for issue creation, comments and status updates. The remote `list_issues` filter takes one state and supports title-or-description search, so it cannot preserve the open-state set or title-only search semantics; target and writer workflows stay on the reviewed GraphQL documents so preview and confirmation behavior is unchanged. `server/discover` advertises `2026-07-28` (preferred) and `2025-11-25`; `tools/list` returned one complete page of 36 read-only tools on `/mcp/readonly` and 66 on `/mcp`.
-
-Rollback: the plugin declarations and approval entry can revert the four read operations to their existing GraphQL documents without changing stored grants, keys, approvals, watches or pending proposals. No database migration or provider-specific Rust/React change is required.
-
 ## Upgrading an existing connection
 
 Migration 0010 preserves encrypted credentials, removes the previous single-project restriction and pauses workspaces connected to Linear. Previous runs and pending confirmations lose access. Review the teams and projects visible to the installation before reactivating Hoot. Start a new authorization if an OAuth flow was in progress.
@@ -94,5 +79,3 @@ For a systemd service named hoot, run `journalctl -u hoot -g 'event="(agent|tool
 ## Generated Apps screen
 
 The Linear card and setup screen are declared in [plugins/linear/setup.ts](https://github.com/pmdroid/hoot/blob/main/plugins/linear/setup.ts) and drawn by the shared Apps renderer. The screen asks for the OAuth app (with an **Allow confirmed issue changes** switch) or a read API key with an optional write key. **List teams** tests the connection. Saved keys, OAuth grants and channel approvals carry over without reconnecting, because the auth choices keep their existing ids.
-
-Until this Hoot build can run the plugin's setup reads, the generated entry is listed as unavailable and Apps keeps the screen described above. The [parity matrix](https://github.com/pmdroid/hoot/blob/main/packages/sdk/SETUP_PARITY.md) lists what remains before the built-in screen is removed.

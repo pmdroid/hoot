@@ -22,9 +22,7 @@ pub(crate) fn stylesheet(css: &str) -> std::result::Result<String, &'static str>
 }
 
 /// The screen a page is laid out for. A diagram keeps the fixed canvas.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize,
-)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Preset {
     #[default]
@@ -374,10 +372,50 @@ pub fn outline(html: &str) -> Outline {
 /// out of Slack text, fallback text and stored history.
 pub fn has_markup(text: &str) -> bool {
     const TAGS: [&str; 44] = [
-        "pre", "code", "em", "div", "span", "p", "section", "main", "h1", "h2", "h3", "h4",
-        "button", "strong", "ul", "ol", "li", "html", "body", "head", "style", "script", "svg",
-        "img", "a", "table", "tr", "td", "br", "header", "footer", "nav", "iframe", "h5", "h6",
-        "aside", "article", "label", "small", "thead", "tbody", "th", "blockquote", "hr",
+        "pre",
+        "code",
+        "em",
+        "div",
+        "span",
+        "p",
+        "section",
+        "main",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "button",
+        "strong",
+        "ul",
+        "ol",
+        "li",
+        "html",
+        "body",
+        "head",
+        "style",
+        "script",
+        "svg",
+        "img",
+        "a",
+        "table",
+        "tr",
+        "td",
+        "br",
+        "header",
+        "footer",
+        "nav",
+        "iframe",
+        "h5",
+        "h6",
+        "aside",
+        "article",
+        "label",
+        "small",
+        "thead",
+        "tbody",
+        "th",
+        "blockquote",
+        "hr",
     ];
     let lower = text.to_ascii_lowercase();
     lower.split('<').skip(1).any(|part| {
