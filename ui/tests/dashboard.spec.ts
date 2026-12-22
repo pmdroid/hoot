@@ -483,7 +483,7 @@ test("an invitation preselects a second channel for explicit source approval", a
   api.expectPost("channel", { channel: ops.id }, ops);
   api.expectPost(
     "settings/activate",
-    { channel: ops.id, revision: 4, sources: ["datadog"] },
+    { channel: ops.id, revision: 4, sources: [] },
     {
       ...api.settings,
       channel: ops.id,
@@ -548,7 +548,7 @@ test("activate a channel with just installed plugins and explicit access", async
   await page.goto("/?setup_channel=C123");
   const share = page.getByRole("group", { name: "Share with this channel" });
   await expect(share.getByLabel("Sample access")).toHaveValue("disabled");
-  await expect(button(page, /Activate Hoot →/)).toBeDisabled();
+  await expect(button(page, /Activate Hoot →/)).toBeEnabled();
   await share.getByLabel("Sample access").selectOption("write");
   await expect(share.getByText(/Authorize writes in Apps/)).toBeVisible();
   await expect(share.getByLabel("Queue access").locator("option")).toHaveCount(2);

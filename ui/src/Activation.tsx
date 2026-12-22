@@ -451,7 +451,7 @@ function ChannelEditor({ channel }: { channel: string }) {
           <button className="button pause" disabled={busy} onClick={pauseChannel}>
             Pause this channel
           </button>
-        ) : !hasSource || !openrouter ? (
+        ) : !openrouter ? (
           <small>
             Connect OpenRouter before activating. You can share a native MCP connection after
             activation.
