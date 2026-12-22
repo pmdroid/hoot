@@ -454,7 +454,7 @@ mod tests {
             async move {
                 let event = question("question.opened", id, PROJECT);
                 assert_eq!(send(app, s, binding, event).await, StatusCode::ACCEPTED);
-                drain(app, s, Some(binding)).await.unwrap();
+                drain(app, s, binding).await.unwrap();
             }
         };
 
