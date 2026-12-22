@@ -590,6 +590,9 @@ async fn investigate_with_context(
                 "The {provider} connection is missing. Ask a Hoot admin to connect it in Apps."
             ),
         ),
+        Err(Failure::Retired(name)) => {
+            failed("integration_retired", crate::registry::retired::moved(name))
+        }
         Err(Failure::Connection { app, reconnect }) => {
             let text = if reconnect {
                 format!("{app} needs to be reconnected. A Hoot admin can reconnect it in Apps.")

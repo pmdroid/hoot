@@ -305,6 +305,18 @@ From **Memory**, choose a channel to view the Markdown. A channel you can access
 
 Migration 0093 adds `memory_changes`, which records who changed a channel document and how: a save in the dashboard, or a change Hoot drafted and the requester approved in Slack. Repeat the runtime grant for it. Each row holds the Slack user, the kind of change, the size before and after and the time, never document text. Hoot keeps the 50 newest per document and shows them under **Recent changes** in **Memory**. DM documents are not recorded.
 
+### Upgrading past the bundled GitHub, Sentry, Datadog and Linear plugins
+
+These four plugins are no longer compiled in; their native MCP starters
+replace them. On first start, Hoot disables each installed copy, records a
+`retire` entry in the plugin history and keeps its stored credentials and
+grants. Its tools are no longer offered and work pinned to it stops. **Apps →
+Connections → Replaced integrations** lists it with a button that adds the
+matching native connection and an **Uninstall** action that deletes its
+stored secrets and grants. Nothing is copied into native connections. See
+[Upgrading past the bundled plugins](https://github.com/pmdroid/hoot/blob/main/docs/upgrading-bundled-plugins.md) for
+setup, scoping and rollback.
+
 ### App credentials
 
 Bundled app credentials can come from the environment or from **Apps**. Each form saved in **Apps**, such as a client ID and secret or GitHub App details, takes precedence over its environment settings as a unit. Changes take effect without a restart. Hoot never displays saved values. A matching client ID cannot prove that a replacement secret is valid. Verify refresh before retiring the old secret, and keep the registered callback URLs unchanged. Disconnect before switching identities or deleting credentials used by a grant. Disconnecting removes the grant separately from the saved app configuration.
@@ -960,3 +972,20 @@ Stop newer replicas before `migrations/rollback/0097_native_mcp_channel_writes.s
 the rollback removes the switch and the function, and pending native write
 confirmations then abort without contacting the server.
 feature.
+
+Native writes ask for confirmation by default: a channel that never saved a
+write policy, or whose policy lets all plugin writes run without asking, still
+shows a card for every native write. Only a saved policy that lists the tool's
+`native-mcp/{approval id}/{tool}` key as an exception skips the card. This
+needs no migration; plugin write behaviour is unchanged.
+
+### Several native MCP connections per channel
+
+Migration 0100 lets a channel share more than one native MCP connection: one
+grant per approval (and so per connection) instead of one per channel. A run
+pins every live grant of its channel and keeps one delivery receipt per grant
+it used. Existing grants keep their ids, approvals and write switches; no
+grant or credential is copied or removed. It needs no new runtime privileges.
+`migrations/rollback/0100_native_mcp_channel_connections.sql` refuses to run
+while any channel shares more than one connection or any run used more than
+one; remove the extra grants and let pinned runs finish first.

@@ -133,6 +133,7 @@ impl Failure {
             Self::Revoked => ("access_revoked", None),
             Self::Unavailable => ("unavailable", None),
             Self::Missing(p) => ("missing_connection", Some(p)),
+            Self::Retired(p) => ("integration_retired", Some(p)),
             Self::Connection { app, reconnect } => (
                 if reconnect {
                     "reconnect_required"

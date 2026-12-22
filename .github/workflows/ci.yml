@@ -185,9 +185,13 @@ jobs:
           from pathlib import Path
           previous = json.loads(Path(sys.argv[1]).read_text())
           current = json.loads(Path("src/registry/upgrades.json").read_text())
+          retired = {entry["id"] for entry in json.loads(Path("src/registry/retired.json").read_text())}
           # Older entries in from may be retired. The build the previous
-          # commit shipped must stay current or move into from.
+          # commit shipped must stay current or move into from. A plugin may
+          # leave the release only when the retired list says what replaces it.
           for plugin, entry in previous.items():
+              if plugin not in current and plugin in retired:
+                  continue
               accepted = set(current[plugin]["from"]) | {current[plugin]["current"]}
               assert entry["current"] in accepted, f"{plugin} has no upgrade path from {entry['current']}"
           PY
@@ -303,6 +307,13 @@ jobs:
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0078_native_mcp_channel_reads.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/0078_native_mcp_channel_reads.sql
           psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-reads.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_channel_connections'
+          db="${DATABASE_URL%/*}/hoot_native_channel_connections"
+          for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-connections.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0100_native_mcp_channel_connections.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0100_native_mcp_channel_connections.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-connections.sql
       - name: Check MCP tool catalog approval in SQL, with rollback and re-apply
         run: |
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_mcp_tool_catalog'
