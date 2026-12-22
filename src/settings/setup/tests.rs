@@ -1142,16 +1142,46 @@ mod pg {
                 );
                 json!({"status":"ok"})
             }
-            "/api/0/organizations/" => {
-                if !uri.query().unwrap_or_default().contains("cursor=next") {
-                    return ([("link",r#"<https://ignored.invalid>; rel="next"; results="true"; cursor="next""#)],Json(json!([{"slug":"other","name":"Other"}]))).into_response();
-                }
-                json!([{"slug":"northstar","name":"Northstar"}])
+            "/mcp" => {
+                assert!(
+                    h["authorization"]
+                        .as_bytes()
+                        .starts_with(b"Sentry-Bearer fixture-secret-")
+                );
+                let request: Value = serde_json::from_str(&body).unwrap();
+                let result = if request["method"] == "server/discover" {
+                    json!({"resultType":"complete","capabilities":{"tools":{}},"ttlMs":60000,
+                        "cacheScope":"public","acceptedVersion":"2026-07-28",
+                        "supportedVersions":["2026-07-28","2025-11-25"]})
+                } else {
+                    assert_eq!(request["method"], "tools/call");
+                    let args = &request["params"]["arguments"];
+                    let payload = match request["params"]["name"].as_str().unwrap() {
+                        "find_organizations" if args["cursor"] == "next" => {
+                            json!({"organizations":[{"slug":"northstar"}],"hasMore":false,"nextCursor":null})
+                        }
+                        "find_organizations" => {
+                            assert!(args.get("cursor").is_none());
+                            json!({"organizations":[{"slug":"other"}],"hasMore":true,"nextCursor":"next"})
+                        }
+                        "find_projects" => {
+                            assert_eq!(args["organizationSlug"], "northstar");
+                            json!({"projects":[{"slug":"checkout"}],"hasMore":false,"nextCursor":null})
+                        }
+                        name => panic!("unexpected MCP tool {name}"),
+                    };
+                    json!({"content":[{"type":"text","text":payload.to_string()}]})
+                };
+                json!({"jsonrpc":"2.0","id":request["id"],"result":result})
             }
-            "/api/0/organizations/northstar/projects/" => {
-                json!([{"slug":"checkout","name":"Checkout"}])
+            "/api/0/projects/northstar/checkout/environments/" => {
+                assert!(
+                    h["authorization"]
+                        .as_bytes()
+                        .starts_with(b"Bearer fixture-secret-")
+                );
+                json!([{"name":"production"}])
             }
-            "/api/0/projects/northstar/checkout/environments/" => json!([{"name":"production"}]),
             "/app/installations/7/access_tokens" => json!({"token":"installation-token"}),
             "/installation/repositories" => {
                 json!({"repositories":[{"owner":{"login":"acme"},"name":"api","full_name":"acme/api","description":"API"}]})
@@ -1181,7 +1211,7 @@ mod pg {
     async fn bundled_setup_across_replicas(db: PgPool) -> anyhow::Result<()> {
         use base64::{Engine, engine::general_purpose::STANDARD};
         use rsa::{
-            RsaPrivateKey,
+            PrivateKey,
             pkcs1::{EncodeRsaPrivateKey, LineEnding},
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1236,7 +1266,7 @@ mod pg {
                     let mut connect =
                         json!({"auth":choice,"revision":rev,"schema_revision":schema});
                     if round != 2 {
-                        let pem = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)?
+                        let pem = PrivateKey::new(&mut rand10::rng(), 2048)?
                             .to_pkcs1_pem(LineEnding::LF)?;
                         connect["fields"] = json!({"app_id":"123","slug":"hoot-team","owner":"acme","private_key":STANDARD.encode(pem.as_bytes())});
                     }

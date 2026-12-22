@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow, ensure};
-use rig::{
-    AgentBuilder,
+use rig_agent::AgentBuilder;
+use rig_core::{
     http_client::{
         self as http, Bytes, HttpClientExt, LazyBody, MultipartForm, Request, Response,
         StreamingResponse,
@@ -656,12 +656,13 @@ where
         system_max,
     );
     let wire = OpenAIConfig::with_key(&OPENROUTER, "").chat(model);
-    Ok(
-        AgentBuilder::new(rig::Model::new(wire, http::DynHttpClient::new(transport)))
-            .preamble(&prompt)
-            .max_tokens(MAX_OUTPUT)
-            .additional_params(routing()),
-    )
+    Ok(AgentBuilder::new(rig_core::Model::new(
+        wire,
+        http::DynHttpClient::new(transport),
+    ))
+    .preamble(&prompt)
+    .max_tokens(MAX_OUTPUT)
+    .additional_params(routing()))
 }
 
 struct Transport<F> {

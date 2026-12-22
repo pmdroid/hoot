@@ -1664,9 +1664,9 @@ async fn linear_discovery_is_live_and_rechecks_creation_destination(db: PgPool) 
     ]));
     let id = p.ask(4, "U2", "In Checkout for ENG").await?;
     assert!(
-        p.slack.sent.lock().unwrap()[2]
-            .3
-            .contains("Checkout (original) for team ENG")
+        p.slack.sent.lock().unwrap()[2].3.contains(
+            "Resolved target\n• project: original\n• project_name: Checkout\n• team: ENG\n"
+        )
     );
     p.providers.completed.store(true, Ordering::Relaxed);
     p.ask(5, "U2", &format!("confirm {id}")).await?;
@@ -2492,12 +2492,12 @@ async fn sentry_project_tools_follow_approved_scope(db: PgPool) -> Result<()> {
 #[ignore = "requires disposable PostgreSQL"]
 async fn github_backend_installation_is_bound_once_and_pending(db: PgPool) -> Result<()> {
     use rsa::{
-        RsaPrivateKey,
+        PrivateKey,
         pkcs1::{EncodeRsaPrivateKey, LineEnding},
     };
     let mut p = Pilot::new(db).await?;
     Arc::get_mut(&mut p.app.config).unwrap().github_client = None;
-    let pem = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)?.to_pkcs1_pem(LineEnding::LF)?;
+    let pem = PrivateKey::new(&mut rand10::rng(), 2048)?.to_pkcs1_pem(LineEnding::LF)?;
     Arc::get_mut(&mut p.app.config).unwrap().github_app = Some(config::GithubApp {
         id: "123".into(),
         owner: "acme".into(),

@@ -368,7 +368,7 @@ async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPoo
 #[ignore = "requires disposable PostgreSQL"]
 async fn datadog_upgrade_pauses_only_the_expanded_scope(db: sqlx::PgPool) -> anyhow::Result<()> {
     for migration in crate::MIGRATIONS.iter().filter(|m| m.version < 9) {
-        sqlx::raw_sql(&migration.sql).execute(&db).await?;
+        sqlx::raw_sql(migration.sql.clone()).execute(&db).await?;
     }
     sqlx::query("INSERT INTO workspace(team_id,generation,active,datadog_monitor,datadog_key_revision) VALUES('T1',1,true,'datadoghq.eu/42/api/prod',4),('T2',1,true,'',0)").execute(&db).await?;
     sqlx::raw_sql(include_str!("../../migrations/0009_app_connections.sql"))
@@ -389,7 +389,7 @@ async fn datadog_upgrade_pauses_only_the_expanded_scope(db: sqlx::PgPool) -> any
 #[ignore = "requires disposable PostgreSQL"]
 async fn discovery_upgrade_invalidates_old_linear_scope(db: sqlx::PgPool) -> anyhow::Result<()> {
     for migration in crate::MIGRATIONS.iter().filter(|m| m.version < 10) {
-        sqlx::raw_sql(&migration.sql).execute(&db).await?;
+        sqlx::raw_sql(migration.sql.clone()).execute(&db).await?;
     }
     sqlx::query("INSERT INTO workspace(team_id,generation,active,linear_project,linear_key_revision,linear_oauth) VALUES('T1',1,true,'old',4,true),('T2',1,true,'',0,false)").execute(&db).await?;
     sqlx::raw_sql(include_str!("../../migrations/0010_linear_discovery.sql"))
@@ -410,7 +410,7 @@ async fn discovery_upgrade_invalidates_old_linear_scope(db: sqlx::PgPool) -> any
 #[ignore = "requires disposable PostgreSQL"]
 async fn mentions_default_preserves_installed_channel_modes(db: PgPool) -> anyhow::Result<()> {
     for migration in crate::MIGRATIONS.iter().filter(|m| m.version < 13) {
-        sqlx::raw_sql(&migration.sql).execute(&db).await?;
+        sqlx::raw_sql(migration.sql.clone()).execute(&db).await?;
     }
     sqlx::query(
         "INSERT INTO workspace(team_id,generation,reply_mode) VALUES
@@ -482,7 +482,7 @@ async fn sentry_discovery_proves_only_a_verified_target(db: PgPool) {
 #[ignore = "requires disposable PostgreSQL"]
 async fn channel_upgrade_preserves_approvals_and_existing_scope(db: PgPool) -> anyhow::Result<()> {
     for migration in crate::MIGRATIONS.iter().filter(|m| m.version < 14) {
-        sqlx::raw_sql(&migration.sql).execute(&db).await?;
+        sqlx::raw_sql(migration.sql.clone()).execute(&db).await?;
     }
     sqlx::query("INSERT INTO workspace(team_id,generation,channel,active,reply_mode,scope_revision,pending_sources) VALUES
         ('T1',2,'C1',true,'smart',8,'{github}'),('T2',1,'C2',false,'threads',22,'{}'),('T3',1,'',false,'mentions',0,'{}')")

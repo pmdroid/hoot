@@ -3,7 +3,7 @@
 use super::*;
 use crate::{App, Job, limits::Limits, tools::Action};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rig::{
+use rig_agent::{
     AgentRun,
     agent::{
         AgentRunStep, CompletionCallAction, CompletionCallEvent, ModelTurn, ModelTurnAction,
@@ -446,7 +446,7 @@ pub(crate) async fn store_reply(app: &App, j: &Job, text: &str) -> anyhow::Resul
 
 #[test]
 fn same_dispatcher_answers_only_the_bound_id() {
-    use rig::completion::message::{ToolCall, ToolFunction, ToolName};
+    use rig_agent::completion::message::{ToolCall, ToolFunction, ToolName};
     let mut run = AgentRun::new("Read and write").max_turns(3);
     assert!(matches!(
         run.next_step(),

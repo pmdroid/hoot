@@ -349,14 +349,14 @@ struct HttpReads {
 
 #[async_trait::async_trait]
 impl Reads for HttpReads {
-    fn uses_http(&self, plugin: &str) -> bool {
-        self.plugins.contains_key(plugin)
+    fn plans(&self, plugin: &str, operation: &str) -> bool {
+        self.plugins.contains_key(plugin) || store::Pg(self.app.clone()).plans(plugin, operation)
     }
     fn serves(&self, plugin: &str) -> bool {
         self.plugins.contains_key(plugin) || store::Pg(self.app.clone()).serves(plugin)
     }
     async fn connected_test(&self, plugin: &str, account: &str) -> anyhow::Result<Option<Value>> {
-        if self.uses_http(plugin) {
+        if self.plugins.contains_key(plugin) {
             return Ok(None);
         }
         store::Pg(self.app.clone())
@@ -370,7 +370,7 @@ impl Reads for HttpReads {
         options: &serde_json::Map<String, Value>,
         credentials: Option<&values::Fields>,
     ) -> anyhow::Result<Value> {
-        if !self.uses_http(plugin) {
+        if !self.plugins.contains_key(plugin) {
             return store::Pg(self.app.clone())
                 .read(plugin, operation, options, credentials)
                 .await;

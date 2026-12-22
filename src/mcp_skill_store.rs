@@ -179,7 +179,7 @@ pub(crate) async fn approved(app: &App, plugin: Option<&str>) -> Result<Vec<Snap
       WHERE team_id=$1 AND generation=$2 AND ($3::text IS NULL OR plugin_id=$3)
       AND approved_at IS NOT NULL ORDER BY name,id LIMIT 16"
     );
-    Ok(sqlx::query_as(&query)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(&app.config.team_id)
         .bind(app.config.generation)
         .bind(plugin)

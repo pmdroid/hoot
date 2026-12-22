@@ -286,7 +286,7 @@ macro_rules! tools{
         pub(super) fn host_owned(name:&str)->bool{
             [$(($name,$bind)),*].iter().any(|(n,b)|*n==name&&b.is_empty())
         }
-        pub(super) fn register(mut builder:rig::AgentBuilder,ctx:&Context,admin:bool)->rig::AgentBuilder{
+        pub(super) fn register(mut builder:rig_agent::AgentBuilder,ctx:&Context,admin:bool)->rig_agent::AgentBuilder{
             $($(if $bind.is_empty(){
                 struct Handler(Context);
                 impl Tool for Handler{
@@ -296,7 +296,7 @@ macro_rules! tools{
                     type Error=Failure;
                     fn description(&self)->String{format!("{} Example arguments: {}",$desc,json!($example))}
                     fn parameters(&self)->Value{
-                        let mut schema=rig::schemars::schema_for!($args);
+                        let mut schema=rig_core::schemars::schema_for!($args);
                         schema.remove("$schema");
                         schema.remove("title");
                         // Schemars omits properties for an empty argument struct.
@@ -307,7 +307,8 @@ macro_rules! tools{
                         schema.to_value()
                     }
                     async fn call(&self,_:&mut ToolContext,args:$args)->Result<ToolOutput,Failure>{
-                        self.0.invoke(Action::$variant(args)).await
+                        // Large. Kept on the heap, not in every caller's frame.
+                        Box::pin(self.0.invoke(Action::$variant(args))).await
                     }
                 }
                 if (admin || !settings_tool($name))

@@ -57,7 +57,7 @@ async fn owner_rights_functions_are_not_open_to_every_role(db: PgPool) -> Result
 #[ignore = "requires disposable PostgreSQL"]
 async fn privilege_rollback_runs_without_a_migration_ledger(db: PgPool) -> Result<()> {
     for migration in crate::MIGRATIONS.iter() {
-        sqlx::raw_sql(&migration.sql).execute(&db).await?;
+        sqlx::raw_sql(migration.sql.clone()).execute(&db).await?;
     }
     let ledger: Option<String> = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations')::text")
         .fetch_one(&db)

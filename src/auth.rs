@@ -887,15 +887,15 @@ mod tests {
     use super::*;
     use crate::fixtures;
     use jsonwebtoken::{EncodingKey, Header, encode};
-    use rsa::{RsaPrivateKey, pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts};
+    use rsa::{PrivateKey, pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts};
     use sqlx::PgPool;
 
     #[test]
     fn signed_oidc_binds_client_workspace_identity_and_nonce() {
-        let signing = RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
+        let signing = PrivateKey::new(&mut rand10::rng(), 2048).unwrap();
         let keys=serde_json::from_value::<JwkSet>(json!({"keys":[
-            {"kty":"RSA","alg":"RS256","kid":"test","n": URL_SAFE_NO_PAD.encode(signing.n().to_bytes_be()),
-             "e": URL_SAFE_NO_PAD.encode(signing.e().to_bytes_be())}
+            {"kty":"RSA","alg":"RS256","kid":"test","n": URL_SAFE_NO_PAD.encode(signing.n().to_be_bytes_trimmed_vartime()),
+             "e": URL_SAFE_NO_PAD.encode(signing.e().to_be_bytes_trimmed_vartime())}
         ]})).unwrap();
         let mut header = Header::new(Algorithm::RS256);
         header.kid = Some("test".into());

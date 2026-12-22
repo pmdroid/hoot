@@ -256,7 +256,7 @@ pub(crate) async fn redeem(
     let select = format!(
         "SELECT {FIELDS} FROM paws_webhook_bindings b WHERE team_id=$1 AND generation=$2 AND plugin_id=$3"
     );
-    let binding: Option<Binding> = sqlx::query_as(&select)
+    let binding: Option<Binding> = sqlx::query_as(sqlx::AssertSqlSafe(select))
         .bind(team)
         .bind(generation)
         .bind(&target.id)
@@ -383,7 +383,7 @@ fn current_query(where_binding: &str) -> String {
 async fn load(app: &App, id: Uuid) -> Result<Option<Binding>> {
     let stmt =
         current_query("b.id=$3 AND (b.subscription IS NOT NULL OR b.expires_at>clock_timestamp())");
-    Ok(sqlx::query_as(&stmt)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(stmt))
         .bind(&app.config.team_id)
         .bind(app.config.generation)
         .bind(id)
@@ -487,7 +487,7 @@ pub(super) async fn drain(app: &App) -> Result<()> {
         return Ok(());
     }
     let query = current_query("b.subscription IS NOT NULL");
-    let bindings: Vec<Binding> = sqlx::query_as(&query)
+    let bindings: Vec<Binding> = sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(&app.config.team_id)
         .bind(app.config.generation)
         .fetch_all(&app.db)

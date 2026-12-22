@@ -21,7 +21,7 @@ use std::{collections::BTreeMap, sync::Mutex};
 pub(crate) use trace::Stats;
 #[derive(Default)]
 pub(crate) struct Notes {
-    pending: Option<(rig::AgentRun, pause::Binding)>,
+    pending: Option<(rig_agent::AgentRun, pause::Binding)>,
     spare_time: Option<std::time::Duration>,
     pub checkpoint: Option<String>,
     reads: crate::broker::mcp::reads::Reads,
@@ -110,7 +110,7 @@ mod probe;
 use probe::Recent;
 use std::sync::{Arc, OnceLock};
 
-use rig::{
+use rig_agent::{
     agent::{AgentHook, HookContext, OutcomeAction, OutcomeEvent},
     completion::ToolAnnotations,
     tool::{Tool, ToolContext, ToolOutput},

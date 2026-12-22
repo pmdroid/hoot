@@ -10,7 +10,7 @@ use std::{
     time::Instant,
 };
 
-use rig::agent::{AgentHook, DispatchAction, DispatchEvent, HookContext};
+use rig_agent::agent::{AgentHook, DispatchAction, DispatchEvent, HookContext};
 
 use super::*;
 use crate::diag::{Shape, ms};
@@ -153,7 +153,7 @@ impl Failure {
 pub(super) struct Trace {
     pub stats: Arc<Stats>,
     pub failure: Arc<OnceLock<Failure>>,
-    pub started: Mutex<HashMap<rig::effect::EffectId, Instant>>,
+    pub started: Mutex<HashMap<rig_core::effect::EffectId, Instant>>,
 }
 
 /// What a successful tool output says, from counts and fixed markers only.
@@ -255,9 +255,9 @@ impl AgentHook for Trace {
     async fn on_invalid_tool_call(
         &self,
         _: &HookContext,
-        event: &rig::run::InvalidToolCallContext,
-    ) -> Option<rig::run::InvalidToolCallAction> {
-        use rig::run::InvalidToolCallReason as R;
+        event: &rig_agent::run::InvalidToolCallContext,
+    ) -> Option<rig_agent::run::InvalidToolCallAction> {
+        use rig_agent::run::InvalidToolCallReason as R;
         let reason = match event.reason {
             R::UnknownTool => "unknown_tool",
             R::DisallowedByToolChoice => "disallowed_tool",

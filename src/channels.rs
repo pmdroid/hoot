@@ -150,9 +150,9 @@ async fn load_channel(app: &App, channel: &str) -> Result<Option<ChannelRow>, Ap
     if !crate::slack::valid_id(channel, "C") {
         return Ok(None);
     }
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {CHANNEL_COLUMNS} FROM channel_settings WHERE team_id=$1 AND generation=$2 AND channel=$3"
-    ))
+    )))
     .bind(&app.config.team_id)
     .bind(app.config.generation)
     .bind(channel)
@@ -358,10 +358,10 @@ async fn list(
         })?;
         return Ok(Json(json!({"channels": channels})));
     }
-    let rows: Vec<ChannelRow> = sqlx::query_as(&format!(
+    let rows: Vec<ChannelRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {CHANNEL_COLUMNS} FROM channel_settings
          WHERE team_id=$1 AND generation=$2 ORDER BY name, channel"
-    ))
+    )))
     .bind(&app.config.team_id)
     .bind(app.config.generation)
     .fetch_all(&app.db)
@@ -528,10 +528,10 @@ async fn update_behavior(
     let (actor, admin) = member(&app, &headers, true).await?;
     let current = authorized_row(&app, &actor, &id).await?;
     let mut tx = app.db.begin().await?;
-    let row: Option<ChannelRow> = sqlx::query_as(&format!(
+    let row: Option<ChannelRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {CHANNEL_COLUMNS} FROM channel_settings
          WHERE team_id=$1 AND generation=$2 AND channel=$3 FOR UPDATE"
-    ))
+    )))
     .bind(&app.config.team_id)
     .bind(app.config.generation)
     .bind(&id)
@@ -1854,10 +1854,10 @@ pub(crate) async fn slack_commit(
     crate::actions::lock_admin(&mut tx, job)
         .await
         .map_err(|_| "Only a Hoot admin can change settings from Slack.".to_owned())?;
-    let row: Option<ChannelRow> = sqlx::query_as(&format!(
+    let row: Option<ChannelRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {CHANNEL_COLUMNS} FROM channel_settings
          WHERE team_id=$1 AND generation=$2 AND channel=$3 FOR UPDATE"
-    ))
+    )))
     .bind(&job.team_id)
     .bind(job.generation)
     .bind(&job.channel)
@@ -2024,10 +2024,10 @@ pub(crate) async fn slack_stop_reading(app: &App, job: &Job) -> Result<String, S
     crate::actions::lock_admin(&mut tx, job)
         .await
         .map_err(|_| "Only a Hoot admin can change settings from Slack.".to_owned())?;
-    let row: Option<ChannelRow> = sqlx::query_as(&format!(
+    let row: Option<ChannelRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {CHANNEL_COLUMNS} FROM channel_settings
          WHERE team_id=$1 AND generation=$2 AND channel=$3 FOR UPDATE"
-    ))
+    )))
     .bind(&job.team_id)
     .bind(job.generation)
     .bind(&job.channel)

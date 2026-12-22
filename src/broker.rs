@@ -894,7 +894,7 @@ impl Broker {
         ensure!(plan.access == Access::Read, "setup requires read");
         let d = self.registry.get(plugin)?;
         let headers = match fields {
-            Some(fields) => credential::setup_headers(self, d, fields).await?,
+            Some(fields) => credential::setup_headers(self, d, fields, op).await?,
             None => {
                 credential::headers_for(self, d, connection, Access::Read, &plan.url, op).await?
             }

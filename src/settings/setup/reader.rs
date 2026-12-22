@@ -35,8 +35,27 @@ async fn setup_broker(app: &crate::App, plugin: &str) -> Result<broker::Broker> 
     Ok(broker)
 }
 
+/// Setup discovery on a bundled plugin's own MCP server. The broker runs the
+/// planner and pins the tool, destination and protocol version of its call.
+fn discovers(plugin: &str, operation: &str) -> bool {
+    operation.starts_with("setup_")
+        && broker::Registry::bundled()
+            .get(plugin)
+            .ok()
+            .and_then(|d| d.operations.get(operation))
+            .is_some_and(|op| {
+                op.access == broker::manifest::Access::Read
+                    && op.mcp.is_some()
+                    && op.mcp_tool.is_some()
+            })
+}
+
 #[async_trait]
 impl Reads for Pg {
+    fn plans(&self, plugin: &str, operation: &str) -> bool {
+        discovers(plugin, operation)
+    }
+
     fn serves(&self, plugin: &str) -> bool {
         broker::Registry::bundled().get(plugin).is_ok_and(|d| {
             d.connection.is_some()
@@ -78,6 +97,17 @@ impl Reads for Pg {
         let op = operation.to_owned();
         let limit = options.get("limit").and_then(Value::as_u64).unwrap_or(50);
         ensure!((1..=100).contains(&limit), "invalid limit");
+        if self.plans(plugin, operation) {
+            return broker
+                .setup_read(
+                    plugin,
+                    broker::SHARED,
+                    operation,
+                    Value::Object(options.clone()),
+                    Some(credentials.context("missing token")?),
+                )
+                .await;
+        }
         let mut broker = broker;
         match (plugin, operation) {
             (p, op)
@@ -122,7 +152,7 @@ impl Reads for Pg {
                     fields.insert(name.clone(), bytes(field(keys, name)?));
                 }
             }
-            ("sentry", "setup_organizations" | "setup_projects" | "setup_environments") => {
+            ("sentry", "setup_environments") => {
                 fields.insert(
                     "api_key".into(),
                     bytes(field(credentials.context("missing token")?, "api_key")?),
@@ -171,5 +201,26 @@ pub(super) fn supplement(
             .and_then(|a| a.legacy_fields.get(1))
     {
         keys.insert(name.clone(), secret.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_pinned_mcp_setup_reads_are_planned_by_the_broker() {
+        assert!(discovers("sentry", "setup_organizations"));
+        assert!(discovers("sentry", "setup_projects"));
+        for (plugin, operation) in [
+            ("sentry", "setup_environments"),
+            ("sentry", "organizations"),
+            ("sentry", "setup_unknown"),
+            ("datadog", "setup_validate"),
+            ("linear", "setup_teams"),
+            ("unknown", "setup_organizations"),
+        ] {
+            assert!(!discovers(plugin, operation), "{plugin} {operation}");
+        }
     }
 }
