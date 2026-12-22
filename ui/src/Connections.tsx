@@ -6,6 +6,7 @@ import {
   useMcpConnections,
 } from "./McpConnections";
 import { McpOAuthApps, useNativeMcpOAuth } from "./McpOAuthApps";
+import { RetiredPlugins, type RetiredPlugin } from "./RetiredPlugins";
 import { useBrowserTraversal } from "./navigation";
 import { useNavigate } from "react-router";
 import { useEffect, useRef, useState } from "react";
@@ -43,6 +44,7 @@ type Installs = {
   installed: Installed[];
   pending: { id: string; plugin: string; source: string }[];
   discovery?: { plugin: string; name: string; icon?: PluginEntry["icon"]; state: string }[];
+  retired?: RetiredPlugin[];
 };
 
 export type Health = { label: string; tone: "neutral" | "good" | "warn" | "accent" };
@@ -298,6 +300,7 @@ export function Connections() {
   );
   const [adding, setAdding] = useState(false);
   const [addingMcp, setAddingMcp] = useState(false);
+  const [mcpStarter, setMcpStarter] = useState<string>();
   const [managingMcpOAuth, setManagingMcpOAuth] = useState(false);
   const [mcpMessage, setMcpMessage] = useState("");
   const canManageMcp = session.role === "owner" || session.role === "admin";
@@ -400,6 +403,7 @@ export function Connections() {
   function closeAdd() {
     setAdding(false);
     setAddingMcp(false);
+    setMcpStarter(undefined);
     setManagingMcpOAuth(false);
     addButton.current?.focus();
     requestAnimationFrame(() => addButton.current?.focus());
@@ -548,6 +552,17 @@ export function Connections() {
           </div>
         )}
       </div>
+      <RetiredPlugins
+        items={installs.data?.retired}
+        canManage={canManageMcp}
+        onAdd={(starter) => {
+          setMcpMessage("");
+          setMcpStarter(starter);
+          setAdding(true);
+          setAddingMcp(true);
+        }}
+        onChanged={installs.retry}
+      />
       {mcpMessage && <p role="status">{mcpMessage}</p>}
       {mcp.state === "error" && (
         <div className="between panel pad">
@@ -712,6 +727,7 @@ export function Connections() {
               <McpOAuthApps model={mcpOAuth} onBack={() => setManagingMcpOAuth(false)} />
             ) : addingMcp ? (
               <McpDirectory
+                initialStarter={mcpStarter}
                 available={mcp.state === "ready"}
                 oauth={mcpOAuth}
                 onManageOAuth={() => setManagingMcpOAuth(true)}

@@ -38,6 +38,12 @@ pub(super) async fn explicit(
         {
             return Err(Failure::Missing(source.id));
         }
+        if let Some(entry) = crate::registry::retired::installed(app, &id)
+            .await
+            .map_err(|_| Failure::Revoked)?
+        {
+            return Err(Failure::Retired(entry.name));
+        }
         return Ok(None);
     }
     let w = queue::live_workspace(app, job)

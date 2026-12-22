@@ -107,7 +107,14 @@ pub(crate) async fn local(
                     ops.push(json!(g.operation));
                 }
             }
-            json!({"model":w.model,"reply_mode":w.reply_mode,"apps":apps})
+            // Retired bundles keep no tools; name where each one moved.
+            let replaced = crate::registry::retired::names(app, None)
+                .await
+                .map_err(|_| Failure::Revoked)?
+                .into_iter()
+                .map(|name| json!({"app":name,"status":crate::registry::retired::moved(name)}))
+                .collect::<Vec<_>>();
+            json!({"model":w.model,"reply_mode":w.reply_mode,"apps":apps,"replaced":replaced})
         }
         Behavior(m) if matches!(m.mode.as_str(), "quiet" | "resume") => {
             json!({"preview_text": thread_behavior_text(m.mode == "quiet", false)})

@@ -305,6 +305,18 @@ From **Memory**, choose a channel to view the Markdown. A channel you can access
 
 Migration 0093 adds `memory_changes`, which records who changed a channel document and how: a save in the dashboard, or a change Hoot drafted and the requester approved in Slack. Repeat the runtime grant for it. Each row holds the Slack user, the kind of change, the size before and after and the time, never document text. Hoot keeps the 50 newest per document and shows them under **Recent changes** in **Memory**. DM documents are not recorded.
 
+### Upgrading past the bundled GitHub, Sentry, Datadog and Linear plugins
+
+These four plugins are no longer compiled in; their native MCP starters
+replace them. On first start, Hoot disables each installed copy, records a
+`retire` entry in the plugin history and keeps its stored credentials and
+grants. Its tools are no longer offered and work pinned to it stops. **Apps →
+Connections → Replaced integrations** lists it with a button that adds the
+matching native connection and an **Uninstall** action that deletes its
+stored secrets and grants. Nothing is copied into native connections. See
+[Upgrading past the bundled plugins](https://github.com/pmdroid/hoot/blob/main/docs/upgrading-bundled-plugins.md) for
+setup, scoping and rollback.
+
 ### App credentials
 
 Bundled app credentials can come from the environment or from **Apps**. Each form saved in **Apps**, such as a client ID and secret or GitHub App details, takes precedence over its environment settings as a unit. Changes take effect without a restart. Hoot never displays saved values. A matching client ID cannot prove that a replacement secret is valid. Verify refresh before retiring the old secret, and keep the registered callback URLs unchanged. Disconnect before switching identities or deleting credentials used by a grant. Disconnecting removes the grant separately from the saved app configuration.
