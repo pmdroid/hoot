@@ -300,7 +300,7 @@ async fn host_plan_during_real_reads(db: PgPool, terminal: &str) -> Result<()> {
     *p.providers.issue_detail_gate.lock().unwrap() = Some(gate.clone());
     let list = batch(&[("http_fixture_items", json!({"project":"p1"}))]);
     let detail = batch(&[("http_fixture_detail", json!({"project":"p1","id":"a1"}))]);
-    let mut replies = vec![list, detail];
+    let mut replies = vec![detail, list];
     match terminal {
         "waiting" => replies.extend([
             batch(&[("http_fixture_choose_team", json!({"project":"p1"}))]),
