@@ -17,6 +17,22 @@ type MemoryDocument = {
   can_edit: boolean;
 };
 
+type MemoryChange = {
+  revision: number;
+  at: string;
+  actor: string;
+  source: string;
+  kind: string;
+  bytes_before: number;
+  bytes_after: number;
+};
+type MemoryChanges = { channel: string; changes: MemoryChange[] };
+const sources: Record<string, string> = {
+  dashboard: "Saved in the dashboard by",
+  approved_draft: "Drafted by Hoot, approved in Slack by",
+};
+const kinds: Record<string, string> = { replace: "Replaced", append: "Added to", edit: "Edited" };
+
 type Loaded<T> = { request: Request; path: string; data?: T; error?: string; denied?: boolean };
 
 function statusOf(error: unknown) {
@@ -229,30 +245,33 @@ export function Memory({
         </div>
       )}
       {doc ? (
-        <Document
-          key={selected + ":" + doc.can_edit}
-          doc={doc}
-          save={async (markdown, revision, signal) => {
-            try {
-              const saved = await request<MemoryDocument>(
-                path,
-                { markdown, revision },
-                signal,
-                "PUT",
-              );
-              if (saved.channel !== selected) {
-                resource.deny();
-                return;
+        <>
+          <Document
+            key={selected + ":" + doc.can_edit}
+            doc={doc}
+            save={async (markdown, revision, signal) => {
+              try {
+                const saved = await request<MemoryDocument>(
+                  path,
+                  { markdown, revision },
+                  signal,
+                  "PUT",
+                );
+                if (saved.channel !== selected) {
+                  resource.deny();
+                  return;
+                }
+                resource.accept(saved, false);
+              } catch (error) {
+                if (signal.aborted) return;
+                if (deniesAccess(statusOf(error))) resource.deny();
+                if (statusOf(error) === 409) resource.retry();
+                throw error;
               }
-              resource.accept(saved, false);
-            } catch (error) {
-              if (signal.aborted) return;
-              if (deniesAccess(statusOf(error))) resource.deny();
-              if (statusOf(error) === 409) resource.retry();
-              throw error;
-            }
-          }}
-        />
+            }}
+          />
+          <Changes request={request} channel={selected} revision={doc.revision} />
+        </>
       ) : (
         !error &&
         (!selected && choices.data ? (
@@ -261,6 +280,57 @@ export function Memory({
           <p role="status">Loading Memory…</p>
         ))
       )}
+    </section>
+  );
+}
+
+/** Who changed the document lately. The list carries sizes, never document text. */
+function Changes({
+  request,
+  channel,
+  revision,
+}: {
+  request: Request;
+  channel: string;
+  revision: number;
+}) {
+  const [history, setHistory] = useState<MemoryChanges>();
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    request<MemoryChanges>(
+      "channels/" + encodeURIComponent(channel) + "/memory-changes",
+      undefined,
+      AbortSignal.any([signal, AbortSignal.timeout(20000)]),
+    )
+      .then((data) => {
+        if (!signal.aborted) setHistory(data);
+      })
+      .catch(() => {
+        if (!signal.aborted) setHistory(undefined);
+      });
+    return () => controller.abort();
+  }, [request, channel, revision]);
+  // Asked again after every new revision; a failed read only hides this secondary list.
+  const changes = history?.channel === channel ? history.changes : [];
+  if (!changes.length) return null;
+  return (
+    <section className="panel memory-changes" aria-label="Recent changes">
+      <h2>Recent changes</h2>
+      <ul>
+        {changes.map((change) => (
+          <li key={change.revision}>
+            <time dateTime={change.at}>{new Date(change.at).toLocaleString()}</time>
+            <span>
+              {sources[change.source] ?? "Changed by"} <code>{change.actor}</code>
+            </span>
+            <small>
+              {kinds[change.kind] ?? "Changed"} · {change.bytes_before.toLocaleString()} →{" "}
+              {change.bytes_after.toLocaleString()} bytes
+            </small>
+          </li>
+        ))}
+      </ul>
     </section>
   );
 }

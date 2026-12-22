@@ -173,11 +173,13 @@ pub(crate) async fn list(app: &App) -> Result<Vec<Value>, sqlx::Error> {
     for row in rows.into_iter().filter(|r| !compiled(&r.plugin_id)) {
         let mut stored = false;
         for table in STORED {
-            stored |= sqlx::query_scalar::<_, bool>(&format!("SELECT EXISTS(SELECT FROM {table})"))
-                .bind(team)
-                .bind(&row.plugin_id)
-                .fetch_one(&app.db)
-                .await?;
+            stored |= sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(format!(
+                "SELECT EXISTS(SELECT FROM {table})"
+            )))
+            .bind(team)
+            .bind(&row.plugin_id)
+            .fetch_one(&app.db)
+            .await?;
         }
         let entry = retired(&row.plugin_id);
         out.push(json!({
@@ -300,7 +302,7 @@ pub(super) async fn uninstall(
     }
     let mut deleted = 0;
     for table in STORED {
-        deleted += sqlx::query(&format!("DELETE FROM {table}"))
+        deleted += sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
             .bind(team)
             .bind(&input.plugin)
             .execute(&mut *tx)
@@ -320,16 +322,17 @@ pub(super) async fn uninstall(
         action: "remove".into(),
         actor: session.actor,
         file: None,
+        signature: None,
         publisher: None,
         target: None,
         reviewed_digest: None,
         approval: Value::Null,
     };
-    let revision = change(team, tx, request, None).await.map_err(|error| {
+    let done = change(&app, tx, request, None).await.map_err(|error| {
         tracing::warn!(event = "plugin.registry", outcome = "failed", error = %error, "retired plugin uninstall failed");
         stale()
     })?;
-    Ok(Json(json!({"revision":revision,"deleted":deleted})))
+    Ok(Json(json!({"revision":done.revision,"deleted":deleted})))
 }
 
 #[cfg(test)]

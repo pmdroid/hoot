@@ -128,7 +128,7 @@ impl Binding {
     }
 }
 
-fn purpose(origin: &str, revision: i64) -> String {
+pub(crate) fn purpose(origin: &str, revision: i64) -> String {
     format!("paws:webhook:setup:{revision}:{origin}")
 }
 
@@ -175,9 +175,6 @@ pub(crate) async fn status(
     app: &App,
     target: &Target,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if app.paws_notifications.is_some() {
-        return Ok(Json(json!({"state":"server_managed"})));
-    }
     let state: Option<(String, Option<String>)> = sqlx::query_as(
         "SELECT CASE WHEN b.subscription IS NULL THEN 'pending' ELSE 'connected' END,
                 b.project_id
@@ -228,12 +225,6 @@ pub(crate) async fn redeem(
     target: Target,
     token: Zeroizing<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if app.paws_notifications.is_some() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "Disable the environment-configured Paws webhook before connecting it in Hoot.",
-        ));
-    }
     let workspace =
         setup_workspace(&token).ok_or_else(|| ApiError::bad("Enter a valid Paws setup code."))?;
     let origin = &target.origin;
@@ -256,7 +247,7 @@ pub(crate) async fn redeem(
     let select = format!(
         "SELECT {FIELDS} FROM paws_webhook_bindings b WHERE team_id=$1 AND generation=$2 AND plugin_id=$3"
     );
-    let binding: Option<Binding> = sqlx::query_as(&select)
+    let binding: Option<Binding> = sqlx::query_as(sqlx::AssertSqlSafe(select))
         .bind(team)
         .bind(generation)
         .bind(&target.id)
@@ -299,18 +290,33 @@ pub(crate) async fn redeem(
 
     // Fixed host path, HTTPS, no redirects or transparent retries. The code is
     // held only for this request. Paws verifies the callback while staged.
+    let unreachable = || {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "Paws setup could not be reached. Retry with the same code.",
+        )
+    };
+    let refused = || {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "The Paws server URL must be a public HTTPS address. Check the app destination.",
+        )
+    };
+    let redeem = url::Url::parse(&format!("{origin}{REDEEM}")).map_err(|_| unreachable())?;
+    crate::egress::admit(&redeem).map_err(|_| refused())?;
     let response = app
-        .http
-        .post(format!("{origin}{REDEEM}"))
+        .egress
+        .post(redeem)
         .bearer_auth(token.as_str())
         .json(&json!({"url":endpoint,"secret":signer.as_str()}))
         .send()
         .await
-        .map_err(|_| {
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "Paws setup could not be reached. Retry with the same code.",
-            )
+        .map_err(|e| {
+            if crate::egress::refused(&e) {
+                refused()
+            } else {
+                unreachable()
+            }
         })?;
     if response.status() != StatusCode::OK {
         let status = match response.status() {
@@ -383,7 +389,7 @@ fn current_query(where_binding: &str) -> String {
 async fn load(app: &App, id: Uuid) -> Result<Option<Binding>> {
     let stmt =
         current_query("b.id=$3 AND (b.subscription IS NOT NULL OR b.expires_at>clock_timestamp())");
-    Ok(sqlx::query_as(&stmt)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(stmt))
         .bind(&app.config.team_id)
         .bind(app.config.generation)
         .bind(id)
@@ -397,9 +403,6 @@ async fn receiver(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    if app.paws_notifications.is_some() {
-        return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
-    }
     let Some(binding) = load(&app, id).await? else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
@@ -443,10 +446,6 @@ pub(super) struct CurrentOriginBinding {
 }
 
 pub(super) async fn current_binding(app: &App, id: Uuid) -> Result<CurrentOriginBinding> {
-    anyhow::ensure!(
-        app.paws_notifications.is_none(),
-        "use a paired notification binding"
-    );
     let binding = load(app, id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("notification binding is unavailable"))?;
@@ -483,11 +482,8 @@ pub(super) async fn paired_origin_fixture(app: &App, s: &Settings) -> Uuid {
     id
 }
 pub(super) async fn drain(app: &App) -> Result<()> {
-    if app.paws_notifications.is_some() {
-        return Ok(());
-    }
     let query = current_query("b.subscription IS NOT NULL");
-    let bindings: Vec<Binding> = sqlx::query_as(&query)
+    let bindings: Vec<Binding> = sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(&app.config.team_id)
         .bind(app.config.generation)
         .fetch_all(&app.db)
@@ -497,7 +493,7 @@ pub(super) async fn drain(app: &App) -> Result<()> {
             == callback(app, binding.id).map_err(|_| anyhow::anyhow!("callback changed"))?
             && let Some(s) = binding.active(app)?
         {
-            handoff_origin::drain(app, &s, Some(binding.id)).await?;
+            handoff_origin::drain(app, &s, binding.id).await?;
         }
     }
     Ok(())

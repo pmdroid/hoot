@@ -49,7 +49,7 @@ fn with(extra: &str) -> BTreeSet<&str> {
     SHARED.iter().copied().chain([extra]).collect()
 }
 
-fn definition(tools: &[DynamicTool], name: &str) -> rig::completion::ToolDefinition {
+fn definition(tools: &[DynamicTool], name: &str) -> rig_agent::completion::ToolDefinition {
     tools
         .iter()
         .find(|t| t.name().as_str() == name)

@@ -42,6 +42,8 @@ pub(crate) fn job(text: &str, mention: bool, ts: &str) -> Job {
         mcp_ticket: None,
         choice_resume: None,
         paused: Default::default(),
+        engaged: Default::default(),
+        acted: Default::default(),
         claim_ms: 0,
         delay_ms: 0,
         claimed: None,
@@ -139,6 +141,31 @@ fn only_an_explicit_request_addressed_to_hoot_can_render() {
     let mut poll = job(ask, true, "watch:1");
     poll.watch_parent = Some(Uuid::new_v4());
     assert!(!directed(&poll, "threads"));
+    // A Smart mode thread reply counts once the worker routed it to Hoot.
+    let change = "Change the mockup header to blue";
+    for mode in ["smart", "smart_sleeping"] {
+        let reply = job(change, false, "100.000002");
+        assert!(!directed(&reply, mode));
+        reply
+            .engaged
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(directed(&reply, mode));
+        // The flag never makes an ambient post or another mode directed.
+        let root = job(change, false, "100.000001");
+        root.engaged
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!directed(&root, mode));
+        assert!(!directed(&reply, "all"));
+        let mut poll = job(change, false, "100.000003");
+        poll.watch_parent = Some(Uuid::new_v4());
+        poll.engaged
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!directed(&poll, mode));
+        let chat = job("thanks, looks good", false, "100.000004");
+        chat.engaged
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!directed(&chat, mode));
+    }
 }
 
 #[tokio::test]

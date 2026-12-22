@@ -980,6 +980,64 @@ async fn a_second_person_changes_the_mockup_and_gets_the_next_version(db: PgPool
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn a_smart_mode_follow_up_without_a_mention_changes_the_mockup(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.providers.choices.lock().unwrap().extend([
+        mock(
+            SIGN_UP,
+            ".card{padding:16px}",
+            "phone",
+            "Phone sign-up screen.",
+        ),
+        smart_reply("Here is the sign-up screen."),
+    ]);
+    p.mention(1, "U1", "Mock up a phone sign-up screen for me")
+        .await?;
+    assert_eq!(p.posted().len(), 1);
+    sqlx::query("UPDATE channel_settings SET reply_mode='smart'")
+        .execute(&p.app.db)
+        .await?;
+    let asked = p.providers.prompts.lock().unwrap().len();
+
+    // The follow-up names no one. Triage engages, and the change is handled
+    // as a request to Hoot, so the visual budget applies.
+    let wide = "<main class=\"card\"><h1>Sign up</h1><label>Email</label><p class=\"go\">Continue</p></main>";
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("ANSWER"));
+    p.providers.choices.lock().unwrap().extend(change(
+        wide,
+        ".card{padding:32px;max-width:480px}",
+        "desktop",
+        "Desktop sign-up page.",
+        "Here is the desktop version.",
+    ));
+    let mut event = question(2, "U1", "Make the mockup a desktop page");
+    event.mention = false;
+    assert!(queue::admit(&p.app, &event).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+
+    let posts = p.posted();
+    assert_eq!(posts.len(), 2);
+    assert_eq!(
+        posts[1]["blocks"][2]["elements"][0]["text"],
+        "Version 2 · PNG rendered from static HTML"
+    );
+    assert_eq!(lineage(&p).await?.len(), 2);
+    let prompts = p.providers.prompts.lock().unwrap();
+    // Triage, then the revise, create and caption rounds.
+    assert_eq!(prompts.len() - asked, 4);
+    let sent = p.slack.sent.lock().unwrap();
+    assert!(!sent.iter().any(|s| s.3.contains("right tool")));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn changes_at_the_same_time_keep_their_parent_and_only_posted_versions_count(
     db: PgPool,
 ) -> Result<()> {

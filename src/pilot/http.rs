@@ -316,9 +316,9 @@ async fn revoked_while_waiting_for_retry_or_delivery(db: PgPool) -> Result<()> {
                         "capability" => "capabilities='{}'",
                         _ => "approved=false",
                     };
-                    sqlx::query(&format!(
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
                         "UPDATE channel_grants SET {change} WHERE plugin_id=$1"
-                    ))
+                    )))
                     .bind(PLUGIN)
                     .execute(&other.db)
                     .await?;
@@ -421,11 +421,18 @@ async fn changed_write_or_reconnected_account_requires_fresh_approval(db: PgPool
             assert_eq!(changed.rows_affected(), 2);
         }
         p.ask(n + 1, "U1", &format!("confirm {id}")).await?;
+        // A proposal edited after its card was posted no longer matches the
+        // card. A reconnected account changes the fresh preview instead.
+        let expected = if n == 1 {
+            "no longer matches the action you approved"
+        } else {
+            "proposal changed"
+        };
         assert!(
             p.slack.updates.lock().unwrap().last().unwrap()["text"]
                 .as_str()
                 .unwrap()
-                .contains("proposal changed")
+                .contains(expected)
         );
         assert!(log.lock().unwrap().is_empty());
     }

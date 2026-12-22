@@ -3,7 +3,7 @@ import { Badge, Notice, useDashboard } from "./shared";
 import type { NotificationSetup as Declaration } from "./setup";
 
 type Status = {
-  state: "available" | "pending" | "connected" | "server_managed";
+  state: "available" | "pending" | "connected";
   projectId?: string | null;
 };
 
@@ -32,7 +32,7 @@ export function NotificationSetup({
     request<Status>(resource)
       .then((result) => {
         setStatus(result);
-        if (result.state === "connected" || result.state === "server_managed") setToken("");
+        if (result.state === "connected") setToken("");
       })
       .catch(setError)
       .finally(() => setChecking(false));
@@ -58,16 +58,14 @@ export function NotificationSetup({
     <section className="panel pad stack" aria-labelledby={panelId}>
       <div className="between">
         <h3 id={panelId}>{declaration.title}</h3>
-        <Badge on={status?.state === "connected" || status?.state === "server_managed"}>
+        <Badge on={status?.state === "connected"}>
           {status?.state === "connected"
             ? "Connected"
             : status?.state === "pending"
               ? "Setup pending"
-              : status?.state === "server_managed"
-                ? "Managed by server"
-                : checking
-                  ? "Checking…"
-                  : "Not connected"}
+              : checking
+                ? "Checking…"
+                : "Not connected"}
         </Badge>
       </div>
       <p>{declaration.description}</p>
@@ -77,8 +75,6 @@ export function NotificationSetup({
             ? "Hoot can receive updates from all projects. It only notifies requesters for linked work they can still access."
             : "Hoot is ready to receive updates from the connection linked by your setup code."}
         </p>
-      ) : status?.state === "server_managed" ? (
-        <p>This receiver is managed by your Hoot server. No setup code is needed.</p>
       ) : status ? (
         <form
           className="stack"

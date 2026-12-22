@@ -1,5 +1,5 @@
 //! Typed extra operations. Only Hoot supplies the credentials and destinations.
-use rig::schemars::JsonSchema;
+use rig_core::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 pub(crate) fn issue_key(id: &str) -> anyhow::Result<(&str, i32)> {
     use anyhow::{Context, ensure};
@@ -21,7 +21,7 @@ macro_rules! args {
     ($name:ident {$($(#[$attr:meta])* $key:ident:$ty:ty),*})=>{
         #[derive(Debug,Clone,Serialize,Deserialize,JsonSchema)]
         #[serde(deny_unknown_fields)]
-        #[schemars(crate="rig::schemars")]
+        #[schemars(crate="rig_core::schemars")]
         pub struct $name {$($(#[$attr])* pub $key:$ty,)*}
     }
 }
@@ -39,12 +39,12 @@ args!(Schedule {
     #[schemars(length(min = 1, max = 500),extend("x-maxUtf8Bytes"=500))]
     prompt: String
 });
-fn schedule_delay(_: &mut rig::schemars::SchemaGenerator) -> rig::schemars::Schema {
-    rig::schemars::json_schema!({"type":"integer","minimum":1,"maximum":2592000})
+fn schedule_delay(_: &mut rig_core::schemars::SchemaGenerator) -> rig_core::schemars::Schema {
+    rig_core::schemars::json_schema!({"type":"integer","minimum":1,"maximum":2592000})
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-#[schemars(crate = "rig::schemars", inline)]
+#[schemars(crate = "rig_core::schemars", inline)]
 pub enum Change {
     Inspect,
     Start,
@@ -71,8 +71,8 @@ args!(Project {
     #[schemars(schema_with="item_number")]
     number:Option<usize>
 });
-fn item_number(_: &mut rig::schemars::SchemaGenerator) -> rig::schemars::Schema {
-    rig::schemars::json_schema!({"type":"integer","minimum":1})
+fn item_number(_: &mut rig_core::schemars::SchemaGenerator) -> rig_core::schemars::Schema {
+    rig_core::schemars::json_schema!({"type":"integer","minimum":1})
 }
 impl Project {
     pub fn valid(&self) -> bool {
@@ -106,7 +106,7 @@ const MODES: [&str; 9] = [
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(crate = "rig::schemars")]
+#[schemars(crate = "rig_core::schemars")]
 pub struct Mode {
     /// Channel modes are smart (observe new messages and help selectively), smart_sleeping (smart until inactivity sleeps it), every_conversation (start a thread for each eligible top-level message), mentions (wait for tags), all (answer every message), threads (30-minute follow-ups) and inspect (read current behavior). Thread-only modes are quiet (mute) and resume (unmute).
     #[schemars(extend("enum" = MODES))]
@@ -236,8 +236,8 @@ args!(Wait {
     #[schemars(schema_with = "wait_seconds")]
     seconds: u64
 });
-fn wait_seconds(_: &mut rig::schemars::SchemaGenerator) -> rig::schemars::Schema {
-    rig::schemars::json_schema!({"type":"integer","minimum":1,"maximum":60})
+fn wait_seconds(_: &mut rig_core::schemars::SchemaGenerator) -> rig_core::schemars::Schema {
+    rig_core::schemars::json_schema!({"type":"integer","minimum":1,"maximum":60})
 }
 args!(Handoff {
     /// Short issue title, 1–180 UTF-8 bytes. Only LF is allowed among control characters.
@@ -258,6 +258,11 @@ impl Handoff {
             && clean(&self.description)
     }
 }
+args!(Memory {
+    /// The MEMORY.md revision the drafted change was made from. The change
+    /// itself stays encrypted in the proposal target.
+    revision: i64
+});
 /// Version of [`Invocation`]. `packages/sdk/index.ts` exports the same value.
 pub const INVOCATION_VERSION: u32 = 1;
 
@@ -307,6 +312,28 @@ impl Invocation {
             })
             && !self.capabilities.is_empty()
             && self.capabilities.iter().all(|c| name(c))
+    }
+}
+
+/// The reviewed capability a write tool declares when it starts work in
+/// another agent or spends money.
+pub const DELEGATE: &str = "delegate";
+
+/// Whether a reviewed tool declaration starts paid or delegated work.
+pub(crate) fn delegated(capabilities: &[String]) -> bool {
+    capabilities.iter().any(|c| c == DELEGATE)
+}
+
+impl Invocation {
+    /// Starts paid work or hands work to another agent: the declaration says
+    /// so, or the call asks for the Paws hand-off. The requester confirms
+    /// such a call every time, whatever the channel lets run without asking.
+    pub fn delegates(&self) -> bool {
+        delegated(&self.capabilities)
+            || !matches!(
+                self.args.get("delegate_to_paws"),
+                None | Some(serde_json::Value::Null | serde_json::Value::Bool(false))
+            )
     }
 }
 
@@ -364,6 +391,9 @@ pub enum Action {
     Check(Check),
     /// A bounded pause inside the current turn.
     Wait(Wait),
+    /// A change the model drafted for this channel's MEMORY.md. Always a
+    /// proposal: only the requester's approval saves it.
+    Memory(Memory),
     /// One picture from the workspace's image model. Never a proposal.
     Image(Picture),
     /// A manifest tool dispatched without a provider binding.
@@ -392,6 +422,7 @@ impl Action {
             | Self::Review(_)
             | Self::Check(_)
             | Self::Wait(_)
+            | Self::Memory(_)
             | Self::Image(_) => "local",
             Self::Plugin(_) => "plugin",
             Self::Native(_) => "native_mcp",
@@ -403,7 +434,7 @@ impl Action {
             || matches!(self, Self::Native(_) | Self::Handoff(_))
             || matches!(self,Self::Manage(m) if m.operation=="disconnect")
             || matches!(self, Self::Project(p) if p.change!=Change::Inspect)
-            || matches!(self, Self::Schedule(_))
+            || matches!(self, Self::Schedule(_) | Self::Memory(_))
             || matches!(self, Self::Behavior(m) if m.mode != "inspect")
     }
     pub fn valid(&self) -> bool {
@@ -422,6 +453,7 @@ impl Action {
             Self::Review(request) => request.valid(),
             Self::Check(check) => check.valid(),
             Self::Wait(wait) => (1..=crate::agent::wait::MAX_SECONDS).contains(&wait.seconds),
+            Self::Memory(m) => (0..9_007_199_254_740_991).contains(&m.revision),
             Self::Image(picture) => picture.valid(),
             Self::Schedule(s) => text(&s.prompt, 500) && s.at.as_ref().is_none_or(|v| text(v, 48)),
             Self::Mockup(h) => h.problem().is_none(),
@@ -442,6 +474,60 @@ impl Action {
             Self::Plugin(i) => i.valid(),
             Self::Native(w) => w.valid(),
             Self::Handoff(h) => h.valid(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn call(capabilities: &[&str], args: Value) -> Invocation {
+        Invocation {
+            version: INVOCATION_VERSION,
+            plugin: "sample".into(),
+            revision: "0".repeat(64),
+            tool: "sample_write".into(),
+            operation: "write".into(),
+            connection: None,
+            args,
+            capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+            writes: true,
+        }
+    }
+
+    #[test]
+    fn paid_and_delegated_calls_are_recognized_from_reviewed_fields() {
+        assert!(!call(&["writer"], json!({"title":"Plain"})).delegates());
+        assert!(!call(&["writer"], json!({"delegate_to_paws":false})).delegates());
+        assert!(!call(&["writer"], json!({"delegate_to_paws":null})).delegates());
+        assert!(call(&["writer"], json!({"delegate_to_paws":true})).delegates());
+        // Anything but an explicit no counts, whatever a schema lets through.
+        assert!(call(&["writer"], json!({"delegate_to_paws":"yes"})).delegates());
+        assert!(call(&["sample", DELEGATE], json!({})).delegates());
+        // Text a plugin wrote for the model never decides this.
+        assert!(!call(&["writer"], json!({"title":"delegate a billable agent"})).delegates());
+    }
+
+    /// The shipped coding-agent extension must keep declaring its billable
+    /// launches, or they would fall back to the channel's ordinary policy.
+    #[test]
+    fn the_shipped_agent_extension_declares_its_launches() {
+        let archive: Value =
+            serde_json::from_str(include_str!("../extensions/cursor/plugin.hoot")).unwrap();
+        let tools: Vec<&Value> = archive["manifest.json"]["tools"]["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|p| p["tools"].as_array().unwrap())
+            .collect();
+        for operation in ["launch", "followup"] {
+            let tool = tools.iter().find(|t| t["operation"] == operation).unwrap();
+            let capabilities: Vec<String> =
+                serde_json::from_value(tool["capabilities"].clone()).unwrap();
+            assert_eq!(tool["access"], "write", "{operation}");
+            assert!(delegated(&capabilities), "{operation}");
         }
     }
 }

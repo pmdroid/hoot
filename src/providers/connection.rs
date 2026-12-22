@@ -76,6 +76,7 @@ async fn invoke(
         args,
         access,
         None,
+        None,
         #[cfg(test)]
         client.graphql_endpoint.as_deref(),
     )

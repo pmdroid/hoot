@@ -98,7 +98,27 @@ async fn connect(
         #[allow(deprecated, reason = "Use the same ring provider as the host and SQLx")]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
-    let client = mcp_http::Client::builder()
+    // Resolve once, refuse an answer that is not entirely public, and connect
+    // only to the checked addresses. No request is sent for a refused name.
+    let addrs =
+        crate::egress::resolve(request.url())
+            .await
+            .map_err(|unresolved| match unresolved {
+                crate::egress::Unresolved::Refused => {
+                    Failure::Rejected(crate::egress::Refused.into())
+                }
+                crate::egress::Unresolved::Lookup => Failure::Temporary {
+                    delay: retry::Temporary(Duration::ZERO),
+                    reason: None,
+                },
+            })?;
+    let mut builder = mcp_http::Client::builder()
+        .no_proxy()
+        .dns_resolver(std::sync::Arc::new(crate::egress::Guard));
+    if let Some(name) = request.url().domain() {
+        builder = builder.resolve_to_addrs(name, &addrs);
+    }
+    let client = builder
         .https_only(!cfg!(test))
         .connect_timeout(Duration::from_secs(5))
         .user_agent(concat!("Hoot/", env!("CARGO_PKG_VERSION")))
@@ -183,6 +203,9 @@ fn transport_failure(error: ServiceError) -> Failure {
                     .map(retry::after_value)
                     .unwrap_or_default(),
             ),
+            StreamableHttpError::Client(e) if crate::egress::refused(e) => {
+                return Failure::Rejected(crate::egress::Refused.into());
+            }
             StreamableHttpError::Client(e) if e.is_connect() => Some(Duration::ZERO),
             _ => None,
         };

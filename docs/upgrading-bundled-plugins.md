@@ -44,8 +44,7 @@ An embedded installation that is missing from the binary and has no native
 replacement is handled the same way and listed as **No longer included**.
 
 Replacing a bundle with a native connection is a change of identity and
-scope. Review [the cutover checklist](native-mcp-cutover.md) and test the
-replacement in staging before you upgrade production.
+scope. Test the replacement in staging before you upgrade production.
 
 ## Set up the native replacement
 
@@ -53,7 +52,7 @@ Create each connection as a system account: a dedicated bot, service account
 or app credential whose access is safe for everyone in the channels you
 share it with. Native connections read and write as that shared account,
 never as the person who asked (see
-[Identity](native-mcp-cutover.md#identity-system-accounts-by-default)).
+[Identity](native-mcp-policy.md#identity-system-accounts-by-default)).
 
 1. Open **Apps → Connections → Replaced integrations** and choose **Add …
    connection**, or **Add connection → MCP server** and pick the starter.

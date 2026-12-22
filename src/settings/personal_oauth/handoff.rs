@@ -544,6 +544,53 @@ async fn authorization_receipt(
     Ok(())
 }
 
+/// The Linear account behind a member's current personal link.
+pub(crate) struct LinkedIdentity {
+    pub(crate) fence: GrantFence,
+    pub(crate) user: Uuid,
+    pub(crate) organization: Uuid,
+}
+
+/// Read who a member's current personal link belongs to. The sealed grant is
+/// opened only for its account and organization; its tokens are dropped
+/// unread and nothing is sent to the provider. `None` when personal OAuth is
+/// not configured, the member has no link for the current connection
+/// settings, or the link is for another organization than the configured one.
+pub(crate) async fn linked_identity(
+    app: &App,
+    member: &str,
+    connection: &str,
+) -> anyhow::Result<Option<LinkedIdentity>> {
+    if app.config.personal_oauth.is_none() {
+        return Ok(None);
+    }
+    let config = approved(app, PROVIDER)
+        .await
+        .map_err(|_| anyhow!("personal Linear authorization unavailable"))?;
+    let binding = PersonalBinding {
+        workspace: app.config.team_id.clone(),
+        workspace_generation: app.config.generation,
+        member: member.to_owned(),
+        provider: PROVIDER.into(),
+        connection: connection.to_owned(),
+    };
+    let store = personal_grants::PersonalStore::new(app, binding)?
+        .for_registration(config.registration(&app.config.public_url)?);
+    let Some((fence, raw)) = store.read().await? else {
+        return Ok(None);
+    };
+    let grant: VerifiedGrant = serde_json::from_str(&raw)?;
+    Ok(
+        (!grant.actor_id.is_nil() && grant.organization_id == config.organization_id).then_some(
+            LinkedIdentity {
+                fence,
+                user: grant.actor_id,
+                organization: grant.organization_id,
+            },
+        ),
+    )
+}
+
 /// A configured personal Linear handoff for tests: channel C1, team ENG and
 /// the paired Paws binding.
 #[cfg(test)]
@@ -600,4 +647,40 @@ pub(crate) async fn fixture(
     })?);
     store.replace(store.fence().await?, Some(&payload)).await?;
     Ok(())
+}
+
+/// Link `member` to a Linear account again, as a completed consent would, or
+/// unlink them when `linear_user` is `None`. Returns the new fence.
+#[cfg(test)]
+pub(crate) async fn relink_fixture(
+    app: &App,
+    member: &str,
+    linear_user: Option<Uuid>,
+) -> anyhow::Result<GrantFence> {
+    let config = app.config.personal_oauth.as_ref().unwrap();
+    let binding = PersonalBinding {
+        workspace: app.config.team_id.clone(),
+        workspace_generation: app.config.generation,
+        member: member.into(),
+        provider: PROVIDER.into(),
+        connection: CONNECTION.into(),
+    };
+    let store = personal_grants::PersonalStore::new(app, binding)?
+        .for_registration(config.registration(&app.config.public_url)?);
+    let payload = linear_user
+        .map(|actor_id| {
+            serde_json::to_string(&VerifiedGrant {
+                access_token: Zeroizing::new("linear-personal-token-fixture".into()),
+                refresh_token: Zeroizing::new("linear-refresh-token-fixture".into()),
+                expires_at: Utc::now().timestamp() + 600,
+                organization_id: config.organization_id,
+                actor_id,
+            })
+            .map(Zeroizing::new)
+        })
+        .transpose()?;
+    store
+        .replace(store.fence().await?, payload.as_ref().map(|p| p.as_str()))
+        .await?;
+    store.fence().await
 }

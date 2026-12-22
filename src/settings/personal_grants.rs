@@ -33,6 +33,25 @@ pub(super) enum WriteClaim {
     LookupOnly(Uuid),
 }
 
+pub(super) fn purpose(
+    kind: &str,
+    workspace_generation: i64,
+    member: &str,
+    connection: &str,
+    registration: &str,
+    extra: &str,
+) -> anyhow::Result<String> {
+    Ok(serde_json::to_string(&(
+        "personal-oauth/v1",
+        kind,
+        workspace_generation,
+        member,
+        connection,
+        registration,
+        extra,
+    ))?)
+}
+
 impl<'a> PersonalStore<'a> {
     pub(super) fn new(app: &'a App, binding: PersonalBinding) -> anyhow::Result<Self> {
         ensure!(
@@ -53,15 +72,14 @@ impl<'a> PersonalStore<'a> {
     }
 
     fn purpose(&self, kind: &str, extra: &str) -> anyhow::Result<String> {
-        Ok(serde_json::to_string(&(
-            "personal-oauth/v1",
+        purpose(
             kind,
             self.binding.workspace_generation,
             &self.binding.member,
             &self.binding.connection,
             &self.registration,
             extra,
-        ))?)
+        )
     }
 
     async fn lock_connection(&self, tx: &mut Transaction<'_, Postgres>) -> anyhow::Result<i64> {

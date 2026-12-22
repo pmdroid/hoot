@@ -9,6 +9,7 @@ use crate::{
             digest_state,
         },
     },
+    oauth_flow::{NATIVE_MCP, Presented},
 };
 use anyhow::{Context, ensure};
 use axum::{
@@ -334,7 +335,7 @@ async fn discover_metadata(
 }
 
 async fn list(State(app): State<App>, headers: HeaderMap) -> Private {
-    auth::require(&app, &headers, false).await?;
+    auth::require_read(&app, &headers).await?;
     let rows: Vec<(Uuid, i64, String, String)> = sqlx::query_as(
         "SELECT a.id,a.revision,a.display_name,a.resource
          FROM native_mcp_oauth_apps a JOIN workspace w USING(team_id,generation)
@@ -487,12 +488,14 @@ fn grant_purpose(scope: &Scope, endpoint: &str) -> anyhow::Result<String> {
     ))?)
 }
 
+type ConsentPin = (Option<String>, Option<Vec<u8>>);
+
 // Detect a newer consent attempt for this actor without touching the shared
 // connection revision or taking the workspace lock across provider I/O.
 async fn consent_pin(
     tx: &mut Transaction<'_, Postgres>,
     scope: &Scope,
-) -> Result<(Option<String>, Option<Vec<u8>>), ApiError> {
+) -> Result<ConsentPin, ApiError> {
     Ok(sqlx::query_as(
         "SELECT
             (SELECT state_digest FROM native_mcp_oauth_pending
@@ -528,10 +531,25 @@ async fn start(
     let verified = verify(&app, &admin, &first.specification.0, &first.resource)
         .await
         .map_err(|_| rejected())?;
+    let redirect = begin(&app, &admin, &scope, &pin, &verified).await?;
+    // Starting consent does not advance the shared connection revision, so the
+    // receipt repeats the revision this attempt is bound to.
+    private(json!({"url":redirect.as_str(),"revision":scope.connection_revision}))
+}
+
+// Record one pending attempt for this actor and return the consent URL.
+async fn begin(
+    app: &App,
+    admin: &auth::Session,
+    scope: &Scope,
+    pin: &ConsentPin,
+    verified: &Verified,
+) -> Result<Url, ApiError> {
+    let id = scope.connection;
     let mut tx = app.db.begin().await?;
-    auth::check_write(&mut tx, &admin).await?;
-    if binding(&mut tx, &app, id).await?.scope(&app, &admin, id) != scope
-        || consent_pin(&mut tx, &scope).await? != pin
+    auth::check_write(&mut tx, admin).await?;
+    if binding(&mut tx, app, id).await?.scope(app, admin, id) != *scope
+        || consent_pin(&mut tx, scope).await? != *pin
     {
         return Err(stale());
     }
@@ -542,11 +560,13 @@ async fn start(
         &app.config,
         BUNDLE_PROVIDER,
         scope.connection_revision,
-        &pending_purpose(&scope, &pending.state_digest)?,
+        &pending_purpose(scope, &pending.state_digest)?,
         &payload,
     )?;
-    // A new authorizing attempt invalidates both older in-flight exchanges
-    // and the previous token. No token is published until the winning claim.
+    // A new attempt replaces this actor's older in-flight attempt, so only the
+    // newest one can be claimed. The stored token is left in place: it stays
+    // usable until the winning callback replaces it, and an abandoned or
+    // failed attempt changes nothing.
     sqlx::query(
         "INSERT INTO native_mcp_oauth_pending(team_id,generation,connection_id,connection_revision,
            app_id,app_revision,actor,session_id,state_digest,key_id,nonce,ciphertext)
@@ -571,18 +591,8 @@ async fn start(
     .bind(sealed.ciphertext)
     .execute(&mut *tx)
     .await?;
-    sqlx::query(
-        "DELETE FROM native_mcp_oauth_grants
-         WHERE (team_id,generation,connection_id,actor)=($1,$2,$3,$4)",
-    )
-    .bind(&scope.team)
-    .bind(scope.generation)
-    .bind(id)
-    .bind(&scope.actor)
-    .execute(&mut *tx)
-    .await?;
     tx.commit().await?;
-    private(json!({"url":redirect.as_str(),"revision":scope.connection_revision}))
+    Ok(redirect)
 }
 
 #[derive(sqlx::FromRow)]
@@ -641,13 +651,19 @@ impl Token {
     fn parse(bytes: &[u8], app: &Application) -> anyhow::Result<Self> {
         let t: Self = serde_json::from_slice(bytes)?;
         ensure!(
-            t.token_type.eq_ignore_ascii_case("bearer")
-                && t.expires_in > 0
-                && valid_bearer(&t.access_token)
-                && t.scope.as_deref().is_none_or(|scope| scope.len() <= 2048
-                    && scope
-                        .split_ascii_whitespace()
-                        .all(|value| app.scopes.iter().any(|allowed| allowed == value))),
+            NATIVE_MCP
+                .token
+                .admits(&Presented {
+                    token_type: Some(&t.token_type),
+                    access: &t.access_token,
+                    refresh: None,
+                    expires_in: Some(t.expires_in),
+                    scope: t.scope.as_deref(),
+                })
+                .is_ok()
+                && t.scope.as_deref().is_none_or(|scope| scope
+                    .split_ascii_whitespace()
+                    .all(|value| app.scopes.iter().any(|allowed| allowed == value))),
             "unsupported OAuth access token, scope or lifetime"
         );
         Ok(t)
@@ -655,12 +671,7 @@ impl Token {
 }
 
 fn valid_bearer(token: &str) -> bool {
-    (1..=8000).contains(&token.len())
-        && token
-            .trim_end_matches('=')
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
-        && !token.starts_with('=')
+    NATIVE_MCP.token.text.accepts(token)
 }
 
 async fn finish(
@@ -739,17 +750,40 @@ async fn finish(
         &grant_purpose(&scope, &bound.resource)?,
         &token.access_token,
     )?;
+    publish(
+        app,
+        &admin,
+        &scope,
+        &digest,
+        &exchange.endpoint,
+        expires_at,
+        sealed,
+    )
+    .await
+}
+
+// Store the new token and consume the winning attempt in one transaction.
+// Until this commits, the actor's previous token is the one in use.
+async fn publish(
+    app: &App,
+    admin: &auth::Session,
+    scope: &Scope,
+    digest: &str,
+    token_endpoint: &Url,
+    expires_at: chrono::DateTime<Utc>,
+    sealed: Bundle,
+) -> Result<(), ApiError> {
     let mut tx = app.db.begin().await?;
-    auth::check_write(&mut tx, &admin).await?;
-    if binding(&mut tx, app, row.connection_id)
+    auth::check_write(&mut tx, admin).await?;
+    if binding(&mut tx, app, scope.connection)
         .await?
-        .scope(app, &admin, row.connection_id)
-        != scope
-        || !has_claim(&mut tx, &scope, &digest).await?
+        .scope(app, admin, scope.connection)
+        != *scope
+        || !has_claim(&mut tx, scope, digest).await?
     {
         return Err(stale());
     }
-    check_egress(&mut tx, app, &exchange.endpoint)
+    check_egress(&mut tx, app, token_endpoint)
         .await
         .map_err(|_| rejected())?;
     sqlx::query(
@@ -765,7 +799,7 @@ async fn finish(
         .bind(expires_at).bind(sealed.key_id).bind(sealed.nonce).bind(sealed.ciphertext)
         .execute(&mut *tx).await?;
     sqlx::query("DELETE FROM native_mcp_oauth_pending WHERE team_id=$1 AND generation=$2 AND state_digest=$3")
-        .bind(&scope.team).bind(scope.generation).bind(&digest).execute(&mut *tx).await?;
+        .bind(&scope.team).bind(scope.generation).bind(digest).execute(&mut *tx).await?;
     audit(
         &mut tx,
         &scope.team,
@@ -891,6 +925,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn native_oauth_token_rule_edges() {
+        let metadata = Application {
+            issuer: "https://issuer.example.org/".into(),
+            authorization_endpoint: "https://issuer.example.org/authorize".into(),
+            token_endpoint: "https://issuer.example.org/token".into(),
+            client_id: "fixture".into(),
+            scopes: vec!["read".into(), "tools".into()],
+            resource_metadata_url: None,
+        };
+        let result = json!({"token_type":"bearer","access_token":"fixture","expires_in":1});
+        let parsed = |change: &dyn Fn(&mut Value)| {
+            let mut changed = result.clone();
+            change(&mut changed);
+            Token::parse(&serde_json::to_vec(&changed).unwrap(), &metadata)
+        };
+        let accepted =
+            |key: &'static str, value: Value| parsed(&|data| data[key] = value.clone()).is_ok();
+        // The scope may be left out and may be narrower, in any order. A
+        // refresh token is never read.
+        assert!(parsed(&|_| {}).is_ok());
+        assert!(accepted("token_type", json!("BEARER")));
+        assert!(accepted("scope", json!(null)));
+        assert!(accepted("scope", json!("tools  read")));
+        assert!(accepted("scope", json!("")));
+        assert!(accepted("refresh_token", json!("not stored")));
+        assert!(accepted("access_token", json!("a".repeat(8000))));
+        assert!(accepted("access_token", json!("abc==")));
+        assert!(accepted("access_token", json!("a-._~+/9")));
+        let token = parsed(&|data| data["expires_in"] = json!(86_400)).unwrap();
+        assert_eq!(token.expires_in, 86_400);
+        for (key, bad) in [
+            ("scope", json!("read ".repeat(410))),
+            ("scope", json!(["read"])),
+            ("scope", json!("read,tools")),
+            ("access_token", json!("a".repeat(8001))),
+            ("access_token", json!("")),
+            ("access_token", json!("=abc")),
+            ("access_token", json!("ab=c")),
+            ("access_token", json!("two words")),
+            ("access_token", json!("semi;colon")),
+            ("access_token", json!(7)),
+            ("expires_in", json!(-1)),
+            ("expires_in", json!("600")),
+            ("expires_in", json!(600.5)),
+            ("expires_in", json!(null)),
+            ("token_type", json!(null)),
+            ("token_type", json!("")),
+        ] {
+            assert!(!accepted(key, bad.clone()), "{key}: {bad}");
+        }
+        for missing in ["token_type", "access_token", "expires_in"] {
+            assert!(
+                parsed(&|data| drop(data.as_object_mut().unwrap().remove(missing))).is_err(),
+                "{missing}"
+            );
+        }
+        assert!(Token::parse(b"[]", &metadata).is_err());
+        assert!(Token::parse(b"not json", &metadata).is_err());
+    }
+
     fn post(path: &str, data: &Value) -> Request<TestBody> {
         Request::post(path)
             .header(header::CONTENT_TYPE, "application/json")
@@ -1001,6 +1096,234 @@ mod tests {
             .fetch_one(&db)
             .await?;
         assert_eq!(tokens, 0);
+        Ok(())
+    }
+
+    const RESOURCE: &str = "https://mcp.example.org/tools";
+
+    fn reviewed() -> Application {
+        Application {
+            issuer: "https://issuer.example.org/".into(),
+            authorization_endpoint: "https://issuer.example.org/authorize".into(),
+            token_endpoint: "https://issuer.example.org/token".into(),
+            client_id: "synthetic".into(),
+            scopes: vec!["read".into()],
+            resource_metadata_url: None,
+        }
+    }
+
+    // The same check the routes run, on local documents instead of a fetch.
+    fn verified() -> anyhow::Result<Verified> {
+        let spec = reviewed();
+        let (resource, issuer) = spec.metadata_targets(RESOURCE)?;
+        spec.verify(
+            RESOURCE,
+            (
+                &resource,
+                &serde_json::to_vec(
+                    &json!({"resource":RESOURCE,"authorization_servers":[spec.issuer]}),
+                )?,
+            ),
+            (
+                &issuer,
+                &serde_json::to_vec(&json!({"issuer":spec.issuer,
+                    "authorization_endpoint":spec.authorization_endpoint,
+                    "token_endpoint":spec.token_endpoint,"response_types_supported":["code"],
+                    "token_endpoint_auth_methods_supported":["none"],
+                    "code_challenge_methods_supported":["S256"]}))?,
+            ),
+        )
+    }
+
+    fn done<T>(result: Result<T, ApiError>) -> anyhow::Result<T> {
+        result.map_err(|error| anyhow::anyhow!("{error:?}"))
+    }
+
+    // The database half of the Authorize route. Returns the consent state.
+    async fn authorize(app: &App, admin: &auth::Session, id: Uuid) -> anyhow::Result<String> {
+        let mut tx = app.db.begin().await?;
+        let scope = done(binding(&mut tx, app, id).await)?.scope(app, admin, id);
+        let pin = done(consent_pin(&mut tx, &scope).await)?;
+        tx.commit().await?;
+        let consent = done(begin(app, admin, &scope, &pin, &verified()?).await)?;
+        assert_eq!(
+            consent.origin().ascii_serialization(),
+            "https://issuer.example.org"
+        );
+        let state = consent.query_pairs().find(|(name, _)| name == "state");
+        Ok(state.context("consent URL has no state")?.1.into_owned())
+    }
+
+    async fn claim_state(
+        app: &App,
+        admin: &auth::Session,
+        application: Uuid,
+        state: &str,
+    ) -> Result<(), ApiError> {
+        let mut tx = app.db.begin().await?;
+        claim(&mut tx, app, admin, application, &digest_state(state)?).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    // The database half of a successful callback, after the provider answered.
+    async fn store(
+        app: &App,
+        admin: &auth::Session,
+        id: Uuid,
+        state: &str,
+        token: &str,
+    ) -> Result<(), ApiError> {
+        let mut tx = app.db.begin().await?;
+        let scope = binding(&mut tx, app, id).await?.scope(app, admin, id);
+        tx.commit().await?;
+        let sealed = Bundle::seal(
+            &app.config,
+            BUNDLE_PROVIDER,
+            scope.connection_revision,
+            &grant_purpose(&scope, RESOURCE)?,
+            token,
+        )?;
+        publish(
+            app,
+            admin,
+            &scope,
+            &digest_state(state)?,
+            &native_oauth::url(&reviewed().token_endpoint)?,
+            Utc::now() + chrono::TimeDelta::minutes(10),
+            sealed,
+        )
+        .await
+    }
+
+    async fn bearer(
+        app: &App,
+        admin: &auth::Session,
+        id: Uuid,
+        application: Uuid,
+    ) -> anyhow::Result<String> {
+        let headers = oauth_headers(app, admin, id, 1, RESOURCE, application).await?;
+        Ok(headers[mcp_http::header::AUTHORIZATION]
+            .to_str()?
+            .to_owned())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn native_oauth_restart_keeps_the_grant_until_a_callback_replaces_it(
+        db: PgPool,
+    ) -> anyhow::Result<()> {
+        let app = fixtures::app(db.clone()).await;
+        let headers = auth::admin_headers(&app).await;
+        let admin = done(auth::require(&app, &headers, true).await)?;
+        sqlx::query("UPDATE workspace SET active=true WHERE team_id=$1")
+            .bind(&app.config.team_id)
+            .execute(&db)
+            .await?;
+        let application = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO native_mcp_oauth_apps(team_id,generation,id,revision,display_name,resource,specification) VALUES ($1,$2,$3,1,'Synthetic app',$4,$5)")
+            .bind(&app.config.team_id).bind(app.config.generation).bind(application).bind(RESOURCE)
+            .bind(sqlx::types::Json(reviewed())).execute(&db).await?;
+        sqlx::query("INSERT INTO native_mcp_connections(team_id,generation,id,revision,display_name,endpoint,auth) VALUES ($1,$2,$3,1,'Synthetic tools',$4,$5)")
+            .bind(&app.config.team_id).bind(app.config.generation).bind(id).bind(RESOURCE)
+            .bind(json!({"kind":"oauth_app","app_id":application})).execute(&db).await?;
+        let authorized = || oauth_authorized(&app, &admin, id, 1, RESOURCE, application);
+        let grant = || async {
+            sqlx::query_as::<_, (i64, Vec<u8>)>(
+                "SELECT count(*) OVER (),nonce FROM native_mcp_oauth_grants WHERE connection_id=$1",
+            )
+            .bind(id)
+            .fetch_one(&db)
+            .await
+        };
+
+        // First authorization.
+        let first = authorize(&app, &admin, id).await?;
+        assert!(!done(authorized().await)?);
+        done(claim_state(&app, &admin, application, &first).await)?;
+        done(store(&app, &admin, id, &first, "first-token").await)?;
+        assert_eq!(
+            bearer(&app, &admin, id, application).await?,
+            "Bearer first-token"
+        );
+        let (_, original) = grant().await?;
+
+        // Starting again keeps the stored grant and the shared revision.
+        let second = authorize(&app, &admin, id).await?;
+        assert!(done(authorized().await)?);
+        assert_eq!(
+            bearer(&app, &admin, id, application).await?,
+            "Bearer first-token"
+        );
+        assert_eq!(grant().await?, (1, original.clone()));
+        let revision: i64 =
+            sqlx::query_scalar("SELECT revision FROM native_mcp_connections WHERE id=$1")
+                .bind(id)
+                .fetch_one(&db)
+                .await?;
+        assert_eq!(revision, 1);
+
+        // A newer attempt supersedes the abandoned one; neither touched the grant.
+        let third = authorize(&app, &admin, id).await?;
+        let superseded = claim_state(&app, &admin, application, &second).await;
+        assert_eq!(superseded.unwrap_err().status(), StatusCode::CONFLICT);
+        assert_eq!(grant().await?, (1, original.clone()));
+
+        // A callback the provider declined uses up its attempt and stores nothing.
+        let mut declined = Request::get(format!(
+            "/auth/mcp/{application}/callback?state={third}&error=access_denied"
+        ))
+        .body(TestBody::empty())?;
+        *declined.headers_mut() = headers.clone();
+        let declined = web::router(app.clone()).oneshot(declined).await?;
+        assert_eq!(
+            declined.headers()[header::LOCATION],
+            "/?connections&native_mcp_oauth=failed"
+        );
+        let used: bool = sqlx::query_scalar(
+            "SELECT claimed FROM native_mcp_oauth_pending WHERE connection_id=$1",
+        )
+        .bind(id)
+        .fetch_one(&db)
+        .await?;
+        assert!(used);
+        assert_eq!(
+            bearer(&app, &admin, id, application).await?,
+            "Bearer first-token"
+        );
+
+        // An exchange still in flight when a newer attempt starts cannot store its token.
+        let fourth = authorize(&app, &admin, id).await?;
+        let late = store(&app, &admin, id, &third, "late-token").await;
+        assert_eq!(late.unwrap_err().status(), StatusCode::CONFLICT);
+        assert_eq!(grant().await?, (1, original.clone()));
+
+        // An expired attempt cannot be claimed and leaves the grant alone.
+        sqlx::query("UPDATE native_mcp_oauth_pending SET expires_at=clock_timestamp()-interval '1 second' WHERE connection_id=$1")
+            .bind(id).execute(&db).await?;
+        let expired = claim_state(&app, &admin, application, &fourth).await;
+        assert_eq!(expired.unwrap_err().status(), StatusCode::CONFLICT);
+        assert_eq!(
+            bearer(&app, &admin, id, application).await?,
+            "Bearer first-token"
+        );
+
+        // The winning callback replaces the grant and consumes its attempt.
+        let fifth = authorize(&app, &admin, id).await?;
+        done(claim_state(&app, &admin, application, &fifth).await)?;
+        done(store(&app, &admin, id, &fifth, "second-token").await)?;
+        assert_eq!(
+            bearer(&app, &admin, id, application).await?,
+            "Bearer second-token"
+        );
+        let (rows, replaced) = grant().await?;
+        assert_eq!(rows, 1);
+        assert_ne!(replaced, original);
+        let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM native_mcp_oauth_pending")
+            .fetch_one(&db)
+            .await?;
+        assert_eq!(pending, 0);
         Ok(())
     }
 }

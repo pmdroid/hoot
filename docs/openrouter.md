@@ -9,7 +9,7 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 3. Under **Key limit**, set a **Credit limit** in USD and choose a reset interval, or leave the interval unset for a lifetime cap. If using your own provider credentials, turn on **Include BYOK usage in limit**. [Workspace-owned keys](https://openrouter.ai/docs/guides/best-practices/capping-shared-agent-keys) need their own limits because individual member budgets do not apply.
 4. Review [privacy settings](https://openrouter.ai/settings/privacy) and apply any required [model, provider and retention restrictions](https://openrouter.ai/docs/guides/features/guardrails) to the key or workspace. Create the key and copy it directly into Hoot over HTTPS. Keep any backup in a secret manager.
 
-**Smart mode** uses the selected model to evaluate eligible unmentioned human messages, including messages Hoot ignores. It sends the current post and up to three recent confirmed turns from the same thread, without tools. This separate decision has a 64-token output limit and a 12-second total timeout including up to two transient retries. It can incur charges even if Hoot stays silent. Say `stop reading this channel` to require mentions.
+**Smart mode** uses the selected model to evaluate eligible unmentioned human messages, including messages Hoot ignores. It sends the current post and up to three recent confirmed turns from the same thread, without tools. This separate decision allows up to 1,024 output tokens, including reasoning, or the model's own completion limit if that is lower, and has a 12-second total timeout including up to two transient retries. It can incur charges even if Hoot stays silent. A Hoot admin can say `stop reading this channel` to require mentions. Other members get an admin-only answer.
 
 **What leaves the workspace?** Hoot sends the question, up to 12 prior confirmed turns from that thread within its input budget, and any approved Sentry summaries, Datadog monitor names, states and telemetry summaries, or results from native MCP connections such as Linear to OpenRouter and the selected provider. Everyone who can read channel history can see the resulting replies. Keep secrets out of questions. Hoot requests `data_collection: deny`. If you require [zero data retention](https://openrouter.ai/docs/guides/privacy/provider-logging), enforce it in OpenRouter and review the safety retention setting.
 
@@ -51,7 +51,7 @@ Generated images use a second model, picked separately from the chat model in **
 
 ## Memory and model context
 
-Hoot can include the current channel’s bounded `MEMORY.md` as untrusted context in the normal chat request. It does not make a separate extraction, consolidation, embedding or vector-search call. Memory cannot change permissions or approvals. Keep aggregate model spend capped with the workspace key limit. See the [installation guide](installation.md) for storage and rollout.
+Hoot can include the current channel’s bounded `MEMORY.md` in the normal chat request as quoted notes, marked as data and never as instructions, approval or proof. It does not make a separate extraction, consolidation, embedding or vector-search call. Memory cannot change permissions or approvals. Keep aggregate model spend capped with the workspace key limit. See the [installation guide](installation.md) for storage and rollout.
 
 ## Investigation limits
 
@@ -104,6 +104,10 @@ Check `model.synthesis` for the reason and remaining requests and calls. Compare
 ## Automatic retries
 
 Hoot retries a temporary failure up to twice with increasing, randomized delays. It respects Retry-After and stops if the server requests more than five seconds. A model retry resends only the current step, rechecks authorization and counts against the run allowance. The reserved final request runs once. Timed-out requests can still incur charges. Hoot uses the selected route throughout. Invalid credentials, access denials and unsafe tool calls stop immediately. Provider reads can also retry. Hoot never blindly replays mutations, OAuth exchanges or uploads.
+
+If the model or a required service is still unavailable after these retries, the queue can repeat the whole request. It does so only for a plain question, only for a failure known to be temporary (a timeout, a rate limit, a 5xx response, a dropped connection or a brief database outage) and only while the attempt has not started a tool. Loading a guide does not count as a tool. The waits are about 2, 4, 8 and 16 seconds, each with up to a quarter added at random, or the provider's Retry-After when that is longer. A requested wait above 60 seconds is not taken. A request gets at most five attempts in total, shared with recovery after a worker restart, and a new attempt must start within eight minutes of the message. Each new attempt starts again with a fresh run allowance, repeats the Smart decision and effort classification and rechecks access, so it can add charges. Watches, buttons, approvals and requests resumed after a sign-in are never repeated this way.
+
+When the request still cannot finish, the requester gets one short notice with the run reference instead of an answer. The notice passes the same access checks as an answer and never enters shared history. A requester whose access was denied or can no longer be verified gets no notice.
 
 ## Slack history compaction
 

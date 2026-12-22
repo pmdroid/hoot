@@ -17,7 +17,7 @@ async fn grant_mapping(db: &PgPool) -> Result<()> {
 
 async fn apply(db: &PgPool, versions: std::ops::RangeInclusive<i64>) -> Result<()> {
     for m in MIGRATIONS.iter().filter(|m| versions.contains(&m.version)) {
-        sqlx::raw_sql(&m.sql).execute(db).await?;
+        sqlx::raw_sql(m.sql.clone()).execute(db).await?;
     }
     Ok(())
 }

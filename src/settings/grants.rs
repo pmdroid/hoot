@@ -14,8 +14,18 @@ use sqlx::{Postgres, Transaction};
 
 pub(crate) struct PgStore(pub App);
 
-fn purpose(connection: &str) -> anyhow::Result<String> {
+pub(super) fn purpose(connection: &str) -> anyhow::Result<String> {
     Ok(serde_json::to_string(&("plugin-grant/v1", connection))?)
+}
+
+/// Binds a pending sign-in's sealed PKCE verifier to its own row.
+fn verifier_purpose(digest: &str, connection: &str, session: &str) -> anyhow::Result<String> {
+    Ok(serde_json::to_string(&(
+        "plugin-oauth-state/verifier/v1",
+        digest,
+        connection,
+        session,
+    ))?)
 }
 
 const SELECT_GRANT: &str = "SELECT g.revision,g.key_id,g.nonce,g.ciphertext
@@ -63,13 +73,15 @@ impl PgStore {
         plugin: &str,
         connection: &str,
     ) -> anyhow::Result<Option<(i64, Zeroizing<String>)>> {
-        let bundle = sqlx::query_as::<_, Bundle>(&format!("{SELECT_GRANT} FOR UPDATE OF g"))
-            .bind(&self.0.config.team_id)
-            .bind(self.0.config.generation)
-            .bind(plugin)
-            .bind(connection)
-            .fetch_optional(&mut **tx)
-            .await?;
+        let bundle = sqlx::query_as::<_, Bundle>(sqlx::AssertSqlSafe(format!(
+            "{SELECT_GRANT} FOR UPDATE OF g"
+        )))
+        .bind(&self.0.config.team_id)
+        .bind(self.0.config.generation)
+        .bind(plugin)
+        .bind(connection)
+        .fetch_optional(&mut **tx)
+        .await?;
         bundle
             .map(|b| {
                 let value = b.open(&self.0.config, plugin, &purpose(connection)?)?;
@@ -135,10 +147,32 @@ impl Store for PgStore {
         sqlx::query("DELETE FROM plugin_oauth_state WHERE expires_at<now()")
             .execute(&self.0.db)
             .await?;
+        let sealed = p
+            .verifier
+            .as_deref()
+            .map(|verifier| {
+                Bundle::seal(
+                    &self.0.config,
+                    &p.plugin,
+                    0,
+                    &verifier_purpose(digest, &p.connection, &p.session)?,
+                    verifier,
+                )
+            })
+            .transpose()?;
+        let (key_id, nonce, ciphertext) = match sealed {
+            Some(sealed) => (
+                Some(sealed.key_id),
+                Some(sealed.nonce),
+                Some(sealed.ciphertext),
+            ),
+            None => (None, None, None),
+        };
         sqlx::query(
             "INSERT INTO plugin_oauth_state
-             (state_digest,team_id,generation,plugin_id,connection_id,session_id,writes,verifier,expires_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,to_timestamp($9))",
+             (state_digest,team_id,generation,plugin_id,connection_id,session_id,writes,
+              verifier_key_id,verifier_nonce,verifier_ciphertext,expires_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,to_timestamp($11))",
         )
         .bind(digest)
         .bind(&self.0.config.team_id)
@@ -147,7 +181,9 @@ impl Store for PgStore {
         .bind(&p.connection)
         .bind(&p.session)
         .bind(p.writes)
-        .bind(p.verifier.as_deref().map(String::as_str))
+        .bind(key_id)
+        .bind(nonce)
+        .bind(ciphertext)
         .bind(p.expires as f64)
         .execute(&self.0.db)
         .await?;
@@ -162,11 +198,22 @@ impl Store for PgStore {
         _now: i64,
     ) -> anyhow::Result<Option<Pending>> {
         // DELETE .. RETURNING consumes the state atomically across replicas.
-        let row: Option<(String, bool, Option<String>, i64)> = sqlx::query_as(
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            connection_id: String,
+            writes: bool,
+            verifier: Option<String>,
+            verifier_key_id: Option<String>,
+            verifier_nonce: Option<Vec<u8>>,
+            verifier_ciphertext: Option<Vec<u8>>,
+            expires: i64,
+        }
+        let row: Option<Row> = sqlx::query_as(
             "DELETE FROM plugin_oauth_state
              WHERE state_digest=$1 AND team_id=$2 AND generation=$3 AND plugin_id=$4
                AND session_id=$5 AND expires_at>now()
-             RETURNING connection_id,writes,verifier,extract(epoch from expires_at)::bigint",
+             RETURNING connection_id,writes,verifier,verifier_key_id,verifier_nonce,
+               verifier_ciphertext,extract(epoch from expires_at)::bigint AS expires",
         )
         .bind(digest)
         .bind(&self.0.config.team_id)
@@ -175,13 +222,36 @@ impl Store for PgStore {
         .bind(session)
         .fetch_optional(&self.0.db)
         .await?;
-        Ok(row.map(|(connection, writes, verifier, expires)| Pending {
+        let Some(row) = row else { return Ok(None) };
+        // A row written before migration 0091 still carries the plain column
+        // for its remaining minutes. New rows are sealed.
+        let verifier = match (
+            row.verifier_key_id,
+            row.verifier_nonce,
+            row.verifier_ciphertext,
+        ) {
+            (Some(key_id), Some(nonce), Some(ciphertext)) => Some(Zeroizing::new(
+                Bundle {
+                    key_id,
+                    revision: 0,
+                    nonce,
+                    ciphertext,
+                }
+                .open(
+                    &self.0.config,
+                    plugin,
+                    &verifier_purpose(digest, &row.connection_id, session)?,
+                )?,
+            )),
+            _ => row.verifier.map(Zeroizing::new),
+        };
+        Ok(Some(Pending {
             plugin: plugin.into(),
-            connection,
+            connection: row.connection_id,
             session: session.into(),
-            writes,
-            verifier: verifier.map(Zeroizing::new),
-            expires,
+            writes: row.writes,
+            verifier,
+            expires: row.expires,
         }))
     }
 
@@ -313,7 +383,7 @@ pub(super) async fn test_keys(
     let broker = Broker::new(
         broker::Registry::bundled(),
         std::sync::Arc::new(PgStore(app.clone())),
-        app.http.clone(),
+        app.egress.clone(),
     )
     .scoped(&json!({"site":site}))
     .paired(plugin, key)?;
@@ -470,21 +540,145 @@ pub(crate) async fn fixture_fields(app: &App, plugin: &str, revision: i64) -> an
     Ok(())
 }
 
-pub(crate) async fn paws_service_fields(
-    app: &App,
-    revision: i64,
-) -> anyhow::Result<crate::broker::store::Fields> {
-    let record = super::vault::load(app, crate::broker::paws::PLUGIN, crate::broker::SHARED)
-        .await?
-        .filter(|r| r.revision == revision)
-        .context("Paws connection changed")?;
-    Ok(record.fields)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::broker::store::Receipt;
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn a_pending_sign_in_keeps_its_verifier_sealed_to_its_own_row(
+        db: sqlx::PgPool,
+    ) -> anyhow::Result<()> {
+        let store = PgStore(crate::fixtures::app(db.clone()).await);
+        sqlx::query("INSERT INTO dashboard_session(id,actor,team_id,team_name,generation) VALUES ('s1','U1','T1','Team',1)")
+            .execute(&db)
+            .await?;
+        let verifier = "pkce-verifier-canary-0123456789abcdefghijkl";
+        let pending = |verifier: Option<&str>| Pending {
+            plugin: "http_fixture".into(),
+            connection: "shared".into(),
+            session: "s1".into(),
+            writes: false,
+            verifier: verifier.map(|v| Zeroizing::new(v.to_owned())),
+            expires: chrono::Utc::now().timestamp() + 600,
+        };
+
+        let first = "a".repeat(64);
+        store.put_state(&first, pending(Some(verifier))).await?;
+        let (plain, key_id, nonce, sealed): (Option<String>, String, Vec<u8>, Vec<u8>) =
+            sqlx::query_as(
+                "SELECT verifier,verifier_key_id,verifier_nonce,verifier_ciphertext
+                 FROM plugin_oauth_state WHERE state_digest=$1",
+            )
+            .bind(&first)
+            .fetch_one(&db)
+            .await?;
+        assert_eq!(plain, None);
+        assert_eq!(key_id, store.0.config.key_id);
+        assert_eq!(nonce.len(), 24);
+        assert!(
+            !sealed
+                .windows(verifier.len())
+                .any(|w| w == verifier.as_bytes())
+        );
+        let row: String =
+            sqlx::query_scalar("SELECT row_to_json(s)::text FROM plugin_oauth_state s")
+                .fetch_one(&db)
+                .await?;
+        assert!(!row.contains(verifier));
+        let taken = store
+            .take_state(&first, "http_fixture", "s1", 0)
+            .await?
+            .unwrap();
+        assert_eq!(taken.verifier.unwrap().as_str(), verifier);
+
+        // The sealed value opens only for the row it was written for.
+        let second = "b".repeat(64);
+        store.put_state(&first, pending(Some(verifier))).await?;
+        sqlx::query("UPDATE plugin_oauth_state SET state_digest=$2 WHERE state_digest=$1")
+            .bind(&first)
+            .bind(&second)
+            .execute(&db)
+            .await?;
+        assert!(
+            store
+                .take_state(&second, "http_fixture", "s1", 0)
+                .await
+                .is_err()
+        );
+        store.put_state(&first, pending(Some(verifier))).await?;
+        sqlx::query("UPDATE plugin_oauth_state SET connection_id='other' WHERE state_digest=$1")
+            .bind(&first)
+            .execute(&db)
+            .await?;
+        assert!(
+            store
+                .take_state(&first, "http_fixture", "s1", 0)
+                .await
+                .is_err()
+        );
+
+        // A sign-in without PKCE stores nothing, and one started before the
+        // sealed columns existed still finishes.
+        store.put_state(&first, pending(None)).await?;
+        let stored: i64 = sqlx::query_scalar(
+            "SELECT num_nonnulls(verifier,verifier_key_id,verifier_nonce,verifier_ciphertext)::bigint
+             FROM plugin_oauth_state WHERE state_digest=$1",
+        )
+        .bind(&first)
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(stored, 0);
+        let taken = store
+            .take_state(&first, "http_fixture", "s1", 0)
+            .await?
+            .unwrap();
+        assert!(taken.verifier.is_none());
+        sqlx::query(
+            "INSERT INTO plugin_oauth_state
+             (state_digest,team_id,generation,plugin_id,connection_id,session_id,writes,verifier,expires_at)
+             VALUES ($1,'T1',1,'http_fixture','shared','s1',false,'earlier',now()+interval '5 minutes')",
+        )
+        .bind(&second)
+        .execute(&db)
+        .await?;
+        let taken = store
+            .take_state(&second, "http_fixture", "s1", 0)
+            .await?
+            .unwrap();
+        assert_eq!(taken.verifier.unwrap().as_str(), "earlier");
+
+        // The rollback drops sign-ins the older binary could not finish,
+        // keeps the others, and lets `hoot migrate` apply 0091 again.
+        store.put_state(&first, pending(Some(verifier))).await?;
+        store.put_state(&second, pending(None)).await?;
+        sqlx::raw_sql(include_str!(
+            "../../migrations/rollback/0091_plugin_oauth_state_sealed_verifier.sql"
+        ))
+        .execute(&db)
+        .await?;
+        let left: Vec<String> =
+            sqlx::query_scalar("SELECT state_digest FROM plugin_oauth_state ORDER BY 1")
+                .fetch_all(&db)
+                .await?;
+        assert_eq!(left, std::slice::from_ref(&second));
+        let columns: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM information_schema.columns
+             WHERE table_name='plugin_oauth_state' AND column_name IN ('verifier_key_id','verifier_nonce','verifier_ciphertext')",
+        )
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(columns, 0);
+        crate::MIGRATIONS.run(&db).await?;
+        store.put_state(&first, pending(Some(verifier))).await?;
+        let taken = store
+            .take_state(&first, "http_fixture", "s1", 0)
+            .await?
+            .unwrap();
+        assert_eq!(taken.verifier.unwrap().as_str(), verifier);
+        Ok(())
+    }
 
     // Same scenarios as the offline broker tests, against PostgreSQL: two
     // App instances model two replicas sharing one database.

@@ -33,6 +33,7 @@ const live = { ...configured, revision: 4, channel: channel.id, active: true };
 type Api = {
   role: LoginSession["role"];
   settings: Settings;
+  queue: object;
   extraAdmin?: boolean;
   expectPost: (path: string, body: object | null, response: object | null, status?: number) => void;
 };
@@ -48,6 +49,23 @@ const test = base.extend<{ api: Api }>({
     const api: Api = {
       role: "owner",
       settings: empty,
+      queue: {
+        limits: { member_open_runs: 8, channel_open_runs: 24 },
+        totals: {
+          running: 0,
+          queued: 0,
+          waiting: 0,
+          paused: 0,
+          stalled: 0,
+          charged: 0,
+          oldest_queued_ms: null,
+          refused_last_hour: 0,
+          refused_by_reason: { actor_budget: 0, channel_budget: 0 },
+        },
+        channels: [],
+        runs: [],
+        truncated: false,
+      },
       expectPost(path, body, response, status = response === null ? 204 : 200) {
         writes.push({ path: "/api/" + path, body, response, status });
       },
@@ -150,6 +168,7 @@ const test = base.extend<{ api: Api }>({
             effective_timeout_secs: 12,
           },
         });
+      if (path === "/api/workspace/queue") return route.fulfill({ json: api.queue });
       if (path === "/api/apps/mcp-oauth-apps")
         return route.fulfill({ status: 404, json: { error: "Unavailable" } });
       if (path === "/api/apps/mcp-connections") return route.fulfill({ json: { connections: [] } });
@@ -586,18 +605,23 @@ test("channel writes default to allowed but admins can require confirmation", as
   api.expectPost("channel/actions", read, { available, version: "a", allow_all: true, tools: [] });
   api.expectPost(
     "channel/actions",
-    { ...read, version: "a", allow_all: false, tools: [] },
+    { ...read, version: "a", allow_all: false, tools: [], after_outside: [] },
     { available, version: "b", allow_all: false, tools: [] },
   );
   api.expectPost(
     "channel/actions",
-    { ...read, version: "b", allow_all: false, tools: [available[0]] },
+    { ...read, version: "b", allow_all: false, tools: [available[0]], after_outside: [] },
     { available, version: "c", allow_all: false, tools: [available[0]] },
   );
   api.expectPost(
     "channel/actions",
-    { ...read, version: "c", allow_all: true, tools: [] },
-    { available, version: "d", allow_all: true, tools: [] },
+    { ...read, version: "c", allow_all: true, tools: [], after_outside: [] },
+    { available, version: "d", allow_all: true, tools: [], after_outside: [] },
+  );
+  api.expectPost(
+    "channel/actions",
+    { ...read, version: "d", allow_all: true, tools: [], after_outside: [available[0]] },
+    { available, version: "e", allow_all: true, tools: [], after_outside: [available[0]] },
   );
   await page.goto("/?setup_channel=C123");
   await button(page, /^Review write approvals$/).click();
@@ -618,13 +642,43 @@ test("channel writes default to allowed but admins can require confirmation", as
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.screenshot({ path: process.env.HOOT_WRITE_CONFIRMATION_SCREENSHOT });
   }
-  await page.getByRole("checkbox", { name: "tracker/create" }).check();
+  await page.getByRole("checkbox", { name: "tracker/create", exact: true }).check();
   await save.click();
   await expect(save).toBeDisabled();
   await confirm.uncheck();
   await save.click();
   await expect(page.getByText("Write approvals saved.")).toBeVisible();
-  await expect(page.getByRole("checkbox", { name: "tracker/create" })).toHaveCount(0);
+  await expect(page.getByRole("checkbox", { name: "tracker/create", exact: true })).toHaveCount(0);
+  // A run that holds outside content asks again unless the tool is excepted.
+  const still = page.getByRole("checkbox", { name: "tracker/create after outside content" });
+  await expect(still).not.toBeChecked();
+  await still.check();
+  await save.click();
+  await expect(save).toBeDisabled();
+  await expect(still).toBeChecked();
+});
+
+test("paid and delegated tools are listed apart and take no exception", async ({ page, api }) => {
+  api.settings = live;
+  const read = { channel: channel.id };
+  api.expectPost("channel", read, channel);
+  api.expectPost("channel/actions", read, {
+    available: ["tracker/create", "agents/start_task"],
+    always_ask: ["agents/start_task"],
+    version: "a",
+    allow_all: true,
+    tools: [],
+    after_outside: [],
+  });
+  await page.goto("/?setup_channel=C123");
+  await button(page, /^Review write approvals$/).click();
+  await expect(page.getByText(/Always confirmed, because they start paid/)).toContainText(
+    "agents/start_task",
+  );
+  await expect(
+    page.getByRole("checkbox", { name: "tracker/create after outside content" }),
+  ).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: /agents\/start_task/ })).toHaveCount(0);
 });
 
 test("a member never loads the connections inventory", async ({ page, api }) => {
@@ -662,7 +716,7 @@ test("General saves new-channel defaults without editing existing channels", asy
 }) => {
   const defaults = { mode: "mentions", mode_locked: false };
   api.settings = { ...live, channel_defaults: defaults };
-  const changed = { mode: "smart_sleeping", mode_locked: true };
+  const changed = { mode: "smart_sleeping", mode_locked: false };
   api.expectPost(
     "settings/channel-defaults",
     { revision: live.revision, ...changed },
@@ -674,7 +728,13 @@ test("General saves new-channel defaults without editing existing channels", asy
   );
   await page.goto("/?settings=general");
   await page.getByRole("combobox", { name: "Default participation" }).selectOption(changed.mode);
-  await page.getByRole("combobox", { name: "Who can change participation?" }).selectOption("true");
+  // Participation is always admin-only, so the defaults offer no choice about it.
+  await expect(page.getByRole("combobox", { name: "Who can change participation?" })).toHaveCount(
+    0,
+  );
+  await expect(
+    page.getByText(/Only Hoot admins can change a channel’s participation/),
+  ).toBeVisible();
   await page.getByRole("button", { name: "Save channel defaults" }).click();
   await expect(page.getByText("Channel defaults saved.")).toBeVisible();
   await expect(page.getByRole("combobox", { name: "Default participation" })).toHaveValue(
@@ -834,6 +894,68 @@ test("advanced settings show availability without activating a paused channel", 
   await expect(status).toBeDisabled();
   await expect(availability.getByText(/Workspace pause currently deactivates/)).toBeVisible();
   await expect(availability.getByRole("button", { name: "Resume Hoot" })).toHaveCount(0);
+});
+
+test("advanced settings list the queue without message content", async ({ page, api }) => {
+  api.settings = live;
+  api.queue = {
+    limits: { member_open_runs: 8, channel_open_runs: 24 },
+    totals: {
+      running: 1,
+      queued: 2,
+      waiting: 0,
+      paused: 0,
+      stalled: 0,
+      charged: 3,
+      oldest_queued_ms: 125_000,
+      refused_last_hour: 4,
+      refused_by_reason: { actor_budget: 3, channel_budget: 1 },
+    },
+    channels: [
+      {
+        channel: "C1",
+        name: "incidents",
+        running: 1,
+        queued: 2,
+        waiting: 0,
+        paused: 0,
+        stalled: 0,
+        charged: 3,
+        oldest_queued_ms: 125_000,
+        refused_last_hour: 4,
+      },
+    ],
+    runs: [
+      {
+        id: "0190a000-0000-7000-8000-000000000001",
+        reference: "0190a000",
+        channel: "C1",
+        actor: "U2",
+        stage: "read",
+        state: "running",
+        kind: "mention",
+        attempts: 1,
+        charged: true,
+        age_ms: 42_000,
+      },
+    ],
+    truncated: false,
+  };
+  await page.goto("/?settings=advanced");
+  const queue = page.getByRole("region", { name: "Queue" });
+  await expect(queue.getByText("1 running, 2 queued")).toBeVisible();
+  await expect(
+    queue.getByText(/Refused in the last hour: 4 \(3 member limit, 1 channel limit\)/),
+  ).toBeVisible();
+  const channels = queue.getByRole("table", { name: "Channels" });
+  await expect(channels.getByRole("row", { name: /#incidents/ })).toContainText("3 of 24");
+  const run = queue
+    .getByRole("table", { name: "Open requests" })
+    .getByRole("row", { name: /0190a000/ });
+  await expect(run).toContainText("Mention");
+  await expect(run).toContainText("Running");
+  await expect(run).toContainText("42 s");
+  await expect(queue.getByRole("button", { name: "Refresh" })).toBeEnabled();
 });
 
 test("managed security fields cannot be submitted", async ({ page, api }) => {
@@ -1074,7 +1196,6 @@ test("an admin picks the image model and sees the spend limits", async ({ page, 
   api.expectPost("models", {}, { models });
   api.expectPost("image-models", {}, { models: [{ id: "maker/painter", name: "Painter" }] });
   api.expectPost("settings/image-model", { revision: 4, model: "maker/painter" }, picked);
-  api.expectPost("models", {}, { models }); // Primary picker after saving.
 
   await page.setViewportSize(desktopViewport);
   await page.goto("/?settings=intelligence");
@@ -1150,7 +1271,6 @@ test("workspace admins can turn independent review off and choose a separate mod
     { revision: 5, mode: "selected", model: chat.id },
     selected,
   );
-  api.expectPost("models", {}, { models }); // Primary picker after saving.
   api.expectPost("models", {}, { models }); // Saved reviewer picker after saving.
 
   await page.setViewportSize(desktopViewport);

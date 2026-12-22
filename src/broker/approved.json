@@ -401,6 +401,43 @@
             "params.org": "org",
             "params.project": "project"
           }
+        },
+        "citations": {
+          "values": {
+            "org": {
+              "kind": "label"
+            },
+            "project_id": {
+              "kind": "number"
+            },
+            "environment": {
+              "kind": "name",
+              "not": [
+                "None"
+              ]
+            },
+            "issue": {
+              "kind": "number"
+            }
+          },
+          "links": [
+            {
+              "link": "https://{org}.sentry.io/issues/{issue}/?project={project_id}&environment={environment}",
+              "label": "Sentry #{issue}"
+            },
+            {
+              "link": "https://{org}.sentry.io/issues/?project={project_id}&environment={environment}",
+              "label": "Sentry issues"
+            },
+            {
+              "link": "https://{org}.sentry.io/issues/?project={project_id}",
+              "label": "Sentry issues"
+            },
+            {
+              "link": "https://{org}.sentry.io/releases/?project={project_id}",
+              "label": "Sentry releases"
+            }
+          ]
         }
       },
       "routes": {

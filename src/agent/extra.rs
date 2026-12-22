@@ -144,7 +144,10 @@ impl Context {
             && call.writes
             && summary.data.get("clarification").is_none()
         {
-            match crate::settings::approvals::reserve(app, job, call, &summary.data).await {
+            // Read before this call's own result can mark the run.
+            let outside = self.notes.lock().unwrap().outside.entered();
+            match crate::settings::approvals::reserve(app, job, call, &summary.data, outside).await
+            {
                 Ok(Some(receipt)) => {
                     let row = worker::plugin(app, job, call, Some((&summary.data, receipt)))
                         .await
@@ -198,26 +201,26 @@ impl Context {
 }
 
 impl Context {
-    /// A native write proposed by the model. `outside` says that native MCP
-    /// or other outside content already entered this run.
+    /// A native write proposed by the model. `after_read` says that native or
+    /// imported MCP content already entered this turn.
     pub(super) async fn invoke_native(
         &self,
         call: NativeWrite,
-        outside: bool,
+        after_read: bool,
     ) -> Result<ToolOutput, Failure> {
         if self.failure.get().is_some() || !call.valid() {
             return Err(Failure::Model);
         }
-        Ok(self.native_write(call, outside).await)
+        Ok(self.native_write(call, after_read).await)
     }
 
     /// An approved native MCP write, run as the connection's shared account.
     /// The channel write policy decides, as for a plugin write, whether it
     /// runs now or waits for the requester's confirmation on the exact
-    /// preview. After outside content entered the run, it always waits,
-    /// whatever the policy exempts. Every refusal is data for the model,
+    /// preview. After native or imported MCP content entered the turn, it
+    /// always waits, whatever the policy exempts. Every refusal is data for the model,
     /// never a retry.
-    async fn native_write(&self, call: NativeWrite, outside: bool) -> ToolOutput {
+    async fn native_write(&self, call: NativeWrite, after_read: bool) -> ToolOutput {
         use crate::settings::native_mcp_channel::{self as native, WriteRefusal, Written};
         let text = |status: &str, note: &str| {
             ToolOutput::text(json!({"status":status,"note":note}).to_string())
@@ -241,11 +244,13 @@ impl Context {
                 );
             }
         };
-        let reserved = if outside {
+        // Read before this call's own result can mark the run.
+        let outside = self.notes.lock().unwrap().outside.entered();
+        let reserved = if after_read {
             // Content the model read may have shaped these arguments.
             Ok(None)
         } else {
-            crate::settings::approvals::reserve_native(app, job, &call, &target).await
+            crate::settings::approvals::reserve_native(app, job, &call, &target, outside).await
         };
         match reserved {
             Ok(Some(receipt)) => {
@@ -342,7 +347,8 @@ impl Context {
                 );
             }
         };
-        match crate::settings::approvals::reserve_handoff(app, job, &call).await {
+        let outside = self.notes.lock().unwrap().outside.entered();
+        match crate::settings::approvals::reserve_handoff(app, job, &call, outside).await {
             Ok(Some(receipt)) => {
                 return match handoff::commit(app, job, &call, &target, receipt).await {
                     Ok(row) => {
@@ -475,7 +481,7 @@ macro_rules! tools{
         pub(super) fn host_owned(name:&str)->bool{
             [$(($name,$bind)),*].iter().any(|(n,b)|*n==name&&b.is_empty())
         }
-        pub(super) fn register(mut builder:rig::AgentBuilder,ctx:&Context,admin:bool)->rig::AgentBuilder{
+        pub(super) fn register(mut builder:rig_agent::AgentBuilder,ctx:&Context,admin:bool)->rig_agent::AgentBuilder{
             $($(if $bind.is_empty(){
                 struct Handler(Context);
                 impl Tool for Handler{
@@ -485,7 +491,7 @@ macro_rules! tools{
                     type Error=Failure;
                     fn description(&self)->String{format!("{} Example arguments: {}",$desc,json!($example))}
                     fn parameters(&self)->Value{
-                        let mut schema=rig::schemars::schema_for!($args);
+                        let mut schema=rig_core::schemars::schema_for!($args);
                         schema.remove("$schema");
                         schema.remove("title");
                         // Schemars omits properties for an empty argument struct.
@@ -496,7 +502,8 @@ macro_rules! tools{
                         schema.to_value()
                     }
                     async fn call(&self,_:&mut ToolContext,args:$args)->Result<ToolOutput,Failure>{
-                        self.0.invoke(Action::$variant(args)).await
+                        // Large. Kept on the heap, not in every caller's frame.
+                        Box::pin(self.0.invoke(Action::$variant(args))).await
                     }
                 }
                 if (admin || !settings_tool($name))

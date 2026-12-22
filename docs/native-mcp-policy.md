@@ -131,19 +131,23 @@ a keyless server), never as the person who asked.
   off. A channel that shares several connections has one grant, and one
   switch, per connection.
 - It runs only for a person's request, not a scheduled or watch run.
-- In a turn where outside content has already entered the run (a native MCP
-  read or write result, or an imported MCP reference), the write can still be
-  proposed, so a look-up and a create work in one turn. It then always waits
-  for the requester to confirm the exact call on a card, even if the channel's
-  write policy exempts that tool. Plugin writes, visuals and staged changes
-  stay unavailable in such a turn.
+- In a turn where a native MCP read or write result, or an imported MCP
+  reference, has already entered the run, the write can still be proposed, so
+  a look-up and a create work in one turn. It then always waits for the
+  requester to confirm the exact call on a card, even if the channel's write
+  policy exempts that tool. Plugin writes, visuals and staged changes stay
+  unavailable in such a turn.
 - It needs the requester's confirmation by default. It runs without a
-  confirmation card only where the channel's saved write policy (**Review
-  write approvals**) requires confirmation and lists its key,
-  `native-mcp/{approval id}/{tool}`, as an exception. A channel that never
-  saved a policy, or one whose policy lets all (plugin) writes run without
-  asking, still asks for every native write. The key names the approval, so a
-  new approval never inherits an exception listed for an earlier one.
+  confirmation card only where the channel's saved write policy (**Channel
+  actions**) lists its key, `native-mcp/{approval id}/{tool}`, as an
+  exception. A channel that never saved a policy, or one whose policy lets all
+  (plugin) writes run without asking, still asks for every native write. The
+  key names the approval, so a new approval never inherits an exception listed
+  for an earlier one.
+- Once other outside content has entered the run, such as earlier thread
+  messages or a plugin read, the write asks again unless its key is also
+  excepted for that (see
+  [channel write approvals](slack.md#channel-write-approvals)).
 
 Before Hoot shows the confirmation or runs the write, it checks the reviewed
 input schema and the policy's argument rules. A denied write is never shown or sent. The
@@ -263,6 +267,19 @@ failing on a large read:
 { "tools": { "*": { "result": { "max_text_bytes": 16000 } } } }
 ```
 
+## Identity: system accounts by default
+
+A native connection acts as its own shared account: the header credential an
+administrator saved, or no credential for a keyless server. Reads and writes
+both run as that account, so create and update operations appear as the
+connection's bot or service user, not as the person who asked. A write never
+uses a personal sign-in and never falls back between a person and the shared
+account. Scope the shared credential to what the channel may change.
+
+The exception is acting as the requester. Today that is the Linear plugin's
+path where a person assigns or delegates an issue to an agent, which must
+happen as that person. Keep that path on the Linear plugin.
+
 ## What a policy does not do
 
 - It does not enable writes. The channel's write switch and write policy
@@ -275,5 +292,5 @@ failing on a large read:
 - It does not change an existing approval. Revoke and approve again to add or
   change a policy.
 - It is not a parser for each provider's query language. Pin structured
-  arguments where the tool has them, and test denials in staging as the
-  [cutover checklist](native-mcp-cutover.md) describes.
+  arguments where the tool has them, and test denials in staging
+  before you switch over.

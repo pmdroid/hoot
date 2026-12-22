@@ -1,5 +1,6 @@
 {
   "src/agent/plugin.rs": 1,
+  "src/auth.rs": 1,
   "src/broker.rs": 1,
   "src/broker/manifest.rs": 1,
   "src/config.rs": 24,

@@ -225,7 +225,7 @@ async function dashboard(
     if (withOAuth && pathname === path + "/" + id + "/oauth" && request.method() === "POST") {
       writes.push({ path: pathname, body: request.postDataJSON() });
       expect.soft(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
-      if (nativeOAuth) nativeOAuth.revision++;
+      // Like the server, starting sign-in keeps the saved revision.
       return route.fulfill({
         json: {
           url: "https://oauth.example.test/authorize?state=synthetic",
@@ -741,6 +741,59 @@ test("registers a public OAuth app, then authorizes only the matching native con
   expect(log.writes[2]).toEqual({ path: path + "/" + id + "/oauth", body: { revision: 1 } });
   expect(log.writes).toHaveLength(4);
   expect(log.writes[3]?.path).toBe(path + "/" + id + "/discover");
+  expect(log.errors).toEqual([]);
+});
+
+test("Authorize with OAuth opens the provider and keeps the saved revision", async ({ page }) => {
+  const log = await dashboard(page, true, true);
+  const consent = "https://oauth.example.test/authorize?state=synthetic";
+  let receipt = { url: consent, revision: 4 };
+  const starts: unknown[] = [];
+  let opened: string | undefined;
+  await page.route("**" + path, (route) =>
+    route.request().method() === "GET"
+      ? route.fulfill({
+          json: {
+            connections: [
+              {
+                id,
+                revision: 3,
+                display_name: "Example OAuth",
+                endpoint: "https://example.test/mcp",
+                auth: { kind: "oauth_app", app_id: approvalId },
+                status: "needs_authorization",
+              },
+            ],
+          },
+        })
+      : route.fallback(),
+  );
+  await page.route("**" + path + "/" + id + "/oauth", (route) => {
+    starts.push(route.request().postDataJSON());
+    return route.fulfill({ json: receipt });
+  });
+  await page.route("https://oauth.example.test/**", (route) => {
+    opened ??= route.request().url();
+    return route.fulfill({ contentType: "text/html", body: "<title>Provider sign-in</title>" });
+  });
+  await page.goto("/?connections");
+  const row = await manageSaved(page, "Example OAuth");
+  const authorize = row.getByRole("button", { name: "Authorize with OAuth" });
+  const failed = page.getByText("Hoot could not start OAuth sign-in.");
+
+  // A receipt for a different revision is not followed.
+  await authorize.click();
+  await expect(failed).toBeVisible();
+  await expect(row.getByText("Needs authorization")).toBeVisible();
+  expect(opened).toBeUndefined();
+
+  // The server repeats the revision it was sent, and the browser leaves for the provider.
+  receipt = { url: consent, revision: 3 };
+  await authorize.click();
+  await page.waitForURL(consent);
+  await expect(page).toHaveTitle("Provider sign-in");
+  expect(opened).toBe(consent);
+  expect(starts).toEqual([{ revision: 3 }, { revision: 3 }]);
   expect(log.errors).toEqual([]);
 });
 

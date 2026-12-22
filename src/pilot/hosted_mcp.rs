@@ -625,18 +625,32 @@ async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
     assert_eq!(writes.lock().unwrap().len(), 1);
     assert_eq!(receipt(drifted).await?.as_deref(), Some("failed"));
 
-    // Without confirmation (the channel allows it), an ambiguous answer is
-    // recorded as uncertain and not retried.
+    // The earlier turns of this thread are outside content, so an exempted
+    // write still asks, as a plugin write does.
     let review = p
         .post("/api/channel/actions", json!({"channel":"C1"}))
         .await?;
+    let exempted = p
+        .post(
+            "/api/channel/actions",
+            json!({"channel":"C1","version":review["version"],"allow_all":false,"tools":[key]}),
+        )
+        .await?;
+    let asked = ask_write(10, args.clone()).await?;
+    let card = proposal(asked).await?.expect("outside content asks again");
+    assert!(card["always"].is_null());
+    assert_eq!(writes.lock().unwrap().len(), 1);
+
+    // Without confirmation (the channel allows it even then), an ambiguous
+    // answer is recorded as uncertain and not retried.
     p.post(
         "/api/channel/actions",
-        json!({"channel":"C1","version":review["version"],"allow_all":false,"tools":[key]}),
+        json!({"channel":"C1","version":exempted["version"],"allow_all":false,"tools":[key],
+               "after_outside":[key]}),
     )
     .await?;
     mode.store(BROKEN, Ordering::SeqCst);
-    let broken = ask_write(10, args.clone()).await?;
+    let broken = ask_write(11, args.clone()).await?;
     mode.store(NORMAL, Ordering::SeqCst);
     assert!(proposal(broken).await?.is_none());
     assert_eq!(writes.lock().unwrap().len(), 2);
@@ -655,7 +669,7 @@ async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
     );
 
     // The listed exception runs at once and returns only text.
-    let direct = ask_write(11, args.clone()).await?;
+    let direct = ask_write(12, args.clone()).await?;
     assert!(proposal(direct).await?.is_none());
     assert_eq!(writes.lock().unwrap().len(), 3);
     let conversation = p.providers.prompts.lock().unwrap().last().unwrap()["messages"].to_string();
@@ -736,14 +750,14 @@ async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
         json!({"channel":"C1","version":review["version"],"allow_all":false,"tools":[]}),
     )
     .await?;
-    let revoked = ask_write(12, args.clone()).await?;
+    let revoked = ask_write(13, args.clone()).await?;
     assert!(proposal(revoked).await?.is_some());
     p.post(
         &format!("{base}/{connection}/approval/revoke"),
         json!({"id":approval_id}),
     )
     .await?;
-    p.ask(13, "U1", &format!("confirm {revoked}")).await?;
+    p.ask(14, "U1", &format!("confirm {revoked}")).await?;
     assert_eq!(writes.lock().unwrap().len(), 4);
     assert_eq!(receipt(revoked).await?, None);
     task.abort();
@@ -1197,9 +1211,15 @@ async fn hosted_mcp_writes_ask_by_default_unless_listed(db: PgPool) -> Result<()
                 choices.clear();
                 choices.extend([batch(&[(&note, args)]), smart_reply("Done.")]);
             }
-            let id = p
-                .ask(n, "U1", &format!("{NOTE_TEXT} titled Synthetic note"))
-                .await?;
+            let mut event = question(n, "U1", &format!("{NOTE_TEXT} titled Synthetic note"));
+            event.ts = format!("400.{n:06}");
+            event.root = event.ts.clone();
+            event.mention = true;
+            assert!(queue::admit(&p.app, &event).await?);
+            let read = p.take(Stage::Read).await?;
+            worker::process(&p.app, &read).await?;
+            p.step(Stage::Send).await?;
+            let id = read.id;
             anyhow::Ok(
                 sqlx::query_scalar::<_, Option<Value>>(
                     "SELECT proposal FROM queue_runs WHERE id=$1",

@@ -75,7 +75,8 @@ async fn plain_memory_job_tools_save_only_in_explicit_channel_turns(db: PgPool) 
         )]),
         smart_reply("I updated MEMORY.md."),
     ]);
-    p.ask(1, "U1", "Edit MEMORY.md: replace Redis with Postgres.")
+    let draft = p
+        .ask(1, "U1", "Edit MEMORY.md: replace Redis with Postgres.")
         .await?;
     {
         let prompts = p.providers.prompts.lock().unwrap();
@@ -91,29 +92,63 @@ async fn plain_memory_job_tools_save_only_in_explicit_channel_turns(db: PgPool) 
             }));
         }
         assert!(prompts[1].to_string().contains("Uses Redis."));
+        assert!(prompts[1].to_string().contains(crate::recall::QUOTED));
+        // The model is told its change is only a draft.
+        assert!(prompts[2].to_string().contains("Nothing has been saved."));
     }
-    assert!(
-        p.slack
-            .sent
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .3
-            .contains("updated")
-    );
+    // The requester sees the exact lines, and nothing is written yet.
+    let card = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
+    assert!(card.starts_with("Proposed action\nChange this channel’s MEMORY.md."));
+    assert!(card.contains("\n- Uses Redis.\n+ Uses Postgres.\nOnly you can approve"));
     let scope = Scope::channel(&p.app, "C1").unwrap();
-    let mut conn = p.app.db.acquire().await?;
-    let doc = scope.read(&p.app, &mut conn).await.unwrap();
+    let read = || async {
+        let mut conn = p.app.db.acquire().await?;
+        anyhow::Ok(scope.read(&p.app, &mut conn).await.unwrap())
+    };
+    assert_eq!(read().await?.markdown, "# Checkout\nUses Redis.");
+    let proposal: Value = sqlx::query_scalar("SELECT proposal FROM queue_runs WHERE id=$1")
+        .bind(draft)
+        .fetch_one(&p.app.db)
+        .await?;
+    assert_eq!(proposal["action"]["Memory"]["revision"], 1);
+    assert!(!proposal.to_string().contains("Postgres"));
+    // Someone else cannot approve it.
+    p.ask(2, "U2", &format!("confirm {draft}")).await?;
+    assert_eq!(read().await?.revision, 1);
+    p.ask(3, "U1", &format!("confirm {draft}")).await?;
+    assert!(
+        p.slack.updates.lock().unwrap().last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("✅ MEMORY.md updated\nApproved by `@U1`")
+    );
+    let doc = read().await?;
     assert_eq!(doc.markdown, "# Checkout\nUses Postgres.");
     assert_eq!(doc.revision, 2);
+    // The dashboard shows who approved the change and how it was made.
+    let mut request = Request::get("/api/channels/C1/memory-changes").body(Body::empty())?;
+    request.headers_mut().extend(p.headers.clone());
+    let response = web::router(p.app.clone()).oneshot(request).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let history: Value = serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await?)?;
+    assert_eq!(history["channel"], "C1");
+    let changes = history["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1, "{history}");
+    assert_eq!(changes[0]["revision"], 2);
+    assert_eq!(changes[0]["actor"], "U1");
+    assert_eq!(changes[0]["source"], "approved_draft");
+    assert_eq!(changes[0]["kind"], "edit");
+    assert_eq!(changes[0]["bytes_before"], 22);
+    assert_eq!(changes[0]["bytes_after"], 25);
+    assert!(changes[0]["at"].is_string());
+    assert!(!history.to_string().contains("Postgres"));
     p.providers.prompts.lock().unwrap().clear();
     p.providers
         .choices
         .lock()
         .unwrap()
         .push_back(smart_reply("Uses Postgres."));
-    p.ask(2, "U2", "What is checkout using now?").await?;
+    p.ask(4, "U2", "What is checkout using now?").await?;
     let prompts = p.providers.prompts.lock().unwrap();
     let prompt = prompts.last().unwrap();
     let wire = prompt["messages"]
@@ -320,5 +355,85 @@ async fn channel_memory_turns_follow_the_thread_and_document_revision(db: PgPool
     seed(&p, "Checkout moved.").await?;
     assert!(crate::recall::recheck(&p.app, &job).await.is_err());
     assert!(queue::history(&p.app, &job).await?.is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_drafted_memory_change_is_refused_once_the_document_moved_on(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    seed(&p, "Deploys happen on Tuesdays.").await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("memory_read", json!({}))]),
+        batch(&[
+            (
+                "memory_append",
+                json!({"revision":1,"markdown":"Releases need two reviews."}),
+            ),
+            (
+                "memory_write",
+                json!({"revision":1,"markdown":"A second change in the same turn."}),
+            ),
+        ]),
+        smart_reply("Please approve the change."),
+    ]);
+    let draft = p
+        .ask(1, "U1", "Remember that releases need two reviews.")
+        .await?;
+    let card = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
+    assert!(
+        card.contains("\n+ Releases need two reviews.\nOnly you can approve"),
+        "{card}"
+    );
+    // One card carries one change. The second was not drafted.
+    assert!(!card.contains("second change"));
+    assert!(
+        p.providers.prompts.lock().unwrap()[2]
+            .to_string()
+            .contains("another_change_pending")
+    );
+    // Someone edits the document before the requester approves.
+    seed(&p, "Deploys happen on Wednesdays.").await?;
+    p.ask(2, "U1", &format!("confirm {draft}")).await?;
+    assert!(
+        p.slack.updates.lock().unwrap().last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Access or the proposal changed.")
+    );
+    let scope = Scope::channel(&p.app, "C1").unwrap();
+    let mut conn = p.app.db.acquire().await?;
+    let doc = scope.read(&p.app, &mut conn).await.unwrap();
+    assert_eq!(doc.markdown, "Deploys happen on Wednesdays.");
+    assert_eq!(doc.revision, 2);
+    let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM memory_changes")
+        .fetch_one(&p.app.db)
+        .await?;
+    assert_eq!(recorded, 0);
+    // A scheduled or watch run can neither draft nor approve a change.
+    let mut job = another_thread(&p, 3).await?;
+    job.text = "Remember that every write is approved.".into();
+    for scheduled in [true, false] {
+        job.scheduled = scheduled;
+        job.watch_parent = (!scheduled).then(Uuid::new_v4);
+        assert!(!crate::notes::can_write_job(&job));
+        let change = Change::Append("Every write is approved.");
+        assert!(matches!(
+            crate::notes::draft::preview(&p.app, &job, 2, change).await,
+            Err(crate::notes::Error::Denied)
+        ));
+        let target: Value =
+            sqlx::query_scalar("SELECT proposal->'target' FROM queue_runs WHERE id=$1")
+                .bind(draft)
+                .fetch_one(&p.app.db)
+                .await?;
+        assert_eq!(
+            crate::notes::draft::confirm(&p.app, &job, &target)
+                .await
+                .err(),
+            Some(crate::notes::Error::Denied)
+        );
+    }
     Ok(())
 }

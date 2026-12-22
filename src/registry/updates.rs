@@ -41,11 +41,29 @@ async fn check(app: &App, c: &Claim) -> Result<Option<(Version, Value)>> {
     if hash(&bytes) == c.digest {
         return Ok(None);
     }
-    let v = dashboard::candidate(c.publisher.clone(), bytes)?;
+    let v = dashboard::candidate(c.publisher.clone(), bytes).await?;
     ensure!(
         v.plugin_id == c.plugin_id && v.release != c.release,
         "changed release"
     );
+    // Never offer a candidate that staging would refuse for its signature.
+    // The evidence keeps the detached signature for that later check.
+    let detached = dashboard::fetched_signature(&mut evidence.clone());
+    let signed_before = signed_before(
+        &mut *app.db.acquire().await?,
+        &app.config.team_id,
+        &v.plugin_id,
+    )
+    .await?;
+    app.config
+        .plugin_signatures
+        .admit(
+            &v.publisher,
+            &v.payload,
+            detached.as_deref().map(signature::Proof::Detached),
+            signed_before,
+        )
+        .inspect_err(|reason| reason.log(&v.plugin_id))?;
     let numbers = |s: &str| {
         s.split('.')
             .map(str::parse::<u32>)

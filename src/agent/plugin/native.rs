@@ -18,6 +18,23 @@ pub(super) struct Native {
     write: bool,
 }
 
+#[cfg(test)]
+impl Native {
+    pub(super) fn fixture(display: &str, name: &str, recent_priority: Option<usize>) -> Self {
+        let parameters = json!({"type":"object","properties":{},"additionalProperties":false});
+        Self {
+            display: display.into(),
+            name: name.into(),
+            recent_priority,
+            document: remote::rank::Document::new(display, name, "Search the web"),
+            shape: schema::Shape::compile(&parameters).unwrap(),
+            parameters,
+            scope: Default::default(),
+            write: false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Activity {
     tools: std::collections::BTreeMap<String, [usize; 3]>,
@@ -170,8 +187,11 @@ impl Offer {
         selected.shape.check(&args).then_some(effect)
     }
 
-    pub(super) fn native_definitions(self: &Arc<Self>, dispatch: &Dispatch) -> rig::tool::ToolSet {
-        let mut set = rig::tool::ToolSet::default();
+    pub(super) fn native_definitions(
+        self: &Arc<Self>,
+        dispatch: &Dispatch,
+    ) -> rig_agent::tool::ToolSet {
+        let mut set = rig_agent::tool::ToolSet::default();
         let Dispatch::Host(ctx) = dispatch else {
             return set;
         };

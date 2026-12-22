@@ -129,8 +129,24 @@ async fn handle(
             assert_eq!(form["client_id"], "fixture-client");
             assert_eq!(form["client_secret"], "fixture-secret");
             assert!(!form.contains_key("resource"));
+            let order: Vec<_> = url::form_urlencoded::parse(&body)
+                .map(|(name, _)| name.into_owned())
+                .collect();
             match form["grant_type"].as_str() {
                 "authorization_code" => {
+                    if form.contains_key("code_verifier") {
+                        assert_eq!(
+                            order,
+                            [
+                                "grant_type",
+                                "code",
+                                "redirect_uri",
+                                "client_id",
+                                "client_secret",
+                                "code_verifier"
+                            ]
+                        );
+                    }
                     if form["code"] != "good-code"
                         || form["redirect_uri"]
                             != "https://hoot.example/auth/plugins/http_fixture/callback"
@@ -146,6 +162,10 @@ async fn handle(
                     )
                 }
                 "refresh_token" => {
+                    assert_eq!(
+                        order,
+                        ["grant_type", "refresh_token", "client_id", "client_secret"]
+                    );
                     // Refresh tokens are single-use: a stale one is rejected.
                     let mut refresh = service.refresh.lock().unwrap();
                     if form["refresh_token"] != *refresh {
@@ -541,7 +561,35 @@ async fn consent_refresh_rotation_and_reads_use_only_declarations() {
     );
     assert_eq!(params["scope"], "read");
     assert_eq!(params["code_challenge_method"], "S256");
+    assert_eq!(params["response_type"], "code");
+    assert_eq!(
+        start
+            .query_pairs()
+            .map(|(name, _)| name.into_owned())
+            .collect::<Vec<_>>(),
+        [
+            "client_id",
+            "redirect_uri",
+            "response_type",
+            "state",
+            "scope",
+            "code_challenge",
+            "code_challenge_method"
+        ]
+    );
     let state = params["state"].clone();
+    // The state and the PKCE verifier are separate 32-byte secrets.
+    assert_eq!(state.len(), 43);
+    assert_eq!(
+        store
+            .states
+            .lock()
+            .unwrap()
+            .values()
+            .map(|pending| pending.verifier.as_ref().map(|v| v.len()))
+            .collect::<Vec<_>>(),
+        [Some(43)]
+    );
     // Only a digest of the state is stored.
     assert!(!store.states.lock().unwrap().contains_key(&state));
     oauth::finish(&b, "http_fixture", "session-a", &state, "good-code", PUBLIC)
@@ -603,7 +651,7 @@ async fn consent_on_one_server_finishes_on_another_and_refresh_races_rotate_once
 
 #[tokio::test]
 async fn consent_rejects_foreign_expired_and_cross_plugin_callbacks() {
-    let (_service, url, server) = serve().await;
+    let (service, url, server) = serve().await;
     let store = configured();
     let b = broker(&store, &url);
     let state = consent(&b, false).await;
@@ -664,6 +712,52 @@ async fn consent_rejects_foreign_expired_and_cross_plugin_callbacks() {
             .await
             .is_err()
     );
+    // A callback outside the size limits is refused before the provider is
+    // asked. An oversized state consumes nothing; an oversized code still
+    // spends the state it came with.
+    let state4 = consent(&b, false).await;
+    let requests = || {
+        service
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains("/oauth/token"))
+            .count()
+    };
+    let before = requests();
+    for bad in [String::new(), "s".repeat(129)] {
+        assert!(
+            oauth::finish(&b, "http_fixture", "session-a", &bad, "good-code", PUBLIC)
+                .await
+                .is_err()
+        );
+    }
+    for bad in [String::new(), "c".repeat(4097)] {
+        let state = consent(&b, false).await;
+        assert!(
+            oauth::finish(&b, "http_fixture", "session-a", &state, &bad, PUBLIC)
+                .await
+                .is_err()
+        );
+        assert!(
+            oauth::finish(&b, "http_fixture", "session-a", &state, "good-code", PUBLIC)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(requests(), before);
+    oauth::finish(
+        &b,
+        "http_fixture",
+        "session-a",
+        &state4,
+        "good-code",
+        PUBLIC,
+    )
+    .await
+    .unwrap();
+    assert_eq!(requests(), before + 1);
     server.abort();
 }
 
@@ -1178,11 +1272,11 @@ async fn api_keys_fill_several_headers() {
 #[tokio::test]
 async fn private_keys_sign_on_the_host_and_exchange_for_installation_tokens() {
     use rsa::{
-        RsaPrivateKey,
+        PrivateKey,
         pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey, LineEnding},
     };
     let (service, url, server) = serve().await;
-    let key = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let key = PrivateKey::new(&mut rand10::rng(), 2048).unwrap();
     let pem = key.to_pkcs1_pem(LineEnding::LF).unwrap();
     let public = key.to_public_key().to_pkcs1_pem(LineEnding::LF).unwrap();
     *service.public_key.lock().unwrap() =
@@ -1252,10 +1346,10 @@ async fn private_keys_sign_on_the_host_and_exchange_for_installation_tokens() {
 
 async fn app_fixture_key(service: &Arc<Service>) -> String {
     use rsa::{
-        RsaPrivateKey,
+        PrivateKey,
         pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey, LineEnding},
     };
-    let key = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let key = PrivateKey::new(&mut rand10::rng(), 2048).unwrap();
     let pem = key.to_pkcs1_pem(LineEnding::LF).unwrap();
     let public = key.to_public_key().to_pkcs1_pem(LineEnding::LF).unwrap();
     *service.public_key.lock().unwrap() =
@@ -1762,4 +1856,5 @@ fn approval_rejects_retargeting_a_read_only_post() {
     assert!(Registry::new(manifest, approvals()).get("datadog").is_err());
 }
 
+mod egress;
 mod stateless;

@@ -169,9 +169,25 @@ async fn approval_pause_uses_generic_plan_and_resumes_same_message(db: PgPool) -
             json!({"project":"p1","title":"Confidential title"}),
         ),
     ]));
-    let id = p.ask(1, "U2", "Create a test item").await?;
-    assert!(log.lock().unwrap().is_empty());
-    tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+    // The posting gate runs on the wall clock. Keep the new plan inside it for
+    // the whole run, however slow, then let it pass.
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_plan() RETURNS trigger LANGUAGE plpgsql AS
+           $$BEGIN NEW.created_at := clock_timestamp()+interval '10 minutes'; RETURN NEW; END$$;
+         CREATE TRIGGER hold_plan BEFORE INSERT ON queue_plans
+           FOR EACH ROW EXECUTE FUNCTION hold_plan();",
+    )
+    .execute(&p.app.db)
+    .await?;
+    let id = p.ask(1, "U2", "Create a test issue").await?;
+    assert!(p.slack.plan_posts.lock().unwrap().is_empty());
+    let passed = sqlx::query(
+        "UPDATE queue_plans SET created_at=clock_timestamp()-interval '1 second'
+         WHERE state='waiting'",
+    )
+    .execute(&p.app.db)
+    .await?;
+    assert_eq!(passed.rows_affected(), 1);
     crate::plan::sweep(&p.app).await?;
     {
         let posts = p.slack.plan_posts.lock().unwrap();

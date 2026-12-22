@@ -1,4 +1,3 @@
-BEGIN;
 LOCK TABLE paws_webhook_bindings IN ACCESS EXCLUSIVE MODE;
 DO $$
 BEGIN
@@ -15,5 +14,8 @@ ALTER TABLE paws_webhook_bindings ADD CONSTRAINT paws_webhook_bindings_check CHE
         AND project_id IS NOT NULL AND subscription_revision > 0 AND subscription_revision IS NOT NULL)
 );
 ALTER TABLE paws_notification_events DROP COLUMN project_id;
-DELETE FROM _sqlx_migrations WHERE version = 74;
-COMMIT;
+DO $$ BEGIN
+    IF to_regclass('_sqlx_migrations') IS NOT NULL THEN
+        DELETE FROM _sqlx_migrations WHERE version = 74;
+    END IF;
+END $$;

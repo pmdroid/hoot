@@ -21,6 +21,8 @@ Usage: hoot [COMMAND]
   plugins          Apply a reviewed registry change from stdin
   migrate          Apply embedded PostgreSQL migrations with MIGRATION_DATABASE_URL
   check            Validate configuration, database, Slack bot and saved credentials
+  rekey            Reseal stored secrets under the current encryption key with
+                   MIGRATION_DATABASE_URL. Add --dry-run to only report
   serve            Start the dashboard, Slack listener and background workers
   -h, --help       Show this help
   -V, --version    Show the version"
@@ -92,7 +94,9 @@ async fn stop() {
 async fn serve(app: App, tls: Option<RustlsConfig>, schedule: bool) -> Result<()> {
     hoot::queue::history::prepare(&app).await?;
     let address = app.config.bind;
-    let service = web::router(app.clone()).into_make_service();
+    // The peer address keys the sign-in limiter.
+    let service =
+        web::router(app.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
     let handle = axum_server::Handle::new();
     let mut tasks = JoinSet::new();
     // Spawned tasks keep the process span, so every line names this instance.
@@ -125,6 +129,8 @@ async fn serve(app: App, tls: Option<RustlsConfig>, schedule: bool) -> Result<()
                         }
                     }
                 }
+                // Reads whose attempts ran out unowned get one notice.
+                worker::report_exhausted(&cleanup).await;
                 sleep(Duration::from_secs(60)).await;
             }
         }
@@ -139,6 +145,8 @@ async fn serve(app: App, tls: Option<RustlsConfig>, schedule: bool) -> Result<()
     for _ in 0..WORKERS {
         workers.spawn(worker::run(app.clone(), drain.subscribe()).in_current_span());
     }
+    // One listener wakes this process's workers when queue work is announced.
+    workers.spawn(hoot::queue::events::listen(app.clone(), drain.subscribe()).in_current_span());
     let server_handle = handle.clone();
     let server = async move {
         if let Some(tls) = tls {
@@ -203,14 +211,28 @@ async fn run(command: &str) -> Result<()> {
         println!("PostgreSQL migrations are current.");
         return Ok(());
     }
-    let config = Config::from_env()?;
+    // Rewriting sealed rows needs wider table access than the service role
+    // has, so rekey connects as the migration role like migrate does.
+    let rekey = command.strip_prefix("rekey");
+    let config = if rekey.is_some() {
+        Config::for_rekey()?
+    } else {
+        Config::from_env()?
+    };
     let role = env::var("HOOT_ROLE").unwrap_or_else(|_| "all".into());
     let dedicated = command == "serve" && role == "scheduler";
-    let tls = if dedicated { None } else { tls(&config).await? };
-    let db = pool
-        .connect(&config.database_url)
-        .await
-        .map_err(|_| anyhow::anyhow!("Cannot connect with DATABASE_URL"))?;
+    let tls = if dedicated || rekey.is_some() {
+        None
+    } else {
+        tls(&config).await?
+    };
+    let db = pool.connect(&config.database_url).await.map_err(|_| {
+        if rekey.is_some() {
+            anyhow::anyhow!("Cannot connect with MIGRATION_DATABASE_URL")
+        } else {
+            anyhow::anyhow!("Cannot connect with DATABASE_URL")
+        }
+    })?;
     // Do not grant DDL privileges to the service role. Compare recorded checksums.
     let applied: Vec<(i64, bool, Vec<u8>)> =
         sqlx::query_as("SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version")
@@ -225,11 +247,24 @@ async fn run(command: &str) -> Result<()> {
                 .all(|(m, (v, ok, sum))| v == m.version && ok && sum == *m.checksum),
         "Migration mismatch. Check the deployment version and run hoot migrate"
     );
+    if let Some(mode) = rekey {
+        let report = hoot::rekey::run(&db, &config, !mode.is_empty()).await?;
+        print!("{report}");
+        let unreadable = report.unreadable();
+        ensure!(
+            unreadable == 0,
+            "{unreadable} stored values could not be opened with the configured keys. They were left unchanged"
+        );
+        return Ok(());
+    }
     let app = App::new(db, config)?;
     if command == "plugins" {
         let input = std::io::read_to_string(std::io::stdin())?;
         println!("{}", hoot::registry::apply(&app, &input).await?);
         return Ok(());
+    }
+    if command == "serve" {
+        hoot::check_plugin_isolation();
     }
     if dedicated {
         tokio::select! {_=hoot::registry::scheduler(app)=>anyhow::bail!("Scheduler stopped"),_=stop()=>return Ok(())}
@@ -266,11 +301,49 @@ async fn run(command: &str) -> Result<()> {
                 .await
                 .context("Slack Socket Mode handshake failed")?;
         }
+        // Informational: a host with fewer layers still passes.
+        match tokio::task::spawn_blocking(hoot::plugin_isolation).await? {
+            Ok(layers) => println!("Plugin worker isolation: {layers}."),
+            Err(_) => println!("Plugin worker isolation: unavailable on this host."),
+        }
+        // A key that was removed while rows still depend on it would only
+        // surface later, one failed feature at a time.
+        let unusable = hoot::rekey::unusable(&app.db, &app.config).await?;
+        ensure!(
+            unusable.is_empty(),
+            "Encryption key check failed: {}",
+            unusable.join("; ")
+        );
         println!("Configuration, database and Slack bot checks passed.");
         return Ok(());
     }
     initialize(&app).await?;
     settings::check(&app).await?;
+    // Saved credentials that cannot open already stop startup above. Other
+    // rows under a missing key are reported and startup continues, so a
+    // leftover row cannot take the service down. `hoot check` fails on them.
+    match hoot::rekey::unusable(&app.db, &app.config).await {
+        Ok(problems) => {
+            for problem in problems {
+                tracing::warn!(
+                    event = "startup.keys",
+                    outcome = "unusable",
+                    problem,
+                    "stored values cannot be opened with the configured encryption keys"
+                );
+            }
+        }
+        Err(error) => {
+            let c = telemetry::cause(&error);
+            tracing::warn!(
+                event = "startup.keys",
+                outcome = "skipped",
+                reason = c.reason,
+                code = c.code.as_deref(),
+                "could not check stored values against the configured encryption keys"
+            );
+        }
+    }
     hoot::check_renderer(&app);
     serve(app, tls, role == "all").await
 }
@@ -289,6 +362,15 @@ fn main() -> ExitCode {
 #[tokio::main]
 async fn service() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    let service_command = match args.as_slice() {
+        [arg] => ["plugins", "migrate", "serve", "check", "rekey"]
+            .into_iter()
+            .find(|command| arg == command),
+        [command, flag] if command == "rekey" && (flag == "--dry-run" || flag == "--check") => {
+            Some("rekey --dry-run")
+        }
+        _ => None,
+    };
     match args.as_slice() {
         [cmd, file, key, rest @ ..] if cmd == "check-bundle" => {
             use hoot::archive::{Trust, check};
@@ -300,7 +382,7 @@ async fn service() -> ExitCode {
                 },
                 _ => return ExitCode::FAILURE,
             };
-            match check(file.as_ref(), trust) {
+            match check(file.as_ref(), trust).await {
                 Ok(hash) => println!("{hash}"),
                 Err(_) => {
                     eprintln!("Bundle rejected");
@@ -313,11 +395,11 @@ async fn service() -> ExitCode {
         [arg] if arg == "-V" || arg == "--version" => {
             println!("hoot {}", env!("CARGO_PKG_VERSION"))
         }
-        [arg] if arg == "plugins" || arg == "migrate" || arg == "serve" || arg == "check" => {
+        _ if service_command.is_some() => {
             // Framework diagnostics can contain model-supplied call IDs and tool
             // errors, so only Hoot targets are enabled.
             let log_filter = telemetry::init();
-            let command = arg.to_str().unwrap();
+            let command = service_command.unwrap_or_default();
             let span = telemetry::root();
             span.in_scope(|| {
                 tracing::info!(

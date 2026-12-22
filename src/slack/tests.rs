@@ -250,6 +250,24 @@ fn only_canonical_scoped_sentry_citations_become_links() {
     ] {
         assert!(citation(&bad, &source()).is_none());
     }
+    // The host renders each label from the reviewed link shapes.
+    let list = url.replace("/17", "");
+    assert_eq!(
+        citation(&list, &source()),
+        Some(format!("<{}|Sentry issues>", list.replace('&', "&amp;")))
+    );
+    let releases = "https://northstar.sentry.io/releases/?project=42";
+    assert_eq!(
+        citation(releases, &source()),
+        Some(format!("<{releases}|Sentry releases>"))
+    );
+    // Without a live grant for the plugin, the same links stay plain text.
+    let mut revoked = source();
+    revoked[0].approved = false;
+    for link in [url, list.as_str(), releases] {
+        assert!(citation(link, &[]).is_none());
+        assert!(citation(link, &revoked).is_none());
+    }
 }
 
 #[test]
@@ -1687,6 +1705,67 @@ async fn progress_plan_falls_back_to_plain_blocks_only_after_known_rejection() -
         payloads[2]["blocks"][0]["text"]["text"],
         "Work progress\n✓ Review the request\n✓ Check available sources"
     );
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_only_lookups_reuse_an_eligible_member_and_live_lookups_always_ask() -> Result<()> {
+    use axum::{Json, Router, extract::Query, routing::get};
+    use std::{collections::HashMap, sync::atomic::AtomicUsize};
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    // 0: an eligible member, 1: a deactivated member, 2: Slack refuses the lookup.
+    static ANSWER: AtomicUsize = AtomicUsize::new(0);
+    async fn info(Query(query): Query<HashMap<String, String>>) -> Json<Value> {
+        ASKED.fetch_add(1, Ordering::Relaxed);
+        let answer = ANSWER.load(Ordering::Relaxed);
+        if answer == 2 {
+            return Json(json!({"ok":false,"error":"fatal_error"}));
+        }
+        Json(json!({"ok":true,"user":{
+            "id":query["user"],"team_id":"T1","name":"member","deleted":answer==1,
+            "is_bot":false,"is_restricted":false,"is_ultra_restricted":false,"profile":{}}}))
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut client = new(
+        reqwest::Client::builder().no_proxy().build()?,
+        Arc::new(crate::fixtures::config()),
+    );
+    client.test_api = Some(format!("http://{}", listener.local_addr()?));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, Router::new().route("/users.info", get(info))).await
+    });
+    let asked = || ASKED.load(Ordering::Relaxed);
+
+    // The first read asks Slack; later reads for the same member do not.
+    assert!(client.recent_member("U2").await?.eligible);
+    assert!(client.recent_member("U2").await?.eligible);
+    assert_eq!(asked(), 1);
+    // Another member is another question.
+    assert!(client.recent_member("U3").await?.eligible);
+    assert_eq!(asked(), 2);
+    // A live lookup always asks, whatever was just answered.
+    assert!(client.member("U2").await?.eligible);
+    assert!(client.member("U2").await?.eligible);
+    assert_eq!(asked(), 4);
+
+    // A live lookup that finds the member deactivated ends the reuse, and an
+    // ineligible answer is never kept: each read asks again.
+    ANSWER.store(1, Ordering::Relaxed);
+    assert!(client.recent_member("U2").await?.eligible);
+    assert!(!client.member("U2").await?.eligible);
+    assert!(!client.recent_member("U2").await?.eligible);
+    assert!(!client.recent_member("U2").await?.eligible);
+    assert_eq!(asked(), 7);
+
+    // A failed lookup is not kept either, and it removes a kept answer.
+    assert!(client.recent_member("U3").await?.eligible);
+    ANSWER.store(2, Ordering::Relaxed);
+    assert!(client.member("U3").await.is_err());
+    assert!(client.recent_member("U3").await.is_err());
+    assert!(client.recent_member("U2").await.is_err());
+    ANSWER.store(0, Ordering::Relaxed);
+    assert!(client.recent_member("U3").await?.eligible);
     server.abort();
     Ok(())
 }

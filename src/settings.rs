@@ -13,10 +13,6 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
-use chacha20poly1305::{
-    XChaCha20Poly1305, XNonce,
-    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -37,6 +33,7 @@ mod native_mcp_oauth;
 mod oauth;
 mod personal_grants;
 pub(crate) mod personal_oauth;
+pub(crate) mod rekey;
 #[cfg(test)]
 pub(crate) use oauth::expire_fixture as expire_oauth_fixture;
 pub(crate) use oauth::{AuthorizationFailure as OAuthAuthorizationFailure, RefreshRejected};
@@ -408,7 +405,7 @@ async fn response(app: &App, w: &Workspace) -> Response {
 }
 
 async fn settings(State(app): State<App>, headers: HeaderMap) -> Response {
-    auth::require(&app, &headers, false).await?;
+    auth::require_read(&app, &headers).await?;
     response(&app, &workspace(&app).await?).await
 }
 
@@ -494,19 +491,13 @@ impl Bundle {
         purpose: &str,
         key: &str,
     ) -> anyhow::Result<Self> {
-        let aad = Self::context(&config.team_id, provider, revision, &config.key_id, purpose)?;
-        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
-        let ciphertext = XChaCha20Poly1305::new((&config.key).into())
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: key.as_bytes(),
-                    aad: &aad,
-                },
-            )
+        let sealing = config.sealing_key();
+        let aad = Self::context(&config.team_id, provider, revision, sealing.id(), purpose)?;
+        let (nonce, ciphertext) = sealing
+            .seal(&aad, key.as_bytes())
             .map_err(|_| anyhow!("credential encryption failed"))?;
         Ok(Self {
-            key_id: config.key_id.clone(),
+            key_id: sealing.id().to_owned(),
             revision,
             nonce: nonce.to_vec(),
             ciphertext,
@@ -514,25 +505,37 @@ impl Bundle {
     }
 
     fn open(&self, config: &Config, provider: &str, purpose: &str) -> anyhow::Result<String> {
-        ensure!(self.key_id == config.key_id, "wrong credential key version");
+        // The stored ID selects the key, so values sealed before a rotation
+        // keep opening until `hoot rekey` has moved them.
+        let key = config.opening_key(&self.key_id)?;
         ensure!(self.nonce.len() == 24, "invalid credential nonce");
         let aad = Self::context(
             &config.team_id,
             provider,
             self.revision,
-            &config.key_id,
+            &self.key_id,
             purpose,
         )?;
-        let bytes = XChaCha20Poly1305::new((&config.key).into())
-            .decrypt(
-                XNonce::from_slice(&self.nonce),
-                Payload {
-                    msg: &self.ciphertext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| anyhow!("credential authentication failed"))?;
-        String::from_utf8(bytes).map_err(|_| anyhow!("invalid credential encoding"))
+        let bytes = key
+            .open(&self.nonce, &aad, &self.ciphertext)
+            .ok_or_else(|| anyhow!("credential authentication failed"))?;
+        String::from_utf8(bytes.to_vec()).map_err(|_| anyhow!("invalid credential encoding"))
+    }
+
+    /// The same value under the current key, or `None` when it already is.
+    fn resealed(
+        &self,
+        config: &Config,
+        provider: &str,
+        purpose: &str,
+    ) -> anyhow::Result<Option<Self>> {
+        if self.key_id == config.key_id {
+            // Still authenticate, so the report counts only rows that open.
+            self.open(config, provider, purpose)?;
+            return Ok(None);
+        }
+        let plain = Zeroizing::new(self.open(config, provider, purpose)?);
+        Self::seal(config, provider, self.revision, purpose, &plain).map(Some)
     }
 }
 
@@ -830,7 +833,7 @@ async fn candidate_read(
     let broker = crate::broker::Broker::new(
         app.tools.registry.clone(),
         std::sync::Arc::new(grants::PgStore(app.clone())),
-        app.http.clone(),
+        app.egress.clone(),
     );
     #[cfg(test)]
     let broker = match &app.tools.endpoint {

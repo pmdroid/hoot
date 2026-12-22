@@ -325,9 +325,8 @@ pub(super) async fn continue_run(
     if choice.as_deref() == Some("cancel") {
         return Ok(stop(Outcome::Cancelled));
     }
-    let bytes = Zeroizing::new(crate::visuals::open(
+    let bytes = Zeroizing::new(crate::visuals::open_unlabelled(
         &app.config,
-        &app.config.key_id,
         job.id,
         &format!("mcp:{ticket}"),
         &sealed.unwrap(),

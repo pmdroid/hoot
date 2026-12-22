@@ -266,8 +266,8 @@ function ChannelEditor({ channel }: { channel: string }) {
           }
         />
         <small>
-          Channel behavior starts unlocked: members can edit participation and instructions unless a
-          Hoot admin locks either field in Channels.
+          Only Hoot admins can change how Hoot participates in a channel. Members can edit channel
+          instructions unless a Hoot admin locks them in Channels.
         </small>
         {!active && !loading && (!channel || !verified) && (
           <form className="stack" autoComplete="off" onSubmit={submit}>
@@ -343,8 +343,8 @@ function ChannelEditor({ channel }: { channel: string }) {
         {responseMode === "smart" && (
           <p>
             Smart mode sends eligible human messages and replies to OpenRouter, even without a
-            mention. Hoot replies only when useful. This can increase costs. Anyone in the shared
-            audience can say “stop reading this channel” to switch to mentions only.
+            mention. Hoot replies only when useful. This can increase costs. A Hoot admin can say
+            “stop reading this channel” to switch to mentions only.
           </p>
         )}
         {((!active && sources.length > 0) || plugins.length > 0) && (

@@ -1,7 +1,7 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rsa::{
-    RsaPrivateKey,
+    PrivateKey,
     pkcs1::{EncodeRsaPrivateKey, LineEnding},
 };
 
@@ -145,7 +145,7 @@ async fn encrypted_pem_upload_supports_installation_and_blocks_identity_swap(
     ] {
         reject(&p, revision, "github_app", fields(&invalid)).await?;
     }
-    let pem = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)?.to_pkcs1_pem(LineEnding::LF)?;
+    let pem = PrivateKey::new(&mut rand10::rng(), 2048)?.to_pkcs1_pem(LineEnding::LF)?;
     let encoded = STANDARD.encode(pem.as_bytes());
     let saved = save(&p, "github_app", fields(&encoded)).await?;
     assert_eq!(form(&saved, "github_app"), "database");
