@@ -79,13 +79,63 @@ GRANT UPDATE (scope_revision) ON channel_workspace TO hoot_app;
 GRANT EXECUTE ON FUNCTION mcp_skill_snapshots_current(), mcp_tool_catalog_approvals_current(),
     hoot_native_mcp_live_read(uuid, uuid, text, uuid, boolean),
     hoot_native_mcp_record_read(uuid, uuid, uuid),
-    hoot_native_mcp_delivery_read(uuid, uuid) TO hoot_app;
+    hoot_native_mcp_delivery_read(uuid, uuid),
+    hoot_configured_mcp_origins(text, bigint) TO hoot_app;
 -- Optional: keep one previously used, still-authorized tool in discovery.
 GRANT EXECUTE ON FUNCTION hoot_native_mcp_record_tool(uuid, uuid, uuid, text),
     hoot_native_mcp_recent_tools(uuid, uuid, uuid) TO hoot_app;
 ```
 
 Keep the runtime role separate from the schema owner. Do not give `hoot_app` direct access to `native_mcp_run_reads` or `native_mcp_delivery_reads`: host functions enforce the current run and lease before reading or recording those receipts.
+
+### Rolling back a migration
+
+At startup Hoot compares the migrations recorded in the database with the ones built into the executable and stops with `Migration mismatch` on any difference. To return to an older executable, undo the newer migrations first:
+
+1. Back up PostgreSQL and stop every replica of the newer release. Drain queued work where the notes for a migration ask for it.
+2. As the migration role, run the script in `migrations/rollback` for each migration the older executable does not have, newest first, in one transaction. Every migration has a script of the same name. For example, to return to the release before 0088:
+
+   ```sh
+   psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -1 \
+     -f migrations/rollback/0089_image_generation.sql \
+     -f migrations/rollback/0088_native_mcp_preview_actors.sql
+   ```
+
+3. Reapply the runtime grants of the older release, then start the older executable.
+
+Each script restores the schema of the migration before it and removes its own row from `_sqlx_migrations`, so the older executable finds exactly the migrations it was built with. The scripts do not open a transaction of their own. Always pass `-1`: with it, a script that fails changes nothing, and neither do the other scripts of the same run. The comment at the top of a script says what it discards, and some scripts refuse to run until pending work is drained or a setting is changed. A rollback does not bring back data that the migration or the script removed; restore the backup if you need it.
+
+The older executable also checks its bundled plugins. If a bundled plugin changed between the two releases and is enabled, the older executable stops with `unapproved embedded upgrade`. Disable that plugin in the newer release before you roll back. It stays disabled under the older executable, which cannot run the newer bundle, until you upgrade again. Never edit database pins by hand.
+
+`tests/check-rollbacks.sh` checks every script against a disposable PostgreSQL server, and CI runs it for every change. It compares schemas and migration records in an empty database. It does not check what a script does to stored rows.
+
+### Upgrading to named function privileges
+
+Migration 0090 changes who may call four functions that run with the schema owner's rights: `hoot_native_mcp_live_read`, `hoot_native_mcp_record_read`, `hoot_native_mcp_delivery_read` and `hoot_configured_mcp_origins`. Until now every database role could call them. After the migration only the schema owner and the roles named in the grant block above can. The migration changes no table and no data.
+
+The grant block now names `hoot_configured_mcp_origins`, which the service role used to reach through the default for every role. Apply the grants before you migrate, so that the service role never loses a function it calls:
+
+1. Connect as the schema owner and run this statement. On a database that is already at migration 0089 you can reapply the whole grant block instead.
+
+   ```sql
+   GRANT EXECUTE ON FUNCTION hoot_native_mcp_live_read(uuid, uuid, text, uuid, boolean),
+       hoot_native_mcp_record_read(uuid, uuid, uuid),
+       hoot_native_mcp_delivery_read(uuid, uuid),
+       hoot_configured_mcp_origins(text, bigint) TO hoot_app;
+   ```
+
+2. Run `hoot migrate`.
+3. Reapply the complete grant block as after any upgrade.
+
+If you migrate first, hosted MCP reads and the channel page's list of MCP destinations fail with a permission error until you apply the grants. No data is lost, and applying the grants fixes it without a restart. A database below migration 0079 does not have all four functions yet. There, stop the service, migrate, apply the grant block and start the service, as for a first installation.
+
+If another role of yours calls these functions, grant it `EXECUTE` by name in the same way. To roll back, run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0090_definer_function_privileges.sql) with `psql -v ON_ERROR_STOP=1 -1 -f` as the migration role. It returns the four functions to the PostgreSQL default and needs no replica to stop.
+
+### Upgrading to sealed sign-in verifiers
+
+Migration 0091 adds three columns to `plugin_oauth_state`. While someone connects an app that uses PKCE, Hoot keeps the verifier for that sign-in for at most ten minutes. It is now encrypted with `HOOT_ENCRYPTION_KEY` and bound to that pending sign-in, like stored app credentials, instead of being kept as text. The migration changes no existing row and needs no new grant. A sign-in that was started before the upgrade still finishes. While old and new replicas run side by side, a sign-in that starts on a new replica and returns to an old one fails, and the person starts it again.
+
+To roll back, stop every replica of the newer build, then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0091_plugin_oauth_state_sealed_verifier.sql) with `psql -v ON_ERROR_STOP=1 -1 -f` as the migration role before you start the older binary. It removes pending sign-ins that hold an encrypted verifier, so those people start again. Connected apps are unaffected.
 
 ### Upgrading to the runtime registry
 
@@ -225,7 +275,7 @@ Reapply the database grants above, which now include the three tables, before se
 
 Hoot stores one encrypted `MEMORY.md` body per active channel and one private body per verified direct message. There are no entry rows, per-entry metadata, or background learning and consolidation. Conversation summaries still belong to individual threads.
 
-Drain queued work and stop the older replicas before applying migration 0052 with `hoot migrate`. Repeat the runtime grants for `memory_documents` and `memory_dm_receipts`, and keep the same encryption key and key ID on every replica. Start the new replicas together. The new documents start empty intentionally. The new runtime does not import or read legacy entries, and the upgrade does not delete their historical ciphertext. Keep database snapshots and installation keys protected; don't restore an older binary against the upgraded schema without first verifying a compatible backup and rollback procedure on an isolated database.
+Drain queued work and stop the older replicas before applying migration 0052 with `hoot migrate`. Repeat the runtime grants for `memory_documents` and `memory_dm_receipts`, and keep the same encryption key and key ID on every replica. Start the new replicas together. The new documents start empty intentionally. The new runtime does not import or read legacy entries, and the upgrade does not delete their historical ciphertext. Keep database snapshots and installation keys protected; don't restore an older binary against the upgraded schema without first verifying a compatible backup and rollback procedure on an isolated database. `migrations/rollback/0052_memory_documents.sql` drops both tables and every stored document.
 
 From **Memory**, choose a channel to view the Markdown. A channel you can access appears even when its document is empty. Authorized edits replace the body at its current revision. If a concurrent edit wins, reload and reconcile before saving. Keep requester-only results and secrets out of shared Markdown. DMs are never shown on the shared dashboard. A memory document is context, not permission to use a tool or take an action.
 
@@ -244,7 +294,7 @@ Remove `MIGRATION_DATABASE_URL` from the runtime environment. Hoot rejects it on
 
 ## 3. Configure the service
 
-The repository's `.env.example` lists every variable. Inject values into the Hoot process through your service manager. Hoot reads the environment at startup and does not load dotenv files.
+The repository's `.env.example` lists every variable that configures the `hoot` commands. Optional ones are commented out. Inject values into the Hoot process through your service manager. Hoot reads the environment at startup and does not load dotenv files.
 
 | Runtime variable | What to set |
 | --- | --- |
@@ -263,6 +313,8 @@ The repository's `.env.example` lists every variable. Inject values into the Hoo
 Store the encryption key and its ID in a secret manager, separately from database backups. Every restart must use the same key and ID to decrypt saved credentials. Restrict access to the service environment, database and backups.
 
 If a reverse proxy terminates HTTPS, forward requests to the loopback address, preserve the browser's `Origin` and cookies, and pass through the Slack callback query. Disable logging of request bodies, callback queries and credentials. The service needs outbound TLS to Slack, OpenRouter and Sentry.
+
+Every dashboard response carries `Strict-Transport-Security: max-age=31536000`, so a browser that has reached the dashboard keeps using HTTPS for that host for a year. The header names neither `includeSubDomains` nor `preload`, because both affect your other hosts. To use them, set the header at your reverse proxy.
 
 ## 4. Connect the workspace
 
@@ -428,6 +480,7 @@ Inside a run, the agent, the bundled plugins and the provider clients log the st
 | --- | --- |
 | `agent.scope` | Capabilities of the channel's approved grants, such as `datadog:datadog,linear:linear,linear:writer`. A missing capability explains a missing tool. |
 | `agent.tools` | Tools offered to the model, or `outcome="none"` with `text_only_route`, `explicit_lookup` or `evidence_preloaded`. |
+| `agent.outside` | Content the requester did not type entered the run, once per run, with the first `reason`: `memory`, `thread`, `tool`, `evidence`, `choice` or `resumed`. Later writes in the run ask first. `channel.approvals` with `outcome="asked"` and `reason="outside_content"` marks a write the channel would otherwise have run without a preview. |
 | `model.call` | Each model attempt: `turn`, `attempt`, `phase`, actual token `output_cap`, `tool_calls`, `finish`, and the budgets left after it: `requests_left` model requests and `calls_left` tool calls. A rejected attempt adds a reason. A local limit is `tool_budget` (too many tool calls), `call_budget` (too many model requests), `token_budget` or `cost_budget`. A reply that stopped early is `truncated_reply` (`finish="length"`), `filtered_reply` or `incomplete_reply`, never a call limit. A refused call is `invalid_arguments`, `unknown_tool`, `repeated_call` or `malformed_call`. `invalid_arguments` adds a fixed `cause`: `malformed_json`, `not_object`, `schema`, or for HTML mockups `unsupported_tag`, `oversize`, `unbalanced`, `unsupported_attribute`, `unsafe_style`, `unsafe_stylesheet`, `oversize_stylesheet`, `screen`, `alt_text`, `too_deep`, `empty` or `no_markup`. Errors use `model_error` or `model_temporary`. |
 | `agent.budget` | A local limit was reached: `limit` (`tool_calls`, `model_requests`, `input_tokens`, `output_tokens` or `cost` in hundredths of a cent), `used`, `max`, the `requests` and `tool_calls` so far, and `outcome="synthesizing"` or `outcome="stopped"`. |
 | `model.synthesis` | Hoot stops tool use. The event records the reason, completed batches and remaining requests and calls. |
@@ -682,6 +735,8 @@ Stop older workers and apply migration 0039 before starting the new binary. Reap
 
 Drain pending actions before rolling back migration 0039.
 
+Migration 0092 adds the list of tools a channel still runs without a preview after outside content has entered a run (see **Channel write approvals** in the [Slack guide](slack.md)). It starts empty, so channels that allow writes without a preview ask again for runs that have read anything until an admin fills it in. Stop older workers before applying it; the existing grants cover the new column. To roll back, stop every replica of the newer build and run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0092_channel_action_outside.sql) with `psql -1` as the migration role. The exceptions are lost and the older binary goes back to its previous policy.
+
 ### MCP discovery and thread routes (0040)
 
 Apply migration 0040 and reapply the runtime grants in **Prepare PostgreSQL** before starting the updated workers.
@@ -722,7 +777,7 @@ Migration 0049 adds workspace and channel network rule tables plus content-free 
 
 Apply 0049 with `hoot migrate` and reapply the runtime grants in **Prepare PostgreSQL**.
 
-Apply migration 0053 with all older replicas stopped; it needs no new runtime table grants. Do not roll back to an older binary while any channel uses Block all: the old binary would inherit workspace rules instead of enforcing the block. Replace those controls with an equivalent restriction before rolling back.
+Apply migration 0053 with all older replicas stopped; it needs no new runtime table grants. Do not roll back to an older binary while any channel uses Block all: the old binary would inherit workspace rules instead of enforcing the block. Replace those controls with an equivalent restriction before rolling back. `migrations/rollback/0053_channel_network_modes.sql` refuses to run while a channel uses Block all.
 
 The broker checks the actual outbound origin before every send and allowed text redirect hop, including retries and hosted MCP, against live rules. OAuth sign-in and installation traffic stay separate and continue to use their existing reviewed destinations. Admin previews show affected plugins and channels; committing requires the current policy revision, so a stale preview cannot overwrite a newer change. Audit rows contain only fixed outcomes/reasons, actor, revision and safe references, never URLs or payloads.
 
@@ -745,8 +800,9 @@ rollback cancels pending choices and preserves ordinary URL sign-in continuation
 ### Native MCP follow-up tool suggestions
 
 Migration 0082 keeps up to three hashes of tools used per authorized native read
-run. A follow-up can reserve one slot inside the existing discovery limit for
-a prior tool from the same requester and exact reviewed connection. Hoot only
+run. A follow-up keeps up to four slots inside the existing discovery limit for
+prior tools: native reads from the same requester and exact reviewed connection,
+and installed MCP routes that the host recorded in the same thread. Hoot only
 uses a confirmed, retained turn; forgetting it, revoking its grant, changing the
 scope, or rotating the connection removes the suggestion. The tool still has to
 pass the current run's full read checks. The hint cannot execute the tool by itself.

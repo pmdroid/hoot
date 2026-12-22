@@ -259,11 +259,30 @@ async fn exchange(app: &App, code: &str, nonce: &str) -> anyhow::Result<(String,
     verified_actor(signed, info)
 }
 
+/// How current the Slack answer behind a dashboard request must be.
+#[derive(Clone, Copy)]
+enum Membership {
+    /// Ask Slack now. Sign-in, every change, approval, claim, admin choice and
+    /// OAuth return page uses this.
+    Live,
+    /// Accept an eligible answer from the last 30 seconds. Only for handlers
+    /// that read and change nothing; see [`require_read`].
+    Recent,
+}
+
 async fn live_member(app: &App, actor: &str) -> Result<Member, ApiError> {
+    slack_member(app, actor, Membership::Live).await
+}
+
+async fn slack_member(app: &App, actor: &str, how: Membership) -> Result<Member, ApiError> {
     if !valid_id(actor) {
         return Err(ApiError::bad("Check the Slack member ID."));
     }
-    let member = app.slack.member(actor).await.map_err(|_| {
+    let found = match how {
+        Membership::Live => app.slack.member(actor).await,
+        Membership::Recent => app.slack.recent_member(actor).await,
+    };
+    let member = found.map_err(|_| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "Could not verify Slack membership. Retry or check the workspace connection.",
@@ -455,11 +474,36 @@ const PUBLIC: &[&str] = &[
     "/api/integrations/paws/v1/webhooks/{id}",
 ];
 
-/// Whether a route template is reachable without a session. Besides [`PUBLIC`],
-/// this covers the browser return pages of Slack sign-in and connection OAuth
-/// (`/auth/.../callback`): they check the session themselves and only redirect.
+/// The browser return pages of Slack sign-in and of connection OAuth. They are
+/// reachable without a session because the browser arrives from another site:
+/// each one checks the session or its own single-use state itself and only
+/// redirects or refuses. A return page is listed here by its full route
+/// template; a new `/auth/.../callback` route stays behind [`gate`] until it is
+/// added. The paired connection's return page is named by its plugin and is
+/// matched in [`public_route`].
+pub(crate) const CALLBACKS: &[&str] = &[
+    "/auth/slack/callback",
+    "/auth/paws/callback",
+    "/auth/github/callback",
+    "/auth/me/plugins/{provider}/callback",
+    "/auth/plugins/{plugin}/callback",
+    "/auth/mcp/{application}/callback",
+];
+
+/// Whether a route template is reachable without a session: exactly the routes
+/// in [`PUBLIC`] and [`CALLBACKS`], plus the return page of the one paired
+/// connection that `settings::routes` registers under that plugin's ID.
 pub(crate) fn public_route(route: &str) -> bool {
-    PUBLIC.contains(&route) || (route.starts_with("/auth/") && route.ends_with("/callback"))
+    PUBLIC.contains(&route) || CALLBACKS.contains(&route) || paired_callback(route)
+}
+
+fn paired_callback(route: &str) -> bool {
+    let id = crate::providers::connection::id();
+    !id.is_empty()
+        && route
+            .strip_prefix("/auth/")
+            .and_then(|rest| rest.strip_suffix("/callback"))
+            == Some(id)
 }
 
 /// Deny by default: a request for any registered route that is not a [`public_route`]
@@ -537,6 +581,17 @@ pub async fn require(app: &App, headers: &HeaderMap, write: bool) -> Result<Sess
     Ok(session)
 }
 
+/// [`require`] for a handler that only reads. The session, its role and its
+/// expiry are checked in the database as always; the Slack membership behind
+/// it may be an eligible answer from the last 30 seconds, so that loading one
+/// dashboard page does not ask Slack about the same person for every request.
+/// Never use this where the handler changes, approves or connects anything.
+pub(crate) async fn require_read(app: &App, headers: &HeaderMap) -> Result<Session, ApiError> {
+    let session = dashboard_session(app, headers, false).await?;
+    slack_member(app, &session.actor, Membership::Recent).await?;
+    Ok(session)
+}
+
 // All role mutations lock the same workspace row. A request that completed
 // its provider checks while another user revoked access must check again.
 async fn lock_session(
@@ -597,7 +652,7 @@ async fn current(State(app): State<App>, headers: HeaderMap) -> Result<Json<Valu
     let Some(s) = session(&app, raw).await? else {
         return Ok(anonymous);
     };
-    let member = live_member(&app, &s.actor).await?;
+    let member = slack_member(&app, &s.actor, Membership::Recent).await?;
     let admins = if s.owns() {
         sqlx::query_scalar::<_, Value>(
             "SELECT to_jsonb(member) FROM (
@@ -1003,6 +1058,54 @@ mod tests {
             .unwrap();
         assert!(require(&app, &owner, true).await.is_err());
         assert!(require_pause(&app, &owner).await.is_err());
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn only_read_requests_reuse_a_recent_slack_answer(pool: PgPool) {
+        use std::sync::atomic::Ordering;
+        let slack = std::sync::Arc::new(fixtures::FakeSlack::default());
+        slack.remember_members.store(true, Ordering::Relaxed);
+        let mut app = fixtures::app(pool).await;
+        app.slack = slack.clone();
+        let lookups = || slack.member_lookups.load(Ordering::Relaxed);
+        let owner = admin_headers(&app).await;
+
+        // Reads share the answer Slack gave when the owner claimed.
+        let asked = lookups();
+        for _ in 0..3 {
+            require_read(&app, &owner).await.unwrap();
+        }
+        let shown = current(State(app.clone()), owner.clone()).await.unwrap();
+        assert_eq!(shown.0["role"], "owner");
+        assert_eq!(lookups(), asked);
+        // Everything else asks Slack every time, whatever was just answered.
+        require(&app, &owner, true).await.unwrap();
+        require(&app, &owner, false).await.unwrap();
+        member_session(&app, &owner, false).await.unwrap();
+        edit(&app, &owner, Action::Add, "U2").await.unwrap();
+        assert!(lookups() >= asked + 4, "{} {asked}", lookups());
+
+        // Slack stops answering. A read still has its recent answer; a change
+        // is refused at once, and that refusal ends the reuse for reads too.
+        slack.offline.store(true, Ordering::Relaxed);
+        require_read(&app, &owner).await.unwrap();
+        assert!(require(&app, &owner, true).await.is_err());
+        assert!(edit(&app, &owner, Action::Add, "U3").await.is_err());
+        assert!(require_read(&app, &owner).await.is_err());
+        slack.offline.store(false, Ordering::Relaxed);
+        require_read(&app, &owner).await.unwrap();
+
+        // The dashboard role is read from the database on every request, so
+        // removing an admin is never delayed by a recent Slack answer.
+        let admin = test_headers(&app, "U2").await;
+        require_read(&app, &admin).await.unwrap();
+        edit(&app, &owner, Action::Remove, "U2").await.unwrap();
+        assert!(require_read(&app, &admin).await.is_err());
+        // Someone Slack reports as ineligible is never remembered.
+        let guest = test_headers(&app, "U4").await;
+        assert!(require_read(&app, &guest).await.is_err());
+        assert!(slack.members.recent("T1", "U4").is_none());
     }
 
     async fn edit(

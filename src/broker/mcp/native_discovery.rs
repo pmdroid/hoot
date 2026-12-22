@@ -4,6 +4,7 @@ use super::{
     catalog_review::{self, PageSource, Tool},
     hosted::{HootClient, LATEST, PREVIOUS},
     native_draft::PinnedTarget,
+    native_policy::{NativePolicy, ReadPolicy},
     skill_review::MAX_RESPONSE,
 };
 use crate::{agent::plugin::valid_native_tool_args, broker::Guard};
@@ -37,7 +38,6 @@ use uuid::Uuid;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ARGUMENTS: usize = 16 * 1024;
-const MAX_READ_RESPONSE: usize = 32 * 1024;
 
 #[derive(Serialize)]
 pub(crate) struct CatalogPreview {
@@ -117,6 +117,8 @@ pub(crate) struct NativeReadApproval<'a> {
     pub(crate) fingerprint: &'a str,
     pub(crate) tool: &'a Tool,
     pub(crate) read_only: bool,
+    /// Sealed with the same approval; empty for approvals without a policy.
+    pub(crate) policy: &'a NativePolicy,
 }
 
 /// A runtime guard must check the run lease, workspace and channel/read
@@ -170,9 +172,12 @@ fn prepare_read(approval: &NativeReadApproval<'_>, arguments: Value) -> Result<A
         valid_native_tool_args(&approval.tool.input_schema, &arguments),
         "MCP arguments do not satisfy the reviewed input schema"
     );
+    let policy = approval.policy.for_tool(&approval.tool.name);
+    policy.check_arguments(&arguments)?;
     Ok(Arc::new(ReadFrame {
         name: approval.tool.name.clone(),
         arguments,
+        policy,
         state: AtomicU8::new(0),
     }))
 }
@@ -230,24 +235,14 @@ async fn invoke_on(
             payload["isError"].is_null() || payload["isError"] == false,
             "MCP read failed"
         );
+        // Check the raw payload before any shaping can hide an echo.
         ensure!(
-            serde_json::to_vec(&payload)?.len() <= MAX_READ_RESPONSE
-                && !contains_credential(&payload, credentials),
+            !contains_credential(&payload, credentials),
             "MCP read response cannot be released"
         );
-        // Strip provider protocol metadata and non-text attachments. The
-        // remaining structured/text data is untrusted, never Hoot evidence.
-        let content: Vec<_> = payload["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|item| {
-                (item["type"] == "text")
-                    .then(|| item["text"].as_str())
-                    .flatten()
-            })
-            .collect();
-        Ok(json!({"structured_content": payload["structuredContent"], "text": content}))
+        // Strip provider protocol metadata and non-text attachments, then
+        // apply the sealed result policy. The released data stays untrusted.
+        frame.policy.release(&payload)
     }
     .await;
     finish_peer(peer, endpoint, guard).await?;
@@ -257,6 +252,7 @@ async fn invoke_on(
 struct ReadFrame {
     name: String,
     arguments: Value,
+    policy: ReadPolicy,
     // 0: no live snapshot verified, 1: armed, 2: consumed at transport.
     state: AtomicU8,
 }
@@ -270,6 +266,11 @@ impl ReadFrame {
             "MCP read was already armed"
         );
         Ok(())
+    }
+
+    /// Fixed by the sealed policy, never by the model or the server.
+    fn ceiling(&self) -> usize {
+        self.policy.result.ceiling()
     }
 
     fn take(&self, call: &Value, headers: &Headers) -> bool {
@@ -428,14 +429,14 @@ impl StreamableHttpClient for GuardedHttp {
             Some("server/discover" | "initialize" | "notifications/initialized" | "tools/list") => {
                 MAX_RESPONSE
             }
-            Some("tools/call")
-                if self
-                    .read
-                    .as_ref()
-                    .is_some_and(|frame| frame.take(&request, &custom_headers)) =>
-            {
-                MAX_READ_RESPONSE
-            }
+            Some("tools/call") => match self.read.as_ref() {
+                Some(frame) if frame.take(&request, &custom_headers) => frame.ceiling(),
+                _ => {
+                    return Err(StreamableHttpError::UnexpectedServerResponse(
+                        "not an approved catalog frame".into(),
+                    ));
+                }
+            },
             _ => {
                 return Err(StreamableHttpError::UnexpectedServerResponse(
                     "not an approved catalog frame".into(),
@@ -979,6 +980,7 @@ mod tests {
         let frame = ReadFrame {
             name: "web_search_fixture".into(),
             arguments: json!({"query":"public docs"}),
+            policy: ReadPolicy::default(),
             state: AtomicU8::new(0),
         };
         let request =
@@ -1112,6 +1114,7 @@ mod tests {
                     .find(|tool| tool.name == "web_search_fixture")
                     .unwrap(),
                 read_only: case != "hint only",
+                policy: &NativePolicy::default(),
             };
             let frame = prepare_read(&approval, json!({"query":"public docs"}));
             if case == "hint only" {
@@ -1159,5 +1162,208 @@ mod tests {
             );
             server.abort();
         }
+    }
+    /// One approved read against a synthetic peer. Returns the released
+    /// value and how many `tools/call` frames reached the server.
+    async fn policy_read(policy: Value, arguments: Value, result: Value) -> (Result<Value>, usize) {
+        let allowed = Arc::new(Active(AtomicBool::new(true)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let schema = json!({
+            "type":"object",
+            "properties":{"owner":{"type":"string"},"repo":{"type":"string"},"path":{"type":"string"}},
+            "additionalProperties":false,
+        });
+        let (endpoint, server) = serve(Router::new().route(
+            "/mcp",
+            any({
+                let (calls, schema, result) = (calls.clone(), schema.clone(), result.clone());
+                move |method: Method, bytes: axum::body::Bytes| {
+                    let (calls, schema, result) = (calls.clone(), schema.clone(), result.clone());
+                    async move {
+                        if method != Method::POST {
+                            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+                        }
+                        let rpc: Value = serde_json::from_slice(&bytes).unwrap();
+                        let reply =
+                            |result| json!({"jsonrpc":"2.0","id":rpc["id"],"result":result});
+                        match rpc["method"].as_str().unwrap() {
+                            "server/discover" => StatusCode::BAD_REQUEST.into_response(),
+                            "initialize" => Json(reply(json!({
+                                "protocolVersion":"2025-11-25","capabilities":{"tools":{}},
+                                "serverInfo":{"name":"synthetic","version":"1"},
+                            })))
+                            .into_response(),
+                            "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                            "tools/list" => Json(reply(json!({"tools":[
+                                {"name":"get_file_contents","inputSchema":schema},
+                            ]})))
+                            .into_response(),
+                            "tools/call" => {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                Json(reply(result)).into_response()
+                            }
+                            method => panic!("unapproved fixture operation {method}"),
+                        }
+                    }
+                }
+            }),
+        ))
+        .await;
+        let headers = HeaderMap::new();
+        let tools = list_on(
+            test_transport(&endpoint, headers.clone(), allowed.clone()),
+            &endpoint,
+            &headers,
+            allowed.as_ref(),
+        )
+        .await
+        .unwrap();
+        let connection = Uuid::from_u128(43);
+        let reviewed = reviewed_fingerprint(
+            &tools,
+            "Tfixture",
+            3,
+            connection,
+            7,
+            endpoint.as_str(),
+            "v1:test",
+        )
+        .unwrap();
+        let policy: NativePolicy = serde_json::from_value(policy).unwrap();
+        policy.validate(["get_file_contents"]).unwrap();
+        let approval = NativeReadApproval {
+            id: connection,
+            revision: 7,
+            workspace: "Tfixture",
+            generation: 3,
+            credential_instance: "v1:test",
+            fingerprint: &reviewed,
+            tool: &tools[0],
+            read_only: true,
+            policy: &policy,
+        };
+        let released = match prepare_read(&approval, arguments) {
+            Err(error) => Err(error),
+            Ok(frame) => {
+                let transport = test_transport_with(
+                    &endpoint,
+                    headers.clone(),
+                    allowed.clone(),
+                    Some(frame.clone()),
+                );
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    invoke_on(
+                        transport,
+                        &endpoint,
+                        &endpoint,
+                        &headers,
+                        allowed.as_ref(),
+                        approval,
+                        frame,
+                    ),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        server.abort();
+        (released, calls.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn native_read_policy_denies_arguments_before_any_call() {
+        let pinned = json!({"tools":{
+            "*":{"arguments":[
+                {"pointer":"/owner","required":true,"one_of":["octo-org"]},
+                {"pointer":"/repo","required":true,"one_of":["hoot"]}
+            ]},
+            "get_file_contents":{"arguments":[{"pointer":"/path","deny":[".env","*.pem",".git/*"]}]}
+        }});
+        let ok = json!({"content":[{"type":"text","text":"file body"}]});
+        let (released, calls) = policy_read(
+            pinned.clone(),
+            json!({"owner":"octo-org","repo":"hoot","path":"src/main.rs"}),
+            ok.clone(),
+        )
+        .await;
+        assert_eq!(
+            released.unwrap(),
+            json!({"structured_content":null,"text":["file body"]})
+        );
+        assert_eq!(calls, 1);
+        for arguments in [
+            json!({"owner":"octo-org","repo":"hoot","path":"config/.env"}),
+            json!({"owner":"octo-org","repo":"hoot","path":"certs/site.PEM"}),
+            json!({"owner":"octo-org","repo":"hoot","path":".git/config"}),
+            json!({"owner":"octo-org","repo":"hoot","path":"docs/../../outside"}),
+            json!({"owner":"octo-org","repo":"hoot","path":"docs/%2e%2e/%2e%2e/outside"}),
+            json!({"owner":"octo-org","repo":"other","path":"README.md"}),
+            json!({"owner":"someone","repo":"hoot","path":"README.md"}),
+            json!({"repo":"hoot","path":"README.md"}),
+        ] {
+            let (released, calls) =
+                policy_read(pinned.clone(), arguments.clone(), ok.clone()).await;
+            let error = released.unwrap_err().to_string();
+            assert_eq!(
+                error,
+                "MCP arguments are not allowed by the connection policy"
+            );
+            assert!(!error.contains(".env") && !error.contains("pem"));
+            assert_eq!(calls, 0, "{arguments}");
+        }
+    }
+
+    #[tokio::test]
+    async fn native_read_policy_windows_large_text_only_when_configured() {
+        let large = json!({"content":[{"type":"text","text":"line\n".repeat(12_000)}]});
+        let (released, calls) = policy_read(json!({}), json!({}), large.clone()).await;
+        assert!(released.is_err());
+        assert_eq!(calls, 1);
+        let windowed = json!({"tools":{"get_file_contents":{"result":{"max_text_bytes":20000}}}});
+        let (released, calls) = policy_read(windowed, json!({}), large).await;
+        let released = released.unwrap();
+        assert_eq!(calls, 1);
+        let text = released["text"].as_array().unwrap();
+        assert_eq!(text.len(), 2);
+        assert!(text[0].as_str().unwrap().starts_with("line\nline\n"));
+        assert!(
+            text[1]
+                .as_str()
+                .unwrap()
+                .starts_with("[Hoot shortened this result: ")
+        );
+        assert!(serde_json::to_vec(&released).unwrap().len() <= 32 * 1024);
+        // A shaped frame still has a fixed transport ceiling.
+        let huge = json!({"content":[{"type":"text","text":"x".repeat(300 * 1024)}]});
+        let windowed = json!({"tools":{"*":{"result":{"max_text_bytes":20000}}}});
+        let (released, calls) = policy_read(windowed, json!({}), huge).await;
+        assert!(released.is_err());
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn native_read_policy_drops_fields_and_rejects_binary() {
+        let logs = json!({
+            "structuredContent":{"logs":[{"id":"a","message":"private body","service":"web"}]},
+            "content":[{"type":"text","text":"{\"logs\":[{\"id\":\"a\",\"message\":\"private body\"}]}"}],
+        });
+        let drop = json!({"tools":{"*":{"result":{"drop":["/logs/*/message"]}}}});
+        let (released, _) = policy_read(drop, json!({}), logs).await;
+        assert_eq!(
+            released.unwrap(),
+            json!({"structured_content":{"logs":[{"id":"a","service":"web"}]},"text":["{\"logs\":[{\"id\":\"a\"}]}"]})
+        );
+        let binary = json!({"content":[{"type":"text","text":"\u{89}PNG\r\n\u{1a}\n\u{0}\u{0}"}]});
+        let reject = json!({"tools":{"get_file_contents":{"result":{"reject_binary":true}}}});
+        let (released, calls) = policy_read(reject, json!({}), binary.clone()).await;
+        assert_eq!(
+            released.unwrap_err().to_string(),
+            "MCP read returned binary or control characters"
+        );
+        assert_eq!(calls, 1);
+        // Without the rule the existing release is unchanged.
+        let (released, _) = policy_read(json!({}), json!({}), binary).await;
+        assert!(released.is_ok());
     }
 }

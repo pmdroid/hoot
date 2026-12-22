@@ -229,6 +229,10 @@ pub struct Job {
     pub(crate) choice_resume: Option<std::sync::Arc<crate::worker::resume::ResumeState>>,
     #[sqlx(skip)]
     pub paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Smart mode decided this thread follow-up is addressed to Hoot. Set by
+    /// the worker after triage, never from tool or model data.
+    #[sqlx(skip)]
+    pub(crate) engaged: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub part_id: Option<uuid::Uuid>,
     pub slack_parts: Option<sqlx::types::Json<Vec<Vec<String>>>>,
     #[sqlx(json)]
@@ -368,7 +372,14 @@ pub trait Slack: Send + Sync {
     ) -> anyhow::Result<()>;
     async fn verify(&self) -> anyhow::Result<()>;
     async fn verify_socket(&self) -> anyhow::Result<()>;
+    /// Ask Slack about a member now. Every check that lets someone change,
+    /// approve, sign in or run a request uses this.
     async fn member(&self, id: &str) -> anyhow::Result<Member>;
+    /// A member Slack reported as eligible at most 30 seconds ago, or else a
+    /// live lookup. Only for dashboard requests that read and change nothing.
+    async fn recent_member(&self, id: &str) -> anyhow::Result<Member> {
+        self.member(id).await
+    }
     async fn channel(&self, id: &str, actor: Option<&str>) -> anyhow::Result<Channel>; // verify actor channel membership too if Some
     async fn channels(&self) -> anyhow::Result<Vec<Channel>>;
     /// True if Slack added the reaction, false if it was already present.

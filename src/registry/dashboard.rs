@@ -48,7 +48,7 @@ pub(crate) async fn installed_apps(app: &App) -> Result<Vec<Value>, sqlx::Error>
 }
 
 async fn list(State(app): State<App>, headers: HeaderMap) -> Response {
-    auth::require(&app, &headers, false).await?;
+    auth::require_read(&app, &headers).await?;
     let team = &app.config.team_id;
     let pending:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',r.id,'plugin',r.plugin_id,'source',r.source)
     FROM plugin_reviews r LEFT JOIN plugin_installations i USING(team_id,plugin_id)

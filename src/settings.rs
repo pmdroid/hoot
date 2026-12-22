@@ -410,7 +410,7 @@ async fn response(app: &App, w: &Workspace) -> Response {
 }
 
 async fn settings(State(app): State<App>, headers: HeaderMap) -> Response {
-    auth::require(&app, &headers, false).await?;
+    auth::require_read(&app, &headers).await?;
     response(&app, &workspace(&app).await?).await
 }
 

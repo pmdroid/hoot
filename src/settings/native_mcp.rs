@@ -132,13 +132,13 @@ pub(super) fn credential_purpose(
 }
 
 async fn list_starters(State(app): State<App>, headers: HeaderMap) -> Private {
-    auth::require(&app, &headers, false).await?;
+    auth::require_read(&app, &headers).await?;
     let starters: Value = serde_json::from_str(STARTERS).context("invalid bundled MCP starters")?;
     private(json!({ "starters": starters }))
 }
 
 async fn list(State(app): State<App>, headers: HeaderMap) -> Private {
-    let admin = auth::require(&app, &headers, false).await?;
+    let admin = auth::require_read(&app, &headers).await?;
     let rows = sqlx::query_as::<_, Connection>(
         "SELECT c.id,c.revision,c.display_name,c.endpoint,c.auth
          FROM native_mcp_connections c JOIN workspace w USING(team_id,generation)

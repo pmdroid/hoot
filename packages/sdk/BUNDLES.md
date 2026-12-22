@@ -115,7 +115,12 @@ Allow process creation by the service and budget four additional processes per
 instance. Test the deployment under the service account and container profile
 with the pinned check-bundle command above. Unsupported platforms or failed
 sandbox setup reject execution, including embedded planner and schema checks.
-This can prevent startup. There is no in-process fallback.
+This can prevent startup. Registrations, ECMAScript checks and planner
+steps never fall back to the service process. One operation runs there: when
+a Slack reply links to the service of a bundled plugin with an approved read
+grant in the channel, Hoot runs that embedded bundle's `citation` operation in
+the service process to label the link, with the same 32 MiB heap, 512 KiB
+stack and one-second deadline.
 
 The parent verifies archive bytes against the PostgreSQL pin and loads
 reviewed Markdown as data. Each registration, ECMAScript check and planner

@@ -4,6 +4,7 @@ mod hosted;
 pub(crate) mod native_discovery;
 pub(crate) mod native_draft;
 pub(crate) mod native_oauth;
+pub(crate) mod native_policy;
 pub(crate) mod skill_host;
 pub(crate) mod skill_review;
 pub(super) use hosted::{CatalogObservation, hosted, hosted_catalog};

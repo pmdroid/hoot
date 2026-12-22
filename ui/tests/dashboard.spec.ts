@@ -586,18 +586,23 @@ test("channel writes default to allowed but admins can require confirmation", as
   api.expectPost("channel/actions", read, { available, version: "a", allow_all: true, tools: [] });
   api.expectPost(
     "channel/actions",
-    { ...read, version: "a", allow_all: false, tools: [] },
+    { ...read, version: "a", allow_all: false, tools: [], after_outside: [] },
     { available, version: "b", allow_all: false, tools: [] },
   );
   api.expectPost(
     "channel/actions",
-    { ...read, version: "b", allow_all: false, tools: [available[0]] },
+    { ...read, version: "b", allow_all: false, tools: [available[0]], after_outside: [] },
     { available, version: "c", allow_all: false, tools: [available[0]] },
   );
   api.expectPost(
     "channel/actions",
-    { ...read, version: "c", allow_all: true, tools: [] },
-    { available, version: "d", allow_all: true, tools: [] },
+    { ...read, version: "c", allow_all: true, tools: [], after_outside: [] },
+    { available, version: "d", allow_all: true, tools: [], after_outside: [] },
+  );
+  api.expectPost(
+    "channel/actions",
+    { ...read, version: "d", allow_all: true, tools: [], after_outside: [available[0]] },
+    { available, version: "e", allow_all: true, tools: [], after_outside: [available[0]] },
   );
   await page.goto("/?setup_channel=C123");
   await button(page, /^Review write approvals$/).click();
@@ -618,13 +623,43 @@ test("channel writes default to allowed but admins can require confirmation", as
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.screenshot({ path: process.env.HOOT_WRITE_CONFIRMATION_SCREENSHOT });
   }
-  await page.getByRole("checkbox", { name: "tracker/create" }).check();
+  await page.getByRole("checkbox", { name: "tracker/create", exact: true }).check();
   await save.click();
   await expect(save).toBeDisabled();
   await confirm.uncheck();
   await save.click();
   await expect(page.getByText("Write approvals saved.")).toBeVisible();
-  await expect(page.getByRole("checkbox", { name: "tracker/create" })).toHaveCount(0);
+  await expect(page.getByRole("checkbox", { name: "tracker/create", exact: true })).toHaveCount(0);
+  // A run that holds outside content asks again unless the tool is excepted.
+  const still = page.getByRole("checkbox", { name: "tracker/create after outside content" });
+  await expect(still).not.toBeChecked();
+  await still.check();
+  await save.click();
+  await expect(save).toBeDisabled();
+  await expect(still).toBeChecked();
+});
+
+test("paid and delegated tools are listed apart and take no exception", async ({ page, api }) => {
+  api.settings = live;
+  const read = { channel: channel.id };
+  api.expectPost("channel", read, channel);
+  api.expectPost("channel/actions", read, {
+    available: ["tracker/create", "agents/start_task"],
+    always_ask: ["agents/start_task"],
+    version: "a",
+    allow_all: true,
+    tools: [],
+    after_outside: [],
+  });
+  await page.goto("/?setup_channel=C123");
+  await button(page, /^Review write approvals$/).click();
+  await expect(page.getByText(/Always confirmed, because they start paid/)).toContainText(
+    "agents/start_task",
+  );
+  await expect(
+    page.getByRole("checkbox", { name: "tracker/create after outside content" }),
+  ).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: /agents\/start_task/ })).toHaveCount(0);
 });
 
 test("a member never loads the connections inventory", async ({ page, api }) => {
