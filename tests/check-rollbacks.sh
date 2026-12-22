@@ -19,7 +19,8 @@
 #   2. In a database migrated with `hoot migrate`: the rollback removes exactly
 #      its own _sqlx_migrations row, leaves every other row unchanged and
 #      restores the schema of the previous migration.
-# Schemas are compared as complete `pg_dump --schema-only` output. The check
+# Schemas are compared as complete `pg_dump --schema-only` output, except that
+# columns may come back in another order, since ADD COLUMN appends. The check
 # runs against empty tables, so it does not prove that a rollback restores or
 # keeps data; each script states what it discards.
 #
@@ -90,9 +91,30 @@ schema() { # database, output file
         sed -e '/^\\restrict /d' -e '/^\\unrestrict /d' >"$2"
 }
 
+# Sorts the lines inside each CREATE TABLE. ADD COLUMN always appends, so a
+# rollback that restores a dropped column puts it last in its table. Names,
+# types, defaults and constraints are still compared.
+by_column_name() { # dump
+    awk '
+        /^CREATE TABLE .*\($/ { print; body = 1; n = 0; next }
+        body && /^\)/ {
+            for (i = 1; i <= n; i++) print line[i] | "LC_ALL=C sort"
+            close("LC_ALL=C sort"); print; body = 0; next
+        }
+        body { sub(/,$/, ""); line[++n] = $0; next }
+        { print }
+        { fflush() }
+    ' "$1"
+}
+
 same_schema() { # database, expected dump, description
     schema "$1" "$work/actual.sql"
     if ! diff -u --label "expected" --label "actual" "$2" "$work/actual.sql" >"$work/schema.diff"; then
+        by_column_name "$2" >"$work/expected.sorted"
+        by_column_name "$work/actual.sql" >"$work/actual.sorted"
+        if cmp -s "$work/expected.sorted" "$work/actual.sorted"; then
+            return
+        fi
         cat "$work/schema.diff" >&2
         fail "$3"
     fi
