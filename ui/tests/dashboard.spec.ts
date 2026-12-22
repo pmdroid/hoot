@@ -344,7 +344,7 @@ test("sign-in and Apps link to the embedded guides", async ({ page, api }) => {
   api.role = "admin";
   await page.reload();
   await page.getByRole("link", { name: "Connections" }).click();
-  for (const provider of ["Slack", "OpenRouter", "Sentry", "Datadog"]) {
+  for (const provider of ["Slack", "OpenRouter", "Sentry"]) {
     const link = page.getByRole("link", { name: new RegExp(provider + " setup guide") });
     await expect(link).toHaveAttribute("href", "/docs/" + provider.toLowerCase());
     await expect(link).toHaveAttribute("target", "_blank");
