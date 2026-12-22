@@ -11,6 +11,8 @@ pub(crate) struct Initial {
     project: Option<Value>,
     discovery: Option<Value>,
     pub(crate) remote: Vec<(String, String, Value)>,
+    /// Host-recorded MCP routes that ran earlier in this thread.
+    pub(crate) used: Vec<(String, String)>,
     gap: bool,
     pub(super) missing: bool,
     count: usize,
@@ -26,13 +28,14 @@ pub(super) async fn initial(app: &App, job: &Job) -> Result<Arc<Initial>> {
     }
     let page = queue::history::read(app, job, None, 50, Some(summary::FORMAT)).await?;
     context.project = page.project;
-    context.discovery = match discovery::context(app, job, &mut context.remote).await {
-        Ok(data) => data,
-        Err(_) => {
-            tracing::warn!(event = "plugin.discovery", reason = "cache_unavailable");
-            None
-        }
-    };
+    context.discovery =
+        match discovery::context(app, job, &mut context.remote, &mut context.used).await {
+            Ok(data) => data,
+            Err(_) => {
+                tracing::warn!(event = "plugin.discovery", reason = "cache_unavailable");
+                None
+            }
+        };
     let mut root = page.root;
     let mut through = 0;
     context.gap = page.gap;

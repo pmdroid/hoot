@@ -24,6 +24,7 @@ use crate::{
             catalog_review::Tool,
             native_discovery::{self, NativeReadApproval},
             native_draft::{AuthDraft, Draft, Validated},
+            native_policy::NativePolicy,
         },
     },
     channels,
@@ -205,6 +206,7 @@ async fn set(
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct Scope {
     grant: Uuid,
     approval: Uuid,
@@ -243,6 +245,9 @@ struct Snapshot {
     credential_instance: String,
     fingerprint: String,
     tools: Vec<Selected>,
+    // Approvals sealed before connection policies existed have none.
+    #[serde(default)]
+    policy: NativePolicy,
 }
 
 #[derive(Deserialize)]
@@ -289,7 +294,8 @@ impl Live {
                     .iter()
                     .filter(|entry| entry.access == "read")
                     .count()
-                    == self.read_count as usize,
+                    == self.read_count as usize
+                && snapshot.policy.check_limits().is_ok(),
             "native MCP approval changed"
         );
         Ok(snapshot)
@@ -384,7 +390,7 @@ pub(crate) async fn recent_tools(app: &App, job: &Job, scope: &Scope) -> Vec<Str
     if job.ts == job.root || job.scheduled || job.watch_parent.is_some() {
         return Vec::new();
     }
-    tokio::time::timeout(
+    let found = tokio::time::timeout(
         std::time::Duration::from_millis(350),
         sqlx::query_scalar::<_, Vec<String>>(
             "SELECT public.hoot_native_mcp_recent_tools($1,$2,$3)",
@@ -396,8 +402,19 @@ pub(crate) async fn recent_tools(app: &App, job: &Job, scope: &Scope) -> Vec<Str
     )
     .await
     .ok()
-    .and_then(|result| result.ok())
-    .unwrap_or_default()
+    .and_then(|result| result.ok());
+    // Counts only. A missing optional privilege or a slow query falls back to BM25.
+    tracing::info!(
+        event = "native_mcp.recent",
+        outcome = if found.is_some() {
+            "read"
+        } else {
+            "unavailable"
+        },
+        hints = found.as_ref().map_or(0, Vec::len),
+        "follow-up tool hints"
+    );
+    found.unwrap_or_default()
 }
 
 pub(crate) async fn record_tool_hint(run: &(App, Job), scope: &Scope, name: &str) {
@@ -479,11 +496,8 @@ pub(crate) async fn invoke(
             .await?
             .context("native MCP grant revoked")?;
         ensure!(live.scope() == scope, "native MCP connection changed");
-        let approval = live.snapshot(app)?;
-        let mut chosen = approval
-            .tools
-            .iter()
-            .filter(|entry| entry.tool.name == name);
+        let sealed = live.snapshot(app)?;
+        let mut chosen = sealed.tools.iter().filter(|entry| entry.tool.name == name);
         let tool = chosen
             .next()
             .filter(|entry| entry.access == "read")
@@ -497,6 +511,9 @@ pub(crate) async fn invoke(
                 ),
             "MCP schema or arguments changed"
         );
+        // Deny before resolving or contacting the server. Checked again
+        // when the exact frame is prepared.
+        sealed.policy.for_tool(name).check_arguments(&arguments)?;
         let (draft, headers) = live.transport(app)?;
         let guard = Arc::new(LiveGuard {
             run: run.clone(),
@@ -511,6 +528,7 @@ pub(crate) async fn invoke(
             workspace: &job.team_id,
             generation: job.generation,
             credential_instance: &scope.credential_instance,
+            policy: &sealed.policy,
         };
         let result = {
             #[cfg(test)]
@@ -600,4 +618,34 @@ pub(crate) async fn check_delivery(app: &App, job: &Job) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sealed_snapshots_without_a_policy_still_open() {
+        let tool = json!({"tool":{"name":"get_item","description":"","input_schema":{"type":"object"}},"access":"read"});
+        let old = json!({
+            "connection":Uuid::nil(),"revision":1,"endpoint":"https://mcp.example.com/mcp",
+            "credential_instance":"v1:test","fingerprint":"0".repeat(64),"tools":[tool],
+        });
+        let snapshot: Snapshot = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(snapshot.policy, NativePolicy::default());
+        let mut current = old.clone();
+        current["policy"] =
+            json!({"tools":{"get_item":{"arguments":[{"pointer":"/id","one_of":["a"]}]}}});
+        let snapshot: Snapshot = serde_json::from_value(current).unwrap();
+        assert!(
+            snapshot
+                .policy
+                .for_tool("get_item")
+                .check_arguments(&json!({"id":"b"}))
+                .is_err()
+        );
+        let mut unknown = old;
+        unknown["policies"] = json!({});
+        assert!(serde_json::from_value::<Snapshot>(unknown).is_err());
+    }
 }

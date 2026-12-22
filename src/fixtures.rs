@@ -95,6 +95,11 @@ pub struct FakeSlack {
     pub external: AtomicBool,
     pub removed: AtomicBool,
     pub offline: AtomicBool,
+    /// Opt in to the real client's reuse of eligible members for read-only
+    /// lookups. Off by default, so every lookup in a scenario asks the fake.
+    pub remember_members: AtomicBool,
+    pub members: slack::members::Members,
+    pub member_lookups: AtomicUsize,
     pub socket_unavailable: AtomicBool,
     pub lost: AtomicBool,
     pub updates: Mutex<Vec<Value>>,
@@ -220,19 +225,36 @@ impl Slack for FakeSlack {
         Ok(())
     }
     async fn member(&self, id: &str) -> Result<Member> {
-        ensure!(!self.offline.load(Ordering::Relaxed), "Slack offline");
-        Ok(Member {
-            id: id.to_owned(),
-            name: self
-                .display_name
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or_else(|| id.to_owned()),
-            team_id: "T1".into(),
-            eligible: matches!(id, "U1" | "U2" | "U3"),
-            admin: matches!(id, "U1" | "U3"),
-        })
+        self.member_lookups.fetch_add(1, Ordering::Relaxed);
+        let member = if self.offline.load(Ordering::Relaxed) {
+            Err(anyhow::anyhow!("Slack offline"))
+        } else {
+            Ok(Member {
+                id: id.to_owned(),
+                name: self
+                    .display_name
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| id.to_owned()),
+                team_id: "T1".into(),
+                eligible: matches!(id, "U1" | "U2" | "U3"),
+                admin: matches!(id, "U1" | "U3"),
+            })
+        };
+        self.members.observe("T1", id, &member);
+        member
+    }
+    async fn recent_member(&self, id: &str) -> Result<Member> {
+        let remembered = self
+            .remember_members
+            .load(Ordering::Relaxed)
+            .then(|| self.members.recent("T1", id))
+            .flatten();
+        match remembered {
+            Some(member) => Ok(member),
+            None => self.member(id).await,
+        }
     }
     async fn channel(&self, id: &str, actor: Option<&str>) -> Result<Channel> {
         self.audience_calls.fetch_add(1, Ordering::Relaxed);
@@ -855,6 +877,7 @@ pub fn job(root: &str) -> Job {
         mcp_ticket: None,
         choice_resume: None,
         paused: Default::default(),
+        engaged: Default::default(),
         claim_ms: 0,
         delay_ms: 0,
         claimed: None,

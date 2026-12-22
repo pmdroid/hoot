@@ -216,9 +216,21 @@ async fn scoped_reply_rechecks_both_sides(db: PgPool) {
     assert!(issue(&app, &forged, &client).await.is_none());
     for only in ["C1", "C3"] {
         *slack.channel_members.lock().unwrap() = Some(vec![(only.into(), job.actor.clone())]);
-        assert!(reference.lookup(&app, &job, &client).await.is_none());
+        if only == "C1" {
+            // Membership of the destination is asked of Slack on every lookup.
+            assert!(reference.lookup(&app, &job, &client).await.is_none());
+        }
+        // Membership of the requester's own channel is verified once per
+        // lease and reused for up to 30 seconds within it. The next lease, a
+        // job without a verified audience, asks Slack again for both sides.
+        let mut renewed = job.clone();
+        renewed.audience = Default::default();
+        assert!(reference.lookup(&app, &renewed, &client).await.is_none());
     }
     *slack.channel_members.lock().unwrap() = None;
+    let mut renewed = job.clone();
+    renewed.audience = Default::default();
+    assert!(reference.lookup(&app, &renewed, &client).await.is_some());
     for channel in ["C1", "C3"] {
         for active in [false, true] {
             sqlx::query("UPDATE channel_settings SET active=$1 WHERE channel=$2")
