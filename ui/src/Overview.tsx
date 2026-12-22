@@ -40,7 +40,6 @@ export function Overview() {
       channel,
       active,
       github,
-      linear,
       datadog,
       sentry,
       plugins,
@@ -60,17 +59,11 @@ export function Overview() {
       id: "apps",
       label: "Data sources",
       detail:
-        [
-          github && "GitHub",
-          sentry && "Sentry",
-          linear && "Linear",
-          datadog && "Datadog",
-          ...connected,
-        ]
+        [github && "GitHub", sentry && "Sentry", datadog && "Datadog", ...connected]
           .filter(Boolean)
-          .join(" · ") || "Connect GitHub, Sentry, Linear or Datadog.",
+          .join(" · ") || "Connect GitHub, Sentry or Datadog.",
       page: "apps" as const,
-      done: !!(github || linear || sentry || datadog || connected.length),
+      done: !!(github || sentry || datadog || connected.length),
     },
     {
       id: "owl",

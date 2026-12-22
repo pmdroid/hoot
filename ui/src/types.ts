@@ -1,4 +1,4 @@
-export type Provider = "openrouter" | "sentry" | "github" | "linear" | "datadog";
+export type Provider = "openrouter" | "sentry" | "github" | "datadog";
 // `app:<id>` is the generated setup screen of a plugin from the Apps manifest.
 export type AppPage = `app:${string}`;
 export type Page =
@@ -70,9 +70,6 @@ export type Settings = {
   slack_working_scope_missing?: boolean;
   github_app_available?: boolean;
   github_oauth_available?: boolean;
-  linear_oauth_available?: boolean;
-  linear_oauth?: boolean;
-  linear_writes?: boolean;
   reply_mode?: "smart" | "mentions" | "threads" | "all" | "smart_sleeping" | "every_conversation";
   runtime_policy?: { thread_retention_days: number; diagnostic_filter: string };
   channel_defaults?: { mode: string; mode_locked: boolean };
@@ -90,7 +87,6 @@ export type Settings = {
     effective_origins?: string[];
   };
   network_policy?: Settings["workspace_network"];
-  linear?: string | null;
   datadog?: string | null;
   sentry: Source | null;
   independent_review?: {

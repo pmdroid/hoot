@@ -762,7 +762,6 @@ for (const setup of bundled) {
       };
       api.apps.plugins = [fresh];
       await page.goto("/?app=" + id);
-      if (id === "linear") await page.getByRole("radio", { name: /Linear API key/ }).check();
       const check = setup.actions.find((a) => a.id === "test")!.label;
       const body = { schema_revision, auth, values, private: {} };
       for (const round of [0, 1, 2]) {
@@ -776,7 +775,6 @@ for (const setup of bundled) {
           });
           await button(page, "Disconnect").click();
           await expect(page.getByText(/disconnected/)).toBeVisible();
-          if (id === "linear") await page.getByRole("radio", { name: /Linear API key/ }).check();
         }
         if (round === 1) {
           page.once("dialog", (d) => d.accept());
@@ -916,7 +914,7 @@ test("only a complete unfiltered first page selects a single project", async ({ 
   await expect(picker(page, "Project")).toContainText("API");
 });
 
-for (const id of ["linear", "github"]) {
+for (const id of ["github"]) {
   test(
     id + " uses configured OAuth credentials without requesting them again",
     async ({ page, api }) => {

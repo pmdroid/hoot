@@ -189,16 +189,15 @@ jobs:
           cargo test --locked --all-features --lib -- app_installation_uses_jwt_and_read_only_tokens approval_dm_uses_the_verified_one_to_one_conversation_and_durable_post expansion_follows_time_pages_before_sampling_the_tail explicit_expansion_keeps_scoped_replies_when_the_old_root_is_unavailable repeated_memory_schema_errors_still_answer_the_question one_truncated_planning_reply_is_retried_without_partial_arguments answer_output_limits near_65k_answers_keep_the_profile_output_within_every_limit exact_catalog_price_allows_large_context_with_bounded_router_and_missing_cost account_catalog_price_bound_rounds_up_and_rejects_incomplete_or_expensive_quotes synthesis_bound_scales_with_request_budget_and_token_reserve visual_artifact_length_retry_keeps_tools_and_accepts_valid_html_dispatch visual_artifact_retry_never_bypasses_an_offered_revision_step long_answer_retry_timeout_is_scoped_and_clamps_to_run_deadline unaffordable_requests_never_reach_the_provider_and_restores_keep_spend only_final_requests_can_spend_the_deep_output_allowance
           cargo test --locked --all-features --lib -- --ignored durable_dm_decision_and_expiry_use_the_exact_requester_and_receipt revoked_before_dispatch
       - name: Requester-only plugin choices
-        run: cargo test --locked --all-features --lib -- --ignored requester_choice_continues_same_run_but_does_not_approve_the_write plugin_choice_fallback_stays_private linear_preview_keeps_project_choice_while_waiting_for_team
+        run: cargo test --locked --all-features --lib -- --ignored requester_choice_continues_same_run_but_does_not_approve_the_write plugin_choice_fallback_stays_private
       - name: Check Slack settings authorization and stale approvals
         run: cargo test --locked --all-features --lib -- --ignored admin_response_mode_requires_confirmation participant_stops_channel_and_admin_restores_smart_by_tool slack_unlocked_member_guidance_requires_same_person
       - name: Check channel network restrictions against PostgreSQL
         run: cargo test --locked --all-features --lib -- --ignored network_restrictions
-      - name: Check isolated Linear member authorization
+      - name: Check the personal Linear handoff
         run: |
-          bun test plugins/linear
           cargo test --locked --all-features --lib settings::personal_oauth::tests
-          cargo test --locked --all-features --lib -- --ignored personal_grants_are_encrypted_bound_and_single_use personal_write_spends_receipt_once_and_binds_exact_operation member_start_is_distinct_from_shared_admin_and_callback_is_private staged_linear_handoff_uses_personal_actor_and_records_verified_origin
+          cargo test --locked --all-features --lib -- --ignored personal_grants_are_encrypted_bound_and_single_use personal_write_spends_receipt_once_and_binds_exact_operation member_start_is_distinct_from_shared_admin_and_callback_is_private staged_linear_handoff_uses_personal_actor_and_records_verified_origin linear_handoff_follows_the_channel_write_policy_and_runs_once
       - name: Check plugin review identity and permissions
         run: cargo test --locked --all-features --lib package_review_uses_candidate_branding_and_keeps_exact_permissions
       - name: Check admin MCP skill discovery and preview
@@ -297,7 +296,6 @@ jobs:
           git diff --exit-code -- extensions/paws/paws.hoot
           cargo test --locked --all-features --lib -- --ignored installed_paws_confirms_issue_creation_and_reports_status installed_paws_notifications_only_has_no_actions_and_keeps_linear
           cargo test --locked --all-features --lib paws_webhooks::tests
-          cargo test --locked --all-features --lib the_paws_workflow_guide_is_available_from_linear_without_direct_paws_tools
           cargo test --locked --all-features --lib -- paws_webhooks::setup::tests paws_webhooks::handoff_origin::tests paws_webhooks::handoff_origin::tests
       - name: Check that only the sign-in surface answers without a login
         run: cargo test --locked --all-features --lib -- --ignored nothing_but_the_sign_in_surface_answers_without_a_login embedded_dashboard_starts_at_slack_sign_in

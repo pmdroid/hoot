@@ -303,9 +303,7 @@ async fn response(app: &App, w: &Workspace) -> Response {
         "github_app_available":configured("github_app"),
         "github_oauth_available": configured("github_oauth"),
         "github":(!w.github_owner.is_empty()).then_some(&w.github_owner),
-        "linear_oauth_available":configured(connection::id()),"linear_oauth":w.linear_oauth,
-        "linear_writes": w.linear_writes, "reply_mode":w.reply_mode,
-        "linear": (connection::scope().is_ok() && !w.linear_scope.is_empty()).then_some("All accessible projects"),
+        "reply_mode":w.reply_mode,
         (regional_id()): (app.tools.registry.get(regional_id()).is_ok() && !w.datadog_site.is_empty()).then_some(&w.datadog_site),
         "sentry": (!w.project_id.is_empty()).then(|| json!({
             "org": w.org,
@@ -570,7 +568,12 @@ pub async fn check(app: &App) -> anyhow::Result<()> {
         (connection::id(), !w.linear_scope.is_empty()),
         ("github", !w.github_owner.is_empty()),
         (regional_id(), !w.datadog_site.is_empty()),
-    ] {
+    ]
+    .into_iter()
+    // A legacy slot whose bundled plugin was retired has no provider ID;
+    // its stored columns and credential stay untouched and unused.
+    .filter(|(provider, _)| !provider.is_empty())
+    {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM connection_credentials WHERE team_id=$1 AND provider=$2)",
         )
@@ -1266,7 +1269,8 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     if !w.github_owner.is_empty() {
         connections.push(Selection::App(Target::Github(w.github_owner)));
     }
-    if !w.linear_scope.is_empty() {
+    // Skip the legacy paired slot once no bundled plugin declares it.
+    if !w.linear_scope.is_empty() && connection::scope().is_ok() {
         connections.push(Selection::App(Target::Shared(w.linear_scope)));
     }
     if !w.datadog_site.is_empty() {

@@ -1,10 +1,9 @@
 # Tool parity
 
-The four provider migrations expose 32 public names for 31 planner operations. A channel can see at most 31 of those names at once. The fixed-project and all-project Sentry issue lists share the `issues` operation and require different grants.
+The three bundled provider migrations expose 22 public names for 21 planner operations. A channel can see at most 21 of those names at once. The Linear bundle (#37) was retired in favour of a [native Linear MCP connection](../../docs/linear.md). The fixed-project and all-project Sentry issue lists share the `issues` operation and require different grants.
 
 | Migration | Public names | Channel access | Setup declaration and connection test |
 | --- | ---: | --- | --- |
-| Linear #37 | 10 | Seven with read access, including confirmed follows. Issue creation, comments and status changes need writer access. | `plugins/linear/setup.ts` offers OAuth or API keys and tests `setup_teams`. |
 | Datadog #36 | 5 | Approved site, with separate alert and monitor lookups | `plugins/datadog/setup.ts` takes the site and API and application keys. It tests `setup_validate`. |
 | GitHub #38 | 9 | Repositories accessible to the approved installation | `plugins/github/setup.ts` offers GitHub App installation and optional OAuth. It tests `setup_repositories`. |
 | Sentry #51 | 8 | Six common reads and either `sentry_list_issues` or `sentry_list_project_issues` | `plugins/sentry/setup.ts` tests `setup_organizations` and discovers projects and environments. |
@@ -17,7 +16,7 @@ The four provider migrations expose 32 public names for 31 planner operations. A
 - `wait` is a host tool for a bounded pause inside one turn. It is offered in interactive runs only, never in scheduled or watch runs. `check_run` runs one small script in the plugin jail. It is offered only where a dashboard admin turned on the channel's Quick checks permission and the jail is available, so, like `independent_review`, it stays out of the always-offered inventory.
 - `artifact_revise` is a host tool that opens the newest posted version of the mockup in the current thread so the model can change it. It takes no arguments, returns the stored page as data and is gated like `artifact_render_png`: the current speaker asked for a visual and the channel has the Mockups permission. One stored mockup may be opened per run.
 - [The inventory](fixtures/tool-parity.json) maps the 17 active names from PR #17 under `renamed`. Only the new names are callable. Keep the same planner operation and serialized Action variant when renaming a tool. Bundled proposals store typed actions, so queued confirmations and retries do not need a name rewrite. Manifest aliases are for stored references only. They never bypass revision or grant checks.
-- Keep the reviewed argument distinctions when editing descriptions. For example, GitHub uses a repository name without the owner, Datadog separates tags from search text, Linear takes an issue key for a direct lookup, and Sentry requires a numeric group ID and a 32-digit hexadecimal event ID for a stack trace. Use the plugin's current input schema and case files for exact limits.
+- Keep the reviewed argument distinctions when editing descriptions. For example, GitHub uses a repository name without the owner, Datadog separates tags from search text, and Sentry requires a numeric group ID and a 32-digit hexadecimal event ID for a stack trace. Use the plugin's current input schema and case files for exact limits.
 
 ## Changing a tool
 

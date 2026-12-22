@@ -246,6 +246,8 @@ fn legacy_columns_are_visible_only_with_an_approved_grant() {
     w.pending_sources = vec!["github".into(), "sentry".into()];
     let w = granted(w).for_channel();
     assert!(w.github_owner.is_empty() && w.project_id.is_empty() && w.org.is_empty());
-    assert_eq!(w.linear_scope, "workspace");
-    assert!(w.linear_writes && !w.datadog_site.is_empty());
+    // No provider uses the legacy paired Linear slot any more, so its
+    // columns never reach a channel snapshot, even with old rows set.
+    assert!(w.linear_scope.is_empty() && !w.linear_oauth && !w.linear_writes);
+    assert!(!w.datadog_site.is_empty());
 }

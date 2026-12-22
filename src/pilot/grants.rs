@@ -172,34 +172,35 @@ async fn replicas_on_either_build_share_grants_and_revocation(db: PgPool) -> Res
         .await?
         .expect("claimed on the second replica");
     assert!(allowed(&second, &job, "datadog", Access::Read).await?);
-    assert!(allowed(&p.app, &job, "linear", Access::Write).await?);
+    assert!(allowed(&p.app, &job, "sentry", Access::Read).await?);
 
-    // The previous build revokes Linear writes through the legacy column
-    // while the run is leased elsewhere. Both replicas deny at once.
-    sqlx::query("UPDATE workspace SET linear_writes=false, revision=revision+1")
+    // The previous build removes Datadog through the legacy column while
+    // the run is leased elsewhere. Both replicas deny at once.
+    sqlx::query("UPDATE workspace SET datadog_site='', revision=revision+1")
         .execute(&p.app.db)
         .await?;
     for app in [&p.app, &second] {
-        assert!(!allowed(app, &job, "linear", Access::Write).await?);
         assert!(!allowed(app, &job, "datadog", Access::Read).await?);
+        assert!(!allowed(app, &job, "sentry", Access::Read).await?);
     }
     let reason: String = sqlx::query_scalar(
-        "SELECT reason FROM audit_log WHERE run_id=$1 AND plugin_id='linear' ORDER BY id DESC LIMIT 1",
+        "SELECT reason FROM audit_log WHERE run_id=$1 AND plugin_id='datadog' ORDER BY id DESC LIMIT 1",
     )
     .bind(job.id)
     .fetch_one(&p.app.db)
     .await?;
     assert_eq!(reason, "target");
 
-    // A new run gets the narrower grants. Turning writes back on does not
+    // A new run gets the narrower grants. Restoring the site does not
     // widen it, because the run keeps the grants it was admitted with.
     assert!(queue::admit(&p.app, &question(2, "U2", "And now?")).await?);
     let job = queue::claim(&p.app).await?.expect("second run");
-    assert!(allowed(&p.app, &job, "linear", Access::Read).await?);
-    sqlx::query("UPDATE workspace SET linear_writes=true, revision=revision+1")
+    assert!(allowed(&p.app, &job, "sentry", Access::Read).await?);
+    assert!(!allowed(&p.app, &job, "datadog", Access::Read).await?);
+    sqlx::query("UPDATE workspace SET datadog_site='datadoghq.eu', revision=revision+1")
         .execute(&p.app.db)
         .await?;
-    assert!(!allowed(&second, &job, "linear", Access::Write).await?);
+    assert!(!allowed(&second, &job, "datadog", Access::Read).await?);
     Ok(())
 }
 

@@ -7,13 +7,10 @@ import { expect, test } from "bun:test";
 import { operationRefs, type PluginSetup } from "../packages/sdk/setup";
 import datadog from "./datadog/setup";
 import github from "./github/setup";
-import linear from "./linear/setup";
 import sentry from "./sentry/setup";
 import datadogPlanner from "./datadog/index";
 import githubPlanner from "./github/index";
-import linearPlanner from "./linear/index";
 import sentryPlanner from "./sentry/index";
-import linearOAuth from "./linear/auth";
 import { installation, user } from "./github/auth";
 
 type Entry = Record<string, any>;
@@ -37,20 +34,14 @@ function read(planner: any, operation: string, args: Entry, response: unknown) {
 }
 
 test("every bundled provider declares its Apps entry from the SDK", () => {
-  expect([datadog, github, linear, sentry].map((s) => s.id)).toEqual([
-    "datadog",
-    "github",
-    "linear",
-    "sentry",
-  ]);
-  for (const setup of [datadog, github, linear, sentry]) {
+  expect([datadog, github, sentry].map((s) => s.id)).toEqual(["datadog", "github", "sentry"]);
+  for (const setup of [datadog, github, sentry]) {
     for (const ref of operationRefs(setup.entry))
       expect(
         (
           {
             datadog: datadogPlanner,
             github: githubPlanner,
-            linear: linearPlanner,
             sentry: sentryPlanner,
           } as Entry
         )[setup.id].operations,
@@ -69,64 +60,6 @@ test("Datadog and Sentry declare their plugin icons", () => {
     path: expect.stringContaining("M13.91 2.505"),
     color: "#362D59",
   });
-});
-
-test("Linear keeps OAuth, the API key path and write consent", () => {
-  expect(entry(linear).icon).toEqual({
-    path: expect.stringContaining("M2.886 4.18"),
-    color: "#5E6AD2",
-  });
-  expect(auth(linear)).toEqual([
-    ["linear", "oauth2"],
-    ["linear_api_key", "apiKey"],
-  ]);
-  // The OAuth choice is the existing auth.ts form, so grants and the callback carry over.
-  expect(entry(linear).auth[0].label).toBe(linearOAuth.label);
-  expect(field(linear, "writes")).toMatchObject({
-    kind: "boolean",
-    default: false,
-    visible_when: { auth: ["linear"] },
-  });
-  expect(field(linear, "writeKey")).toMatchObject({
-    kind: "secret",
-    required: false,
-    visible_when: { auth: ["linear_api_key"] },
-  });
-  expect(action(linear, "test").operation).toBe("setup_teams");
-});
-
-test("Linear team discovery pages through the saved grant", () => {
-  const team = { id: "3f2b8a1e-5c6d-4e7f-8a9b-0c1d2e3f4a5b", name: "Platform", key: "PLT" };
-  const first = read(
-    linearPlanner,
-    "setup_teams",
-    { limit: 50 },
-    {
-      teams: { nodes: [team], pageInfo: { hasNextPage: true, endCursor: "c2" } },
-    },
-  );
-  expect(first.options).toEqual({ limit: 50 });
-  expect(first.data).toEqual({ items: [team], cursor: "c2" });
-  const last = read(
-    linearPlanner,
-    "setup_teams",
-    { limit: 50, cursor: "c2" },
-    {
-      teams: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
-    },
-  );
-  expect(last.options).toEqual({ limit: 50, after: "c2" });
-  expect(last.data).toEqual({ items: [] });
-  expect(() =>
-    read(
-      linearPlanner,
-      "setup_teams",
-      {},
-      {
-        teams: { nodes: [{ ...team, id: "not-a-uuid" }], pageInfo: { hasNextPage: false } },
-      },
-    ),
-  ).toThrow();
 });
 
 test("GitHub keeps the App with its PEM upload, installation and user OAuth", () => {

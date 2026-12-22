@@ -17,7 +17,7 @@ credential scope until its replacement has passed the checks below.
 | Provider | Prove before retiring the bundle |
 | --- | --- |
 | GitHub | List scoped repositories, search code, read bounded text at a pinned commit, inspect PRs and reviews, and follow commits/compare/checks. Confirm the hosted endpoint accepts the configured installation token, or use separately authorized user OAuth with the same repository scope. Test secret and binary file rejection. |
-| Linear | Resolve visible teams and projects, create/update issues as the connection's shared account (or, for assign-to-agent, as the actual requester through the plugin), and preserve the private clarification picker where choices are ambiguous. In a test project, delegate to the installed Paws agent without changing human ownership; confirm the webhook matches the same Linear issue and reaches only the original requester. Issue creation alone does not prove delegation. |
+| Linear | Resolve visible teams and projects, create/update issues as the connection's shared account (assign-to-agent runs as the actual requester through the host `linear_delegate_to_paws` tool). The plugin's private clarification picker has no native equivalent; check that the model asks in the thread instead. In a test project, delegate to the installed Paws agent without changing human ownership; confirm the webhook matches the same Linear issue and reaches only the original requester. Issue creation alone does not prove delegation. |
 | Sentry | Query bounded issue/event ranges for the allowed project and environment, inspect a matched stack trace, and verify releases. Check that a tool request cannot widen project scope or return unsupported raw fields. |
 | Datadog | Discover tools in the configured region and exercise monitors, logs, traces, metrics, and the required incident history. Check limits and redaction against synthetic telemetry. Do not enable a general code-execution tool as a substitute for a missing telemetry query. |
 
@@ -41,10 +41,11 @@ Approved writes run only where the channel's native grant has writes turned
 on, and only through the channel write policy and the same confirmation card
 plugin writes use (see [Writes](native-mcp-policy.md#writes)).
 
-The exception is acting as the requester. Today that is the Linear plugin's
-path where a person assigns or delegates an issue to an agent, which must
-happen as that person. Keep that path on the Linear plugin; don't move it to
-a native connection.
+The exception is acting as the requester. Today that is the path where a
+person delegates a Linear issue to the Paws agent, which must happen as that
+person. It is a host tool, `linear_delegate_to_paws`, that writes only with
+the requester's personal Linear grant to an administrator-configured
+destination; see [Linear](linear.md). Don't move it to a native connection.
 
 Use the provider's documented catalog as a starting point, not proof a
 particular account or credential exposes a tool:

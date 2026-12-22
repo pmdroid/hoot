@@ -2278,7 +2278,7 @@ async fn generic_destination_installs_cannot_race_two_release_sources(db: PgPool
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn installed_paws_notifications_only_has_no_actions_and_keeps_linear(
+async fn installed_paws_notifications_only_has_no_actions_and_keeps_other_setups(
     db: PgPool,
 ) -> Result<()> {
     use base64::{Engine, engine::general_purpose::STANDARD};
@@ -2326,7 +2326,7 @@ async fn installed_paws_notifications_only_has_no_actions_and_keeps_linear(
             .as_ref()
             .is_some_and(|n| n.origin_operation.is_none())
     );
-    assert!(view.setup.entry("linear").is_some());
+    assert!(view.setup.entry("github").is_some());
     let status = dashboard(
         &p.app,
         &p.headers,

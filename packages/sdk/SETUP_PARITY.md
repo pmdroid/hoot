@@ -1,15 +1,11 @@
-# Apps setup parity: Linear, GitHub, Datadog and Sentry
+# Apps setup parity: GitHub, Datadog and Sentry
 
-The shared renderer reads the four bundled declarations from `GET /api/apps/setup`. Each needs a bundled planner and approved broker access. An inactive entry has no setup action. Slack and OpenRouter stay in the host.
+The shared renderer reads the three bundled declarations from `GET /api/apps/setup`. Each needs a bundled planner and approved broker access. An inactive entry has no setup action. Slack and OpenRouter stay in the host.
 
 ## Matrix
 
 | Provider | Behaviour | Generated declaration | Status |
 | --- | --- | --- | --- |
-| Linear | OAuth app connection with refresh and write consent | `auth.ts` OAuth form reused as the first auth choice; `writes` boolean shown for OAuth | Covered |
-| Linear | Read API key plus optional write key | `linear_api_key` API key choice; `writeKey` secret shown for API keys | Covered |
-| Linear | Team and project discovery | `setup_teams` test operation; projects and teams are discovered per investigation by the tools | Covered |
-| Linear | Existing encrypted keys and grants survive the upgrade | Auth form ids and providers are unchanged (`linear`, `linear_api_key`), so stored rows match | Covered |
 | GitHub | GitHub App credentials with PEM upload | `auth.ts` installation form reused (App ID, slug, owner, PEM file field) | Covered |
 | GitHub | Installation and repository access | `connect` action "Install on GitHub"; `setup_repositories` test lists repositories | Covered |
 | GitHub | Optional user OAuth | `auth.ts` user OAuth form reused; `owner` text field shown for OAuth | Covered |

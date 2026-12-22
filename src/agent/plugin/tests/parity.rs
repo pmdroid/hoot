@@ -239,7 +239,7 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
     for inventory in matrix.providers.values() {
         assert!(inventory.keys().all(|name| seen.contains(name)));
     }
-    assert_eq!(matrix.renamed.len(), 17);
+    assert_eq!(matrix.renamed.len(), 14);
     for name in matrix.renamed.values() {
         if matches!(name.as_str(), "hoot_manage_connection" | "slack_set_response_mode") {
             assert!(!seen.contains(name), "admin-only tool: {name}");

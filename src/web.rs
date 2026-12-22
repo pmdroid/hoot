@@ -142,6 +142,9 @@ async fn guide(Path(name): Path<String>) -> Response {
         "installation" => include_str!(concat!(env!("OUT_DIR"), "/installation.html")),
         "slack" => include_str!(concat!(env!("OUT_DIR"), "/slack.html")),
         "openrouter" => include_str!(concat!(env!("OUT_DIR"), "/openrouter.html")),
+        // Linear is a native MCP connection now, with no bundled plugin to
+        // register its guide.
+        "linear" => include_str!(concat!(env!("OUT_DIR"), "/linear.html")),
         _ => {
             const GUIDES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/guides.rs"));
             let Some((_, page)) = GUIDES.iter().find(|(id, _)| *id == name) else {

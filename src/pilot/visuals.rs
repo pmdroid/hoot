@@ -81,12 +81,13 @@ fn handle_of(body: &Value) -> String {
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn requested_diagram_posts_one_threaded_png_with_working_buttons(db: PgPool) -> Result<()> {
-    let mut p = Pilot::new(db).await?;
+    let mut p = Pilot::new(db.clone()).await?;
     let deny_upload = Arc::new(AtomicBool::new(false));
     p.app.policy = Arc::new(Switchable {
         deny_upload: deny_upload.clone(),
     });
-    p.connected().await?;
+    // The HTTP fixture plugin supplies the external write for step 8.
+    let (p, _, log) = super::http::fixture_from(p, db).await?;
 
     // 1. One render, one private upload and one threaded post. The first
     // post's outcome is uncertain and is reconciled without a second post.
@@ -360,10 +361,10 @@ async fn requested_diagram_posts_one_threaded_png_with_working_buttons(db: PgPoo
 
     // 8. External mutations keep their approval.
     p.providers.choices.lock().unwrap().push_back(batch(&[(
-        "linear_add_comment",
-        json!({"identifier":"ENG-42","body":"Diagram posted"}),
+        "http_fixture_create",
+        json!({"project":"p1","title":"Diagram posted"}),
     )]));
-    p.mention(4, "U1", "Comment on ENG-42 that the diagram is posted")
+    p.mention(4, "U1", "Add an item saying the diagram is posted")
         .await?;
     let last = p.slack.sent.lock().unwrap().last().unwrap().clone();
     assert!(last.3.starts_with("Proposed action"));
@@ -373,7 +374,7 @@ async fn requested_diagram_posts_one_threaded_png_with_working_buttons(db: PgPoo
             .fetch_one(&p.app.db)
             .await?
     );
-    assert!(!p.providers.calls.lock().unwrap().iter().any(|c| c.1));
+    assert_eq!(super::http::writes(&log), 0);
 
     // 9. Changed grants and expiry make every button stale.
     sqlx::query("UPDATE channel_settings SET scope_revision=scope_revision+1")

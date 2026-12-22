@@ -238,7 +238,7 @@ The repository's `.env.example` lists every variable. Inject values into the Hoo
 | --- | --- |
 | `GITHUB_APP_SLUG`, `GITHUB_APP_ID`, `GITHUB_APP_OWNER`, `GITHUB_APP_PRIVATE_KEY_FILE` | Optional fallback for [GitHub App installation](github.md). Supply all four together. |
 | `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` | Optional pair for [GitHub App OAuth](github.md). Register `/auth/github/callback` on the public origin. |
-| `LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET` | Optional pair for the [Linear OAuth app](linear.md). Register `/auth/linear/callback` on the public Hoot origin. |
+| `LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET` | No longer used. The Linear plugin is retired; connect [Linear](linear.md) as a native MCP connection instead. |
 | `DATABASE_URL` | Runtime PostgreSQL connection, for example `postgresql://hoot_app@localhost/hoot` with credentials supplied securely. |
 | `HOOT_PUBLIC_URL` | HTTPS origin only, such as `https://hoot.example.com`. Include the port if nonstandard. |
 | `HOOT_BIND` | Default `127.0.0.1:3000` for a reverse proxy on the same host. |
@@ -257,7 +257,7 @@ If a reverse proxy terminates HTTPS, forward requests to the loopback address, p
 1. Follow [Set up Slack](slack.md) for the app, scopes, redirect URL and all eight `SLACK_` variables. The bot token, app-level token and sign-in client secret serve different purposes.
 2. Run `hoot check`. It checks database migrations, the Slack bot and saved credentials. A fresh Socket Mode installation also checks the Socket Mode handshake. A passed check still requires a browser login to verify the redirect and sign-in credentials.
 3. Start one instance with `hoot serve`. Open `HOOT_PUBLIC_URL`. Choose **Sign in with Slack** as an active Slack workspace owner or admin and confirm **Claim ownership**. Hoot starts paused.
-4. In **Apps**, [set up OpenRouter](openrouter.md) and at least one data source. Choose an installed plugin or a bundled app such as [GitHub](github.md), [Sentry](sentry.md), [Linear](linear.md) or [Datadog](datadog.md). Allow outbound HTTPS to the connected services, including `github.com` and `api.github.com` for GitHub, `api.linear.app` for Linear and the selected regional API site for Datadog. Tests expire after five minutes or a restart. Saving a key does not activate replies.
+4. In **Apps**, [set up OpenRouter](openrouter.md) and at least one data source. Choose an installed plugin, a bundled app such as [GitHub](github.md), [Sentry](sentry.md) or [Datadog](datadog.md), or a native MCP connection such as [Linear](linear.md). Allow outbound HTTPS to the connected services, including `github.com` and `api.github.com` for GitHub, `api.linear.app` for Linear and the selected regional API site for Datadog. Tests expire after five minutes or a restart. Saving a key does not activate replies.
 5. Invite Hoot to each channel. Open the setup link or **Activation → Add channel**, verify the channel and select its sources. Select **Activate Hoot**. OpenRouter can charge for setup probes and answers.
 
 Under **Share with this channel**, installed plugins start at **Not shared**.
@@ -269,7 +269,7 @@ and proposals in that channel.
 
 ## 5. Verify and operate
 
-Use `@Hoot sentry 30m`, `@Hoot linear ENG-42` with a real issue key, or `@Hoot datadog` for a connected source in the selected channel. Check for an addressed reply under that message. Have a teammate ask a follow-up in the same thread. Each thread has its own context. Shared replies are visible to everyone who can read channel history. Avoid posting credentials or private data.
+Use `@Hoot sentry 30m` or `@Hoot datadog` for a connected source in the selected channel. Check for an addressed reply under that message. Have a teammate ask a follow-up in the same thread. Each thread has its own context. Shared replies are visible to everyone who can read channel history. Avoid posting credentials or private data.
 
 **Pause Hoot** stops questions and blocks pending answers everywhere. **Pause this channel** affects one channel. Setup links can still be sent on invitation. It cannot recall posts already sent to Slack. A model change applies to new questions. Replacing a credential or changing the source requires another activation. Changing startup environment variables requires restarting the process.
 
@@ -413,7 +413,7 @@ Inside a run, the agent, the bundled plugins and the provider clients log the st
 
 | Event | What it shows |
 | --- | --- |
-| `agent.scope` | Capabilities of the channel's approved grants, such as `datadog:datadog,linear:linear,linear:writer`. A missing capability explains a missing tool. |
+| `agent.scope` | Capabilities of the channel's approved grants, such as `datadog:datadog,github:github`. A missing capability explains a missing tool. |
 | `agent.tools` | Tools offered to the model, or `outcome="none"` with `text_only_route`, `explicit_lookup` or `evidence_preloaded`. |
 | `model.call` | Each model attempt: `turn`, `attempt`, `phase`, actual token `output_cap`, `tool_calls`, `finish`, and the budgets left after it: `requests_left` model requests and `calls_left` tool calls. A rejected attempt adds a reason. A local limit is `tool_budget` (too many tool calls), `call_budget` (too many model requests), `token_budget` or `cost_budget`. A reply that stopped early is `truncated_reply` (`finish="length"`), `filtered_reply` or `incomplete_reply`, never a call limit. A refused call is `invalid_arguments`, `unknown_tool`, `repeated_call` or `malformed_call`. `invalid_arguments` adds a fixed `cause`: `malformed_json`, `not_object`, `schema`, or for HTML mockups `unsupported_tag`, `oversize`, `unbalanced`, `unsupported_attribute`, `unsafe_style`, `unsafe_stylesheet`, `oversize_stylesheet`, `screen`, `alt_text`, `too_deep`, `empty` or `no_markup`. Errors use `model_error` or `model_temporary`. |
 | `agent.budget` | A local limit was reached: `limit` (`tool_calls`, `model_requests`, `input_tokens`, `output_tokens` or `cost` in hundredths of a cent), `used`, `max`, the `requests` and `tool_calls` so far, and `outcome="synthesizing"` or `outcome="stopped"`. |
@@ -447,13 +447,13 @@ journalctl -u hoot --since today -o cat --grep 'event="provider.request".*reason
 journalctl -u hoot --since today -o cat --grep 'event="(connection|oauth|credential)\.[a-z]+" outcome="error"'
 ```
 
-**Example: Linear returned no projects.** The model was offered `linear_list_projects`, called it, and Linear answered with an empty list:
+**Example: Datadog found no matching logs.** The model was offered `datadog_search_logs`, called it, and Datadog answered with an empty page:
 
 ```text
-INFO hoot{instance=hoot-1}:run{run_id=8f0c2b6e-… stage=read attempt=1}:agent: tools offered to the model event="agent.tools" outcome="offered" count=24 tools=…,linear_list_projects,…
+INFO hoot{instance=hoot-1}:run{run_id=8f0c2b6e-… stage=read attempt=1}:agent: tools offered to the model event="agent.tools" outcome="offered" count=24 tools=…,datadog_search_logs,…
 INFO hoot{instance=hoot-1}:run{run_id=8f0c2b6e-… stage=read attempt=1}:agent: model call event="model.call" model="google/flash" turn=1 attempt=1 outcome="ok" tools_offered=24 tool_calls=1 finish="tool_calls" elapsed_ms=812
-INFO hoot{instance=hoot-1}:run{run_id=8f0c2b6e-… stage=read attempt=1}:agent: provider request event="provider.request" provider="linear" operation="projects" outcome="empty" count=0 empty=true partial=false replayable=true elapsed_ms=143
-INFO hoot{instance=hoot-1}:run{run_id=8f0c2b6e-… stage=read attempt=1}:agent: tool call event="tool.call" tool="linear_list_projects" turn=1 outcome="empty" count=0 empty=true partial=false elapsed_ms=151
+INFO hoot{instance=hoot-1}:run{run_id=8f0c2b6e-… stage=read attempt=1}:agent: provider request event="provider.request" provider="datadog" operation="logs" outcome="empty" count=0 empty=true partial=false replayable=true elapsed_ms=143
+INFO hoot{instance=hoot-1}:run{run_id=8f0c2b6e-… stage=read attempt=1}:agent: tool call event="tool.call" tool="datadog_search_logs" turn=1 outcome="empty" count=0 empty=true partial=false elapsed_ms=151
 INFO hoot{instance=hoot-1}:run{run_id=8f0c2b6e-… stage=read attempt=1}:agent: investigation finished event="agent.run" model="google/flash" outcome="answered" reason="answered_with_tools" tools_offered=24 tool_calls=1 rounds=2 unavailable=0 elapsed_ms=2210
 ```
 
@@ -461,7 +461,7 @@ Hoot skips the entire batch if an offered tool has invalid arguments. It can ask
 
 Hoot uses existing evidence for identical reads and checks current access before sending it. Reused IDs and repeated draft attempts stop tool use. A correction cannot approve a draft. Authorization and provider failures never trigger argument repair.
 
-If instead `agent.run` shows `reason="model_chose_no_tools"`, the model answered without calling the tool. `model.call outcome="rejected" reason="invalid_arguments" tool="linear_list_projects"` means Hoot refused the arguments before anything ran. `reason="graphql_errors"` or `reason="unauthorized" status=401` on `provider.request` means Linear refused the request.
+If instead `agent.run` shows `reason="model_chose_no_tools"`, the model answered without calling the tool. `model.call outcome="rejected" reason="invalid_arguments" tool="datadog_search_logs"` means Hoot refused the arguments before anything ran. `reason="unauthorized" status=401` or `status=403` on `provider.request` means Datadog refused the request.
 
 **Example: a Datadog search timed out.**
 

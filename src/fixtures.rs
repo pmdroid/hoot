@@ -686,7 +686,6 @@ impl Providers for FakeProviders {
             && prior == 0
         {
             let (name, args) = match envelope["current"].as_str().unwrap_or(content) {
-                "Linear status" => ("linear_get_issue", r#"{"identifier":"ENG-42"}"#),
                 "Datadog status" => ("datadog_list_alerting_monitors", "{}"),
                 _ => ("sentry_list_issues", r#"{"minutes":30}"#),
             };

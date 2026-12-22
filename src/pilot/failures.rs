@@ -147,27 +147,16 @@ async fn classified_investigations(db: PgPool) -> Result<()> {
     p.configure(json!({"provider":"openrouter","model":"google/flash"}))
         .await?;
     p.connected().await?;
-    *p.providers.next_result.lock().unwrap() = Some(json!({"projects":[],"next_cursor":null}));
-    replies(vec![
-        batch(&[("linear_list_projects", json!({}))]),
-        smart_reply("No matching projects."),
-    ]);
-    check(&p, 10, question, "empty_result", "No matching projects").await?;
+    // Datadog answers with an empty log page.
+    *p.providers.next_result.lock().unwrap() = Some(json!({"data":[],"meta":{"status":"done"}}));
     replies(vec![
         batch(&[(
-            "linear_create_issue",
-            json!({"title":"Fix","description":"Timeout"}),
+            "datadog_search_logs",
+            json!({"query":"timeout","minutes":30}),
         )]),
-        smart_reply("Which team?"),
+        smart_reply("No matching logs."),
     ]);
-    check(
-        &p,
-        11,
-        "Create a ticket",
-        "missing_context",
-        "Which team key",
-    )
-    .await?;
+    check(&p, 10, question, "empty_result", "No matching logs").await?;
     replies(vec![smart_reply("")]);
     check(&p, 12, question, "incomplete_reply", "incomplete answer").await?;
     Ok(())
