@@ -377,7 +377,8 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 | `slack.ack` | Acknowledgement time in `elapsed_ms` by `transport` and HTTP `status` when applicable. |
 | `slack.reaction` | The worker reports `added`, `already_reacted` or `failed` for the owl reaction. |
 | `slack.socket` | `connected`, `disconnected` (`refresh_requested`, `slack_warning`, `closed`), `failed` with `attempt` and `delay_ms`, `recovered`, `waiting` (`workspace_not_claimed`). |
-| `slack.admission` | `enqueued` with the new `run_id` (`mention`, `follow_up`, `ambient`, `button`). `ignored`: `channel_not_active`, `mentions_only`, `not_in_thread`, `thread_inactive`, `duplicate`, `policy_denied`, `other_workspace`. `failed`: Slack redelivers the event. |
+| `slack.admission` | `enqueued` with the new `run_id` (`mention`, `follow_up`, `ambient`, `button`). `ignored`: `channel_not_active`, `mentions_only`, `not_in_thread`, `thread_inactive`, `duplicate`, `policy_denied`, `other_workspace`. `refused`: `actor_budget` or `channel_budget`, see Queue budgets and fair sharing below. `failed`: Slack redelivers the event. |
+| `slack.notice` | The requester-only note after a refused message: `sent`, `skipped` (`audience_unverified`, `channel_not_active`) or `failed` (`timeout`, `slack_error`). |
 | `queue.claim` | `claimed` by a worker. A failed claim names the database `reason`. |
 | `run.smart` | Smart mode: `engage`, `clarify` or `silent` (`smart_declined`, `smart_unavailable`, `smart_timeout`). |
 | `policy.deny` | The `operation` or `reason` (`audience_unverified`) that stopped the run. |
@@ -690,6 +691,31 @@ Raw jobs, watches and delivery payloads remain on the 24-hour queue clock. Appro
 Stop all workers, back up PostgreSQL, apply migrations 0034 and 0035 with `hoot migrate` and repeat the service grants above. The first `hoot serve` imports eligible unexpired replies under the installation key before starting workers. Migration caps locally extended job deadlines at 24 hours without restarting expired work.
 
 For rollback, drain pending answers, stop replicas and run `psql -v ON_ERROR_STOP=1 -1 -f migrations/rollback/0035_thread_compaction.sql` to remove maintenance claims and delivery fences. This preserves encrypted history. To also roll back thread storage run `psql -v ON_ERROR_STOP=1 -1 -f migrations/rollback/0034_thread_history.sql` as the migration role before starting the previous release. The script refuses to lose longer-lived turns or checkpoints or expose forgotten queue rows. If blocked, let the newer release drain and purge the affected data first. To retire indefinite storage, restart with a finite policy. The rollback leaves repaired job deadlines in place.
+
+## Queue budgets and fair sharing
+
+Hoot limits how many requests one member and one channel can have open at the same time, so a busy thread or a single person cannot occupy every worker. A request is open from the moment Hoot accepts the Slack message until its answer is sent, it is stopped or it expires. Both limits are counted in PostgreSQL inside the admission transaction, so they hold across replicas.
+
+Set the same environment on every replica and restart them together. Omitted values use the defaults below. Empty, signed, nonnumeric or out-of-range values fail startup, and the channel limit cannot be below the member limit.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `HOOT_MEMBER_OPEN_RUNS` | `8` | Open requests one member may have across the workspace (1–1000). |
+| `HOOT_CHANNEL_OPEN_RUNS` | `24` | Open requests one channel may have across all its members (1–1000). |
+
+A mention, a reply in a project thread, a follow-up in a live thread, an ambient message that Hoot picks up in All or Smart mode and a retry button each count as one request for the member who sent it. A message over either limit is acknowledged to Slack and dropped. It is not queued for later. `slack.admission` reports `refused` with `actor_budget` or `channel_budget`.
+
+These always get through and are never counted: Stop as text, Slack's native stop, a "stop reading" request, approval and download buttons, scheduled wake-ups, watches, edits of an earlier message and expiry notices. Because every member can still stop their own requests, a full budget never leaves someone unable to free it.
+
+When the refused message was addressed to Hoot (a mention, a project reply or a follow-up in a live thread), the sender gets one short note that only they can see, at most once per channel every ten minutes. Hoot sends it only after confirming with Slack that the sender is still an eligible member of the channel. If that cannot be confirmed, Hoot sends nothing. Unaddressed ambient messages are dropped silently. `slack.notice` reports the outcome.
+
+Workers share capacity instead of serving strictly oldest first. Answers that are ready to post go first. Among requests waiting to be read, a worker prefers the channel with the fewest requests in progress, then the channel served least recently, and applies the same two rules to the member. Order inside one thread is unchanged. A deep backlog in one channel therefore delays that channel and not the others. Capacity is not reserved: when every worker is busy, a new request still waits for one to finish.
+
+Workspace admins can read the current queue at `GET /api/workspace/queue` and under Settings, Advanced in the dashboard. It lists each open request with its channel, the member who asked, stage, state, kind, attempts and age, together with per-channel counts and how many messages were refused in the last hour. It never includes message text or answers.
+
+### Upgrade (0094)
+
+Apply migration 0094 with `hoot migrate` before starting the new release. It adds columns to `queue_runs` and `queue_inbox` and two partial indexes, and needs no new runtime grants. Requests accepted before the upgrade are not counted against either limit and finish normally.
 
 ## Project threads
 

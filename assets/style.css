@@ -1116,3 +1116,10 @@ main:has(.plugin-install-review) > .dashboard-page-heading { display: none }
 .install-review-consent { width: fit-content }
 .install-review-consent input { accent-color: var(--accent) }
 @media (max-width: 640px) { .install-review-columns { grid-template-columns: 1fr } }
+
+.queue-scroll { overflow-x: auto }
+.queue-table { width: 100%; border-collapse: collapse; font-size: 13px }
+.queue-table caption { text-align: left; font-weight: 600; padding-bottom: 6px }
+.queue-table th, .queue-table td { text-align: left; padding: 6px 12px 6px 0; border-bottom: 1px solid var(--line); white-space: nowrap }
+.queue-table thead th { color: var(--muted); font-weight: 500 }
+.queue-table tbody th { font-weight: 500 }

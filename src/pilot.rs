@@ -20,6 +20,7 @@ mod idle;
 mod plans;
 mod privileges;
 mod projects;
+mod queue_budgets;
 mod reviews;
 mod scenario;
 mod signals;
