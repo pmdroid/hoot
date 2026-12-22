@@ -182,6 +182,8 @@ async fn guide(Path(name): Path<String>) -> Response {
         // Linear is a native MCP connection now, with no bundled plugin to
         // register its guide.
         "linear" => include_str!(concat!(env!("OUT_DIR"), "/linear.html")),
+        // Datadog connects as a native MCP server, not a bundled plugin.
+        "datadog" => include_str!(concat!(env!("OUT_DIR"), "/datadog.html")),
         _ => {
             const GUIDES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/guides.rs"));
             let Some((_, page)) = GUIDES.iter().find(|(id, _)| *id == name) else {

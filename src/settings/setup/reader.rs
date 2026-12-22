@@ -58,10 +58,7 @@ impl Reads for Pg {
 
     fn serves(&self, plugin: &str) -> bool {
         broker::Registry::bundled().get(plugin).is_ok_and(|d| {
-            d.connection.is_some()
-                || plugin == providers::connection::id()
-                || plugin == settings::regional_id()
-                || plugin == "sentry"
+            d.connection.is_some() || plugin == providers::connection::id() || plugin == "sentry"
         })
     }
 
@@ -108,7 +105,6 @@ impl Reads for Pg {
                 )
                 .await;
         }
-        let mut broker = broker;
         match (plugin, operation) {
             (p, op)
                 if p == providers::connection::id()
@@ -129,28 +125,6 @@ impl Reads for Pg {
                         json!({"limit":limit,"after":options.get("after")}),
                     )
                     .await;
-            }
-            (p, op)
-                if p == settings::regional_id()
-                    && app
-                        .setup
-                        .registry
-                        .entry(p)
-                        .and_then(|entry| entry.test_operation())
-                        == Some(op) =>
-            {
-                let approval = broker::approvals()
-                    .get(plugin)
-                    .context("unapproved plugin")?;
-                ensure!(
-                    !approval.legacy_fields.is_empty(),
-                    "unsupported setup operation"
-                );
-                let keys = credentials.context("missing keys")?;
-                broker = broker.scoped(&json!({"site":field(keys,"site")?}));
-                for name in &approval.legacy_fields {
-                    fields.insert(name.clone(), bytes(field(keys, name)?));
-                }
             }
             ("sentry", "setup_environments") => {
                 fields.insert(
@@ -186,21 +160,9 @@ impl Reads for Pg {
     }
 }
 
-pub(super) fn supplement(
-    entry: &super::manifest::Entry,
-    keys: &mut Fields,
-    checked: &super::values::Validated,
-) {
+pub(super) fn supplement(keys: &mut Fields, checked: &super::values::Validated) {
     if let Some(site) = checked.values.get("site").and_then(Value::as_str) {
         keys.insert("site".into(), bytes(site));
-    }
-    if let Some(field) = super::shared::regional_secret(entry)
-        && let Some(secret) = checked.private.get(field)
-        && let Some(name) = broker::approvals()
-            .get(&entry.id)
-            .and_then(|a| a.legacy_fields.get(1))
-    {
-        keys.insert(name.clone(), secret.clone());
     }
 }
 

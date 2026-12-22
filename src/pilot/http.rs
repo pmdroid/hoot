@@ -73,9 +73,14 @@ pub(super) async fn fixture_from(mut p: Pilot, db: PgPool) -> Result<(Pilot, App
                     "choices":[{"label":"Desktop","value":"p2"}, {"label":"Platform","value":"p1"}]
                 }))
                 .into_response(),
-                "/v1/projects/p1/detail?id=a1" => {
-                    axum::Json(json!({"title":"First item"})).into_response()
-                }
+                "/v1/projects/p1/detail?id=a1" => axum::Json(
+                    fake.next_result
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap_or_else(|| json!({"title":"First item"})),
+                )
+                .into_response(),
 
                 "/v1/projects/p1/detail?id=slow" => {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -721,5 +726,67 @@ async fn plugin_choice_fallback_stays_private(db: PgPool) -> Result<()> {
         && text.contains("Platform")
         && !text.contains("p1")));
     assert_eq!(*log.lock().unwrap(), ["/v1/projects/p1/teams"]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_failed_read_preserves_the_earlier_finding_and_relevant_gap(db: PgPool) -> Result<()> {
+    let (p, _, log) = fixture(db).await?;
+    let narrative = "Item a0 is open. I couldn't verify its details.";
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("http_fixture_items", json!({"project":"p1"}))]),
+        batch(&[("http_fixture_detail", json!({"project":"p1","id":"denied"}))]),
+        smart_reply(narrative),
+    ]);
+    failures::check(&p, 1, "Why is the item open?", "provider_failed", narrative).await?;
+    assert_eq!(log.lock().unwrap().len(), 3);
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 3);
+    let final_input = prompts[2]["messages"].to_string();
+    assert!(final_input.contains("a0") && final_input.contains("unavailable"));
+    assert!(!final_input.contains("canary"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_failed_read_is_a_gap_even_when_synthesis_fails(db: PgPool) -> Result<()> {
+    let (p, _, log) = fixture(db).await?;
+    let cut =
+        json!({"finish_reason":"length","message":{"role":"assistant","content":"PLANTED-CUT"}});
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("http_fixture_items", json!({"project":"p1"}))]),
+        batch(&[(
+            "http_fixture_detail",
+            json!({"project":"p1","id":"PLANTED-denied"}),
+        )]),
+        cut.clone(),
+        cut.clone(),
+        cut,
+    ]);
+    failures::check(
+        &p,
+        1,
+        "Investigate the open item",
+        "provider_failed",
+        "http_fixture_items (2 returned)",
+    )
+    .await?;
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert!((4..=5).contains(&prompts.len()), "{}", prompts.len());
+    let final_prompt = prompts.last().unwrap();
+    assert!(final_prompt.get("tools").is_none());
+    let wire = final_prompt["messages"].to_string();
+    assert!(wire.contains("a0") && wire.contains("http_fixture_detail"));
+    assert!(!wire.contains("PLANTED") && !wire.contains("operation_failed"));
+    assert_eq!(log.lock().unwrap().len(), 3);
+    let posts = p.slack.sent.lock().unwrap();
+    assert!(
+        posts[0]
+            .3
+            .contains("couldn't verify results from http_fixture_detail")
+    );
+    assert!(!posts[0].3.contains("http_fixture_detail ("));
     Ok(())
 }

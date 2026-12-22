@@ -344,7 +344,7 @@ test("sign-in and Apps link to the embedded guides", async ({ page, api }) => {
   api.role = "admin";
   await page.reload();
   await page.getByRole("link", { name: "Connections" }).click();
-  for (const provider of ["Slack", "OpenRouter", "Sentry", "Datadog"]) {
+  for (const provider of ["Slack", "OpenRouter", "Sentry"]) {
     const link = page.getByRole("link", { name: new RegExp(provider + " setup guide") });
     await expect(link).toHaveAttribute("href", "/docs/" + provider.toLowerCase());
     await expect(link).toHaveAttribute("target", "_blank");
@@ -452,45 +452,25 @@ test("pause preempts a slow activation", async ({ page, api }) => {
   await expect(page.getByText("Hoot is live")).toHaveCount(0);
 });
 
-for (const provider of ["datadog"] as const) {
-  test("activate a text-only model with only " + provider, async ({ page, api }) => {
-    const target = "datadoghq.eu";
-    api.settings = { ...empty, openrouter: { model: chat.id, tools: false }, [provider]: target };
-    api.expectPost("channel", { channel: channel.id }, channel);
-    api.expectPost(
-      "settings/activate",
-      { revision: 1, channel: channel.id },
-      { ...api.settings, active: true, revision: 2, channel: channel.id },
-    );
-    await page.goto("/");
-    await button(page, /Review and activate/).click();
-    await expect(page.getByText(target, { exact: true })).toBeVisible();
-    await page.getByRole("combobox", { name: "Internal public channel" }).selectOption(channel.id);
-    await button(page, /Activate Hoot/).click();
-    await expect(page.getByText("Hoot is live")).toBeVisible();
-    await expect(
-      page.getByText("@Hoot datadog", {
-        exact: true,
-      }),
-    ).toBeVisible();
-  });
-}
-
 test("share one saved source with the active channel", async ({ page, api }) => {
-  const saved: Settings = { ...live, datadog: "datadoghq.eu", pending_sources: ["datadog"] };
+  const saved: Settings = {
+    ...live,
+    github: "acme",
+    pending_sources: ["github"],
+  };
   api.settings = saved;
   api.expectPost("channel", { channel: channel.id }, channel);
   api.expectPost(
     "settings/activate",
-    { revision: 4, channel: channel.id, add_source: "datadog" },
+    { revision: 4, channel: channel.id, add_source: "github" },
     { ...saved, pending_sources: [], revision: 5 },
   );
   api.expectPost("channel", { channel: channel.id }, channel);
   await page.goto("/");
   await page.getByRole("link", { name: "Connections" }).click();
   await button(page, /^Review channel access$/).click();
-  await button(page, /Add Datadog to #engineering/).click();
-  await expect(page.getByText(/Datadog added to #engineering/)).toBeVisible();
+  await button(page, /Add GitHub to #engineering/).click();
+  await expect(page.getByText(/GitHub added to #engineering/)).toBeVisible();
   await expect(page.getByText("#engineering", { exact: true }).first()).toBeVisible();
   await expect(page.getByText(/Not shared/)).toHaveCount(0);
 });
@@ -501,7 +481,7 @@ test("an invitation preselects a second channel for explicit source approval", a
 }) => {
   const ops = { id: "C456", name: "ops" };
   const first = { ...channel, active: true, reply_mode: "smart", pending_sources: [] };
-  api.settings = { ...live, datadog: "datadoghq.eu", channels: [first] };
+  api.settings = { ...live, github: "acme", channels: [first] };
   api.expectPost("channel", { channel: ops.id }, ops);
   api.expectPost(
     "settings/activate",
@@ -512,14 +492,14 @@ test("an invitation preselects a second channel for explicit source approval", a
       revision: 5,
       channels: [
         first,
-        { ...ops, active: true, reply_mode: "mentions", pending_sources: ["datadog"] },
+        { ...ops, active: true, reply_mode: "mentions", pending_sources: ["github"] },
       ],
     },
   );
   await page.goto("/?setup_channel=C456");
   await expect(page.getByText("#ops · C456")).toBeVisible();
   await expect(page.getByText("C123 · smart")).toBeVisible();
-  await page.getByRole("checkbox", { name: "Datadog" }).uncheck();
+  await page.getByRole("checkbox", { name: "GitHub" }).uncheck();
   await button(page, /Activate Hoot →/).click();
   await expect(page.getByText("2 active · 2 configured")).toBeVisible();
 });

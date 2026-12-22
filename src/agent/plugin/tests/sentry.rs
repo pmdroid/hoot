@@ -24,7 +24,6 @@ fn sentry(project_id: &str) -> Workspace {
     let mut w = workspace();
     w.linear_scope.clear();
     w.linear_writes = false;
-    w.datadog_site.clear();
     w.org = "acme".into();
     w.project = "api".into();
     w.project_id = project_id.into();
@@ -34,7 +33,7 @@ fn sentry(project_id: &str) -> Workspace {
         w.project = "*".into();
         w.environment = "*".into();
     }
-    granted(w)
+    without_signals(granted(w))
 }
 
 fn fixed() -> Workspace {

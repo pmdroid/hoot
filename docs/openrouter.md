@@ -27,7 +27,7 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 
 4. Select **Test model**. Hoot checks a synthetic conversation. For tool-capable models it also tests a tool call and sends a fictional result back to the model. Hoot also checks that the model can answer a synthetic Smart mode request. A Smart warning lets you save the model for mentions. These tests use no customer data.
 5. Verify the ID and mode, then select **Save model** in the same session within five minutes. Saving repeats the test and encrypts the key in PostgreSQL. Hoot cannot display the saved value. Editing the selection or restarting Hoot requires a new test.
-6. Connect at least one of [GitHub](github.md), [Sentry](sentry.md), [Linear](linear.md) or [Datadog](datadog.md), then open **Apps → Review activation**. Select an internal public channel the bot has joined or enter its ID and select **Verify channel**. Review the audience and choose **Activate Hoot**. Try the explicit lookup in that channel.
+6. Connect at least one of [GitHub](github.md), [Sentry](sentry.md), [Linear](linear.md) or a native MCP server such as [Datadog](datadog.md), then open **Apps → Review activation**. Select an internal public channel the bot has joined or enter its ID and select **Verify channel**. Review the audience and choose **Activate Hoot**. Try the explicit lookup in that channel.
 
 ## Control costs and change settings
 

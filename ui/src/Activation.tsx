@@ -90,7 +90,7 @@ function ChannelEditor({ channel }: { channel: string }) {
   const [verified, setVerified] = useState<Channel | null>(null);
   const selected = settings.channels?.find((c) => c.id === (verified?.id ?? channel));
   const active = selected?.active ?? (settings.active && channel === settings.channel);
-  const sources = (["sentry", "github", "datadog"] as const).filter((p) => settings[p]);
+  const sources = (["sentry", "github"] as const).filter((p) => settings[p]);
   const plugins = settings.plugins ?? [];
   const [changes, setChanges] = useState<Record<string, Access>>({});
   const accessFor = (item: ChannelPlugin): Access =>
@@ -443,22 +443,10 @@ function ChannelEditor({ channel }: { channel: string }) {
         {settings.github && !openrouter?.tools && (
           <small>Choose a tool-capable OpenRouter model for GitHub questions.</small>
         )}
-        {settings.datadog && !pending.includes("datadog") && (
-          <ConnectionSummary provider="datadog" value={settings.datadog} />
-        )}
-        {settings.datadog && !openrouter?.tools && (
-          <small>For text-only models use @Hoot datadog with a connected app.</small>
-        )}
         {pending.map((provider) => (
           <div key={provider} className="stack selection">
             <strong>{names[provider]} · Not shared</strong>
-            <small>
-              {provider === "sentry" && sentry
-                ? sourceName(sentry)
-                : provider === "github"
-                  ? settings.github
-                  : settings.datadog}
-            </small>
+            <small>{provider === "sentry" && sentry ? sourceName(sentry) : settings.github}</small>
             <small>
               Adding this source keeps the channel active and starts fresh thread context. Pending
               replies and proposals expire.

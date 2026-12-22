@@ -1,6 +1,5 @@
 //! SDK-declared tools through the real worker, policy, proposal and Slack path.
 use super::*;
-use crate::agent::{Catalog, fixture_manifest};
 
 fn offered(prompt: &Value) -> Vec<String> {
     prompt["tools"]
@@ -13,79 +12,32 @@ fn offered(prompt: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// A second app process on the same database with its own manifest load.
-fn instance(p: &Pilot, text: &str) -> Result<App> {
-    let mut app = App::new(p.app.db.clone(), fixtures::config())?;
-    app.slack = p.slack.clone();
-    app.providers = p.providers.clone();
-    app.tools = Arc::new(Catalog::parse(text)?);
-    // The same fake provider services.
-    app.broker_endpoint = p.app.broker_endpoint.clone();
-    app.http = p.app.http.clone();
-    Ok(app)
-}
-
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn sdk_tools_keep_host_policy_and_revocation_across_instances(db: PgPool) -> Result<()> {
-    let text = fixture_manifest().to_string();
-    let mut p = Pilot::new(db).await?;
-    p.app.tools = Arc::new(Catalog::parse(&text)?);
-    p.connected().await?;
+    let (mut p, replica, requests) = super::http::fixture(db).await?;
+    super::http::choose(&p, "http_fixture_items", json!({"project":"p1"}));
+    p.ask(1, "U1", "List checkout items").await?;
+    let before = requests.lock().unwrap().len();
+    assert!(before > 0);
 
-    // Reads run through worker::query with the stored credentials and policy.
-    // `datadog_recent_errors` is declared only by this SDK manifest.
-    let read = || {
-        batch(&[(
-            "datadog_recent_errors",
-            json!({"query":"timeout","minutes":30}),
-        )])
-    };
-    p.providers.choices.lock().unwrap().push_back(read());
-    p.ask(1, "U1", "Investigate timeouts").await?;
-    {
-        let prompts = p.providers.prompts.lock().unwrap();
-        let names = offered(&prompts[0]);
-        assert!(!names.contains(&"discover_tools".to_owned()));
-        assert!(names.iter().any(|n| n == "datadog_recent_errors"));
-        assert_eq!(
-            names
-                .iter()
-                .filter(|n| *n == "datadog_list_alerting_monitors")
-                .count(),
-            1
-        );
-        assert!(!names.iter().any(|n| n.starts_with("linear_")));
-        assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
-    }
-    let calls = |p: &Pilot| p.providers.calls.lock().unwrap().clone();
-    assert_eq!(
-        calls(&p).iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
-        ["datadog"]
-    );
-
-    // A second instance with its own manifest load serves the same tools.
-    let b = instance(&p, &text)?;
-    assert_eq!(b.tools.revision(), p.app.tools.revision());
-    p.app = b;
-    p.providers.choices.lock().unwrap().push_back(read());
+    p.app = replica;
+    super::http::choose(&p, "http_fixture_items", json!({"project":"p1"}));
     p.ask(2, "U1", "Check again").await?;
-    assert_eq!(calls(&p).len(), 2);
+    assert!(requests.lock().unwrap().len() > before);
 
-    // A job pinned to a grant revoked by the previous build stops before
-    // prompting.
     let mut event = question(5, "U1", "Check once more");
     event.mention = true;
     assert!(queue::admit(&p.app, &event).await?);
     let job = p.take(Stage::Read).await?;
-    sqlx::query("UPDATE workspace SET datadog_site='', revision=revision+1")
-        .execute(&p.app.db)
-        .await?;
-    let before = p.providers.prompts.lock().unwrap().len();
-    let count = calls(&p).len();
-    let _ = worker::process(&p.app, &job).await;
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), before);
-    assert_eq!(calls(&p).len(), count);
+    sqlx::query(
+        "UPDATE channel_grants SET approved=false WHERE channel='C1' AND plugin_id='http_fixture'",
+    )
+    .execute(&p.app.db)
+    .await?;
+    let before = requests.lock().unwrap().len();
+    worker::process(&p.app, &job).await?;
+    assert_eq!(requests.lock().unwrap().len(), before);
     Ok(())
 }
 
@@ -93,15 +45,14 @@ async fn sdk_tools_keep_host_policy_and_revocation_across_instances(db: PgPool) 
 #[ignore = "requires disposable PostgreSQL"]
 async fn bundled_guides_load_without_provider_reads(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
-    p.connected().await?;
     p.providers.choices.lock().unwrap().extend([
-        batch(&[("load_skill", json!({"id":"datadog/datadog"}))]),
+        batch(&[("load_skill", json!({"id":"sentry/sentry"}))]),
         smart_reply("Done."),
     ]);
     p.ask(1, "U1", "Check the incident").await?;
     let prompts = p.providers.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 2);
-    let guide = json!(include_str!("../../plugins/datadog/SKILL.md")).to_string();
+    let guide = json!(include_str!("../../plugins/sentry/SKILL.md")).to_string();
     assert!(!prompts[0].to_string().contains(&guide));
     assert!(prompts[1].to_string().contains(&guide));
     assert!(p.providers.reads.lock().unwrap().is_empty());
@@ -128,7 +79,7 @@ async fn bundled_catalog_follows_the_channel_across_replicas(db: PgPool) -> Resu
     p.ask(2, "U1", "What changed?").await?;
 
     sqlx::query("UPDATE channel_grants SET approved=false WHERE channel='C1' AND plugin_id=$1")
-        .bind("datadog")
+        .bind("github")
         .execute(&p.app.db)
         .await?;
     p.ask(3, "U1", "Check again").await?;
@@ -153,16 +104,16 @@ async fn bundled_catalog_follows_the_channel_across_replicas(db: PgPool) -> Resu
     // The host inserts the current minute before the instructions.
     let instructions = |i| system(i).split_once("Only call tools").unwrap().1;
     assert_eq!(instructions(0), instructions(1));
-    assert!(instructions(1).contains("- datadog/datadog: "));
-    // Datadog operations wait for their guide; the loader stays available.
+    assert!(instructions(1).contains("- github/github: "));
+    // GitHub operations wait for their guide; the loader stays available.
     let second = offered(&prompts[1]);
     assert!(second.iter().any(|n| n == "load_skill"));
-    assert!(!second.iter().any(|n| n == "datadog_search_logs"));
-    assert!(!instructions(2).contains("- datadog/datadog: "));
+    assert!(!second.iter().any(|n| n == "github_list_repositories"));
+    assert!(!instructions(2).contains("- github/github: "));
     assert!(
         !offered(&prompts[2])
             .iter()
-            .any(|n| n.starts_with("datadog_"))
+            .any(|n| n.starts_with("github_"))
     );
     assert!(instructions(2).contains("- sentry/sentry: "));
     Ok(())

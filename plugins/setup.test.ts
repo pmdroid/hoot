@@ -5,10 +5,8 @@
 // recorded provider responses, the same way the Rust settings host runs them.
 import { expect, test } from "bun:test";
 import { operationRefs, type PluginSetup } from "../packages/sdk/setup";
-import datadog from "./datadog/setup";
 import github from "./github/setup";
 import sentry from "./sentry/setup";
-import datadogPlanner from "./datadog/index";
 import githubPlanner from "./github/index";
 import sentryPlanner from "./sentry/index";
 import { installation, user } from "./github/auth";
@@ -34,13 +32,12 @@ function read(planner: any, operation: string, args: Entry, response: unknown) {
 }
 
 test("every bundled provider declares its Apps entry from the SDK", () => {
-  expect([datadog, github, sentry].map((s) => s.id)).toEqual(["datadog", "github", "sentry"]);
-  for (const setup of [datadog, github, sentry]) {
+  expect([github, sentry].map((s) => s.id)).toEqual(["github", "sentry"]);
+  for (const setup of [github, sentry]) {
     for (const ref of operationRefs(setup.entry))
       expect(
         (
           {
-            datadog: datadogPlanner,
             github: githubPlanner,
             sentry: sentryPlanner,
           } as Entry
@@ -51,11 +48,7 @@ test("every bundled provider declares its Apps entry from the SDK", () => {
   }
 });
 
-test("Datadog and Sentry declare their plugin icons", () => {
-  expect(entry(datadog).icon).toEqual({
-    path: expect.stringContaining("M19.57 17.04"),
-    color: "#632CA6",
-  });
+test("Sentry declares its plugin icon", () => {
   expect(entry(sentry).icon).toEqual({
     path: expect.stringContaining("M13.91 2.505"),
     color: "#362D59",
@@ -107,33 +100,6 @@ test("GitHub repository access lists what the installation reaches", () => {
     read(githubPlanner, "setup_repositories", { limit: 2, cursor: "2" }, { repositories: [] })
       .options,
   ).toEqual({ limit: 2, page: 2 });
-});
-
-test("Datadog keeps the site and both keys, with no monitor ID", () => {
-  expect(auth(datadog)).toEqual([["datadog_api_key", "apiKey"]]);
-  expect(field(datadog, "site")).toMatchObject({
-    kind: "select",
-    required: true,
-    default: "datadoghq.com",
-  });
-  expect(
-    field(datadog, "site")
-      .choices.map((c: Entry) => c.value)
-      .sort(),
-  ).toEqual([
-    "ap1.datadoghq.com",
-    "ap2.datadoghq.com",
-    "datadoghq.com",
-    "datadoghq.eu",
-    "us3.datadoghq.com",
-    "us5.datadoghq.com",
-  ]);
-  expect(field(datadog, "applicationKey")).toMatchObject({ kind: "secret", required: true });
-  expect(fields(datadog).map((f) => f.id)).toEqual(["site", "applicationKey"]);
-  expect(read(datadogPlanner, "setup_validate", {}, { status: "ok" }).data).toEqual({
-    valid: true,
-  });
-  expect(() => read(datadogPlanner, "setup_validate", {}, { status: "error" })).toThrow();
 });
 
 test("Sentry discovers organizations, projects and environments with no required IDs", () => {

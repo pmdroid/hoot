@@ -606,7 +606,7 @@ async fn effective_access_separates_links_and_hides_canaries(db: PgPool) -> Resu
     }
     // An unapproved grant is invisible to a member and visible only to admin.
     sqlx::query(
-        "UPDATE channel_grants SET approved=false WHERE channel='C1' AND plugin_id='datadog'",
+        "UPDATE channel_grants SET approved=false WHERE channel='C1' AND plugin_id='github'",
     )
     .execute(&p.app.db)
     .await?;
@@ -618,7 +618,7 @@ async fn effective_access_separates_links_and_hides_canaries(db: PgPool) -> Resu
             .as_array()
             .unwrap()
             .iter()
-            .all(|e| e["plugin"] != "datadog")
+            .all(|e| e["plugin"] != "github")
     );
     let u1 = auth::test_headers(&p.app, "U1").await;
     let (status, admin_view, _) =
@@ -628,7 +628,7 @@ async fn effective_access_separates_links_and_hides_canaries(db: PgPool) -> Resu
         .as_array()
         .unwrap()
         .iter()
-        .find(|e| e["plugin"] == "datadog")
+        .find(|e| e["plugin"] == "github")
         .expect("admin sees excluded");
     assert_eq!(excluded["status"], "excluded");
     Ok(())
@@ -774,7 +774,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
             .any(|c| c["id"] == "C1")
     );
     assert!(
-        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.datadoghq.eu").await?,
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.github.com").await?,
         "preview must not persist"
     );
     // Commit workspace restriction; unrelated approved origins become denied.
@@ -790,8 +790,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
     assert_eq!(workspace["revision"], 2);
     assert_eq!(workspace["restricted"], true);
     assert!(
-        !crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.datadoghq.eu")
-            .await?
+        !crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.github.com").await?
     );
     assert!(
         !crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://sentry.io:8443").await?
@@ -869,7 +868,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
     .await;
     assert_eq!(status, StatusCode::OK, "{cleared_workspace}");
     assert!(
-        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.datadoghq.eu").await?
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.github.com").await?
     );
     let audits: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM network_policy_audit WHERE team_id='T1' AND outcome='updated'",

@@ -11,7 +11,8 @@ BEGIN
        OR EXISTS(SELECT FROM native_mcp_delivery_reads GROUP BY run_id HAVING count(*)>1) THEN
         RAISE EXCEPTION 'runs used more than one native MCP connection; let them finish before rolling back 0100';
     END IF;
-END $refuse$;
+END
+$refuse$;
 
 CREATE OR REPLACE FUNCTION hoot_native_mcp_record_read(attempt uuid, claim uuid, selected uuid)
 RETURNS boolean

@@ -215,7 +215,7 @@ async fn smart_scope_and_storage_failure(db: PgPool) -> Result<()> {
     seed(&p, "Goembed lives in sample-api.").await?;
     p.post(
         "/api/settings/activate",
-        json!({"channel":"C3","revision":workspace(&p.app).await?.revision,"sources":["datadog"]}),
+        json!({"channel":"C3","revision":workspace(&p.app).await?.revision,"sources":["github"]}),
     )
     .await?;
     let mut other = question(1, "U2", "Where is Goembed?");

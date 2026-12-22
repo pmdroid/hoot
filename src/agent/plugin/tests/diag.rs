@@ -76,7 +76,7 @@ async fn issue_search_offered_but_not_called() {
     );
     let gates = one(&log, "agent.scope");
     assert!(
-        gates.contains("graphql_fixture") && gates.contains("datadog"),
+        gates.contains("graphql_fixture") && gates.contains("signals"),
         "{gates}"
     );
     has(
