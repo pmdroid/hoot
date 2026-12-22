@@ -5,7 +5,7 @@
   "src/paws_webhooks.rs": 1,
   "src/providers.rs": 4,
   "src/providers/apps.rs": 6,
-  "src/settings.rs": 67,
+  "src/settings.rs": 66,
   "src/settings/credentials.rs": 24,
   "src/settings/oauth.rs": 30,
   "src/settings/setup/host.rs": 2,
