@@ -148,10 +148,10 @@ outputs. Drain workers before upgrading. A reviewed replacement starts a
 new epoch, so queued work cannot use the replacement under an old approval.
 Disabled installations stay disabled and removed plugins stay removed.
 
-A single restart can skip releases. For each plugin, `src/registry/upgrades.json`
-pins the exact compiled SHA-256 digest in `current` and lists every reviewed
-predecessor in `from`. Only reviewed embedded installations published by Hoot
-qualify. Third-party archives have a separate approval flow.
+For each plugin, `src/registry/upgrades.json` pins the exact compiled SHA-256
+digest in `current` and lists the reviewed predecessors it accepts in `from`.
+Only reviewed embedded installations published by Hoot qualify. Third-party
+archives have a separate approval flow.
 
 If startup reports an unapproved embedded upgrade, the registry transaction
 rolls back. Check the plugin ID and both digests against the release, verify
@@ -161,11 +161,23 @@ binary until the upgrade has been reviewed. Never edit database pins by hand.
 When changing a bundled plugin, run
 `cargo test --locked --all-features --lib embedded_upgrade_targets`.
 Review the planner, setup, skills, credentials and tool permissions for
-all supported predecessors. Move the previous `current` into `from`, retain
-the older entries and set `current` to the new compiled digest shown by the
-test. For new plugins, start with an empty `from` list. Changes requiring
-broader grants need a separate authorization migration before approval.
-CI verifies the built digests, previous upgrade paths and PostgreSQL fixtures.
+every predecessor in `from`. Move the previous `current` into `from` and set
+`current` to the new compiled digest shown by the test. For new plugins,
+start with an empty `from` list. Changes requiring broader grants need a
+separate authorization migration before approval. CI verifies the built
+digests, the upgrade path from the previous build and PostgreSQL fixtures.
+
+This release no longer accepts earlier builds of the bundled Datadog, GitHub,
+Linear and Sentry plugins: every `from` list in `src/registry/upgrades.json`
+is empty. If an enabled bundled plugin is still on an earlier build, startup
+reports an unapproved embedded upgrade, rolls back and refuses to start.
+Upgrade through the previous release first: start a build up to commit
+036c21c once, so that it upgrades every bundled plugin to the current build,
+then start this release. Compare
+`SELECT plugin_id, state, digest FROM plugin_installations` with the
+`current` digests in `src/registry/upgrades.json` to check. A disabled
+bundled plugin on an earlier build does not stop startup, but it is not
+upgraded either, so let the previous release upgrade it too.
 
 For the Sentry migration from the initial registry release, drain all workers
 before starting the new binary. The first replica records the new embedded
