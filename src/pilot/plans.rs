@@ -300,17 +300,19 @@ async fn host_plan_during_real_reads(db: PgPool, terminal: &str) -> Result<()> {
     *p.providers.issue_detail_gate.lock().unwrap() = Some(gate.clone());
     let list = batch(&[("http_fixture_items", json!({"project":"p1"}))]);
     let detail = batch(&[("http_fixture_detail", json!({"project":"p1","id":"a1"}))]);
-    let next = if terminal == "waiting" {
-        batch(&[("http_fixture_choose_team", json!({"project":"p1"}))])
-    } else {
-        smart_reply("The synthetic incident is understood.")
-    };
-    p.providers.choices.lock().unwrap().extend([
-        list,
-        detail,
-        next,
-        smart_reply("The work is ready for the requester."),
-    ]);
+    let mut replies = vec![list, detail];
+    match terminal {
+        "waiting" => replies.extend([
+            batch(&[("http_fixture_choose_team", json!({"project":"p1"}))]),
+            smart_reply("The work is ready for the requester."),
+        ]),
+        "failed" => replies.extend(std::iter::repeat_n(
+            json!({"finish_reason":"length","message":{"role":"assistant","content":"PLANTED-ERROR"}}),
+            12,
+        )),
+        _ => replies.push(smart_reply("The synthetic incident is understood.")),
+    }
+    p.providers.choices.lock().unwrap().extend(replies);
     assert!(
         queue::admit(
             &p.app,
@@ -334,9 +336,6 @@ async fn host_plan_during_real_reads(db: PgPool, terminal: &str) -> Result<()> {
             }
         })
         .await;
-        if terminal == "failed" {
-            p.providers.deny_chat.store(true, Ordering::Relaxed);
-        }
         gate.notify_one();
         seen
     };

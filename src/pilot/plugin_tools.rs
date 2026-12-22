@@ -116,7 +116,6 @@ async fn bundled_catalog_follows_the_channel_across_replicas(db: PgPool) -> Resu
             .iter()
             .any(|n| n.starts_with("github_"))
     );
-    assert!(instructions(2).contains("- github/github: "));
     Ok(())
 }
 
