@@ -471,7 +471,7 @@ async fn dashboard_install(db: PgPool) -> Result<()> {
     .await?;
     let shared = p.post("/api/settings/activate", activation.clone()).await?;
     assert_eq!(shared["plugins"][0]["channels"], json!(["C1"]));
-    assert_eq!(shared["pending_sources"], json!(["linear"]));
+    assert_eq!(shared["pending_sources"], json!([]));
     dashboard(
         &other,
         &p.headers,
