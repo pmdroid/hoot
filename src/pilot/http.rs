@@ -73,9 +73,14 @@ pub(super) async fn fixture_from(mut p: Pilot, db: PgPool) -> Result<(Pilot, App
                     "choices":[{"label":"Desktop","value":"p2"}, {"label":"Platform","value":"p1"}]
                 }))
                 .into_response(),
-                "/v1/projects/p1/detail?id=a1" => {
-                    axum::Json(json!({"title":"First item"})).into_response()
-                }
+                "/v1/projects/p1/detail?id=a1" => axum::Json(
+                    fake.next_result
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap_or_else(|| json!({"title":"First item"})),
+                )
+                .into_response(),
 
                 "/v1/projects/p1/detail?id=slow" => {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
