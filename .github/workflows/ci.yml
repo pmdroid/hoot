@@ -248,7 +248,7 @@ jobs:
           cargo test --locked --all-features --lib -- native_draft::tests native_oauth::tests native_catalog_
           cargo test --locked --all-features --lib -- --ignored native_mcp_settings_save_redact_and_disconnect native_discovery_oauth_status_follows_the_current_actor_and_grant
           cargo test --locked --all-features --lib native_oauth
-          cargo test --locked --all-features --lib -- --ignored native_oauth_apps_route_denies_unchosen_egress_and_stale_callback native_oauth_dcr_reserves_one_concurrent_provider_attempt
+          cargo test --locked --all-features --lib -- --ignored native_oauth_apps_route_denies_unchosen_egress_and_stale_callback native_oauth_dcr_reserves_one_concurrent_provider_attempt native_oauth_restart_keeps_the_grant_until_a_callback_replaces_it
       - name: Check shared MCP read transport
         run: cargo test --locked --all-features --lib -- runtime_frame_is_exactly_once native_reviewed_read_rechecks_catalog
       - name: Verify native MCP catalog review and revocation
