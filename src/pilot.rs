@@ -1231,7 +1231,7 @@ async fn adding_sources_preserves_live_channel_until_individual_approval(db: PgP
     assert!(!tools.contains("github_list_repositories"));
     // The added source waits for its own channel approval.
     let w = workspace(&p.app).await?;
-    assert_eq!(w.pending_sources, ["linear"]);
+    assert_eq!(w.pending_sources, ["github"]);
     assert!(
         settings::run_secret(&p.app, "github", w.scope_revision)
             .await
@@ -1246,7 +1246,7 @@ async fn adding_sources_preserves_live_channel_until_individual_approval(db: PgP
     let updated = p
         .post(
             "/api/settings/disconnect",
-            json!({"provider":"linear","revision":w.revision}),
+            json!({"provider":"github","revision":w.revision}),
         )
         .await?;
     assert_eq!(updated["active"], true);
@@ -2006,12 +2006,11 @@ async fn independent_channel_scopes_and_invitation_lifecycle(db: PgPool) -> Resu
     assert!(!queue::admit(app, &second).await?);
     assert!(queue::admit(app, &question(1, "U1", "engineering")).await?);
     let first = p.take(Stage::Read).await?;
-    p.configure(json!({"provider":"linear","key":"fixture-secret-linear"}))
-        .await?;
+    credentials::connect(&p, "github", json!({"owner":"acme"}), "code=good").await?;
     let activate = || async {
         p.post(
             "/api/settings/activate",
-            json!({"channel":"C3","revision":workspace(app).await?.revision,"sources":["linear"]}),
+            json!({"channel":"C3","revision":workspace(app).await?.revision,"sources":["github"]}),
         )
         .await
     };
@@ -2024,7 +2023,7 @@ async fn independent_channel_scopes_and_invitation_lifecycle(db: PgPool) -> Resu
     assert_eq!(a.reply_mode, "threads");
     assert_eq!(b.reply_mode, "mentions");
     assert_ne!(first.scope_revision, ops.scope_revision);
-    for (job, allowed, blocked) in [(&first, "sentry", "linear"), (&ops, "linear", "sentry")] {
+    for (job, allowed, blocked) in [(&first, "sentry", "github"), (&ops, "github", "sentry")] {
         assert!(
             settings::run_secret(app, allowed, job.scope_revision)
                 .await
