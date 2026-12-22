@@ -219,7 +219,10 @@ async fn html_refusals_separate_unsupported_tags_from_oversize() {
                 "tool=artifact_create_html",
             ],
         );
-        has(&one(&log, "agent.run"), &["corrections=1"]);
+        has(
+            &one(&log, "agent.run"),
+            &["invalid_calls=1", "tool_calls=0"],
+        );
     }
 }
 
