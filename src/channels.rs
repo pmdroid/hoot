@@ -128,6 +128,48 @@ async fn member(app: &App, headers: &HeaderMap, write: bool) -> Result<(String, 
     Ok((actor, admin))
 }
 
+// ---------------- Who may change a channel's mode ----------------
+
+/// The answer given, in the dashboard and in Slack, to someone who may not
+/// change a channel's mode.
+pub(crate) const MODE_ADMIN_ONLY: &str = "Only a Hoot admin can change a channel's mode.";
+
+/// The one rule for changing how Hoot participates in a channel: its reply
+/// mode and the participation settings saved with it, such as the sleep
+/// window. Only a current Hoot admin (the workspace owner or a dashboard
+/// admin) may change them. A channel's stored mode lock does not widen or
+/// narrow this.
+///
+/// The dashboard read model, the dashboard save and every Slack path decide
+/// through this function or [`may_change_mode`], so the surfaces cannot drift.
+pub(crate) fn mode_change_allowed(current_admin: bool) -> bool {
+    current_admin
+}
+
+/// Looks up whether `actor` is a Hoot admin right now and applies
+/// [`mode_change_allowed`]. Call it on the connection or transaction that
+/// performs the change so the answer is current when the change commits.
+pub(crate) async fn may_change_mode(
+    db: &mut sqlx::PgConnection,
+    team_id: &str,
+    actor: &str,
+) -> sqlx::Result<bool> {
+    let current_admin: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM dashboard_owner WHERE team_id=$1 AND actor=$2
+         UNION ALL SELECT 1 FROM dashboard_admin WHERE team_id=$1 AND actor=$2)",
+    )
+    .bind(team_id)
+    .bind(actor)
+    .fetch_one(db)
+    .await?;
+    Ok(mode_change_allowed(current_admin))
+}
+
+/// [`may_change_mode`] for the person behind a Slack request.
+pub(crate) async fn requester_may_change_mode(app: &App, job: &Job) -> sqlx::Result<bool> {
+    may_change_mode(&mut *app.db.acquire().await?, &job.team_id, &job.actor).await
+}
+
 #[derive(Debug, Clone, FromRow)]
 struct ChannelRow {
     channel: String,
@@ -266,7 +308,9 @@ fn state(row: &ChannelRow, now: DateTime<Utc>) -> &'static str {
         "paused"
     } else if sleeping(row, now) {
         "sleeping"
-    } else if row.lock_mode || row.lock_instructions {
+    } else if row.lock_instructions {
+        // The stored mode lock no longer restricts anyone: see
+        // `mode_change_allowed`.
         "locked"
     } else {
         "active"
@@ -274,7 +318,7 @@ fn state(row: &ChannelRow, now: DateTime<Utc>) -> &'static str {
 }
 
 fn summary(_app: &App, row: &ChannelRow, actor: &str, admin: bool, now: DateTime<Utc>) -> Value {
-    let editable_mode = admin || !row.lock_mode;
+    let editable_mode = mode_change_allowed(admin);
     let editable_instructions = admin || !row.lock_instructions;
     json!({
         "id": row.channel,
@@ -308,7 +352,7 @@ fn summary(_app: &App, row: &ChannelRow, actor: &str, admin: bool, now: DateTime
             "edit_workspace_guidance": admin,
             "edit_locks": admin,
             "manage_access": admin,
-            "stop_reading": true,
+            "stop_reading": editable_mode,
         },
         "can_edit_mode": editable_mode,
         "can_edit_instructions": editable_instructions,
@@ -543,6 +587,7 @@ async fn update_behavior(
     if change.revision != row.behavior_revision {
         return Err(conflict());
     }
+    let mode_allowed = may_change_mode(&mut tx, &app.config.team_id, &actor).await?;
     let mut changed: Vec<&'static str> = Vec::new();
     let mut mode = row.reply_mode.clone();
     if let Some(raw) = &change.mode {
@@ -550,11 +595,8 @@ async fn update_behavior(
             return Err(ApiError::bad("Unsupported channel mode."));
         };
         if next != row.reply_mode {
-            if !admin && row.lock_mode {
-                return Err(ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    "Channel participation is locked by an admin.",
-                ));
+            if !mode_allowed {
+                return Err(ApiError::new(StatusCode::FORBIDDEN, MODE_ADMIN_ONLY));
             }
             mode = next.to_owned();
             changed.push("mode");
@@ -575,11 +617,8 @@ async fn update_behavior(
         if !(1..=31_536_000).contains(&value) {
             return Err(ApiError::bad("Sleep duration must be at least one second."));
         }
-        if !admin && row.lock_mode {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "Channel participation is locked by an admin.",
-            ));
+        if !mode_allowed {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, MODE_ADMIN_ONLY));
         }
         changed.push("sleep_after_seconds");
     }
@@ -1642,14 +1681,8 @@ pub(crate) async fn slack_plan(
             row.reply_mode
         ));
     }
-    if !admin && mode_changed && row.lock_mode {
-        return Err(format!(
-            "Channel participation is locked by a Hoot admin. Review /?channel={}&tab=general.",
-            job.channel
-        ));
-    }
-    if !admin && mode_changed && matches!(next_mode.as_str(), "all" | "smart") {
-        return Err("A Hoot admin needs to request and confirm this change in the channel.".into());
+    if mode_changed && !requester_may_change_mode(app, job).await.unwrap_or(false) {
+        return Err(MODE_ADMIN_ONLY.into());
     }
     if !admin && instructions_changed && row.lock_instructions {
         return Err(format!(
@@ -1889,14 +1922,12 @@ pub(crate) async fn slack_commit(
     });
     let mode_changed = next_mode != row.reply_mode;
     let instructions_changed = wants_instructions && pending_text != current_text;
-    if mode_changed && !admin && row.lock_mode {
-        return Err(format!(
-            "Channel participation became locked. Review /?channel={}&tab=general.",
-            job.channel
-        ));
-    }
-    if mode_changed && !admin && matches!(next_mode.as_str(), "all" | "smart") {
-        return Err("A Hoot admin needs to request and confirm this change in the channel.".into());
+    if mode_changed
+        && !may_change_mode(&mut tx, &job.team_id, &job.actor)
+            .await
+            .unwrap_or(false)
+    {
+        return Err(MODE_ADMIN_ONLY.into());
     }
     if instructions_changed && !admin && row.lock_instructions {
         return Err(format!(
@@ -2024,6 +2055,12 @@ pub(crate) async fn slack_stop_reading(app: &App, job: &Job) -> Result<String, S
     crate::actions::lock_admin(&mut tx, job)
         .await
         .map_err(|_| "Only a Hoot admin can change settings from Slack.".to_owned())?;
+    if !may_change_mode(&mut tx, &job.team_id, &job.actor)
+        .await
+        .unwrap_or(false)
+    {
+        return Err(MODE_ADMIN_ONLY.into());
+    }
     let row: Option<ChannelRow> = sqlx::query_as(&format!(
         "SELECT {CHANNEL_COLUMNS} FROM channel_settings
          WHERE team_id=$1 AND generation=$2 AND channel=$3 FOR UPDATE"

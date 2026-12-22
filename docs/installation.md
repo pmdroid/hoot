@@ -320,6 +320,7 @@ Store the encryption key and its ID in a secret manager, separately from databas
 If a reverse proxy terminates HTTPS, forward requests to the loopback address, preserve the browser's `Origin` and cookies, and pass through the Slack callback query. Disable logging of request bodies, callback queries and credentials. The service needs outbound TLS to Slack, OpenRouter and Sentry.
 
 Every dashboard response carries `Strict-Transport-Security: max-age=31536000`, so a browser that has reached the dashboard keeps using HTTPS for that host for a year. The header names neither `includeSubDomains` nor `preload`, because both affect your other hosts. To use them, set the header at your reverse proxy.
+
 **Sign-in limits.** Hoot counts Slack sign-in requests in memory before it contacts PostgreSQL or Slack. Each client address may make 30 a minute and all addresses together 300 a minute, where one sign-in is two requests. Further requests get `429 Too Many Requests` with `Retry-After: 60` until the minute ends, and the log shows `auth.throttle`. Each replica counts separately and a restart clears the counts. Hoot uses the address of the TCP connection and never reads `X-Forwarded-For` or similar headers. With direct HTTPS that is the browser's address, or its /64 network for IPv6. Connections from the loopback address come from your proxy, so only the overall limit applies to them. Add a per-client request limit in the proxy if you want one. A proxy on another host looks like one client and shares the per-address limit across all of its users.
 
 ## 4. Connect the workspace
@@ -781,7 +782,7 @@ Apply migration 0048 and reapply the runtime grants in **Prepare PostgreSQL** be
 
 ### Channel behavior, guidance and locks (0047)
 
-Apply additive migration 0047 with `hoot migrate` before starting the updated binary. It adds the behavior revision, sleeping Smart idle clock, per-field member-edit locks, encrypted channel instructions and workspace guidance, plus the content-free `channel_behavior_audit` table. Existing channel rows keep admin-only member-edit locks during the upgrade; newly activated channels start unlocked with that policy shown during setup. Reapply the runtime grants in **Prepare PostgreSQL** as the schema owner.
+Apply additive migration 0047 with `hoot migrate` before starting the updated binary. It adds the behavior revision, sleeping Smart idle clock, per-field member-edit locks, encrypted channel instructions and workspace guidance, plus the content-free `channel_behavior_audit` table. Existing channel rows keep admin-only member-edit locks during the upgrade; newly activated channels start unlocked with that policy shown during setup. Later versions let only Hoot admins change a channel’s participation whatever the stored mode lock says; the lock on channel instructions still applies. Reapply the runtime grants in **Prepare PostgreSQL** as the schema owner.
 
 Instructions and workspace guidance use the existing workspace encryption key and key ID with authenticated encryption. Raw tables, audit rows, queue proposals and logs contain ciphertext or changed field names, never instruction text. Keep backups and the key protected together. Changing the key without re-encrypting makes guidance unreadable.
 
