@@ -9,7 +9,6 @@ import { OptionPicker } from "./OptionPicker";
 import { NotificationSetup } from "./NotificationSetup";
 import { Badge, PluginMark, Notice, useDashboard } from "./shared";
 import {
-  CATEGORY_LABELS,
   MANIFEST_VERSION,
   action,
   appPath,
@@ -92,68 +91,6 @@ function Details({ state }: { state: AppState }) {
 function status(connection?: Connection): [string, boolean] {
   if (!connection) return ["Set up", false];
   return connection.needs_review ? ["Needs attention", false] : ["Connected", true];
-}
-
-export function AppCards({ apps }: { apps: ReturnType<typeof useApps> }) {
-  const { navigate, busy } = useDashboard();
-  if (apps.error)
-    return (
-      <div className="stack">
-        <Notice error={apps.error} />
-        <button className="button" onClick={apps.retry}>
-          Retry loading apps
-        </button>
-      </div>
-    );
-  if (!apps.data) return <p role="status">Loading apps…</p>;
-  return apps.data.plugins.map((state) => {
-    const entry = state.setup;
-    const problem = state.active ? unsupported(entry) : "not available on this Hoot server yet";
-    const connection = connectionOf(state);
-    const [label, on] = status(connection);
-    return (
-      <section key={entry.id} className="panel pad" aria-label={entry.display_name}>
-        <div className="between">
-          <PluginMark name={entry.display_name} icon={entry.icon} />
-          <Badge on={on && !problem}>{problem ? "Unavailable" : label}</Badge>
-        </div>
-        <h2>{entry.display_name}</h2>
-        <p>
-          {!state.active
-            ? entry.summary + " This Hoot server cannot connect it yet."
-            : problem
-              ? "This app needs a newer Hoot dashboard (" + problem + ")."
-              : entry.summary}
-        </p>
-        <Details state={state} />
-        {state.channels?.some((c) => !c.approved) && (
-          <button className="button" disabled={busy} onClick={() => navigate("activation")}>
-            Review channel access
-          </button>
-        )}
-        {state.connected !== undefined && (
-          <a
-            className="guide-link"
-            target="_blank"
-            rel="noopener noreferrer"
-            href={"/docs/" + entry.id}
-          >
-            {entry.display_name} setup guide
-          </a>
-        )}
-        <small>{CATEGORY_LABELS[entry.category] ?? CATEGORY_LABELS.other}</small>
-        {!problem && (
-          <button
-            className="button"
-            disabled={busy}
-            onClick={() => navigate(("app:" + entry.id) as `app:${string}`)}
-          >
-            {connection ? "Manage" : (action(entry, "connect")?.label ?? "Set up")}
-          </button>
-        )}
-      </section>
-    );
-  });
 }
 
 /** The generated setup screen for one plugin, addressed as `/?app=<id>`. */

@@ -174,7 +174,7 @@ impl Ledger {
                 // Drafts are previews. The host stages only the first and
                 // returns explicit deferred feedback for subsequent proposals.
                 effects.insert(effect);
-            } else if matches!(effect, Effect::Stage | Effect::Render) {
+            } else if matches!(effect, Effect::Stage | Effect::Render | Effect::Image) {
                 // A mockup is staged and rendered at most twice per run: the
                 // first version and one correction. The count is part of the
                 // snapshot, so a resumed run cannot start over.
@@ -198,11 +198,12 @@ impl Ledger {
         // a model run, including when both are proposed in a parallel batch.
         if bounded.contains_key(agent::LOAD_IMPORTED_SKILL)
             && (unclassified_local_effect
-                || self
-                    .effects
-                    .iter()
-                    .chain(&effects)
-                    .any(|effect| matches!(effect, Effect::Draft | Effect::Stage | Effect::Render)))
+                || self.effects.iter().chain(&effects).any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Draft | Effect::Stage | Effect::Render | Effect::Image
+                    )
+                }))
         {
             return Err(refuse("imported_reference_requires_read_only"));
         }

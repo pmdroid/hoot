@@ -848,7 +848,7 @@ pub(super) async fn oauth_headers(
         &grant_purpose(&scope, endpoint)?,
     )?);
     ensure!(valid_bearer(&token), "Invalid saved MCP OAuth token");
-    let raw = Zeroizing::new(format!("Bearer {}", &*token));
+    let raw = Zeroizing::new(format!("Bearer {}", *token));
     let mut value = HeaderValue::from_str(&raw)?;
     value.set_sensitive(true);
     let mut headers = mcp_http::header::HeaderMap::new();

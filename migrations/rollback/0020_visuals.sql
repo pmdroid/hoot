@@ -5,4 +5,8 @@
 -- Only stored visual versions are lost. Images already posted in Slack stay,
 -- and their Download HTML and Regenerate buttons stop working.
 DROP TABLE visual_artifacts;
-DELETE FROM _sqlx_migrations WHERE version = 20;
+DO $$ BEGIN
+    IF to_regclass('_sqlx_migrations') IS NOT NULL THEN
+        DELETE FROM _sqlx_migrations WHERE version = 20;
+    END IF;
+END $$;

@@ -3,7 +3,6 @@
 .env
 .env.*
 !.env.example
-/hoot.toml
 /ui/node_modules/
 /ui/dist/
 /ui/playwright-report/
@@ -13,4 +12,3 @@
 /packages/sdk/dist/
 /packages/sdk/*.tgz
 
-/extensions/paws/plugin.hoot

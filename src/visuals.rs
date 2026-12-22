@@ -30,7 +30,8 @@ pub const REGENERATE: &str = "hoot_visual_regenerate";
 pub const BLOCK: &str = "hoot_visual";
 
 pub const RENDER_FAILED: &str = "I couldn’t render the image.";
-pub const MOCKUPS_OFF: &str = "Mockups are off in this channel. A Hoot admin can turn them on in the dashboard.";
+pub const MOCKUPS_OFF: &str =
+    "Mockups are off in this channel. A Hoot admin can turn them on in the dashboard.";
 pub const NO_MARKUP: &str = "I couldn’t render the visual. I can try again with a smaller version.";
 pub const MOCK_NOT_RENDERED: &str =
     "I couldn’t render the mock. Try a smaller, single-screen version.";
@@ -44,6 +45,7 @@ const THREAD: &str = "That button doesn’t belong to this thread.";
 const SUPERSEDED: &str = "A newer version of this visual exists or is being made. Use the buttons on the latest version.";
 const LIMIT: &str = "This visual reached its version limit. Mention @Hoot to ask for a new one.";
 const DOWNLOAD_SCOPE: &str = "I couldn’t send the HTML file. Ask a Slack admin to add the files:write and im:write scopes to Hoot.";
+const NO_HTML: &str = "This picture was generated from a prompt, so there is no HTML to download.";
 const DOWNLOAD_FAILED: &str = "I couldn’t send the HTML file. Try again in a moment.";
 
 /// Renders one run may use: the first and one fix. Only the last is posted.
@@ -63,6 +65,8 @@ pub(crate) struct Visual {
     pub png: Vec<u8>,
     /// The stored version this picture changes, opened by `revise`.
     pub revises: Option<Uuid>,
+    /// The prompt of a generated image. Such a version has no page.
+    pub prompt: Option<String>,
 }
 
 /// Words from the current request, never from model output or tool data.
@@ -95,9 +99,7 @@ fn source_requested(text: &str) -> bool {
 }
 
 fn page_intent(words: &[String]) -> bool {
-    let has = |candidates: &[&str]| {
-        words.iter().any(|word| candidates.contains(&word.as_str()))
-    };
+    let has = |candidates: &[&str]| words.iter().any(|word| candidates.contains(&word.as_str()));
     let is_paired = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
     let mockup = has(&["mockup", "mock-up", "wireframe"]) || is_paired("mock", "up");
     // A bare “mock” can mean a test double. Only interpret it as a visual
@@ -130,39 +132,45 @@ pub(crate) fn requested(text: &str) -> bool {
     page_intent(&words)
         || words.windows(2).any(|w| w[0] == "mock" && w[1] == "up")
         || words.iter().map(String::as_str).any(|word| {
-                [
-                    "mockup",
-                    "mock-up",
-                    "mockups",
-                    "diagram",
-                    "diagrams",
-                    "wireframe",
-                    "wireframes",
-                    "visual",
-                    "visualize",
-                    "visualise",
-                    "visualization",
-                    "visualisation",
-                    "sketch",
-                    "draw",
-                    "render",
-                    "image",
-                    "picture",
-                    "png",
-                    "chart",
-                    "flowchart",
-                    "illustrate",
-                    "illustration",
-                ]
-                .contains(&word)
-            })
+            [
+                "mockup",
+                "mock-up",
+                "mockups",
+                "diagram",
+                "diagrams",
+                "wireframe",
+                "wireframes",
+                "visual",
+                "visualize",
+                "visualise",
+                "visualization",
+                "visualisation",
+                "sketch",
+                "draw",
+                "render",
+                "image",
+                "picture",
+                "png",
+                "chart",
+                "flowchart",
+                "illustrate",
+                "illustration",
+            ]
+            .contains(&word)
+        })
 }
 
 /// A visual is only made for someone talking to Hoot. Ambient posts in Smart
-/// or All mode, follow-up polls and other people's quotes never qualify.
+/// or All mode, follow-up polls and other people's quotes never qualify. A
+/// thread reply in Smart mode qualifies once the worker decided it is
+/// addressed to Hoot.
 pub(crate) fn directed(job: &Job, reply_mode: &str) -> bool {
+    let reply = job.root != job.ts;
+    let engaged = reply
+        && matches!(reply_mode, "smart" | "smart_sleeping")
+        && job.engaged.load(std::sync::atomic::Ordering::Relaxed);
     job.watch_parent.is_none()
-        && (job.mention || (reply_mode == "threads" && job.root != job.ts))
+        && (job.mention || (reply_mode == "threads" && reply) || engaged)
         && requested(&job.text)
 }
 
@@ -172,6 +180,9 @@ pub(crate) fn stage_html(notes: &Mutex<Notes>, request: &crate::tools::Html) -> 
     let mut n = notes.lock().unwrap();
     if n.render_failed {
         return json!({"generated":false,"reason":RENDER_FAILED});
+    }
+    if n.image_asked {
+        return json!({"generated":false,"reason":ONE_VISUAL});
     }
     if n.renders >= MAX_RENDERS {
         return json!({"generated":false,"reason":"This message already used its two renders. Hoot posts the last picture."});
@@ -198,6 +209,9 @@ pub(crate) fn stage_html(notes: &Mutex<Notes>, request: &crate::tools::Html) -> 
     }
 }
 
+/// A message that asked for a generated image gets no mockup as well.
+const ONE_VISUAL: &str =
+    "This message already used image_generate. Hoot posts one visual per message.";
 const POSTING: &str = "Hoot posts the PNG in this thread with Download HTML and Regenerate buttons. No approval is needed. Reply with one short caption sentence and never repeat the HTML.";
 
 /// Render the staged page and keep the validated PNG. A run renders at most
@@ -218,6 +232,9 @@ pub(crate) async fn render_once(
         if n.render_failed {
             return Ok(render_failure());
         }
+        if n.image_asked {
+            return Ok(json!({"rendered":false,"reason":ONE_VISUAL}));
+        }
         let staged = n.page.clone();
         if let Some(visual) = &n.visual
             && (n.renders >= MAX_RENDERS
@@ -234,7 +251,10 @@ pub(crate) async fn render_once(
                 json!({"rendered":false,"reason":"A proposal is already pending in this message. Ask for the visual in a separate message."}),
             );
         }
-        (staged.ok_or(Failure::App("HTML mockup"))?, n.visual.is_some())
+        (
+            staged.ok_or(Failure::App("HTML mockup"))?,
+            n.visual.is_some(),
+        )
     };
     notes.lock().unwrap().renders += 1;
     match renderer.render(&staged.page).await {
@@ -244,7 +264,9 @@ pub(crate) async fn render_once(
             if let Some(facts) = shot.facts {
                 result["layout"] = facts.report();
                 if !fix && (facts.overflows() || facts.cut_off()) {
-                    result["next"] = json!("The layout facts show a problem. You may stage one corrected page with artifact_create_html and render it once more. Hoot posts only the last picture.");
+                    result["next"] = json!(
+                        "The layout facts show a problem. You may stage one corrected page with artifact_create_html and render it once more. Hoot posts only the last picture."
+                    );
                 }
             }
             let mut n = notes.lock().unwrap();
@@ -253,6 +275,7 @@ pub(crate) async fn render_once(
                 alt: staged.alt,
                 png: shot.png,
                 revises: n.revises,
+                prompt: None,
             });
             drop(n);
             Ok(result)
@@ -295,14 +318,18 @@ pub(crate) async fn revise(
                 json!({"found":false,"reason":"Open the stored mockup before the first render, not after it."}),
             );
         }
+        if n.image_asked {
+            return Ok(json!({"found":false,"reason":ONE_VISUAL}));
+        }
     }
-    // A Regenerate run changes the version its button belongs to.
+    // A Regenerate run changes the version its button belongs to. A
+    // generated image has no page to open, so only mockups are found.
     let row: Option<(Uuid, i32, String, Vec<u8>, String)> = sqlx::query_as(
         "SELECT v.id,v.version,v.key_id,v.source,v.alt_text
          FROM visual_artifacts v JOIN queue_runs r ON r.id=v.run_id
          WHERE v.team_id=$1 AND v.generation=$2 AND v.channel=$3 AND v.root=$4
            AND v.scope_revision=$5 AND v.expires_at > now() AND r.stage='sent'
-           AND v.file_id IS NOT NULL
+           AND v.file_id IS NOT NULL AND v.kind='mockup'
            AND ($6::uuid IS NULL OR v.id=$6)
          ORDER BY v.created_at DESC, v.version DESC LIMIT 1",
     )
@@ -316,7 +343,7 @@ pub(crate) async fn revise(
     .await?;
     let Some((id, version, key_id, sealed, alt)) = row else {
         return Ok(
-            json!({"found":false,"next":"There is no mockup in this thread that can be changed. Create a new one with artifact_create_html."}),
+            json!({"found":false,"next":"There is no mockup in this thread that can be changed. Create a new one with artifact_create_html. A generated picture cannot be opened: where image_generate is offered, call it once for a new picture."}),
         );
     };
     if version >= MAX_VERSIONS {
@@ -460,6 +487,9 @@ struct Source {
     css: String,
     #[serde(default)]
     screen: artifacts::Preset,
+    /// The prompt of a generated image. Such a version has no page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt: Option<String>,
 }
 
 /// The regeneration a button run continues, from its trusted queue key.
@@ -508,7 +538,17 @@ async fn next_version(tx: &mut sqlx::PgConnection, member: Uuid, run: Uuid) -> R
 /// that becomes the run's answer and shared history.
 pub(crate) async fn save(app: &App, job: &Job, visual: Visual, model_text: &str) -> Result<String> {
     ensure!(artifacts::png(&visual.png), "invalid PNG");
-    let outline = artifacts::outline(&visual.page.html);
+    let generated = visual.prompt.is_some();
+    // A generated image has no page to take a title or a description from.
+    let outline = if generated {
+        artifacts::Outline {
+            title: crate::images::TITLE.into(),
+            alt: crate::images::TITLE.into(),
+            flow: String::new(),
+        }
+    } else {
+        artifacts::outline(&visual.page.html)
+    };
     let caption = caption(model_text, &outline.title);
     // The description the model wrote for this picture, or the fragment's own.
     let alt = visual
@@ -563,6 +603,7 @@ pub(crate) async fn save(app: &App, job: &Job, visual: Visual, model_text: &str)
         html: visual.page.html,
         css: visual.page.css,
         screen: visual.page.preset,
+        prompt: visual.prompt,
     })?;
     let sealed_source = seal(&app.config, id, "source", &source)?;
     let sealed_png = seal(&app.config, id, "png", &visual.png)?;
@@ -573,9 +614,9 @@ pub(crate) async fn save(app: &App, job: &Job, visual: Visual, model_text: &str)
         .await?;
     let inserted = sqlx::query(
         "INSERT INTO visual_artifacts(id,handle,run_id,parent,team_id,generation,channel,root,
-           scope_revision,actor,version,key_id,source,png,title,caption,alt_text)
+           scope_revision,actor,version,key_id,source,png,title,caption,alt_text,kind)
          SELECT $1,$2,r.id,$3,r.team_id,r.generation,r.channel,r.root,r.scope_revision,r.actor,
-           $4,$5,$6,$7,$8,$9,$10
+           $4,$5,$6,$7,$8,$9,$10,$13
          FROM queue_runs r WHERE r.id=$11 AND r.token=$12 AND r.stage='read'
            AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()",
     )
@@ -591,11 +632,12 @@ pub(crate) async fn save(app: &App, job: &Job, visual: Visual, model_text: &str)
     .bind(&alt)
     .bind(job.id)
     .bind(job.token)
+    .bind(if generated { "image" } else { "mockup" })
     .execute(&mut *tx)
     .await?;
     ensure!(inserted.rows_affected() == 1, "read lease lost");
     tx.commit().await?;
-    tracing::info!(event = "visual.render", outcome = "rendered", run_id = %job.id, version, "visual rendered");
+    tracing::info!(event = "visual.render", outcome = if generated { "generated" } else { "rendered" }, run_id = %job.id, version, "visual kept for posting");
     Ok(caption)
 }
 
@@ -611,12 +653,13 @@ pub(crate) struct Stored {
     caption: String,
     alt_text: String,
     file_id: Option<String>,
+    kind: String,
 }
 
 /// The visual this send-stage run delivers, if any.
 pub(crate) async fn stored(app: &App, job: &Job) -> Result<Option<Stored>> {
     Ok(sqlx::query_as(
-        "SELECT id,handle,version,key_id,png,source,title,caption,alt_text,file_id FROM visual_artifacts
+        "SELECT id,handle,version,key_id,png,source,title,caption,alt_text,file_id,kind FROM visual_artifacts
          WHERE run_id=$1 AND team_id=$2 AND generation=$3 AND channel=$4 AND root=$5
            AND actor=$6 AND scope_revision=$7 AND expires_at > now()",
     )
@@ -679,7 +722,12 @@ pub(crate) async fn deliver(
             };
             let source: Source =
                 serde_json::from_slice(&open(&app.config, &v.key_id, v.id, "source", &v.source)?)?;
-            let text = fallback(&source.html, &v.caption, text);
+            // A generated image has no page to outline: the caption stands.
+            let text = if source.prompt.is_some() {
+                format!("{}\n\n{text}", v.caption)
+            } else {
+                fallback(&source.html, &v.caption, text)
+            };
             // Keep the shared history truthful about what the thread shows,
             // and never post this version later. Regenerate stays available.
             let mut tx = app.db.begin().await?;
@@ -707,6 +755,7 @@ pub(crate) async fn deliver(
         caption: v.caption,
         alt_text: v.alt_text,
         version: v.version,
+        generated: v.kind == "image",
     };
     let delivery = queue::dispatch(app, job, app.slack.post_visual(job, &post)).await?;
     tracing::info!(event = "visual.post", outcome = if matches!(delivery, Delivery::Sent(_)) { "sent" } else { "pending" }, run_id = %job.id, version = v.version, "visual post");
@@ -955,6 +1004,11 @@ pub(crate) async fn prepare(app: &App, job: &Job) -> Result<Option<Prepared>> {
         serde_json::from_slice(&open(&app.config, &key_id, id, "source", &sealed)?)
             .context("visual source")?;
     match kind {
+        // A generated image has no Download button. A stray click is told so.
+        Kind::Download if source.prompt.is_some() => {
+            notify(NO_HTML).await;
+            Ok(Some(Prepared::Done))
+        }
         Kind::Download => {
             let doc = artifacts::document(&Page {
                 html: source.html,

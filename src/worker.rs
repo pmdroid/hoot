@@ -159,8 +159,11 @@ pub(crate) async fn plugin_scope(
     job: &Job,
     call: &crate::tools::Invocation,
 ) -> Result<crate::Workspace, Failure> {
+    // Scheduled and watch runs never write. A watch may still make its own
+    // poll, which is write-shaped but runs with read access.
+    let own_poll = job.watch_parent.is_some() && app.tools.watch(call);
     if job.paused.load(std::sync::atomic::Ordering::Acquire)
-        || ((job.scheduled || job.watch_parent.is_some()) && call.writes)
+        || ((job.scheduled || job.watch_parent.is_some()) && call.writes && !own_poll)
     {
         return Err(Failure::Revoked);
     }
@@ -681,6 +684,17 @@ fn pending_reply(answer: &str, reply: &str) -> bool {
         )
 }
 
+/// A thread reply Smart mode routes to Hoot without triage counts as
+/// directed at Hoot, exactly like one triage engaged on.
+async fn engage_addressed(app: &App, job: &Job, initial: &Initial) -> Result<bool> {
+    let addressed = addressed(app, job, initial).await?;
+    if addressed && follow_up(job) {
+        job.engaged
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(addressed)
+}
+
 async fn addressed(app: &App, job: &Job, initial: &Initial) -> Result<bool> {
     let text = job.text.trim().to_lowercase();
     // Only route the request. Rig and the normal approval policy decide what can run.
@@ -766,7 +780,7 @@ async fn read_with_limits(
         && let Some(workspace) = Some(queue::live_workspace(app, job).await?)
             .filter(|w| matches!(w.reply_mode.as_str(), "smart" | "smart_sleeping"))
         && !(follow_up(job) && initial.active() && crate::notes::requested(&job.text))
-        && !addressed(app, job, &initial).await?
+        && !engage_addressed(app, job, &initial).await?
     {
         let started = std::time::Instant::now();
         let decision = timeout(
@@ -791,6 +805,10 @@ async fn read_with_limits(
                 ));
             }
             Ok(Ok(Engagement::Answer)) => {
+                if follow_up(job) {
+                    job.engaged
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 tracing::info!(
                     event = "run.smart",
                     outcome = "engage",

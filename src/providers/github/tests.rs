@@ -39,6 +39,9 @@ async fn fake(method: Method, uri: Uri, headers: HeaderMap) -> (StatusCode, Json
         "/repos/acme/hoot/contents/src/lib.rs" => {
             json!({"encoding":"base64","type":"file","path":"src/lib.rs","content":STANDARD.encode("one\ntwo\nthree")})
         }
+        "/repos/acme/hoot/commits/main" => {
+            json!({"sha":"abcdef0123456789abcdef0123456789abcdef01"})
+        }
         "/repos/acme/hoot/pulls" | "/repos/acme/hoot/issues" => json!([row]),
         "/repos/acme/hoot/issues/42" | "/repos/acme/hoot/pulls/42" => row,
         "/repos/acme/hoot/pulls/42/files" => {
@@ -300,6 +303,9 @@ async fn large(seen: Seen, uri: Uri) -> Json<Value> {
             json!({"repositories":[{"owner":{"login":"acme"},"name":"hoot","default_branch":"main"}]})
         }
         "/user/installations/7/repositories" => json!({"repositories":[]}),
+        "/repos/acme/hoot/commits/main" => {
+            json!({"sha":"abcdef0123456789abcdef0123456789abcdef01"})
+        }
         "/repos/acme/hoot/contents/big.txt" => {
             let mut text = format!("{}\n", "é".repeat(600));
             for i in 2..=200 {

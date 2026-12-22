@@ -49,4 +49,8 @@ UPDATE queue_runs r SET grants = (
  WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(r.grants) AS e(g)
                 WHERE g ->> 'plugin' = 'sentry'
                   AND g -> 'capabilities' = '["sentry","sentry_fixed"]'::jsonb);
-DELETE FROM _sqlx_migrations WHERE version = 19;
+DO $$ BEGIN
+    IF to_regclass('_sqlx_migrations') IS NOT NULL THEN
+        DELETE FROM _sqlx_migrations WHERE version = 19;
+    END IF;
+END $$;

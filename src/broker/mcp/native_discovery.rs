@@ -670,8 +670,12 @@ pub(crate) async fn invoke_fixture(
         wire: wire.clone(),
         live: guard,
     });
-    let transport =
-        tests::test_transport_with(&wire, credentials.clone(), guard.clone(), Some(frame.clone()));
+    let transport = tests::test_transport_with(
+        &wire,
+        credentials.clone(),
+        guard.clone(),
+        Some(frame.clone()),
+    );
     invoke_on(
         transport,
         &wire,

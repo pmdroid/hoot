@@ -315,7 +315,7 @@ async fn service() -> ExitCode {
         }
         [arg] if arg == "plugins" || arg == "migrate" || arg == "serve" || arg == "check" => {
             // Framework diagnostics can contain model-supplied call IDs and tool
-            // errors, so only Hoot targets are enabled. See docs/operations.md.
+            // errors, so only Hoot targets are enabled.
             let log_filter = telemetry::init();
             let command = arg.to_str().unwrap();
             let span = telemetry::root();

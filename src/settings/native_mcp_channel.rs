@@ -32,6 +32,7 @@ use crate::{
 };
 
 type Private = Result<([(header::HeaderName, &'static str); 1], Json<Value>), ApiError>;
+type Candidate = (Option<i64>, Option<Uuid>, Option<Uuid>, Option<Uuid>);
 
 pub(super) fn routes() -> Router<App> {
     Router::new().route("/api/channels/{channel}/native-mcp", get(active).post(set))
@@ -64,9 +65,8 @@ async fn active(
 ) -> Private {
     let actor = auth::require(&app, &headers, false).await?;
     channel_member(&app, &actor.actor, &channel).await?;
-    let candidate: Option<(Option<i64>, Option<Uuid>, Option<Uuid>, Option<Uuid>)> =
-        sqlx::query_as(
-            "SELECT CASE WHEN cs.active AND w.active THEN cs.scope_revision END,
+    let candidate: Option<Candidate> = sqlx::query_as(
+        "SELECT CASE WHEN cs.active AND w.active THEN cs.scope_revision END,
                     x.id,x.approval,x.connection
              FROM channel_settings cs JOIN workspace w USING(team_id,generation)
              LEFT JOIN LATERAL (
@@ -79,12 +79,12 @@ async fn active(
                  AND a.oauth_actor IS NULL
              ) x ON cs.active AND w.active
              WHERE cs.team_id=$1 AND cs.generation=$2 AND cs.channel=$3",
-        )
-        .bind(&app.config.team_id)
-        .bind(app.config.generation)
-        .bind(channel)
-        .fetch_optional(&app.db)
-        .await?;
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(channel)
+    .fetch_optional(&app.db)
+    .await?;
     let (scope_revision, id, approval, connection) = candidate.unwrap_or_default();
     let grant = match (id, approval, connection) {
         (Some(id), Some(approval), Some(connection)) => Some(Grant {

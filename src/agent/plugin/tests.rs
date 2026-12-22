@@ -488,6 +488,7 @@ fn scope(tools: Arc<Catalog>, live: &Workspace) -> Arc<(App, Job)> {
         mcp_ticket: None,
         choice_resume: None,
         paused: Default::default(),
+        engaged: Default::default(),
         claim_ms: 0,
         delay_ms: 0,
         claimed: None,
@@ -1219,6 +1220,35 @@ async fn the_quick_check_needs_the_channel_permission_and_timed_runs_get_neither
 }
 
 #[tokio::test]
+async fn the_image_tool_takes_a_prompt_alone_and_needs_a_picked_model() {
+    let offer = Offer::default();
+    let good = json!({"prompt":"A friendly owl carrying a letter","alt":"An owl in flight"});
+    assert!(offer.validate("image_generate", &good.to_string()) == Some(Effect::Image));
+    assert!(offer.validate("image_generate", r#"{"prompt":"An owl"}"#) == Some(Effect::Image));
+    let long = json!({"prompt":"x".repeat(crate::images::MAX_PROMPT + 1)}).to_string();
+    for bad in [
+        r#"{}"#,
+        r#"{"prompt":" "}"#,
+        r#"{"prompt":"An owl","model":"maker/other"}"#,
+        r#"{"prompt":"An owl","url":"https://example.com/v1/images"}"#,
+        r#"{"prompt":"An owl","size":"4096x4096"}"#,
+        r#"{"prompt":"An owl","n":4}"#,
+        r#"{"prompt":"An owl","image":"data:image/png;base64,AAAA"}"#,
+        r#"{"prompt":"An owl","alt":"<b>owl</b>"}"#,
+        long.as_str(),
+    ] {
+        assert!(offer.validate("image_generate", bad).is_none(), "{bad:.60}");
+    }
+    // No image model can be read here, which must read as none picked: the
+    // tool is offered to nobody, people included.
+    let (names, result) = offered_to(|_| (), vec![text()]).await;
+    assert!(result.is_ok());
+    assert!(!names.iter().any(|n| n == "image_generate"));
+    let (names, _) = offered_to(|job| job.scheduled = true, vec![text()]).await;
+    assert!(!names.iter().any(|n| n == "image_generate"));
+}
+
+#[tokio::test]
 async fn opening_a_stored_mockup_is_offered_to_people_only_and_once_per_run() {
     let (names, result) = offered_to(|_| (), vec![text()]).await;
     assert!(result.is_ok());
@@ -1234,7 +1264,11 @@ async fn opening_a_stored_mockup_is_offered_to_people_only_and_once_per_run() {
 
     let offer = Offer::default();
     assert!(offer.validate("artifact_revise", "{}") == Some(Effect::BoundedLocal(1)));
-    assert!(offer.validate("artifact_revise", r#"{"version":1}"#).is_none());
+    assert!(
+        offer
+            .validate("artifact_revise", r#"{"version":1}"#)
+            .is_none()
+    );
 }
 
 #[tokio::test]
