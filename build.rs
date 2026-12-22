@@ -27,6 +27,37 @@ fn discover(dir: &str) -> Vec<String> {
     found
 }
 
+/// The Bun release that CI and release builds use, as set in the CI
+/// workflows. The digests in `src/registry/upgrades.json` are those of
+/// bundles built with it; another Bun release can emit other bytes.
+const PINNED_BUN: &str = "1.3.14";
+
+/// Records the Bun release of this build for the embedded upgrade error and
+/// warns when it is not the pinned one. The build itself continues.
+fn note_bun_version() {
+    let version = Command::new("bun")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|text| {
+            !text.is_empty()
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        })
+        .unwrap_or_else(|| "unknown".into());
+    println!("cargo:rustc-env=HOOT_BUILD_BUN={version}");
+    println!("cargo:rustc-env=HOOT_PINNED_BUN={PINNED_BUN}");
+    if version != PINNED_BUN {
+        println!(
+            "cargo:warning=Building plugins with Bun {version}, not the pinned Bun {PINNED_BUN}. The bundled plugin digests can differ from src/registry/upgrades.json, and this binary then refuses to start on an installation whose bundled plugins a release build enabled."
+        );
+    }
+}
+
 fn bundle(id: &str, entry: Option<&str>, output: &Path) {
     let status = Command::new("bun")
         .arg("packages/sdk/build.ts")
@@ -53,6 +84,7 @@ fn main() {
         println!("cargo:rerun-if-changed={path}");
     }
 
+    note_bun_version();
     let output = std::path::PathBuf::from(env::var_os("OUT_DIR").unwrap());
     assert!(
         Command::new("bun")

@@ -21,6 +21,12 @@ credential scope until its replacement has passed the checks below.
 | Sentry | Query bounded issue/event ranges for the allowed project and environment, inspect a matched stack trace, and verify releases. Check that a tool request cannot widen project scope or return unsupported raw fields. |
 | Datadog | Discover tools in the configured region and exercise monitors, logs, traces, metrics, and the required incident history. Check limits and redaction against synthetic telemetry. Do not enable a general code-execution tool as a substitute for a missing telemetry query. |
 
+Express the provider safety checks that a bundle enforces in code, such as
+repository pinning, secret-path and binary rejection, project/environment
+pinning and log redaction, as a [native MCP connection policy](native-mcp-policy.md)
+on the approval, then test each denial. The policy covers reads only; native
+connections still don't run writes.
+
 Use the provider's documented catalog as a starting point, not proof a
 particular account or credential exposes a tool:
 [GitHub](https://github.com/github/github-mcp-server/blob/main/docs/server-configuration.md),

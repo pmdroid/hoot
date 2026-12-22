@@ -22,4 +22,8 @@ ALTER TABLE queue_threads DROP COLUMN forgotten_through, DROP COLUMN history_ver
 DROP TRIGGER bound_run ON queue_runs;
 DROP FUNCTION hoot_bound_run();
 ALTER TABLE queue_runs DROP COLUMN legacy_history_until;
-DELETE FROM _sqlx_migrations WHERE version=34;
+DO $$ BEGIN
+    IF to_regclass('_sqlx_migrations') IS NOT NULL THEN
+        DELETE FROM _sqlx_migrations WHERE version = 34;
+    END IF;
+END $$;

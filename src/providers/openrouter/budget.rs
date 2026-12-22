@@ -285,6 +285,22 @@ impl ArtifactStep {
     }
 }
 
+/// Whether any earlier turn of this request called an artifact tool. Read
+/// from the host-built conversation, never from model text.
+fn artifact_called(body: &Value) -> bool {
+    body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| message["role"] == "assistant")
+        .flat_map(|message| message["tool_calls"].as_array().into_iter().flatten())
+        .any(|call| {
+            call["function"]["name"].as_str().is_some_and(|name| {
+                matches!(name, ARTIFACT_CREATE | ARTIFACT_RENDER | ARTIFACT_REVISE)
+            })
+        })
+}
+
 pub(super) const PER_REQUEST: u64 = 720_000;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -315,6 +331,11 @@ pub(crate) struct Budget {
     pub(crate) recall: Option<Arc<(crate::App, crate::Job)>>,
     pub(crate) behavior_guidance: Option<String>,
     pub(crate) artifact_requested: bool,
+    /// The run's host notes. A stored visual opened by `artifact_revise`
+    /// makes this a visual run even when the request named no visual.
+    pub(crate) visual: Option<Arc<Mutex<agent::Notes>>>,
+    /// The request carries evidence from a tool the host already ran.
+    pub(crate) supplied: bool,
 }
 
 impl Budget {
@@ -326,6 +347,8 @@ impl Budget {
             recall: None,
             behavior_guidance: None,
             artifact_requested: false,
+            visual: None,
+            supplied: false,
             deadline,
             tools,
             stats,
@@ -378,8 +401,19 @@ impl Budget {
         }
     }
 
+    /// A visual run: the person asked Hoot for a visual, or this run opened a
+    /// stored one to change it. `artifact_revise` is offered on every tool
+    /// run, so being offered alone never counts.
+    fn visual_run(&self) -> bool {
+        self.artifact_requested
+            || self
+                .visual
+                .as_ref()
+                .is_some_and(|notes| notes.lock().unwrap().revises.is_some())
+    }
+
     fn artifact_next(&self, body: &Value) -> Option<ArtifactStep> {
-        if !self.artifact_requested || !self.tools {
+        if !self.tools || !(self.visual_run() || artifact_called(body)) {
             return None;
         }
         let offered = |name: &str| {
@@ -441,6 +475,30 @@ impl Budget {
         }
         state.empty |= crate::diag::Shape::of(&data).outcome() == "empty";
         state.results.push((name.into(), result));
+    }
+
+    /// Host-recorded activity a final answer must not deny.
+    pub(crate) fn ran(&self) -> super::claims::Ran {
+        let (calls, search) = self.state.lock().unwrap().ledger.dispatched();
+        super::claims::Ran {
+            tools: calls > 0 || self.supplied,
+            search,
+        }
+    }
+
+    /// Replace a final-answer denial of recorded tool use.
+    pub(crate) fn ground(&self, text: String) -> String {
+        match super::claims::correct(&text, self.ran()) {
+            Some(fixed) => {
+                tracing::info!(
+                    event = "model.tool_claim",
+                    outcome = "corrected",
+                    "replaced a denial of recorded tool use"
+                );
+                fixed
+            }
+            None => text,
+        }
     }
 
     pub fn gap(&self) -> Option<Gap> {
@@ -1031,7 +1089,10 @@ impl Budget {
                         if r.reason == "truncated_reply" {
                             let calls = &data["choices"][0]["message"]["tool_calls"];
                             let artifact_retry = artifact_next.is_some();
+                            // Once an artifact tool ran, a retry keeps the tools:
+                            // a tool-free regeneration cannot finish the visual.
                             let text_answer = !artifact_retry
+                                && !artifact_called(&body)
                                 && (calls.is_null() || calls.as_array().is_some_and(Vec::is_empty));
                             let kind = if artifact_retry {
                                 LengthRetry::Artifact(grant.output)
@@ -1077,7 +1138,19 @@ impl Budget {
                                 continue;
                             }
                         }
-                        let terminal = if r.reason == "invalid_arguments" {
+                        let terminal = if answer_retry && r.reason == "tools_not_offered" {
+                            // A regeneration without tools still asked for one:
+                            // the work was too large to finish, not a wrong app.
+                            let stop = if self.visual_run() || artifact_called(&body) {
+                                "visual_unfinished"
+                            } else {
+                                "answer_unfinished"
+                            };
+                            if !final_round {
+                                self.stop(stop);
+                            }
+                            stop
+                        } else if r.reason == "invalid_arguments" {
                             stats.exhausted(
                                 "repairs",
                                 repair::MAX_REPAIRS as u64,
@@ -1202,7 +1275,14 @@ impl Budget {
                 std::mem::take(&mut state.failed_reads),
             )
         };
-        let body = synthesis(input, question, &results, gap, &failed_reads);
+        let mut body = synthesis(input, question, &results, gap, &failed_reads);
+        if self.ran().tools
+            && let Some(system) = body["messages"][0]["content"].as_str()
+        {
+            body["messages"][0]["content"] = json!(format!(
+                "{system} Tools already ran in this run. Never say that no tool or search ran or that none were available."
+            ));
+        }
         let final_call = self.exchange(body, input.model.into(), send, &|_, _| None, true);
         let incomplete = match timeout_at(self.deadline, final_call).await {
             Ok(Err(Failure::Revoked)) => return Err(Failure::Revoked),
@@ -2158,4 +2238,173 @@ fn visual_artifact_retry_never_bypasses_an_offered_revision_step() {
     body["messages"] =
         json!([{"role":"assistant","tool_calls":[{"function":{"name":ARTIFACT_CREATE}}]}]);
     assert_eq!(budget.artifact_next(&body), Some(ArtifactStep::Render));
+}
+
+#[cfg(test)]
+fn revision_body() -> Value {
+    json!({
+        "model":"provider/test",
+        "messages":[{"role":"system","content":"test"},
+                    {"role":"user","content":"Change the mockup header to blue"},
+                    {"role":"assistant","tool_calls":[{"id":"revise-1","type":"function",
+                        "function":{"name":ARTIFACT_REVISE,"arguments":"{}"}}]},
+                    {"role":"tool","tool_call_id":"revise-1","content":"{\"found\":true}"}],
+        "tools":[{"type":"function","function":{"name":ARTIFACT_CREATE}},
+                 {"type":"function","function":{"name":ARTIFACT_RENDER}},
+                 {"type":"function","function":{"name":ARTIFACT_REVISE}}]
+    })
+}
+
+#[tokio::test]
+async fn a_revision_without_a_visual_request_keeps_the_artifact_retry() {
+    // A thread reply opened the stored mock, but the run was not marked as a
+    // visual request. The clipped page retries with the artifact tool, never
+    // as a tool-free answer.
+    let mut limits = crate::limits::Policy::default().resolve("deep dive");
+    limits.per_request = 3_600_000;
+    limits.micros = limits.per_request * 4;
+    let budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    assert!(!budget.artifact_requested);
+    let usage = |output| json!({"prompt_tokens":50,"completion_tokens":output,"cost":0.01});
+    let revise = json!({"role":"assistant","tool_calls":[{"id":"revise-1","type":"function",
+        "function":{"name":ARTIFACT_REVISE,"arguments":"{}"}}]});
+    let replies = [
+        json!({"usage":usage(20),"choices":[{"finish_reason":"tool_calls","message":revise.clone()}]}),
+        json!({"usage":usage(4000),
+               "choices":[{"finish_reason":"length","message":{"role":"assistant","content":"UNFINISHED_MOCK_HTML"}}]}),
+        json!({"usage":usage(4200),
+        "choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
+            {"id":"create-1","type":"function","function":{"name":ARTIFACT_CREATE,
+             "arguments":r#"{"html":"<div><h1>Build overview</h1></div>"}"#}}
+        ]}}]}),
+    ];
+    let sent = Mutex::new(Vec::new());
+    let send = |value| {
+        let mut requests = sent.lock().unwrap();
+        let reply = replies[requests.len()].clone();
+        requests.push(value);
+        std::future::ready(Ok(reply))
+    };
+    let check = |name: &str, raw: &str| match name {
+        ARTIFACT_REVISE => Some(agent::Effect::BoundedLocal(1)),
+        ARTIFACT_CREATE if agent::valid_arguments(name, raw) => Some(agent::Effect::Stage),
+        _ => None,
+    };
+    let mut body = revision_body();
+    body["messages"].as_array_mut().unwrap().truncate(2);
+    let first = budget
+        .exchange(body.clone(), "provider/test".into(), &send, &check, false)
+        .await
+        .unwrap();
+    let messages = body["messages"].as_array_mut().unwrap();
+    messages.push(first["choices"][0]["message"].clone());
+    messages.push(json!({"role":"tool","tool_call_id":"revise-1","content":"{\"found\":true}"}));
+    let reply = budget
+        .exchange(body, "provider/test".into(), &send, &check, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        reply["choices"][0]["message"]["tool_calls"][0]["id"],
+        "create-1"
+    );
+    let requests = sent.into_inner().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1]["max_tokens"], 4000);
+    assert_eq!(requests[2]["max_tokens"], 8000);
+    assert_eq!(requests[1]["tools"], requests[2]["tools"]);
+    assert_eq!(
+        requests[2]["tool_choice"]["function"]["name"],
+        ARTIFACT_CREATE
+    );
+}
+
+#[test]
+fn an_opened_stored_visual_marks_the_run_visual() {
+    let limits = crate::limits::Policy::default().resolve("deep dive");
+    let mut budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    let notes = Arc::new(Mutex::new(agent::Notes::default()));
+    budget.visual = Some(notes.clone());
+    let body = json!({"tools":[{"function":{"name":ARTIFACT_CREATE}},
+                               {"function":{"name":ARTIFACT_RENDER}},
+                               {"function":{"name":ARTIFACT_REVISE}}]});
+    // Offering artifact_revise alone, as every tool run does, is not a visual run.
+    assert_eq!(budget.artifact_next(&body), None);
+    notes.lock().unwrap().revises = Some(uuid::Uuid::new_v4());
+    assert_eq!(
+        budget.artifact_next(&body),
+        Some(ArtifactStep::ReviseOrCreate)
+    );
+    assert!(artifact_called(&revision_body()));
+    assert!(!artifact_called(&body));
+}
+
+#[tokio::test]
+async fn a_tool_call_in_a_tool_free_regeneration_explains_the_size() {
+    let mut limits = crate::limits::Policy::default().resolve("deep dive");
+    limits.per_request = 3_600_000;
+    limits.micros = limits.per_request * 4;
+    for visual in [false, true] {
+        let mut budget = Budget::new(
+            limits,
+            Instant::now() + limits.duration,
+            true,
+            Arc::default(),
+        );
+        if visual {
+            let notes = Arc::new(Mutex::new(agent::Notes::default()));
+            notes.lock().unwrap().revises = Some(uuid::Uuid::new_v4());
+            budget.visual = Some(notes);
+        }
+        // No artifact tools are offered, so a clipped text reply regenerates
+        // without tools, and the model still answers with a tool call.
+        let body = json!({
+            "model":"provider/test",
+            "messages":[{"role":"system","content":"test"},{"role":"user","content":"Summarize it"}],
+            "tools":[{"type":"function","function":{"name":"lookup"}}]
+        });
+        let replies = [
+            json!({"usage":{"prompt_tokens":50,"completion_tokens":1800,"cost":0.01},
+                   "choices":[{"finish_reason":"length","message":{"role":"assistant","content":"partial"}}]}),
+            json!({"usage":{"prompt_tokens":60,"completion_tokens":200,"cost":0.01},
+            "choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
+                {"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}}
+            ]}}]}),
+        ];
+        let sent = Mutex::new(Vec::new());
+        let send = |value| {
+            let mut requests = sent.lock().unwrap();
+            let reply = replies[requests.len().min(1)].clone();
+            requests.push(value);
+            std::future::ready(Ok(reply))
+        };
+        let result = budget
+            .exchange(
+                body,
+                "provider/test".into(),
+                &send,
+                &|_, _| Some(agent::Effect::Read),
+                false,
+            )
+            .await;
+        let requests = sent.into_inner().unwrap();
+        assert!(requests.len() >= 2, "{}", requests.len());
+        assert!(requests[1].get("tools").is_none());
+        let expected = if visual {
+            Gap::VisualUnfinished
+        } else {
+            Gap::Unfinished
+        };
+        assert_eq!(result.unwrap_err(), Failure::Stopped(expected));
+        assert_ne!(expected.description().1, Gap::Arguments.description().1);
+    }
 }
