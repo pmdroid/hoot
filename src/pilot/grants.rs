@@ -183,15 +183,16 @@ async fn replicas_on_either_build_share_grants_and_revocation(db: PgPool) -> Res
     let job = queue::claim(&second)
         .await?
         .expect("claimed on the second replica");
-    assert!(allowed(&second, &job, "sentry", Access::Read).await?);
+    assert!(allowed(&second, &job, "github", Access::Read).await?);
+    assert!(allowed(&p.app, &job, "sentry", Access::Read).await?);
 
-    // The previous build removes Datadog through the legacy column while
+    // The previous build removes GitHub through the legacy column while
     // the run is leased elsewhere. Both replicas deny at once.
     sqlx::query("UPDATE workspace SET github_owner='', revision=revision+1")
         .execute(&p.app.db)
         .await?;
     for app in [&p.app, &second] {
-        assert!(!allowed(app, &job, "sentry", Access::Read).await?);
+        assert!(!allowed(app, &job, "github", Access::Read).await?);
     }
     let reason: String = sqlx::query_scalar(
         "SELECT reason FROM audit_log WHERE run_id=$1 AND plugin_id='github' ORDER BY id DESC LIMIT 1",
@@ -201,7 +202,7 @@ async fn replicas_on_either_build_share_grants_and_revocation(db: PgPool) -> Res
     .await?;
     assert_eq!(reason, "target");
 
-    // A new run gets the narrower grants. Restoring the site does not
+    // A new run gets the narrower grants. Restoring the owner does not
     // widen it, because the run keeps the grants it was admitted with.
     assert!(queue::admit(&p.app, &question(2, "U2", "And now?")).await?);
     let job = queue::claim(&p.app).await?.expect("second run");
@@ -222,7 +223,7 @@ async fn channels_and_new_plugins_are_isolated_without_migrations(db: PgPool) ->
     // A second channel approved for Datadog only, written like the old build.
     sqlx::query(
         "INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources)
-         SELECT team_id,generation,'C3','two',true,scope_revision+100,'mentions','{linear}' FROM workspace",
+         SELECT team_id,generation,'C3','two',true,scope_revision+100,'mentions','{github}' FROM workspace",
     )
     .execute(&p.app.db)
     .await?;
@@ -231,13 +232,13 @@ async fn channels_and_new_plugins_are_isolated_without_migrations(db: PgPool) ->
         c3.approved().map(|g| g.plugin.as_str()).collect::<Vec<_>>(),
         ["datadog"]
     );
-    let mut ask = question(9, "U2", "Linear issues?");
+    let mut ask = question(9, "U2", "GitHub issues?");
     ask.channel = "C3".into();
     ask.mention = true;
     assert!(queue::admit(&p.app, &ask).await?);
     let job = queue::claim(&p.app).await?.expect("C3 run");
     assert_eq!(job.channel, "C3");
-    assert!(!allowed(&p.app, &job, "linear", Access::Read).await?);
+    assert!(!allowed(&p.app, &job, "github", Access::Read).await?);
     assert!(allowed(&p.app, &job, "sentry", Access::Read).await?);
 
     // A plugin with no migration, enum or provider switch. It starts

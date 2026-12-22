@@ -142,9 +142,7 @@ async fn classified_investigations(db: PgPool) -> Result<()> {
     )
     .await?;
     assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 1);
-    // connection_missing is covered by
-    // standalone_sources_support_native_and_text_only_followups.
-    *p.providers.next_result.lock().unwrap() = Some(json!({"issues":[]}));
+    *p.providers.next_result.lock().unwrap() = Some(json!([]));
     replies(vec![
         batch(&[("sentry_list_issues", json!({"minutes":30}))]),
         smart_reply("No matching issues."),

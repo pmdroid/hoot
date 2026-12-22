@@ -1230,7 +1230,6 @@ mod pg {
             .await?;
         fixtures::activate_channel(&a).await;
         for (plugin, choice, values, private) in [
-            ("linear", "linear_api_key", json!({}), json!({})),
             ("github", "github_app", json!({}), json!({})),
         ] {
             let path = format!("/api/apps/setup/{plugin}");
