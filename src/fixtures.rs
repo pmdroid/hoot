@@ -1040,7 +1040,7 @@ async fn mock_reads(app: &mut App, providers: Arc<FakeProviders>) {
                 if let Some(gate) = gate {
                     gate.notified().await;
                 }
-                issue
+                p.next_result.lock().unwrap().take().unwrap_or(issue)
             }
             "/api/0/organizations/northstar/issues/" => {
                 let q = uri.query().unwrap();
@@ -1056,7 +1056,11 @@ async fn mock_reads(app: &mut App, providers: Arc<FakeProviders>) {
                         return StatusCode::FORBIDDEN.into_response();
                     }
                 }
-                json!([issue])
+                p.next_result
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap_or_else(|| json!([issue]))
             }
             _ => return StatusCode::FORBIDDEN.into_response(),
         };
