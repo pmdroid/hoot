@@ -251,7 +251,16 @@ async fn shared_thread_through_model_switch_and_recovery(db: PgPool) -> Result<(
     // drops the answer that is still waiting to be sent.
     assert!(queue::admit(&p.app, &question(4, "U2", "Any new open issues?")).await?);
     p.step(Stage::Read).await?;
-    assert_eq!(p.providers.reads.lock().unwrap().len(), 2);
+    assert_eq!(
+        p.providers
+            .prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|prompt| prompt.get("tools").is_some())
+            .count(),
+        4
+    );
     p.post("/api/settings/pause", json!({})).await?;
     assert!(queue::claim(&p.app).await?.is_none());
     p.configure(json!({"provider":"openrouter","model":"other/chat","key":"fixture-secret-new"}))
@@ -305,8 +314,12 @@ impl AccessPolicy for RevokeAfterSelection {
 }
 
 async fn check_native_revocation(db: PgPool, operation: Operation, reads: usize) -> Result<()> {
-    let mut p = Pilot::new(db).await?;
-    // The first request loads the Linear guide; the second selects the read.
+    let (mut p, _, requests) = http::fixture(db).await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("slack_read_channel", json!({}))]),
+        batch(&[("http_fixture_detail", json!({"project":"p1","id":"a1"}))]),
+    ]);
+    // Revoke after the model has selected the fixture read.
     p.app.policy = Arc::new(RevokeAfterSelection {
         after: 2,
         providers: p.providers.clone(),
@@ -317,7 +330,7 @@ async fn check_native_revocation(db: PgPool, operation: Operation, reads: usize)
     worker::process(&p.app, &run).await?;
 
     assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
-    assert_eq!(p.providers.reads.lock().unwrap().len(), reads);
+    assert_eq!(requests.lock().unwrap().len(), reads);
     let denied: String = sqlx::query_scalar(
         "SELECT operation FROM audit_log WHERE run_id=$1 AND action='access.deny'",
     )
@@ -394,13 +407,17 @@ async fn revoked_member_receives_no_derived_answer(db: PgPool) -> Result<()> {
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn native_lookup_fetches_once_and_a_text_only_model_reads_nothing(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
+    let (p, _, requests) = http::fixture(db).await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("http_fixture_detail", json!({"project":"p1","id":"a1"}))]),
+        smart_reply("42 timeouts."),
+    ]);
     assert!(queue::admit(&p.app, &question(1, "U2", "Any checkout errors?")).await?);
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
-    assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
-    // Guide load, read and answer.
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 3);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    // The model selects a read and answers with its result.
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
 
     // A model without tool support gets no tools and cannot start a read.
@@ -413,11 +430,11 @@ async fn native_lookup_fetches_once_and_a_text_only_model_reads_nothing(db: PgPo
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
     assert!(queue::claim(&p.app).await?.is_none());
-    assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
+    assert_eq!(requests.lock().unwrap().len(), 1);
     {
         let prompts = p.providers.prompts.lock().unwrap();
-        assert_eq!(prompts.len(), 4);
-        assert!(prompts[3].get("tools").is_none());
+        assert_eq!(prompts.len(), 3);
+        assert!(prompts[2].get("tools").is_none());
     }
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 2);
@@ -457,21 +474,25 @@ async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
     run_pair(&p, &native, &explicit).await?;
     {
         let calls = p.providers.prompts.lock().unwrap();
-        // Guide load, read and answer for each root.
-        assert_eq!(calls.len(), 6);
-        let content = |c: &Value| c["messages"][1]["content"].as_str().unwrap().to_owned();
+        // The model selects the Slack read and answers independently for each root.
+        assert_eq!(calls.len(), 4);
+        let content = |c: &Value| -> Value {
+            serde_json::from_str(c["messages"][1]["content"].as_str().unwrap()).unwrap()
+        };
         for (own, other) in [(&native, &explicit), (&explicit, &native)] {
-            let mine: Vec<_> = calls.iter().filter(|c| content(c) == own.text).collect();
-            assert_eq!(mine.len(), 3);
+            let mine: Vec<_> = calls
+                .iter()
+                .filter(|c| content(c)["current"] == own.text)
+                .collect();
+            assert_eq!(mine.len(), 2);
             assert_eq!(mine[0]["messages"].as_array().unwrap().len(), 2);
             assert!(mine.iter().any(|c| c["messages"][3]["role"] == "tool"));
             assert!(mine.iter().all(|c| !c.to_string().contains(&other.text)));
         }
     }
-    assert_eq!(p.providers.reads.lock().unwrap().len(), 2);
 
     // Swap speakers. History follows the root, even with the same model,
-    // workspace, channel and Linear connection on both requests.
+    // workspace and channel on both requests.
     let mut left = question(3, "U2", "Summarize the checkout errors.");
     left.ts = "300.000003".into();
     let right = Event {
@@ -482,9 +503,8 @@ async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
     run_pair(&p, &left, &right).await?;
     assert!(queue::claim(&p.app).await?.is_none());
     assert_eq!(p.slack.sent.lock().unwrap().len(), 4);
-    assert_eq!(p.providers.reads.lock().unwrap().len(), 2);
     let calls = p.providers.prompts.lock().unwrap();
-    assert_eq!(calls.len(), 8);
+    assert_eq!(calls.len(), 6);
     for (followup, original) in [(&left, &native), (&right, &explicit)] {
         let input = calls
             .iter()
