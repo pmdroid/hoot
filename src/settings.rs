@@ -1117,10 +1117,12 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     } else if !active {
         w.pending_sources.clear();
         if let Some(selected) = req.sources.or_else(|| (!plugins.is_empty()).then(Vec::new)) {
-            for (provider, connected) in [(Provider::Shared, !w.linear_scope.is_empty())] {
-                if connected && !provider.name().is_empty() && !selected.contains(&provider) {
-                    w.pending_sources.push(provider.name().into());
-                }
+            let provider = Provider::Shared;
+            if !w.linear_scope.is_empty()
+                && !provider.name().is_empty()
+                && !selected.contains(&provider)
+            {
+                w.pending_sources.push(provider.name().into());
             }
             w = without_pending(w);
         }

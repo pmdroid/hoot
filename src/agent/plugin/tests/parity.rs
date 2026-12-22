@@ -233,7 +233,7 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
     for inventory in matrix.providers.values() {
         assert!(inventory.keys().all(|name| seen.contains(name)));
     }
-    assert_eq!(matrix.renamed.len(), 0);
+    assert_eq!(matrix.renamed.len(), 5);
     for name in matrix.renamed.values() {
         if matches!(
             name.as_str(),

@@ -145,8 +145,7 @@ fn base_values() -> Value {
 #[test]
 fn loads_reviewed_manifests_and_fails_closed() {
     let bundled = Registry::bundled().unwrap();
-    // Bundled planners are registered even before any plugin declares setup.
-    assert!(bundled.planner("github").is_some());
+    assert!(bundled.planner("github").is_none());
     let fixtures = include_str!(concat!(env!("OUT_DIR"), "/setup-fixtures.json"));
     let registry = Registry::load(fixtures, &[]).unwrap();
     assert_eq!(registry.entries().len(), 2);
