@@ -65,6 +65,8 @@ async fn fixture(db: PgPool, day: NaiveDate, sparse: bool) -> Result<(Pilot, Req
     let mut catalog = agent::Catalog::bundled()?;
     catalog.endpoint = Some(format!("http://{}", socket.local_addr()?));
     p.app.tools = Arc::new(catalog);
+    // Rebuild any snapshot cached before replacing the fixture endpoint.
+    p.app.registry = Arc::default();
     tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
     let start = p
         .post(
