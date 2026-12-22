@@ -1,6 +1,6 @@
 //! Host-only OAuth contract for native remote MCP connections.
 //! This module does not fetch metadata, register clients, persist token grants,
-//! or publish a callback route. See docs/native-mcp-oauth.md for those gates.
+//! or publish a callback route. `src/settings/native_mcp_oauth.rs` does that.
 #![allow(
     dead_code,
     reason = "native OAuth host route integration is a separate slice"
@@ -13,6 +13,8 @@ use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
+
+use crate::oauth_flow::{Client, Consent, NATIVE_MCP, Pkce, Redeem};
 
 const MAX_METADATA: usize = 32 * 1024;
 const PENDING_TTL: i64 = 600;
@@ -328,25 +330,23 @@ impl Verified {
         let mut redirect = url(public_hoot)?;
         ensure!(redirect.path() == "/", "expected Hoot's public origin");
         redirect.set_path(&format!("/auth/mcp/{}/callback", scope.application));
-        let state = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
-        let verifier = Zeroizing::new(URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>()));
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let state = NATIVE_MCP.state.mint();
+        let Pkce {
+            verifier,
+            challenge,
+        } = Pkce::new();
         let state_digest = digest_state(&state)?;
-        let mut consent = self.authorization.clone();
-        consent
-            .query_pairs_mut()
-            .append_pair("client_id", &self.client_id)
-            .append_pair("redirect_uri", redirect.as_str())
-            .append_pair("response_type", "code")
-            .append_pair("state", &state)
-            .append_pair("code_challenge", &challenge)
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("resource", self.resource.as_str());
-        if !self.scopes.is_empty() {
-            consent
-                .query_pairs_mut()
-                .append_pair("scope", &self.scopes.join(" "));
-        }
+        let requested = (!self.scopes.is_empty()).then(|| self.scopes.join(" "));
+        let consent = NATIVE_MCP.authorization_url(Consent {
+            endpoint: self.authorization.clone(),
+            client_id: &self.client_id,
+            redirect_uri: redirect.as_str(),
+            state: &state,
+            scope: requested.as_deref(),
+            resource: Some(self.resource.as_str()),
+            challenge: Some(&challenge),
+            extra: &[],
+        });
         let pending = Pending {
             scope,
             state_digest,
@@ -366,13 +366,7 @@ impl Verified {
 }
 
 pub(crate) fn digest_state(state: &str) -> Result<String> {
-    ensure!(
-        state.len() == 43
-            && state
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
-        "invalid OAuth state"
-    );
+    ensure!(NATIVE_MCP.state.accepts(state), "invalid OAuth state");
     Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(state.as_bytes())))
 }
 
@@ -410,17 +404,22 @@ impl Pending {
         ensure!(
             (!self.require_issuer || issuer.is_some())
                 && issuer.is_none_or(|iss| iss == self.issuer)
-                && (1..=4096).contains(&code.len())
-                && code.bytes().all(|b| b.is_ascii_graphic()),
+                && NATIVE_MCP.accepts_code(code),
             "invalid native OAuth issuer or authorization code"
         );
         let form = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("grant_type", "authorization_code")
-            .append_pair("code", code)
-            .append_pair("client_id", &self.client_id)
-            .append_pair("redirect_uri", &self.redirect)
-            .append_pair("code_verifier", &self.verifier)
-            .append_pair("resource", &self.resource)
+            .extend_pairs(NATIVE_MCP.token_form(
+                &Client {
+                    id: &self.client_id,
+                    secret: None,
+                    resource: Some(&self.resource),
+                },
+                &Redeem::Code {
+                    code,
+                    redirect_uri: &self.redirect,
+                    verifier: Some(&self.verifier),
+                },
+            ))
             .finish();
         Ok(Exchange {
             endpoint: current.token.clone(),
@@ -643,6 +642,112 @@ mod tests {
         assert_eq!(form["code"], "example-code");
         assert!(!form.contains_key("client_secret"));
         assert!(!form.contains_key("state"));
+    }
+
+    #[test]
+    fn consent_and_exchange_keep_their_exact_wire_order() {
+        let (r, i) = documents();
+        let verified = verify(r, i).unwrap();
+        let fixture = scope();
+        let (consent, pending) = verified
+            .start(fixture.clone(), "https://hoot.example.test/", 20)
+            .unwrap();
+        let names: Vec<_> = consent
+            .query_pairs()
+            .map(|(name, _)| name.into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "client_id",
+                "redirect_uri",
+                "response_type",
+                "state",
+                "code_challenge",
+                "code_challenge_method",
+                "resource",
+                "scope"
+            ]
+        );
+        let query: std::collections::BTreeMap<_, _> = consent.query_pairs().into_owned().collect();
+        assert_eq!(query["response_type"], "code");
+        // State and verifier are 32 random bytes each, never reused for one another.
+        let state = &query["state"];
+        assert_eq!(state.len(), 43);
+        let exchange = pending
+            .redeem(&fixture, &verified, state, "example-code", Some(ISSUER), 25)
+            .unwrap();
+        let form: Vec<_> = url::form_urlencoded::parse(exchange.form.as_bytes())
+            .into_owned()
+            .collect();
+        let verifier = form[4].1.clone();
+        assert_eq!(verifier.len(), 43);
+        assert_ne!(&verifier, state);
+        let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        assert_eq!(
+            form,
+            [
+                pair("grant_type", "authorization_code"),
+                pair("code", "example-code"),
+                pair("client_id", "native-fixture"),
+                pair("redirect_uri", &query["redirect_uri"]),
+                pair("code_verifier", &verifier),
+                pair("resource", RESOURCE),
+            ]
+        );
+    }
+
+    #[test]
+    fn callback_rejects_malformed_states_and_codes_and_allows_a_silent_issuer() {
+        let state = "s".repeat(43);
+        assert!(digest_state(&state).is_ok());
+        assert!(digest_state(&"-_".repeat(21)).is_err());
+        assert!(digest_state(&format!("{}-_", "s".repeat(41))).is_ok());
+        for bad in [
+            "s".repeat(42),
+            "s".repeat(44),
+            format!("{}+", "s".repeat(42)),
+            format!("{}.", "s".repeat(42)),
+            format!("{}=", "s".repeat(42)),
+            String::new(),
+        ] {
+            assert!(digest_state(&bad).is_err(), "{bad}");
+        }
+
+        let (r, mut i) = documents();
+        i["authorization_response_iss_parameter_supported"] = json!(false);
+        let verified = verify(r, i).unwrap();
+        let fixture = scope();
+        let (consent, pending) = verified
+            .start(fixture.clone(), "https://hoot.example.test/", 20)
+            .unwrap();
+        let state = consent
+            .query_pairs()
+            .find(|(name, _)| name == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let stored = Zeroizing::new(serde_json::to_string(&pending).unwrap());
+        let redeem = |code: &str, iss: Option<&str>| {
+            serde_json::from_str::<Pending>(&stored)
+                .unwrap()
+                .redeem(&fixture, &verified, &state, code, iss, 20)
+        };
+        // An issuer that does not announce the parameter may leave it out, but
+        // a wrong one is still refused.
+        assert!(redeem("example-code", None).is_ok());
+        assert!(redeem("example-code", Some(ISSUER)).is_ok());
+        assert!(redeem("example-code", Some("https://other.example.test/tenant")).is_err());
+        assert!(redeem(&"c".repeat(4096), None).is_ok());
+        for bad in [
+            String::new(),
+            "c".repeat(4097),
+            "two words".to_owned(),
+            "line\nbreak".to_owned(),
+            "caf\u{e9}".to_owned(),
+        ] {
+            assert!(redeem(&bad, None).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

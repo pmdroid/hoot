@@ -191,7 +191,10 @@ async fn approve(
         ApiError::bad("Choose distinct discovered tools and mark reads only from that selection.")
     })?;
     policy
-        .validate(reviewed.iter().filter_map(|tool| tool.read_name()))
+        .validate(
+            reviewed.iter().filter_map(|tool| tool.read_name()),
+            reviewed.iter().filter_map(|tool| tool.write_name()),
+        )
         .map_err(ApiError::bad)?;
     let approval = Approval {
         id: Uuid::new_v4(),
@@ -579,7 +582,7 @@ mod tests {
             request(&app, "U1", &catalog, "POST", Some(input.clone()), true).await?;
         assert_eq!(stale_preview.status(), StatusCode::CONFLICT);
         drift.store(false, Ordering::SeqCst);
-        // A policy can only name "*" or a selected read, and is checked
+        // A policy can only name "*" or a selected tool, and is checked
         // structurally before any catalog request.
         let with_policy = |policy: Value| {
             let mut input = input.clone();
@@ -598,13 +601,13 @@ mod tests {
                 false,
             ),
             (
-                json!({"tools":{"write_item":{}}}),
-                "Connection policy entries must be \"*\" or a selected tool marked read-only.",
+                json!({"tools":{"write_item":{"result":{"reject_binary":true}}}}),
+                "A write tool's policy entry cannot have a result rule.",
                 true,
             ),
             (
                 json!({"tools":{"unselected_item":{}}}),
-                "Connection policy entries must be \"*\" or a selected tool marked read-only.",
+                "Connection policy entries must be \"*\" or a selected tool.",
                 true,
             ),
         ] {

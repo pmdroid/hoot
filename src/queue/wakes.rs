@@ -38,6 +38,28 @@ pub(crate) fn preview(s: &Schedule) -> Value {
     json!({"summary":format!("Wake Hoot once in this thread ({when}). The reply will be visible here. Read-only prompt\n{}",s.prompt)})
 }
 
+/// Binds a stored prompt to its wake, thread and requester.
+pub(super) fn aad(
+    id: Uuid,
+    team: &str,
+    generation: i64,
+    channel: &str,
+    root: &str,
+    scope_revision: i64,
+    actor: &str,
+) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&(
+        "wake",
+        id,
+        team,
+        generation,
+        channel,
+        root,
+        scope_revision,
+        actor,
+    ))?)
+}
+
 pub(crate) async fn save(app: &App, j: &Job, id: Uuid, s: &Schedule) -> Result<DateTime<Utc>> {
     ensure!(!j.scheduled && preview(s)["summary"].is_string());
     worker::authorized(app, j, &[Operation::Configure]).await?;
@@ -45,8 +67,7 @@ pub(crate) async fn save(app: &App, j: &Job, id: Uuid, s: &Schedule) -> Result<D
         Some(n) => Utc::now() + Duration::seconds(n),
         None => DateTime::parse_from_rfc3339(s.at.as_deref().unwrap_or_default())?.to_utc(),
     };
-    let aad = serde_json::to_vec(&(
-        "wake",
+    let aad = aad(
         id,
         &j.team_id,
         j.generation,
@@ -54,7 +75,7 @@ pub(crate) async fn save(app: &App, j: &Job, id: Uuid, s: &Schedule) -> Result<D
         &j.root,
         j.scope_revision,
         &j.actor,
-    ))?;
+    )?;
     let sealed = super::history::seal(app, &aad, s.prompt.as_bytes())?;
     Ok(sqlx::query_scalar(concat!(include_str!("access.sql"),
         "INSERT INTO thread_wakes(id, team_id,generation,channel,root,scope_revision,actor,cutoff,access_scope,due_at,sealed)
@@ -92,8 +113,7 @@ pub(crate) async fn enqueue_due(app: &App) -> Result<()> {
         tx.commit().await?;
         return Ok(());
     };
-    let aad = serde_json::to_vec(&(
-        "wake",
+    let aad = aad(
         w.id,
         &w.team_id,
         w.generation,
@@ -101,7 +121,7 @@ pub(crate) async fn enqueue_due(app: &App) -> Result<()> {
         &w.root,
         w.scope_revision,
         &w.actor,
-    ))?;
+    )?;
     let Ok(prompt) = super::history::open(app, &aad, &w.sealed) else {
         // A corrupt record must not block all following wakes.
         tracing::warn!(event="schedule.wake",schedule_id=%w.id,reason="invalid_prompt","cannot authenticate scheduled prompt");

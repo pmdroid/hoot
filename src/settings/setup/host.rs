@@ -252,7 +252,7 @@ fn text(value: Option<&Value>, max: usize) -> Option<String> {
 }
 
 /// Map a source result to options per the manifest contract.
-pub(crate) fn options(
+pub(crate) async fn options(
     source: &Source,
     mut data: Map<String, Value>,
 ) -> Result<(Vec<Value>, Option<String>)> {
@@ -288,7 +288,9 @@ pub(crate) fn options(
     }
     if let Some(p) = &source.value_pattern {
         let values: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
-        let keep = crate::plugins::whole_matches(p, &values).context("pattern")?;
+        let keep = crate::plugins::whole_matches(p, &values)
+            .await
+            .context("pattern")?;
         let mut keep = keep.into_iter();
         rows.retain(|_| keep.next().unwrap_or(false));
     }
@@ -397,7 +399,9 @@ impl Host<'_> {
             .and_then(Value::as_array)
             .ok_or(Error::Unavailable)?
             .len();
-        let (rows, cursor) = options(source, data).map_err(|_| Error::Unavailable)?;
+        let (rows, cursor) = options(source, data)
+            .await
+            .map_err(|_| Error::Unavailable)?;
         let complete = complete && count == rows.len() && cursor.is_none();
         Ok((rows, cursor, complete))
     }
@@ -621,6 +625,7 @@ impl Host<'_> {
                 },
                 req.private,
             )
+            .await
             .map_err(|_| Error::Bad("Check the connection fields."))?;
             if let Some(keys) = credentials.as_mut() {
                 super::reader::supplement(entry, keys, &checked);
@@ -801,6 +806,7 @@ impl Host<'_> {
         }
         let validated =
             values::validate(entry, &saved, req.auth.as_deref(), req.values, req.private)
+                .await
                 .map_err(|_| Error::Bad("Check the highlighted settings and try again."))?;
         let choice = validated.choice.as_deref().and_then(|c| entry.choice(c));
         let api_key = choice.filter(|c| c.kind == AuthKind::ApiKey);

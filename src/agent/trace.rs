@@ -167,6 +167,9 @@ fn result(text: Option<&str>) -> (&'static str, Option<&'static str>, Shape) {
             Shape::default(),
         );
     };
+    if value["status"] == "draft" {
+        return ("drafted", None, Shape::default());
+    }
     if value["saved"] == false {
         return ("rejected", Some("memory_rejected"), Shape::default());
     }

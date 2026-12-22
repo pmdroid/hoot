@@ -9,8 +9,39 @@ type CatalogTool = {
   output_schema?: unknown;
   untrusted_annotations?: unknown;
 };
-type Catalog = { tools: CatalogTool[]; fingerprint: string };
-type Approval = { id: string; fingerprint: string; tool_count: number; read_count: number };
+// One row of the reviewed read list: the server's unverified hint and whether
+// a call runs as a read without a confirmation.
+type ReadRow = {
+  name: string;
+  hint: "read_only" | "not_read_only" | "destructive" | "none";
+  read: boolean;
+  source?: "approval" | "operator";
+};
+type Catalog = { tools: CatalogTool[]; fingerprint: string; read_list?: ReadRow[] };
+type Approval = {
+  id: string;
+  fingerprint: string;
+  tool_count: number;
+  read_count: number;
+  read_list?: ReadRow[];
+};
+
+const HINTS = {
+  read_only: "read-only",
+  not_read_only: "changes data",
+  destructive: "destructive",
+  none: "none",
+};
+
+function refuted(row?: ReadRow) {
+  return row?.hint === "not_read_only" || row?.hint === "destructive";
+}
+
+function readStatus(row: ReadRow | undefined, marked: boolean) {
+  if (refuted(row)) return "Asks first, because the server reports it can change data";
+  if (row?.source === "operator") return "Runs without asking (operator read list)";
+  return marked || row?.read ? "Runs without asking" : "Asks first";
+}
 
 function toggle(names: string[], name: string, checked: boolean) {
   return checked ? [...new Set([...names, name])] : names.filter((item) => item !== name);
@@ -122,15 +153,17 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
   }
 
   const tool = catalog?.tools.find((item) => item.name === selected);
+  const row = (approval?.read_list ?? catalog?.read_list)?.find((item) => item.name === selected);
   return (
     <section className="panel pad stack mcp-tool-catalog" aria-label="MCP tool catalog">
       <div className="row">
         <h2>MCP tool catalog</h2>
-        <span className="badge">Review only</span>
+        <span className="badge">Read review</span>
       </div>
       <p className="muted">
-        Review what this connection advertises. Approving a catalog does not grant channel access or
-        let Hoot run tools.
+        Review what this connection advertises. Approving a catalog does not grant channel access.
+        Where a channel already allows this app, a tool you mark read-only runs without a
+        confirmation. Every other tool asks first, whatever the server hints.
       </p>
       <div className="row">
         <button className="button" disabled={busy} onClick={() => void inspect()}>
@@ -150,6 +183,19 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
             <small>
               {approval.tool_count} approved · {approval.read_count} marked read-only
             </small>
+            {approval.read_list && approval.read_list.length > 0 && (
+              <details>
+                <summary>Reviewed read list</summary>
+                <ul aria-label="Reviewed read list">
+                  {approval.read_list.map((item) => (
+                    <li key={item.name}>
+                      <code>{item.name}</code>: {readStatus(item, false)}. Server hint:{" "}
+                      {HINTS[item.hint]}.
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
           </div>
           <button
             className="button"
@@ -218,7 +264,9 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
                   <input
                     type="checkbox"
                     checked={reads.includes(tool.name)}
-                    disabled={busy || (mode === "subset" && !chosen.includes(tool.name))}
+                    disabled={
+                      busy || refuted(row) || (mode === "subset" && !chosen.includes(tool.name))
+                    }
                     onChange={(event) => {
                       setReads(toggle(reads, tool.name, event.currentTarget.checked));
                       setConfirmed(false);
@@ -231,6 +279,10 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
                 </small>
               </div>
             )}
+            <small role="note" aria-label="Read status">
+              {readStatus(row, approval === null && reads.includes(tool.name))}.
+              {row && ` Server hint (unverified): ${HINTS[row.hint]}.`}
+            </small>
             <div>
               <strong>Input schema</strong>
               <pre className="panel pad" tabIndex={0} aria-label="Tool input schema">

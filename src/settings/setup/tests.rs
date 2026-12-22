@@ -232,7 +232,7 @@ async fn replays_the_sdk_option_exchanges() {
         input["results"] = json!([ex["result"]]);
         let done = planner.run(input).await.unwrap();
         let data = done["done"]["data"].as_object().unwrap().clone();
-        let (options, cursor) = host::options(source, data).unwrap();
+        let (options, cursor) = host::options(source, data).await.unwrap();
         assert_eq!(Value::Array(options), ex["options"], "{}", ex["about"]);
         assert_eq!(cursor.as_deref(), ex["result"]["cursor"].as_str());
     }
@@ -663,8 +663,8 @@ async fn refuses_unknown_inactive_and_unavailable_reads() {
     );
 }
 
-#[test]
-fn private_values_follow_keep_clear_replace() {
+#[tokio::test]
+async fn private_values_follow_keep_clear_replace() {
     let setup = Setup::fixtures(Arc::new(Unavailable));
     let entry = setup.registry.entry("sample_agent").unwrap();
     let mut saved = values::Saved::default();
@@ -683,23 +683,34 @@ fn private_values_follow_keep_clear_replace() {
             serde_json::from_value(private).unwrap(),
         )
     };
-    let kept = run(json!({})).unwrap();
+    let kept = run(json!({})).await.unwrap();
     assert_eq!(kept.private["webhookSecret"].as_slice(), b"old");
-    let kept = run(json!({"webhookSecret": {"action": "keep"}})).unwrap();
+    let kept = run(json!({"webhookSecret": {"action": "keep"}}))
+        .await
+        .unwrap();
     assert_eq!(kept.private["webhookSecret"].as_slice(), b"old");
     assert!(
         run(json!({"webhookSecret": {"action": "clear"}}))
+            .await
             .unwrap()
             .private
             .is_empty()
     );
-    let new = run(json!({"webhookSecret": {"action": "replace", "value": "new"}})).unwrap();
+    let new = run(json!({"webhookSecret": {"action": "replace", "value": "new"}}))
+        .await
+        .unwrap();
     assert_eq!(new.private["webhookSecret"].as_slice(), b"new");
     // Over the 256-byte limit, control characters, or an unknown action.
     assert!(
-        run(json!({"webhookSecret": {"action": "replace", "value": "x".repeat(257)}})).is_err()
+        run(json!({"webhookSecret": {"action": "replace", "value": "x".repeat(257)}}))
+            .await
+            .is_err()
     );
-    assert!(run(json!({"webhookSecret": {"action": "replace", "value": "a\u{7}"}})).is_err());
+    assert!(
+        run(json!({"webhookSecret": {"action": "replace", "value": "a\u{7}"}}))
+            .await
+            .is_err()
+    );
     assert!(serde_json::from_value::<values::Private>(json!({"action": "reveal"})).is_err());
     // The renderer only ever sees presence.
     let shown = values::redacted(entry, &saved);

@@ -25,7 +25,7 @@ async fn setup_broker(app: &crate::App, plugin: &str) -> Result<broker::Broker> 
     let broker = broker::Broker::new(
         app.tools.registry.clone(),
         std::sync::Arc::new(settings::grants::PgStore(app.clone())),
-        app.http.clone(),
+        app.egress.clone(),
     );
     #[cfg(test)]
     let broker = match &app.setup.endpoint {

@@ -2,7 +2,7 @@
 //! Capability discovery here cannot grant tools or load remote instructions.
 use super::{Body, Error, Response, manifest::AuthKind, parse, store, who};
 use crate::broker::mcp::{
-    catalog_review, skill_host,
+    catalog_review, reads, skill_host,
     skill_review::{Installation, Review, uri_name},
 };
 use crate::{ApiError, App, auth, broker::Guard as _, mcp_skill_store as skills};
@@ -241,7 +241,138 @@ pub(super) async fn catalog(
     let actor = read_allowed(&app, &headers).await?;
     let request = parse(body)?;
     let catalog = fetch_catalog(&app, actor, &plugin, &request.schema_revision).await?;
-    private(json!({"tools": catalog.items, "fingerprint": catalog.fingerprint}))
+    let read_list = read_list(
+        &app,
+        &plugin,
+        &catalog.endpoint,
+        catalog.items.iter().map(|tool| (tool, false)),
+    );
+    private(
+        json!({"tools": catalog.items, "fingerprint": catalog.fingerprint, "read_list": read_list}),
+    )
+}
+
+/// The per-tool read list an administrator reviews: the server's hint and
+/// whether a call will run as a read or ask for confirmation first.
+fn read_list<'a>(
+    app: &App,
+    plugin: &str,
+    endpoint: &str,
+    tools: impl Iterator<Item = (&'a catalog_review::Tool, bool)>,
+) -> Vec<catalog_review::ReadStatus<'a>> {
+    tools
+        .map(|(tool, marked)| {
+            let operator =
+                reads::operator_read(&app.config.mcp_reads, plugin, endpoint, &tool.name);
+            tool.read_status(marked, operator)
+        })
+        .collect()
+}
+
+const SNAPSHOT: &str = "external_mcp_tools/v1";
+
+#[derive(Deserialize)]
+struct Snapshot {
+    endpoint: String,
+    fingerprint: String,
+    tools: Vec<Entry>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    tool: catalog_review::Tool,
+    access: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct Stored {
+    id: Uuid,
+    plugin_id: String,
+    key_id: String,
+    endpoint: String,
+    fingerprint: String,
+    tool_count: i32,
+    read_count: i32,
+    snapshot: Vec<u8>,
+}
+
+const STORED: &str =
+    "SELECT id,plugin_id,key_id,endpoint,fingerprint,tool_count,read_count,snapshot
+     FROM mcp_tool_catalog_approvals_current() WHERE team_id=$1 AND generation=$2";
+
+impl Stored {
+    fn open(&self, app: &App) -> Result<Vec<Entry>> {
+        let bytes =
+            crate::visuals::open(&app.config, &self.key_id, self.id, SNAPSHOT, &self.snapshot)?;
+        let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
+        let marked = snapshot.tools.iter().filter(|e| e.access == "read");
+        ensure!(
+            snapshot.endpoint == self.endpoint
+                && snapshot.fingerprint == self.fingerprint
+                && snapshot.tools.len() == self.tool_count as usize
+                && marked.count() == self.read_count as usize,
+            "MCP tool approval changed"
+        );
+        Ok(snapshot.tools)
+    }
+}
+
+/// The reads an administrator approved on each current shared connection.
+/// An approval that cannot be loaded or opened grants nothing.
+pub(crate) async fn reviewed_reads(app: &App) -> reads::Reviews {
+    let rows: Vec<Stored> =
+        match sqlx::query_as(sqlx::AssertSqlSafe(format!("{STORED} AND read_count>0")))
+            .bind(&app.config.team_id)
+            .bind(app.config.generation)
+            .fetch_all(&app.db)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(_) => {
+                tracing::warn!(
+                    event = "mcp_reads.review",
+                    reason = "unavailable",
+                    "reviewed MCP reads unavailable, remote calls ask first"
+                );
+                return Default::default();
+            }
+        };
+    let mut reviews = reads::Reviews::new();
+    for row in rows {
+        let Ok(entries) = row.open(app) else {
+            tracing::warn!(
+                event = "mcp_reads.review",
+                reason = "unreadable",
+                "MCP tool approval could not be opened"
+            );
+            continue;
+        };
+        let reads = entries
+            .into_iter()
+            .filter(|entry| entry.access == "read")
+            .map(|entry| (entry.tool.name.clone(), entry.tool.pin()))
+            .collect();
+        reviews.insert(
+            row.plugin_id,
+            reads::Review {
+                id: row.id,
+                endpoint: row.endpoint,
+                reads,
+            },
+        );
+    }
+    reviews
+}
+
+/// Whether the approval a run loaded at its start still stands.
+pub(crate) async fn review_current(app: &App, id: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM mcp_tool_catalog_approvals_current() WHERE id=$1)",
+    )
+    .bind(id)
+    .fetch_one(&app.db)
+    .await
+    .unwrap_or(false)
 }
 
 #[derive(Deserialize)]
@@ -254,12 +385,15 @@ pub(super) struct ApproveTools {
     read_only: Vec<String>,
 }
 
-#[derive(serde::Serialize, sqlx::FromRow)]
-struct ToolApproval {
+fn approval(
     id: Uuid,
-    fingerprint: String,
-    tool_count: i32,
-    read_count: i32,
+    fingerprint: &str,
+    tools: usize,
+    reads: usize,
+    read_list: &[catalog_review::ReadStatus<'_>],
+) -> Value {
+    json!({"approval":{"id":id,"fingerprint":fingerprint,"tool_count":tools,"read_count":reads,
+        "read_list":read_list}})
 }
 
 fn tools_changed() -> ApiError {
@@ -275,16 +409,31 @@ pub(super) async fn tool_approval(
     headers: HeaderMap,
 ) -> PrivateResponse {
     auth::require(&app, &headers, true).await?;
-    let active: Option<ToolApproval> = sqlx::query_as(
-        "SELECT id,fingerprint,tool_count,read_count FROM mcp_tool_catalog_approvals_current()
-         WHERE team_id=$1 AND generation=$2 AND plugin_id=$3",
-    )
-    .bind(&app.config.team_id)
-    .bind(app.config.generation)
-    .bind(plugin)
-    .fetch_optional(&app.db)
-    .await?;
-    private(json!({"approval":active}))
+    let active: Option<Stored> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("{STORED} AND plugin_id=$3")))
+            .bind(&app.config.team_id)
+            .bind(app.config.generation)
+            .bind(&plugin)
+            .fetch_optional(&app.db)
+            .await?;
+    let Some(active) = active else {
+        return private(json!({"approval":null}));
+    };
+    // An approval this replica cannot open grants no reads, so it lists none.
+    let entries = active.open(&app).unwrap_or_default();
+    let read_list = read_list(
+        &app,
+        &plugin,
+        &active.endpoint,
+        entries.iter().map(|e| (&e.tool, e.access == "read")),
+    );
+    private(approval(
+        active.id,
+        &active.fingerprint,
+        active.tool_count as usize,
+        active.read_count as usize,
+        &read_list,
+    ))
 }
 
 pub(super) async fn approve_tools(
@@ -318,12 +467,17 @@ pub(super) async fn approve_tools(
                 "Choose distinct discovered tools and mark reads only from that selection.",
             )
         })?;
+    if reviewed.iter().any(|entry| entry.refuted_read()) {
+        return Err(ApiError::bad(
+            "The server reports that a tool marked read-only can change data. Unmark it.",
+        ));
+    }
     let id = Uuid::new_v4();
     let snapshot = serde_json::to_vec(
         &json!({"endpoint":endpoint,"fingerprint":fingerprint,"tools":reviewed}),
     )
     .map_err(anyhow::Error::from)?;
-    let ciphertext = crate::visuals::seal(&app.config, id, "external_mcp_tools/v1", &snapshot)?;
+    let ciphertext = crate::visuals::seal(&app.config, id, SNAPSHOT, &snapshot)?;
     let mut tx = app.db.begin().await?;
     auth::check_write(&mut tx, &actor).await?;
     sqlx::query(
@@ -385,9 +539,19 @@ pub(super) async fn approve_tools(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    private(json!({"approval":ToolApproval {
-        id, fingerprint, tool_count: reviewed.len() as i32, read_count: read_count as i32,
-    }}))
+    let read_list = read_list(
+        &app,
+        &plugin,
+        &endpoint,
+        reviewed.iter().map(|entry| (entry.tool(), entry.read())),
+    );
+    private(approval(
+        id,
+        &fingerprint,
+        reviewed.len(),
+        read_count,
+        &read_list,
+    ))
 }
 
 pub(super) async fn revoke_tools(

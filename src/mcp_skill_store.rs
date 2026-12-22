@@ -6,7 +6,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-const PURPOSE: &str = "external_mcp_skill/v1";
+pub(crate) const PURPOSE: &str = "external_mcp_skill/v1";
 
 pub(crate) struct Pin<'a> {
     pub bundle: &'a str,

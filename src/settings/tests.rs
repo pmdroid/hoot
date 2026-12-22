@@ -10,6 +10,7 @@ use tower::ServiceExt;
 fn config() -> Config {
     Config {
         threads: Default::default(),
+        audit_days: crate::config::AUDIT_DAYS,
         limits: Default::default(),
         review_model: None,
         team_id: "T1".into(),
@@ -24,11 +25,13 @@ fn config() -> Config {
         github_app: None,
         mcp_reads: Default::default(),
         mcp_status: None,
+        plugin_signatures: Default::default(),
         github_client: None,
         client_secret: String::new(),
         public_url: "https://example.org".into(),
         key_id: "demo".into(),
-        key: [3; 32],
+        key: [3; 32].into(),
+        older_keys: Default::default(),
         database_url: String::new(),
         bind: "127.0.0.1:3000".parse().unwrap(),
     }

@@ -10,6 +10,7 @@ use std::sync::{
 pub fn config() -> Config {
     Config {
         threads: Default::default(),
+        audit_days: crate::config::AUDIT_DAYS,
         limits: Default::default(),
         review_model: None,
         team_id: "T1".into(),
@@ -24,11 +25,13 @@ pub fn config() -> Config {
         github_app: None,
         mcp_reads: Default::default(),
         mcp_status: None,
+        plugin_signatures: Default::default(),
         github_client: Some(("test-client".into(), "test-secret".into())),
         client_secret: "secret".into(),
         public_url: "https://hoot.example".into(),
         key_id: "key1".into(),
-        key: [7; 32],
+        key: [7; 32].into(),
+        older_keys: Default::default(),
         database_url: String::new(),
         bind: "127.0.0.1:0".parse().unwrap(),
     }
@@ -604,6 +607,15 @@ impl Providers for FakeProviders {
         Ok(7)
     }
     async fn oauth_token(&self, plugin: &str, form: &[(&str, &str)]) -> Result<Value> {
+        // The token request is a wire format: its field order stays put.
+        let order: Vec<_> = form.iter().map(|(name, _)| *name).collect();
+        let prefix = ["client_id", "client_secret", "grant_type"];
+        ensure!(
+            order == [&prefix[..], &["refresh_token"]].concat()
+                || order == [&prefix[..], &["code", "redirect_uri"]].concat()
+                || order == [&prefix[..], &["code", "redirect_uri", "code_verifier"]].concat(),
+            "token request order"
+        );
         if plugin == "github" {
             if form.contains(&("grant_type", "refresh_token")) {
                 ensure!(form.contains(&("refresh_token", "gh-refresh")), "refresh");
@@ -878,6 +890,7 @@ pub fn job(root: &str) -> Job {
         choice_resume: None,
         paused: Default::default(),
         engaged: Default::default(),
+        acted: Default::default(),
         claim_ms: 0,
         delay_ms: 0,
         claimed: None,

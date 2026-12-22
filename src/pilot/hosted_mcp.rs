@@ -345,3 +345,332 @@ async fn hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads(
     task.abort();
     Ok(())
 }
+
+const NOTE: &str = "fixture_create_note";
+const LOOKUP: &str = "fixture_lookup_note";
+const NOTE_TEXT: &str = "Create a synthetic note in the fixture notebook";
+
+/// Server behaviour for the next native write frame.
+const NORMAL: u8 = 0;
+const BROKEN: u8 = 1;
+const DRIFT: u8 = 2;
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
+    db: PgPool,
+) -> Result<()> {
+    use std::sync::atomic::AtomicU8;
+    let mut p = Pilot::new(db.clone()).await?;
+    let writes = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let mode = Arc::new(AtomicU8::new(NORMAL));
+    let peer = Router::new().route(
+        "/mcp",
+        any({
+            let (writes, mode) = (writes.clone(), mode.clone());
+            move |method: Method, headers: HeaderMap, body: axum::body::Bytes| {
+                let (writes, mode) = (writes.clone(), mode.clone());
+                async move {
+                    // Only the connection's shared credential, never a person's.
+                    assert_eq!(headers["x-api-key"], KEY);
+                    assert!(headers.get(header::AUTHORIZATION).is_none());
+                    if method != Method::POST {
+                        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+                    }
+                    let rpc: Value = serde_json::from_slice(&body).unwrap();
+                    let reply = |result| json!({"jsonrpc":"2.0","id":rpc["id"],"result":result});
+                    match rpc["method"].as_str() {
+                        Some("server/discover") => StatusCode::BAD_REQUEST.into_response(),
+                        Some("initialize") => (
+                            [("Mcp-Session-Id", "mcp-write-fixture")],
+                            Json(reply(json!({
+                                "protocolVersion":"2025-11-25","capabilities":{"tools":{}},
+                                "serverInfo":{"name":"Fixture Notes","version":"1"}
+                            }))),
+                        )
+                            .into_response(),
+                        Some("notifications/initialized") => StatusCode::ACCEPTED.into_response(),
+                        Some("tools/list") => {
+                            let note = if mode.load(Ordering::SeqCst) == DRIFT {
+                                "Create a note (changed)"
+                            } else {
+                                NOTE_TEXT
+                            };
+                            Json(reply(json!({"tools":[
+                                {"name":LOOKUP,"description":"Look up a synthetic fixture note",
+                                 "inputSchema":{"type":"object","properties":{"title":{"type":"string"}},
+                                   "required":["title"],"additionalProperties":false}},
+                                {"name":NOTE,"description":note,
+                                 "inputSchema":{"type":"object","properties":{
+                                    "title":{"type":"string","minLength":1,"maxLength":80},
+                                    "team":{"type":"string"}},
+                                   "required":["title","team"],"additionalProperties":false}},
+                            ]})))
+                            .into_response()
+                        }
+                        Some("tools/call") => {
+                            assert_eq!(rpc["params"]["name"], NOTE, "no unapproved call");
+                            writes.lock().unwrap().push(rpc["params"]["arguments"].clone());
+                            if mode.load(Ordering::SeqCst) == BROKEN {
+                                return StatusCode::BAD_GATEWAY.into_response();
+                            }
+                            Json(reply(json!({"content":[
+                                {"type":"text","text":"Synthetic note NOTE-7 created."},
+                                {"type":"image","data":"AAAA","mimeType":"image/png"}
+                            ]})))
+                            .into_response()
+                        }
+                        other => panic!("unexpected MCP method {other:?}"),
+                    }
+                }
+            }
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let fixture = format!("http://{}/mcp", socket.local_addr()?);
+    let task = tokio::spawn(async move { axum::serve(socket, peer).await.unwrap() });
+    Arc::get_mut(&mut p.app.setup)
+        .expect("unique native setup fixture")
+        .endpoint = Some(fixture);
+
+    let base = "/api/apps/mcp-connections";
+    let saved = p.post(base, json!({
+        "display_name":"Fixture Notes", "endpoint":ENDPOINT, "auth":{"kind":"headers","names":["x-api-key"]},
+        "credentials":{"x-api-key":KEY}
+    })).await?;
+    let connection: Uuid = serde_json::from_value(saved["connection"]["id"].clone())?;
+    let note = alias(connection, NOTE);
+    let preview = p
+        .post(
+            &format!("{base}/{connection}/discover"),
+            json!({"revision":1}),
+        )
+        .await?;
+    // The administrator pins the team every write may target.
+    let approval = p
+        .post(
+            &format!("{base}/{connection}/approval"),
+            json!({
+                "revision":1,"fingerprint":preview["fingerprint"],"selection":{"mode":"all"},
+                "read_only":[LOOKUP],
+                "policy":{"tools":{NOTE:{"arguments":[{"pointer":"/team","required":true,"one_of":["ENG"]}]}}}
+            }),
+        )
+        .await?;
+    assert_eq!(approval["approval"]["tool_count"], 2);
+    assert_eq!(approval["approval"]["read_count"], 1);
+    let approval_id: Uuid = serde_json::from_value(approval["approval"]["id"].clone())?;
+    let route = "/api/channels/C1/native-mcp";
+    let (_, empty) = channel_grant(&p, route, None).await?;
+    let grant = p
+        .post(
+            route,
+            json!({"expected_scope_revision":empty["scope_revision"],"expected_grant":null,
+                   "approval":approval_id}),
+        )
+        .await?;
+    assert_eq!(grant["grant"]["writes"], false);
+    let key = format!("native-mcp/{approval_id}/{NOTE}");
+    let review = p
+        .post("/api/channel/actions", json!({"channel":"C1"}))
+        .await?;
+    assert!(!review["available"].to_string().contains(&key));
+
+    let args = json!({"title":"Synthetic note","team":"ENG"});
+    let ask_write = |n: u32, args: Value| {
+        let p = &p;
+        let note = note.clone();
+        async move {
+            // A turn that stops early leaves its scripted answers behind.
+            {
+                let mut choices = p.providers.choices.lock().unwrap();
+                choices.clear();
+                choices.extend([batch(&[(&note, args)]), smart_reply("Done.")]);
+            }
+            p.ask(n, "U1", &format!("{NOTE_TEXT} titled Synthetic note"))
+                .await
+        }
+    };
+    let proposal = |id: Uuid| {
+        let db = db.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<Value>>("SELECT proposal FROM queue_runs WHERE id=$1")
+                .bind(id)
+                .fetch_one(&db)
+                .await
+        }
+    };
+    let receipt = |id: Uuid| {
+        let db = db.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT status FROM plugin_write_receipts WHERE receipt_id=$1 AND plugin_id='native-mcp'",
+            )
+            .bind(id.to_string())
+            .fetch_optional(&db)
+            .await
+        }
+    };
+    let offered = |from: usize| {
+        p.providers.prompts.lock().unwrap()[from..]
+            .iter()
+            .any(|request| request["tools"].to_string().contains(&note))
+    };
+
+    // A read grant alone never offers or runs an approved write.
+    let before = p.providers.prompts.lock().unwrap().len();
+    let read_only = ask_write(1, args.clone()).await?;
+    assert!(!offered(before), "a write is not offered on a read grant");
+    assert!(proposal(read_only).await?.is_none());
+    assert!(writes.lock().unwrap().is_empty());
+
+    // The administrator turns on the grant's write switch.
+    let grant = p
+        .post(
+            route,
+            json!({"expected_scope_revision":grant["scope_revision"],"expected_grant":grant["grant"]["id"],
+                   "approval":approval_id,"writes":true}),
+        )
+        .await?;
+    assert_eq!(grant["grant"]["writes"], true);
+    let review = p
+        .post("/api/channel/actions", json!({"channel":"C1"}))
+        .await?;
+    assert_eq!(review["allow_all"], false);
+    assert!(
+        review["available"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(key))
+    );
+
+    // The connection policy denies another team before any network call.
+    let before = p.providers.prompts.lock().unwrap().len();
+    let denied = ask_write(2, json!({"title":"Synthetic note","team":"OPS"})).await?;
+    assert!(
+        offered(before),
+        "an approved write is offered with the switch on"
+    );
+    assert!(proposal(denied).await?.is_none());
+    assert!(writes.lock().unwrap().is_empty());
+    assert!(
+        p.providers.prompts.lock().unwrap()[before..]
+            .iter()
+            .any(|r| r["messages"].to_string().contains("connection policy"))
+    );
+
+    // A write that needs confirmation waits for the requester, then runs once.
+    let first = ask_write(3, args.clone()).await?;
+    let stored = proposal(first).await?.expect("a pending native write");
+    assert_eq!(stored["action"]["Native"]["tool"], NOTE);
+    assert_eq!(stored["action"]["Native"]["args"], args);
+    assert!(
+        stored["target"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("shared account")
+    );
+    assert!(
+        writes.lock().unwrap().is_empty(),
+        "nothing runs before approval"
+    );
+    p.ask(4, "U1", &format!("confirm {first}")).await?;
+    assert_eq!(*writes.lock().unwrap(), std::slice::from_ref(&args));
+    assert_eq!(receipt(first).await?.as_deref(), Some("succeeded"));
+    // The same approval can't run twice.
+    p.ask(5, "U1", &format!("confirm {first}")).await?;
+    assert_eq!(writes.lock().unwrap().len(), 1);
+
+    // Arguments changed after the preview abort without contacting the server.
+    let tampered = ask_write(6, args.clone()).await?;
+    sqlx::query(
+        "UPDATE queue_runs SET proposal=jsonb_set(proposal,'{action,Native,args,title}','\"Other\"') WHERE id=$1",
+    )
+    .bind(tampered)
+    .execute(&db)
+    .await?;
+    p.ask(7, "U1", &format!("confirm {tampered}")).await?;
+    assert_eq!(writes.lock().unwrap().len(), 1);
+    assert_eq!(receipt(tampered).await?, None);
+
+    // A catalog that changed on the server aborts before the write frame.
+    let drifted = ask_write(8, args.clone()).await?;
+    mode.store(DRIFT, Ordering::SeqCst);
+    p.ask(9, "U1", &format!("confirm {drifted}")).await?;
+    mode.store(NORMAL, Ordering::SeqCst);
+    assert_eq!(writes.lock().unwrap().len(), 1);
+    assert_eq!(receipt(drifted).await?.as_deref(), Some("failed"));
+
+    // The earlier turns of this thread are outside content, so an exempted
+    // write still asks, as a plugin write does.
+    let review = p
+        .post("/api/channel/actions", json!({"channel":"C1"}))
+        .await?;
+    let exempted = p
+        .post(
+            "/api/channel/actions",
+            json!({"channel":"C1","version":review["version"],"allow_all":false,"tools":[key]}),
+        )
+        .await?;
+    let asked = ask_write(10, args.clone()).await?;
+    let card = proposal(asked).await?.expect("outside content asks again");
+    assert!(card["always"].is_null());
+    assert_eq!(writes.lock().unwrap().len(), 1);
+
+    // Without confirmation (the channel allows it even then), an ambiguous
+    // answer is recorded as uncertain and not retried.
+    p.post(
+        "/api/channel/actions",
+        json!({"channel":"C1","version":exempted["version"],"allow_all":false,"tools":[key],
+               "after_outside":[key]}),
+    )
+    .await?;
+    mode.store(BROKEN, Ordering::SeqCst);
+    let broken = ask_write(11, args.clone()).await?;
+    mode.store(NORMAL, Ordering::SeqCst);
+    assert!(proposal(broken).await?.is_none());
+    assert_eq!(writes.lock().unwrap().len(), 2);
+    let status: Vec<String> = sqlx::query_scalar(
+        "SELECT w.status FROM plugin_write_receipts w JOIN channel_action_runs a ON a.receipt::text=w.receipt_id
+         WHERE a.run_id=$1 AND w.plugin_id='native-mcp'",
+    )
+    .bind(broken)
+    .fetch_all(&db)
+    .await?;
+    assert_eq!(status, ["uncertain"]);
+    assert!(
+        p.providers.prompts.lock().unwrap().last().unwrap()["messages"]
+            .to_string()
+            .contains("may or may not have happened")
+    );
+
+    // The listed exception runs at once and returns only text.
+    let direct = ask_write(12, args.clone()).await?;
+    assert!(proposal(direct).await?.is_none());
+    assert_eq!(writes.lock().unwrap().len(), 3);
+    let conversation = p.providers.prompts.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert!(conversation.contains("NOTE-7"));
+    assert!(!conversation.contains("AAAA") && !conversation.contains(KEY));
+
+    // A revoked approval stops a pending write without a server call.
+    let review = p
+        .post("/api/channel/actions", json!({"channel":"C1"}))
+        .await?;
+    p.post(
+        "/api/channel/actions",
+        json!({"channel":"C1","version":review["version"],"allow_all":false,"tools":[]}),
+    )
+    .await?;
+    let revoked = ask_write(13, args.clone()).await?;
+    assert!(proposal(revoked).await?.is_some());
+    p.post(
+        &format!("{base}/{connection}/approval/revoke"),
+        json!({"id":approval_id}),
+    )
+    .await?;
+    p.ask(14, "U1", &format!("confirm {revoked}")).await?;
+    assert_eq!(writes.lock().unwrap().len(), 3);
+    assert_eq!(receipt(revoked).await?, None);
+    task.abort();
+    Ok(())
+}

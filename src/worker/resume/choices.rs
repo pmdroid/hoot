@@ -422,9 +422,8 @@ pub(super) async fn continue_choice(
         super::park(app, job, false).await?;
         return Ok(Read::Silent("choice_waiting"));
     };
-    let bytes = Zeroizing::new(crate::visuals::open(
+    let bytes = Zeroizing::new(crate::visuals::open_unlabelled(
         &app.config,
-        &app.config.key_id,
         job.id,
         &format!("mcp:{ticket}"),
         &sealed.unwrap(),

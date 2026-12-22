@@ -335,6 +335,30 @@ pub(crate) fn read(path: &Path, max: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// DER prefix of an Ed25519 SubjectPublicKeyInfo. The raw key follows.
+pub(crate) const ED25519_SPKI: [u8; 12] = [0x30, 0x2a, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 3, 0x21, 0];
+/// Length of an Ed25519 public key in DER SubjectPublicKeyInfo form.
+pub(crate) const PUBLIC_KEY_LEN: usize = 44;
+/// Length of a detached Ed25519 signature.
+pub(crate) const SIGNATURE_LEN: usize = 64;
+
+/// The raw key inside an Ed25519 DER SubjectPublicKeyInfo.
+pub(crate) fn public_key(der: &[u8]) -> Result<&[u8]> {
+    der.strip_prefix(&ED25519_SPKI)
+        .filter(|raw| raw.len() == PUBLIC_KEY_LEN - ED25519_SPKI.len())
+        .context("expected Ed25519 SPKI")
+}
+
+/// Check a detached Ed25519 signature over the exact archive bytes. This is
+/// the only signature check: the offline command and the registry both use it.
+pub(crate) fn verify(public_key_der: &[u8], bytes: &[u8], signature: &[u8]) -> Result<()> {
+    let raw = public_key(public_key_der)?;
+    ensure!(signature.len() == SIGNATURE_LEN, "invalid signature");
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, raw)
+        .verify(bytes, signature)
+        .map_err(|_| anyhow::anyhow!("invalid signature"))
+}
+
 /// Trust comes from outside the archive. A pin must identify reviewed code.
 pub enum Trust<'a> {
     Digest(&'a str),
@@ -343,7 +367,7 @@ pub enum Trust<'a> {
         signature: &'a Path,
     },
 }
-pub fn check(path: &Path, trust: Trust<'_>) -> Result<String> {
+pub async fn check(path: &Path, trust: Trust<'_>) -> Result<String> {
     let bytes = read(path, LIMIT)?;
     let digest = hash(&bytes);
     match trust {
@@ -351,17 +375,83 @@ pub fn check(path: &Path, trust: Trust<'_>) -> Result<String> {
         Trust::Ed25519 {
             public_key,
             signature,
-        } => {
-            let key = read(public_key, 44)?;
-            let raw = key
-                .strip_prefix(&[0x30, 0x2a, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 3, 0x21, 0])
-                .context("expected Ed25519 SPKI")?;
-            ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, raw)
-                .verify(&bytes, &read(signature, 64)?)
-                .map_err(|_| anyhow::anyhow!("invalid signature"))?;
-        }
+        } => verify(
+            &read(public_key, PUBLIC_KEY_LEN)?,
+            &bytes,
+            &read(signature, SIGNATURE_LEN)?,
+        )?,
     }
     let archive = decode(&bytes)?;
-    crate::plugins::check_registration(&archive.source)?;
+    crate::plugins::check_registration(&archive.source).await?;
     Ok(digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::signature::tests::Signer;
+
+    const ARCHIVE: &[u8] = include_bytes!("../../registry/queue.hoot");
+
+    #[test]
+    fn detached_signature_covers_the_exact_bytes() {
+        let (signer, other) = (Signer::new(), Signer::new());
+        let signature = signer.sign(ARCHIVE);
+        assert!(verify(&signer.der(), ARCHIVE, &signature).is_ok());
+        assert!(verify(&other.der(), ARCHIVE, &signature).is_err());
+        let mut changed = ARCHIVE.to_vec();
+        *changed.last_mut().unwrap() ^= 1;
+        assert!(verify(&signer.der(), &changed, &signature).is_err());
+        assert!(verify(&signer.der(), ARCHIVE, &signer.sign(&changed)).is_err());
+        for bad in [&[][..], &signature[..63], &[&signature[..], &[0]].concat()] {
+            assert!(verify(&signer.der(), ARCHIVE, bad).is_err());
+        }
+        // Only a DER SubjectPublicKeyInfo of an Ed25519 key is a key.
+        let der = signer.der();
+        let mut other_algorithm = der.clone();
+        other_algorithm[8] = 0x71;
+        for bad in [
+            &[][..],
+            &der[ED25519_SPKI.len()..],
+            &der[..PUBLIC_KEY_LEN - 1],
+            &[&der[..], &[0]].concat(),
+            &other_algorithm,
+        ] {
+            assert!(public_key(bad).is_err());
+            assert!(verify(bad, ARCHIVE, &signature).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_check_accepts_only_the_signed_archive() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("hoot-bundle-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir)?;
+        let signer = Signer::new();
+        let write = |name: &str, bytes: &[u8]| -> Result<std::path::PathBuf> {
+            let path = dir.join(name);
+            fs::write(&path, bytes)?;
+            Ok(path)
+        };
+        let file = write("plugin.hoot", ARCHIVE)?;
+        let key = write("public.der", &signer.der())?;
+        let signature = write("plugin.hoot.sig", &signer.sign(ARCHIVE))?;
+        let wrong_key = write("other.der", &Signer::new().der())?;
+        let wrong_signature = write("other.sig", &signer.sign(b"another archive"))?;
+        let ed25519 = |public_key, signature| Trust::Ed25519 {
+            public_key,
+            signature,
+        };
+        let outcome = (
+            check(&file, ed25519(&key, &signature)).await,
+            check(&file, ed25519(&wrong_key, &signature)).await,
+            check(&file, ed25519(&key, &wrong_signature)).await,
+            check(&file, ed25519(&signature, &key)).await,
+            check(&file, Trust::Digest(&hash(ARCHIVE))).await,
+        );
+        fs::remove_dir_all(&dir)?;
+        assert_eq!(outcome.0?, hash(ARCHIVE));
+        assert!(outcome.1.is_err() && outcome.2.is_err() && outcome.3.is_err());
+        assert_eq!(outcome.4?, hash(ARCHIVE));
+        Ok(())
+    }
 }

@@ -17,8 +17,9 @@ use crate::{ApiError, App, auth};
 mod host;
 pub(crate) mod manifest;
 mod mcp_skills;
+pub(crate) use mcp_skills::{review_current, reviewed_reads};
 mod reader;
-mod registration;
+pub(super) mod registration;
 mod shared;
 pub(crate) mod store;
 #[cfg(test)]
@@ -255,7 +256,7 @@ async fn verify_issuer(
     if !store::Pg(app.clone()).allow_read(&who(&session)).await? {
         return Err(Error::Limited.into());
     }
-    let endpoint = review.registration.verified_endpoint(&app.http).await.map_err(|_| {
+    let endpoint = review.registration.verified_endpoint(&app.egress).await.map_err(|_| {
         ApiError::bad("Could not verify the issuer and registration endpoint. Review the plugin before registering a client.")
     })?;
     Ok(Json(serde_json::json!({"registration_endpoint":endpoint})))

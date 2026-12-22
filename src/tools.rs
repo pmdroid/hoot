@@ -239,6 +239,11 @@ args!(Wait {
 fn wait_seconds(_: &mut rig_core::schemars::SchemaGenerator) -> rig_core::schemars::Schema {
     rig_core::schemars::json_schema!({"type":"integer","minimum":1,"maximum":60})
 }
+args!(Memory {
+    /// The MEMORY.md revision the drafted change was made from. The change
+    /// itself stays encrypted in the proposal target.
+    revision: i64
+});
 /// Version of [`Invocation`]. `packages/sdk/index.ts` exports the same value.
 pub const INVOCATION_VERSION: u32 = 1;
 
@@ -313,6 +318,40 @@ impl Invocation {
     }
 }
 
+/// Version of [`NativeWrite`].
+pub const NATIVE_WRITE_VERSION: u32 = 1;
+
+/// One call to a write tool of an approved native MCP catalog. It runs as
+/// the connection's shared account and is bound to the exact channel grant,
+/// catalog approval, connection revision, catalog fingerprint, tool and
+/// arguments. The host checks every field again against the live grant
+/// before it previews, confirms or runs the write.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeWrite {
+    pub version: u32,
+    pub grant: uuid::Uuid,
+    pub approval: uuid::Uuid,
+    pub connection: uuid::Uuid,
+    pub revision: i64,
+    pub fingerprint: String,
+    pub tool: String,
+    pub args: serde_json::Value,
+}
+
+impl NativeWrite {
+    /// Shape only. The live grant and sealed approval decide the rest.
+    pub fn valid(&self) -> bool {
+        self.version == NATIVE_WRITE_VERSION
+            && self.revision > 0
+            && crate::broker::mcp::tool_name(&self.tool)
+            && self.fingerprint.len() == 64
+            && self.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+            && self.args.is_object()
+            && serde_json::to_vec(&self.args).is_ok_and(|bytes| bytes.len() <= 16 * 1024)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Action {
     SlackSearch(Search),
@@ -333,10 +372,15 @@ pub enum Action {
     Check(Check),
     /// A bounded pause inside the current turn.
     Wait(Wait),
+    /// A change the model drafted for this channel's MEMORY.md. Always a
+    /// proposal: only the requester's approval saves it.
+    Memory(Memory),
     /// One picture from the workspace's image model. Never a proposal.
     Image(Picture),
     /// A manifest tool dispatched without a provider binding.
     Plugin(Invocation),
+    /// An approved native MCP write. Never offered to scheduled runs.
+    Native(NativeWrite),
 }
 impl Action {
     pub fn provider(&self) -> &'static str {
@@ -356,15 +400,18 @@ impl Action {
             | Self::Review(_)
             | Self::Check(_)
             | Self::Wait(_)
+            | Self::Memory(_)
             | Self::Image(_) => "local",
             Self::Plugin(_) => "plugin",
+            Self::Native(_) => "native_mcp",
         }
     }
     pub fn preview(&self) -> bool {
         matches!(self, Self::Plugin(i) if i.writes)
+            || matches!(self, Self::Native(_))
             || matches!(self,Self::Manage(m) if m.operation=="disconnect")
             || matches!(self, Self::Project(p) if p.change!=Change::Inspect)
-            || matches!(self, Self::Schedule(_))
+            || matches!(self, Self::Schedule(_) | Self::Memory(_))
             || matches!(self, Self::Behavior(m) if m.mode != "inspect")
     }
     pub fn valid(&self) -> bool {
@@ -383,6 +430,7 @@ impl Action {
             Self::Review(request) => request.valid(),
             Self::Check(check) => check.valid(),
             Self::Wait(wait) => (1..=crate::agent::wait::MAX_SECONDS).contains(&wait.seconds),
+            Self::Memory(m) => (0..9_007_199_254_740_991).contains(&m.revision),
             Self::Image(picture) => picture.valid(),
             Self::Schedule(s) => text(&s.prompt, 500) && s.at.as_ref().is_none_or(|v| text(v, 48)),
             Self::Mockup(h) => h.problem().is_none(),
@@ -401,6 +449,7 @@ impl Action {
             }
             Self::SlackSearch(a) => text(&a.query, 100),
             Self::Plugin(i) => i.valid(),
+            Self::Native(w) => w.valid(),
         }
     }
 }

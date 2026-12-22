@@ -273,16 +273,23 @@ pub(crate) async fn stage_run(
             bound = confirm;
             text
         }
+        Action::Native(_) => target["summary"]
+            .as_str()
+            .context("native write summary")?
+            .to_owned(),
         Action::Schedule(_) | Action::Project(_) => target["summary"]
             .as_str()
             .context("proposal summary")?
             .to_owned(),
+        // The exact lines the approval would change, opened from the sealed draft.
+        Action::Memory(_) => crate::notes::draft::card_text(app, j, &target)
+            .map_err(|_| anyhow::anyhow!("invalid memory draft"))?,
         _ => anyhow::bail!("invalid proposal"),
     };
-    let always = if let Action::Plugin(call) = &a {
-        settings::approvals::button(app, j, call, &target).await
-    } else {
-        None
+    let always = match &a {
+        Action::Plugin(call) => settings::approvals::button(app, j, call, &target).await,
+        Action::Native(_) => settings::approvals::native_button(app, j, &target).await,
+        _ => None,
     };
     // Keep instruction text out of the plaintext proposal row. The target
     // already carries the authenticated ciphertext for confirmation.
@@ -443,7 +450,7 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
                 "I’m already following this channel in Smart mode.".into(),
             ));
         }
-        if !is_admin(app, j).await? {
+        if !crate::channels::requester_may_change_mode(app, j).await? {
             return Ok(Some(
                 "A Hoot admin can ask me to follow this channel and confirm Smart mode.".into(),
             ));
@@ -466,8 +473,8 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
         return stage(app, j, action, target).await.map(Some);
     }
     if !j.tools && stop_reading(text) {
-        if !is_admin(app, j).await? {
-            return Ok(Some(ADMIN_ONLY.into()));
+        if !crate::channels::requester_may_change_mode(app, j).await? {
+            return Ok(Some(crate::channels::MODE_ADMIN_ONLY.into()));
         }
         worker::authorized(app, j, &[Operation::Configure]).await?;
         return crate::channels::slack_stop_reading(app, j)
@@ -543,6 +550,8 @@ pub(crate) enum Outcome {
         at: chrono::DateTime<chrono::Utc>,
     },
     Configured,
+    /// An approved change to the channel's MEMORY.md was saved.
+    Remembered,
     BehaviorConfigured {
         summary: String,
     },
@@ -714,6 +723,18 @@ async fn apply_inner(
             },
         );
     }
+    // Saved only for the requester's own confirmation and only while the
+    // document is still at the revision the card was made from.
+    if let Action::Memory(_) = &a {
+        return Ok(match crate::notes::draft::confirm(app, j, target).await {
+            Ok(_) => Outcome::Remembered,
+            Err(crate::notes::Error::Storage) => Outcome::Failed,
+            Err(_) => Outcome::Changed,
+        });
+    }
+    if let Action::Native(call) = &a {
+        return Ok(native_apply(app, j, id, p, call, target).await);
+    }
     let Action::Plugin(call) = &a else {
         let summary = configure(app, j, &a, target).await?;
         return Ok(if matches!(a, Action::Behavior(_)) {
@@ -809,6 +830,42 @@ async fn apply_inner(
         identifier,
         link,
     })
+}
+
+/// A confirmed native MCP write: the same "always" handling as a plugin
+/// write, then exactly one attempt under the proposal's receipt. Nothing
+/// that changed since the preview runs, and an uncertain outcome is never
+/// reported as success or retried.
+async fn native_apply(
+    app: &App,
+    j: &Job,
+    id: Uuid,
+    p: &Value,
+    call: &crate::tools::NativeWrite,
+    target: &Value,
+) -> Outcome {
+    use crate::settings::native_mcp_channel::{self as native, Written};
+    native::log_write(call, "approved", "requester");
+    if j.ts == format!("button:{id}")
+        && j.text == format!("always {id}")
+        && settings::approvals::remember_native(app, j, &p["always"], target)
+            .await
+            .is_err()
+    {
+        return Outcome::Changed;
+    }
+    let run = std::sync::Arc::new((app.clone(), j.clone()));
+    match native::execute_write(run, call, target, id).await {
+        Written::Succeeded(_) => Outcome::Succeeded {
+            label: None,
+            title: None,
+            identifier: None,
+            link: None,
+        },
+        Written::Changed => Outcome::Changed,
+        Written::Failed => Outcome::Failed,
+        Written::Uncertain => Outcome::Unknown,
+    }
 }
 
 fn action_link(url: &str) -> String {

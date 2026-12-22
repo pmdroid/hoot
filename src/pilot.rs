@@ -17,9 +17,12 @@ mod channel_behavior;
 mod checkpoints;
 mod hosted_mcp;
 mod idle;
+mod mcp_reads;
 mod plans;
 mod privileges;
 mod projects;
+mod queue_budgets;
+mod rekey;
 mod reviews;
 mod scenario;
 mod signals;
@@ -668,12 +671,10 @@ fn registered_routes() -> Vec<String> {
                     continue;
                 }
                 let first = registration.split(',').next().unwrap_or_default().trim();
-                let route = match (first.split('"').nth(1), first) {
-                    (Some(literal), _) => literal,
-                    (None, "CONNECT") => "/auth/paws/connect",
-                    (None, "ACCOUNT") => "/auth/paws/account",
-                    (None, other) => panic!(
-                        "{}: write the route path {other:?} as a string literal so the login sweep can read it",
+                let route = match first.split('"').nth(1) {
+                    Some(literal) => literal,
+                    None => panic!(
+                        "{}: write the route path {first:?} as a string literal so the login sweep can read it",
                         path.display()
                     ),
                 };
@@ -752,15 +753,13 @@ async fn nothing_but_the_sign_in_surface_answers_without_a_login(db: PgPool) -> 
         }
     }
     // The sweep really reached the dashboard, including routes whose own
-    // handler parses a body or names its path through a constant.
+    // handler parses a body.
     for route in [
         "/api/settings",
         "/api/admins",
         "/api/channels/{id}",
         "/api/channels/{channel}/memory-document",
         "/api/apps/installs",
-        "/auth/paws/account",
-        "/auth/paws/unlink",
     ] {
         assert!(refused.contains(route), "{route} was not swept");
     }
@@ -2649,6 +2648,7 @@ mod failures;
 mod http;
 mod incident;
 mod plugin_tools;
+mod retries;
 
 // An operator can follow each request from admission to its terminal state
 // by run_id. Success, denial, retry and Smart silence log no content.

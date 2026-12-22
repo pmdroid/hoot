@@ -81,6 +81,21 @@ impl Threads {
     }
 }
 
+/// Days an audit row is kept when `HOOT_AUDIT_RETENTION_DAYS` is not set.
+pub(crate) const AUDIT_DAYS: i32 = 180;
+
+/// Days an audit row is kept. Zero keeps every row.
+fn audit_days(raw: Option<std::ffi::OsString>) -> Result<i32> {
+    let Some(raw) = raw else {
+        return Ok(AUDIT_DAYS);
+    };
+    raw.to_str()
+        .filter(|s| s.bytes().all(|c| c.is_ascii_digit()))
+        .and_then(|s| s.parse().ok())
+        .filter(|days| *days == 0 || (30..=3650).contains(days))
+        .context("HOOT_AUDIT_RETENTION_DAYS must be 0 or an integer from 30 to 3650")
+}
+
 pub enum SlackTransport {
     Socket(String),
     Http(String),
@@ -125,7 +140,10 @@ fn slack_transport_requires_only_its_own_secret() {
 pub struct Config {
     pub(crate) mcp_reads: crate::broker::mcp::reads::Policy,
     pub(crate) mcp_status: Option<crate::worker::resume::Status>,
+    /// Public keys trusted to sign plugin archives, by publisher.
+    pub(crate) plugin_signatures: crate::registry::signature::Policy,
     pub threads: Threads,
+    pub(crate) audit_days: i32,
     pub limits: crate::limits::Policy,
     pub(crate) review_model: Option<String>,
     pub team_id: String,
@@ -142,7 +160,9 @@ pub struct Config {
     pub client_secret: String,
     pub public_url: String,
     pub key_id: String,
-    pub key: [u8; 32],
+    pub key: zeroize::Zeroizing<[u8; 32]>,
+    /// Keys kept only to open older values and to derive lookup identifiers.
+    pub older_keys: crate::keyring::OlderKeys,
     pub database_url: String,
     pub bind: SocketAddr,
 }
@@ -171,26 +191,42 @@ impl Config {
         let database_url = required("DATABASE_URL")?;
         ensure!(
             env::var_os("MIGRATION_DATABASE_URL").is_none(),
-            "Provide MIGRATION_DATABASE_URL only to hoot migrate"
+            "Provide MIGRATION_DATABASE_URL only to hoot migrate and hoot rekey"
         );
+        Self::load(database_url)
+    }
+
+    /// The service configuration for `hoot rekey`, which rewrites sealed rows
+    /// as the migration role so the runtime role needs no wider grants.
+    pub fn for_rekey() -> Result<Self> {
+        Self::load(required("MIGRATION_DATABASE_URL")?)
+    }
+
+    fn load(database_url: String) -> Result<Self> {
         let generation = required("SLACK_INSTALLATION_GENERATION")?.parse()?;
         ensure!(
             generation > 0,
             "SLACK_INSTALLATION_GENERATION must be positive"
         );
-        let key = STANDARD
-            .decode(required("HOOT_ENCRYPTION_KEY")?)
+        let key: zeroize::Zeroizing<[u8; 32]> = STANDARD
+            .decode(zeroize::Zeroizing::new(required("HOOT_ENCRYPTION_KEY")?).as_str())
             .ok()
-            .and_then(|b| b.try_into().ok())
+            .map(zeroize::Zeroizing::new)
+            .and_then(|b| b.as_slice().try_into().ok())
+            .map(zeroize::Zeroizing::new)
             .ok_or_else(|| anyhow!("HOOT_ENCRYPTION_KEY must be 32 bytes in standard Base64"))?;
+        let key_id = required("HOOT_ENCRYPTION_KEY_ID")?;
+        let older_keys = crate::keyring::OlderKeys::from_env(&key_id, &key)?;
         Ok(Self {
             threads: Threads::parse(|name| env::var_os(name))?,
+            audit_days: audit_days(env::var_os("HOOT_AUDIT_RETENTION_DAYS"))?,
             limits: crate::limits::Policy::from_env()?,
             review_model: crate::review::parse_model(env::var_os("HOOT_REVIEW_MODEL"))?,
             database_url,
             generation,
             key,
-            key_id: required("HOOT_ENCRYPTION_KEY_ID")?,
+            key_id,
+            older_keys,
             public_url: origin(&required("HOOT_PUBLIC_URL")?)?,
             bind: env::var("HOOT_BIND")
                 .unwrap_or_else(|_| "127.0.0.1:3000".into())
@@ -218,6 +254,10 @@ impl Config {
                 &env::var("HOOT_MCP_READS").unwrap_or_else(|_| "{}".into()),
             )?,
             mcp_status: crate::worker::resume::Status::from_env()?,
+            plugin_signatures: crate::registry::signature::parse(
+                &env::var("HOOT_PLUGIN_SIGNATURES").unwrap_or_else(|_| "{}".into()),
+            )
+            .context("Invalid HOOT_PLUGIN_SIGNATURES")?,
             github_client: match (
                 env::var_os("GITHUB_CLIENT_ID"),
                 env::var_os("GITHUB_CLIENT_SECRET"),
@@ -268,6 +308,16 @@ mod tests {
         }
         assert!(parse("1", "0").is_err());
         assert!(parse("1", "51").is_err());
+    }
+    #[test]
+    fn audit_retention_defaults_to_180_days_and_zero_keeps_everything() {
+        assert_eq!(audit_days(None).unwrap(), 180);
+        for (raw, days) in [("0", 0), ("30", 30), ("365", 365), ("3650", 3650)] {
+            assert_eq!(audit_days(Some(raw.into())).unwrap(), days);
+        }
+        for bad in ["", " 90", "-1", "+90", "1", "29", "3651", "90.5", "forever"] {
+            assert!(audit_days(Some(bad.into())).is_err(), "{bad:?}");
+        }
     }
     #[test]
     fn accepts_https_origins_only() {

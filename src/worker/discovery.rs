@@ -135,8 +135,7 @@ pub(super) async fn context(
             continue;
         }
         let key = field(row.run_id, &row.plugin_id, &row.connection_id, &row.kind);
-        let Ok(bytes) = visuals::open(&app.config, &app.config.key_id, row.id, &key, &row.sealed)
-        else {
+        let Ok(bytes) = visuals::open_unlabelled(&app.config, row.id, &key, &row.sealed) else {
             continue;
         };
         let Ok(data) = serde_json::from_slice::<Value>(&bytes) else {

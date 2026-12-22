@@ -20,6 +20,11 @@ struct Reservation {
     recent: bool,
 }
 
+/// Binds a stored client registration to its connection and destination.
+pub(in crate::settings) fn purpose(connection: &str, binding: &str) -> String {
+    format!("oauth-registration/v1/{connection}/{binding}")
+}
+
 pub(super) async fn prepare(
     app: &App,
     broker: &Broker,
@@ -50,7 +55,7 @@ pub(super) async fn prepare(
     .bind(&request.binding)
     .fetch_optional(&app.db)
     .await?;
-    let purpose = format!("oauth-registration/v1/{connection}/{}", request.binding);
+    let purpose = purpose(connection, &request.binding);
     let raw = if let Some(attempt) = attempt {
         let raw = request.send().await?;
         let sealed = Bundle::seal(&app.config, plugin, generation, &purpose, &raw)?;

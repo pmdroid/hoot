@@ -33,6 +33,7 @@ const live = { ...configured, revision: 4, channel: channel.id, active: true };
 type Api = {
   role: LoginSession["role"];
   settings: Settings;
+  queue: object;
   extraAdmin?: boolean;
   expectPost: (path: string, body: object | null, response: object | null, status?: number) => void;
 };
@@ -48,6 +49,23 @@ const test = base.extend<{ api: Api }>({
     const api: Api = {
       role: "owner",
       settings: empty,
+      queue: {
+        limits: { member_open_runs: 8, channel_open_runs: 24 },
+        totals: {
+          running: 0,
+          queued: 0,
+          waiting: 0,
+          paused: 0,
+          stalled: 0,
+          charged: 0,
+          oldest_queued_ms: null,
+          refused_last_hour: 0,
+          refused_by_reason: { actor_budget: 0, channel_budget: 0 },
+        },
+        channels: [],
+        runs: [],
+        truncated: false,
+      },
       expectPost(path, body, response, status = response === null ? 204 : 200) {
         writes.push({ path: "/api/" + path, body, response, status });
       },
@@ -150,6 +168,7 @@ const test = base.extend<{ api: Api }>({
             effective_timeout_secs: 12,
           },
         });
+      if (path === "/api/workspace/queue") return route.fulfill({ json: api.queue });
       if (path === "/api/apps/mcp-oauth-apps")
         return route.fulfill({ status: 404, json: { error: "Unavailable" } });
       if (path === "/api/apps/mcp-connections") return route.fulfill({ json: { connections: [] } });
@@ -697,7 +716,7 @@ test("General saves new-channel defaults without editing existing channels", asy
 }) => {
   const defaults = { mode: "mentions", mode_locked: false };
   api.settings = { ...live, channel_defaults: defaults };
-  const changed = { mode: "smart_sleeping", mode_locked: true };
+  const changed = { mode: "smart_sleeping", mode_locked: false };
   api.expectPost(
     "settings/channel-defaults",
     { revision: live.revision, ...changed },
@@ -709,7 +728,13 @@ test("General saves new-channel defaults without editing existing channels", asy
   );
   await page.goto("/?settings=general");
   await page.getByRole("combobox", { name: "Default participation" }).selectOption(changed.mode);
-  await page.getByRole("combobox", { name: "Who can change participation?" }).selectOption("true");
+  // Participation is always admin-only, so the defaults offer no choice about it.
+  await expect(page.getByRole("combobox", { name: "Who can change participation?" })).toHaveCount(
+    0,
+  );
+  await expect(
+    page.getByText(/Only Hoot admins can change a channel’s participation/),
+  ).toBeVisible();
   await page.getByRole("button", { name: "Save channel defaults" }).click();
   await expect(page.getByText("Channel defaults saved.")).toBeVisible();
   await expect(page.getByRole("combobox", { name: "Default participation" })).toHaveValue(
@@ -869,6 +894,68 @@ test("advanced settings show availability without activating a paused channel", 
   await expect(status).toBeDisabled();
   await expect(availability.getByText(/Workspace pause currently deactivates/)).toBeVisible();
   await expect(availability.getByRole("button", { name: "Resume Hoot" })).toHaveCount(0);
+});
+
+test("advanced settings list the queue without message content", async ({ page, api }) => {
+  api.settings = live;
+  api.queue = {
+    limits: { member_open_runs: 8, channel_open_runs: 24 },
+    totals: {
+      running: 1,
+      queued: 2,
+      waiting: 0,
+      paused: 0,
+      stalled: 0,
+      charged: 3,
+      oldest_queued_ms: 125_000,
+      refused_last_hour: 4,
+      refused_by_reason: { actor_budget: 3, channel_budget: 1 },
+    },
+    channels: [
+      {
+        channel: "C1",
+        name: "incidents",
+        running: 1,
+        queued: 2,
+        waiting: 0,
+        paused: 0,
+        stalled: 0,
+        charged: 3,
+        oldest_queued_ms: 125_000,
+        refused_last_hour: 4,
+      },
+    ],
+    runs: [
+      {
+        id: "0190a000-0000-7000-8000-000000000001",
+        reference: "0190a000",
+        channel: "C1",
+        actor: "U2",
+        stage: "read",
+        state: "running",
+        kind: "mention",
+        attempts: 1,
+        charged: true,
+        age_ms: 42_000,
+      },
+    ],
+    truncated: false,
+  };
+  await page.goto("/?settings=advanced");
+  const queue = page.getByRole("region", { name: "Queue" });
+  await expect(queue.getByText("1 running, 2 queued")).toBeVisible();
+  await expect(
+    queue.getByText(/Refused in the last hour: 4 \(3 member limit, 1 channel limit\)/),
+  ).toBeVisible();
+  const channels = queue.getByRole("table", { name: "Channels" });
+  await expect(channels.getByRole("row", { name: /#incidents/ })).toContainText("3 of 24");
+  const run = queue
+    .getByRole("table", { name: "Open requests" })
+    .getByRole("row", { name: /0190a000/ });
+  await expect(run).toContainText("Mention");
+  await expect(run).toContainText("Running");
+  await expect(run).toContainText("42 s");
+  await expect(queue.getByRole("button", { name: "Refresh" })).toBeEnabled();
 });
 
 test("managed security fields cannot be submitted", async ({ page, api }) => {
