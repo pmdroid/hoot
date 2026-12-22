@@ -188,6 +188,17 @@ jobs:
           db="${DATABASE_URL%/*}/hoot_quick_checks"
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0089_image_generation.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/0089_image_generation.sql
+      - name: Check the old memory schema removal, its rollback and reapply
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_memory_drop'
+          db="${DATABASE_URL%/*}/hoot_memory_drop"
+          MIGRATION_DATABASE_URL="$db" cargo run --locked --all-features --bin hoot -- migrate
+          gone="SELECT to_regclass('note_files') IS NULL AND NOT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public' AND column_name IN ('learn_pending','workspace_memory'))"
+          test "$(psql "$db" -v ON_ERROR_STOP=1 -tAc "$gone")" = t
+          psql "$db" -v ON_ERROR_STOP=1 -1 -f migrations/rollback/0098_drop_unused_memory_schema.sql
+          test "$(psql "$db" -v ON_ERROR_STOP=1 -tAc "$gone")" = f
+          MIGRATION_DATABASE_URL="$db" cargo run --locked --all-features --bin hoot -- migrate
+          test "$(psql "$db" -v ON_ERROR_STOP=1 -tAc "$gone")" = t
       - name: Verify integration reliability fixes
         run: |
           cargo test --locked --all-features --lib -- app_installation_uses_jwt_and_read_only_tokens approval_dm_uses_the_verified_one_to_one_conversation_and_durable_post expansion_follows_time_pages_before_sampling_the_tail explicit_expansion_keeps_scoped_replies_when_the_old_root_is_unavailable repeated_memory_schema_errors_still_answer_the_question one_truncated_planning_reply_is_retried_without_partial_arguments answer_output_limits near_65k_answers_keep_the_profile_output_within_every_limit exact_catalog_price_allows_large_context_with_bounded_router_and_missing_cost account_catalog_price_bound_rounds_up_and_rejects_incomplete_or_expensive_quotes synthesis_bound_scales_with_request_budget_and_token_reserve visual_artifact_length_retry_keeps_tools_and_accepts_valid_html_dispatch visual_artifact_retry_never_bypasses_an_offered_revision_step long_answer_retry_timeout_is_scoped_and_clamps_to_run_deadline unaffordable_requests_never_reach_the_provider_and_restores_keep_spend only_final_requests_can_spend_the_deep_output_allowance
