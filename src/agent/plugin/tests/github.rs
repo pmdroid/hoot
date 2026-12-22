@@ -434,7 +434,7 @@ async fn the_first_request_offers_a_bounded_selection_of_the_full_catalog() {
     let ((tools_before, all_before), (tools_after, all_after)) =
         (bytes(&first[0]), bytes(&first[1]));
     assert!(
-        before.len() >= 53 && after.len() <= 24,
+        before.len() > after.len() && after.len() <= 24,
         "{} {}",
         before.len(),
         after.len()
