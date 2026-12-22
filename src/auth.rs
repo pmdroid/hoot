@@ -62,15 +62,7 @@ fn set_cookie(response: &mut Response, name: &str, token: &str, seconds: u32) {
     );
 }
 
-#[derive(Default, Deserialize)]
-struct SlackLogin {
-    paws_ticket: Option<uuid::Uuid>,
-}
-
-async fn start(
-    State(app): State<App>,
-    Query(params): Query<SlackLogin>,
-) -> Result<Response, ApiError> {
+async fn start(State(app): State<App>) -> Result<Response, ApiError> {
     let cfg = &app.config;
     let browser = random_token();
     let state = random_token();
@@ -83,13 +75,12 @@ async fn start(
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "INSERT INTO dashboard_login(challenge, nonce, team_id, generation, paws_ticket) VALUES($1,$2,$3,$4,$5)",
+        "INSERT INTO dashboard_login(challenge, nonce, team_id, generation) VALUES($1,$2,$3,$4)",
     )
     .bind(digest(&browser, &state))
     .bind(&nonce)
     .bind(&cfg.team_id)
     .bind(cfg.generation)
-    .bind(params.paws_ticket)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -299,15 +290,11 @@ async fn slack_member(app: &App, actor: &str, how: Membership) -> Result<Member,
     Ok(member)
 }
 
-async fn consume_login(
-    app: &App,
-    browser: &str,
-    state: &str,
-) -> Result<(String, Option<uuid::Uuid>), ApiError> {
+async fn consume_login(app: &App, browser: &str, state: &str) -> Result<String, ApiError> {
     let cfg = &app.config;
-    sqlx::query_as(
+    sqlx::query_scalar::<_, String>(
         "DELETE FROM dashboard_login
-        WHERE challenge=$1 AND team_id=$2 AND generation=$3 AND expires_at>now() RETURNING nonce,paws_ticket",
+        WHERE challenge=$1 AND team_id=$2 AND generation=$3 AND expires_at>now() RETURNING nonce",
     )
     .bind(digest(browser, state))
     .bind(&cfg.team_id)
@@ -322,13 +309,12 @@ async fn accept_login(
     browser: &str,
     params: Callback,
     old: Option<&str>,
-) -> Result<(String, Option<uuid::Uuid>), ApiError> {
-    let (nonce, paws_ticket) =
-        consume_login(app, browser, &params.state.ok_or_else(ApiError::forbidden)?).await?;
+) -> Result<String, ApiError> {
+    let nonce = consume_login(app, browser, &params.state.ok_or_else(ApiError::forbidden)?).await?;
     let (actor, team) =
         exchange(app, &params.code.ok_or_else(ApiError::forbidden)?, &nonce).await?;
     live_member(app, &actor).await?;
-    Ok((create_session(app, &actor, &team, old).await?, paws_ticket))
+    Ok(create_session(app, &actor, &team, old).await?)
 }
 
 async fn create_session(
@@ -372,12 +358,8 @@ async fn callback(
         Some(token) => accept_login(&app, token, params, cookie(&headers, SESSION_COOKIE)).await,
         None => Err(ApiError::forbidden()),
     };
-    let mut response = if let Ok((raw, paws_ticket)) = result {
-        let next = paws_ticket.map_or_else(
-            || "/".to_owned(),
-            |ticket| format!("/auth/paws/connect?ticket={ticket}"),
-        );
-        let mut r = Redirect::to(&next).into_response();
+    let mut response = if let Ok(raw) = result {
+        let mut r = Redirect::to("/").into_response();
         set_cookie(&mut r, SESSION_COOKIE, &raw, 3600);
         r
     } else {
@@ -465,7 +447,6 @@ const PUBLIC: &[&str] = &[
     "/docs",
     "/docs/{name}",
     "/auth/slack",
-    "/auth/paws/connect",
     "/api/session",
     "/api/logout",
     "/slack/events",
@@ -549,11 +530,6 @@ pub(crate) async fn member_session(
     let session = session(app, raw).await?.ok_or_else(ApiError::forbidden)?;
     live_member(app, &session.actor).await?;
     Ok(session)
-}
-
-pub(crate) fn member_csrf(headers: &HeaderMap) -> Result<String, ApiError> {
-    let raw = cookie(headers, SESSION_COOKIE).ok_or_else(ApiError::forbidden)?;
-    Ok(digest("csrf", raw))
 }
 
 async fn dashboard_session(
@@ -953,9 +929,7 @@ mod tests {
     #[ignore = "requires disposable PostgreSQL"]
     async fn login_challenges_are_bound_to_browser_and_single_use(pool: PgPool) {
         let app = fixtures::app(pool).await;
-        let r = start(State(app.clone()), Query(SlackLogin::default()))
-            .await
-            .unwrap();
+        let r = start(State(app.clone())).await.unwrap();
         let location = Url::parse(r.headers()[header::LOCATION].to_str().unwrap()).unwrap();
         let query = location
             .query_pairs()
@@ -978,10 +952,7 @@ mod tests {
         );
         assert!(consume_login(&app, browser, "foreign").await.is_err());
         assert_eq!(
-            consume_login(&app, browser, &query["state"])
-                .await
-                .unwrap()
-                .0,
+            consume_login(&app, browser, &query["state"]).await.unwrap(),
             query["nonce"]
         );
         assert!(consume_login(&app, browser, &query["state"]).await.is_err());

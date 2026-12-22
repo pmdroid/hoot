@@ -44,16 +44,6 @@ pub(crate) fn refused(error: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
-/// For call sites that report every transport failure with one fixed
-/// message: keep that message, except when the destination was refused here.
-pub(crate) fn or_generic(error: reqwest::Error, generic: &'static str) -> anyhow::Error {
-    if refused(&error) {
-        Refused.into()
-    } else {
-        anyhow::anyhow!(generic)
-    }
-}
-
 pub(crate) fn public_address(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {

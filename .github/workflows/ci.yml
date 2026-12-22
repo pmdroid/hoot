@@ -304,13 +304,13 @@ jobs:
           for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
           psql "$db" -v ON_ERROR_STOP=1 -f tests/mcp-skill-approval.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0064_mcp_skill_snapshots.sql
-      - name: Check the Paws plugin from install to confirmed write
+      - name: Check the Paws plugin install, upgrade and notifications
         run: |
           extensions/paws/build.sh
           cargo test --locked --all-features --lib generic_destination_
           cargo test --locked --all-features --lib -- --ignored generic_destination_installs
           git diff --exit-code -- extensions/paws/paws.hoot
-          cargo test --locked --all-features --lib -- --ignored installed_paws_confirms_issue_creation_and_reports_status installed_paws_notifications_only_has_no_actions_and_keeps_linear
+          cargo test --locked --all-features --lib -- --ignored retired_paws_archive_is_refused_and_upgrades_to_notifications installed_paws_notifications_only_has_no_actions_and_keeps_linear
           cargo test --locked --all-features --lib paws_webhooks::tests
           cargo test --locked --all-features --lib the_paws_workflow_guide_is_available_from_linear_without_direct_paws_tools
           cargo test --locked --all-features --lib -- paws_webhooks::setup::tests paws_webhooks::handoff_origin::tests paws_webhooks::handoff_origin::tests

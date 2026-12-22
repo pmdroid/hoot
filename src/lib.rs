@@ -28,7 +28,6 @@ mod review;
 pub use agent::plugin::archive;
 mod notification_setup;
 mod oauth_flow;
-mod paws_links;
 pub mod paws_webhooks;
 pub mod policy;
 pub mod providers;

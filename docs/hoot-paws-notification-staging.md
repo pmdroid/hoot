@@ -1,6 +1,6 @@
 # Test Paws notification setup in staging
 
-Paws archive 1.8.0 and later only configure signed notifications. Create and delegate issues through the Linear app with the requester's linked Linear account. Upgrading the archive requires a fresh setup code, even at the same origin, because signer state is scoped to the approved installation revision.
+Paws archive 1.8.0 and later only configure signed notifications. Create and delegate issues through the Linear app with the requester's linked Linear account. Hoot refuses older Paws archives. Upgrading the archive requires a fresh setup code, even at the same origin, because signer state is scoped to the approved installation revision.
 
 Use the Paws setup branch ([Paws #3608](https://github.com/pmdroid/paws-app/pull/3608)), this
 Hoot change, and the Paws app archive built from the same Hoot checkout. This is a staging
@@ -28,7 +28,7 @@ do not copy production credentials or data.
    approve the exact HTTPS origin of the Paws staging server. The one-time code never chooses its
    own destination. Upgrade the Hoot host before installing the new archive: older versions do
    not understand the new setup declaration. You do not need a Paws runtime integration token
-   or a personal account link to pair the notification receiver.
+   to pair the notification receiver.
 
 ## Pair and verify
 

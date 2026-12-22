@@ -14,55 +14,20 @@ fn plugin_failure(e: &anyhow::Error, fallback: Failure) -> Failure {
         .unwrap_or(fallback)
 }
 
-fn paws_issue_link(call: &Invocation, data: &Value, fallback: String) -> String {
-    if call.plugin != "paws" || !matches!(call.operation.as_str(), "create" | "status") {
-        return fallback;
-    }
-    // The protected API URL is not a customer-facing link. Register only the
-    // canonical Linear issue URL of the verified result as evidence.
-    let Some(raw) = data["url"].as_str() else {
-        return String::new();
-    };
-    let Some(key) = data["identifier"].as_str() else {
-        return String::new();
-    };
-    let Some(rest) = raw.strip_prefix("https://linear.app/") else {
-        return String::new();
-    };
-    let Some((workspace, issue)) = rest.split_once("/issue/") else {
-        return String::new();
-    };
-    if (1..=100).contains(&workspace.len())
-        && workspace
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        && issue == key
-        && (1..=43).contains(&key.len())
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        raw.to_owned()
-    } else {
-        String::new()
-    }
-}
 use serde_json::{Value, json};
 
 struct Scope {
     app: App,
     job: Job,
     call: Invocation,
-    personal_grant: Option<uuid::Uuid>,
 }
 
 impl Scope {
-    fn new(app: &App, job: &Job, call: &Invocation, personal_grant: Option<uuid::Uuid>) -> Self {
+    fn new(app: &App, job: &Job, call: &Invocation) -> Self {
         Self {
             app: app.clone(),
             job: job.clone(),
             call: call.clone(),
-            personal_grant,
         }
     }
 }
@@ -72,9 +37,6 @@ impl broker::Guard for Scope {
     async fn check(&self) -> Result<()> {
         let live = super::plugin_scope(&self.app, &self.job, &self.call).await?;
         self.app.tools.verify_http(&self.call, &live, None)?;
-        if let Some(id) = self.personal_grant {
-            crate::paws_links::still_current(&self.app, &self.job.actor, id).await?;
-        }
         if let Some(ticket) = self.job.mcp_ticket {
             let valid: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT FROM queue_runs
@@ -356,7 +318,7 @@ async fn workflow(request: Request<'_>) -> Result<Summary, Failure> {
         confirmed,
         ..
     } = request;
-    let scope = Scope::new(app, job, call, None);
+    let scope = Scope::new(app, job, call);
     let key = settings::load_secret(
         app,
         &call.plugin,
@@ -444,7 +406,7 @@ async fn brokered(request: Request<'_>, kind: Option<Brokered>) -> Result<Summar
         )
     }
     .scoped(&grant.resource)
-    .guarded(Scope::new(app, job, call, None));
+    .guarded(Scope::new(app, job, call));
     #[cfg(test)]
     let endpoint = if matches!(kind, Some(Brokered::Keyed(_))) {
         app.tools.endpoint.as_ref()
@@ -539,7 +501,6 @@ fn gate(
     request: Request<'_>,
     plan: &broker::Planned,
     principal: &Principal,
-    personal: Option<&crate::paws_links::PersonalGrant>,
     failed: Failure,
 ) -> Result<Gate, Failure> {
     let Request {
@@ -576,11 +537,6 @@ fn gate(
         return Err(failed);
     }
     let mut target = json!({"summary":summary, "digest":plan.digest(), "grant": grant});
-    if let Some(p) = personal {
-        // A replacement link requires a new proposal or auto-approval;
-        // the personal bearer never leaves host transport.
-        target["paws_member_link"] = json!(p.id);
-    }
     if plan.mcp_origin().is_some() {
         let params = &preview["body"]["params"];
         let name = params["name"]
@@ -621,7 +577,6 @@ async fn planned(
         job,
         call,
         grant,
-        commit,
         reads,
         ..
     } = request;
@@ -645,31 +600,8 @@ async fn planned(
     if plan.access() != access || !plan.covers(&grant.resource) {
         return Err(Failure::Revoked);
     }
-    let personal = if plan.paws_issue() {
-        match crate::paws_links::for_job(app, job, grant)
-            .await
-            .map_err(|_| failed)?
-        {
-            Some(grant) => Some(grant),
-            None => {
-                crate::paws_links::prompt(app, job, grant)
-                    .await
-                    .map_err(|_| failed)?;
-                return if commit.is_none() {
-                    Ok(Summary {
-                        data: json!({"clarification":"I sent you a private Paws sign-in link. No issue was created."}),
-                        link: String::new(),
-                    })
-                } else {
-                    Err(Failure::Revoked)
-                };
-            }
-        }
-    } else {
-        None
-    };
     let direct = call.writes && reads.is_some();
-    let approval = match gate(request, &plan, &principal, personal.as_ref(), failed)? {
+    let approval = match gate(request, &plan, &principal, failed)? {
         Gate::Propose(target) => {
             return Ok(Summary {
                 data: target,
@@ -685,30 +617,6 @@ async fn planned(
         .as_ref()
         .and_then(|_| super::discovery::route(&call.tool, &plan.preview()["body"]));
     super::resume::attach(&mut plan, call, job).map_err(|_| Failure::Revoked)?;
-    let (broker, personal_id) = match personal {
-        Some(personal) => (
-            broker
-                .with_paws_grant(personal.token)
-                .map_err(|_| failed)?
-                .guarded(Scope::new(app, job, call, Some(personal.id))),
-            Some(personal.id),
-        ),
-        None => (broker, None),
-    };
-    let notice_receipt = if let (Some(id), Some((_, receipt))) = (personal_id, commit) {
-        crate::paws_webhooks::reserve_origin(app, job, grant, receipt, id)
-            .await
-            .map_err(|_| failed)?
-            .then_some(receipt)
-    } else {
-        None
-    };
-    let issue_id = Arc::new(std::sync::Mutex::new(None));
-    let broker = if notice_receipt.is_some() {
-        broker.observe_paws_issue(issue_id.clone())
-    } else {
-        broker
-    };
     let mut data = match broker
         .execute_observed(
             plan,
@@ -720,19 +628,6 @@ async fn planned(
     {
         Ok(data) => data,
         Err(e) => {
-            if let Some(id) = personal_id
-                && e.is::<broker::paws::UserGrantRejected>()
-            {
-                // Definite provider rejection. Do not retry the write or
-                // delete a newly linked grant that replaced the old one.
-                crate::paws_links::forget(app, &job.actor, id)
-                    .await
-                    .map_err(|_| failed)?;
-                crate::paws_links::prompt(app, job, grant)
-                    .await
-                    .map_err(|_| failed)?;
-                return Err(Failure::Revoked);
-            }
             let Some(login) = e.downcast_ref::<broker::mcp::Login>() else {
                 return Err(if call.writes && !direct {
                     e.downcast_ref::<Failure>().copied().unwrap_or(failed)
@@ -775,18 +670,6 @@ async fn planned(
         }
     };
     let live = recheck(app, job, call, &data, Check::Http).await?;
-    let issue_id = issue_id.lock().ok().and_then(|id| *id);
-    if let (Some(receipt), Some(issue_id)) = (notice_receipt, issue_id) {
-        // The issue was already created; a failed binding must not be
-        // reported as a failed write that could prompt a duplicate.
-        if crate::paws_webhooks::bind_origin(app, receipt, issue_id)
-            .await
-            .is_err()
-        {
-            tracing::warn!(event = "paws.notice", reason = "origin_binding_failed");
-        }
-    }
-    let link = paws_issue_link(call, &data, link);
     if origin.is_some() && data["isError"] != true && data["is_error"] != true {
         let catalog = reads.and_then(|r| r.take_metadata(&call.plugin));
         for (kind, value) in [("catalog", catalog), ("route", route.map(Value::String))] {

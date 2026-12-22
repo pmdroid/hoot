@@ -150,9 +150,6 @@ pub(super) async fn drain(app: &App, s: &Settings, binding: Option<uuid::Uuid>) 
            AND o.expires_at>clock_timestamp()
            AND e.state='pending' AND e.expires_at>clock_timestamp() AND e.retry_at<=clock_timestamp()
            AND e.kind IN ('pull_request.ready','question.opened')
-           AND NOT EXISTS(SELECT 1 FROM paws_notification_origins p
-             WHERE p.team_id=e.team_id AND p.generation=e.generation AND p.subscription=e.subscription
-               AND p.issue_id=e.issue_id AND p.expires_at>clock_timestamp())
          ORDER BY e.expires_at,e.event_id LIMIT 1 FOR UPDATE OF e SKIP LOCKED",
     )
     .bind(&cfg.team_id).bind(cfg.generation).bind(&s.subscription).bind(s.scope_tag())

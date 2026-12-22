@@ -28,6 +28,18 @@ fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// Paws archives before 1.8.0 create issues through member-linked Paws
+/// accounts, which Hoot no longer supports. Refuse them by name so an old
+/// release fails at install or startup instead of half working.
+const RETIRED_PAWS: &str =
+    "Paws archives before 1.8.0 are no longer supported. Install the Paws 1.8.0 archive.";
+
+fn retired_paws(data: &Value) -> bool {
+    let manifest = &data["manifest.json"];
+    manifest["id"] == "paws"
+        && manifest["access"]["plugins"][0]["credential"]["kind"] != "origin_only"
+}
+
 // Transitional built-ins have host-owned outputs and no portable access
 // declaration. Only exact build artifacts can use this compatibility path.
 static DEFAULTS: LazyLock<BTreeMap<String, Vec<u8>>> = LazyLock::new(|| {
@@ -625,14 +637,6 @@ impl Portable {
 }
 
 impl Dispatch {
-    pub(crate) async fn paws_credential(
-        &self,
-        revision: i64,
-    ) -> Result<crate::broker::store::Fields> {
-        ensure!(self.id == crate::broker::paws::PLUGIN, "wrong integration");
-        crate::settings::grants::paws_service_fields(&self.app, revision).await
-    }
-
     pub(crate) fn public_url(&self) -> &str {
         &self.app.config.public_url
     }
@@ -657,6 +661,41 @@ impl Dispatch {
         .bind(&self.app.config.team_id).bind(self.app.config.generation).bind(&self.id).bind(self.plugin.revision).fetch_one(&self.app.db).await?;
         Ok(())
     }
+}
+
+/// An enabled Paws 1.7.0 installation as an older Hoot left it. The current
+/// host refuses to install one, so upgrade tests write it directly.
+#[cfg(test)]
+pub(crate) async fn install_retired_paws_fixture(app: &App, origin: &str) -> Result<()> {
+    let payload = destination::bind(
+        include_bytes!("../tests/fixtures/paws-actions-1.7.0.hoot"),
+        origin,
+    )?;
+    let data: Value = serde_json::from_slice(&payload)?;
+    let v = Version {
+        plugin_id: "paws".into(),
+        digest: hash(&payload),
+        publisher: "Local archive".into(),
+        release: "1.7.0".into(),
+        source: "archive".into(),
+        reviewed: true,
+        approval: dashboard::approval(&data["manifest.json"])?,
+        payload,
+    };
+    let team = &app.config.team_id;
+    let mut tx = app.db.begin().await?;
+    v.save(&mut tx, team).await?;
+    let change = Change {
+        revision: 1,
+        epoch: 1,
+        state: "enabled",
+        action: "install",
+        actor: "fixture",
+        reviewed: true,
+    };
+    record(&mut tx, team, &v, change).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 #[cfg(test)]
