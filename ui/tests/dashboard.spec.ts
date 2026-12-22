@@ -1170,7 +1170,7 @@ test("independent reviewer is off by default", async ({ page, api }) => {
       default_model: null,
     },
   };
-  api.expectPost("models", {}, { models });
+  api.serveModelCatalog = true;
   await page.goto("/?settings=intelligence");
   const review = page.getByRole("region", { name: "Independent review" });
   await expect(review.getByText("Currently off.", { exact: true })).toBeVisible();
