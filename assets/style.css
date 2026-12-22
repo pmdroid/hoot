@@ -489,11 +489,6 @@ input[type=file] { padding: 8px }
   background: #f1eefc;
   border-radius: 0.4rem;
 }
-.guidance-box {
-  border: 1px solid var(--line, #d9d5e6);
-  border-radius: 0.65rem;
-  padding: 0.75rem;
-}
 .channels textarea { width: 100%; font: inherit; }
 .channels .error { color: #a4262c; }
 .channels .muted { opacity: 0.8; }
@@ -503,12 +498,6 @@ input[type=file] { padding: 8px }
   .channel-tabs a { flex: 1 1 calc(50% - 0.35rem); text-align: center; }
   .channel-list small { margin-left: 0; width: 100%; }
 }
-
-.network-editor summary {
-  cursor: pointer;
-  font-weight: 650;
-}
-.network-editor { padding: 0.5rem 0; }
 
 /* Unified dashboard shell: one sidebar for channel and workspace views. */
 body:has(.app-shell) { padding: 0 }
@@ -856,9 +845,6 @@ body:has(.app-shell) { padding: 0 }
 .channel-access-row > button { grid-column: 2; justify-self: end; }
 .channel-access-manage { justify-self: start; margin: 4px 0 2px; }
 
-.channel-access-details summary { cursor: pointer; color: var(--muted); }
-.channel-access-details[open] > .stack { margin-top: 12px; }
-
 .channel-stream-card {
   border-radius: 15px;
   padding: 22px;
@@ -990,12 +976,6 @@ body:has(.app-shell) { padding: 0 }
 .dashboard-page-heading h1 { font-size: 30px; color: #221e32; letter-spacing: -1px }
 .dashboard-page-heading p { color: #706c82 }
 .dashboard-page-heading .pause { justify-self: start }
-.shell-main .memory-filters .select-row {
-  grid-template-columns: minmax(0, 1fr);
-  gap: 4px;
-  padding: 0;
-  border: 0;
-}
 
 /* Channel Tools & Access, independent of the workspace policy editor. */
 .channel-network-summary {

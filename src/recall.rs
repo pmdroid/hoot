@@ -20,7 +20,9 @@ fn env(name: &str, default: usize) -> usize {
 
 impl Targets {
     pub(crate) fn for_model(context: usize, reserved: usize) -> Self {
-        let system = env("HOOT_CONTEXT_SYSTEM_TOKENS", 2048);
+        // The built-in instructions take about 2,000 tokens, so the default
+        // leaves room for provider notes and workspace and channel guidance.
+        let system = env("HOOT_CONTEXT_SYSTEM_TOKENS", 4096);
         let memory = env("HOOT_CONTEXT_MEMORY_TOKENS", 4096);
         let history = env("HOOT_CONTEXT_HISTORY_TOKENS", 8192);
         let total = system + memory + history;
@@ -124,7 +126,7 @@ pub(crate) async fn attach(
     while end > 0 {
         let content = envelope(&doc.markdown[..end], end < doc.markdown.len());
         let message = json!({"role":"user","content":content});
-        if message.to_string().len() + 1 <= room {
+        if message.to_string().len() < room {
             body["messages"].as_array_mut()?.insert(at, message);
             return Some(Attached {
                 content,

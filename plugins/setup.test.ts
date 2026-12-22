@@ -1,6 +1,6 @@
 // Parity checks for the bundled providers' Apps declarations (PAS-3918). Each
-// case below is one row of the parity matrix in docs/apps.md: what the legacy
-// setup screen offered, and the SDK declaration that now carries it. The
+// case below pairs what the earlier setup screen offered with the SDK
+// declaration that now carries it. The
 // option sources and connection tests are replayed against each planner with
 // recorded provider responses, the same way the Rust settings host runs them.
 import { expect, test } from "bun:test";

@@ -1180,8 +1180,8 @@ async fn hosted_mcp_writes_ask_by_default_unless_listed(db: PgPool) -> Result<()
     let review = p
         .post("/api/channel/actions", json!({"channel":"C1"}))
         .await?;
-    // Plugin writes keep their default; native writes don't inherit it.
-    assert_eq!(review["allow_all"], true);
+    // With no saved policy, plugin writes ask first too.
+    assert_eq!(review["allow_all"], false);
     assert!(
         review["available"]
             .as_array()

@@ -34,7 +34,7 @@ async fn current(
             FROM plugin_installations i WHERE i.team_id=w.team_id AND i.state='enabled'
             AND EXISTS(SELECT FROM jsonb_array_elements(w.grants) g WHERE g->>'plugin'=i.plugin_id)))::text,'UTF8')),'hex') snapshot
         FROM channel_workspace w WHERE w.team_id=$1 AND w.generation=$2 AND w.channel=$3 AND w.active)
-        SELECT s.snapshot,p.version,coalesce(p.allow_all,true) allow_all,
+        SELECT s.snapshot,p.version,coalesce(p.allow_all,false) allow_all,
             CASE WHEN p.snapshot=s.snapshot THEN p.tools ELSE '{}'::text[] END tools
         FROM s LEFT JOIN channel_action_policy p USING(team_id,generation,channel)")
         .bind(&app.config.team_id).bind(app.config.generation).bind(channel)

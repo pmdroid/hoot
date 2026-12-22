@@ -158,22 +158,7 @@ export type AppState = {
 };
 export type AppsResponse = { version: number; connection: string; plugins: AppState[] };
 export type Option = { value: string; label: string; detail?: string };
-export type OptionsRequest = {
-  schema_revision: string;
-  field: string;
-  /** Values of the fields bound as source inputs, keyed by field id. */
-  inputs?: Record<string, string>;
-  query?: string;
-  cursor?: string;
-  candidate?: string;
-};
 export type OptionsResponse = { complete?: boolean; options: Option[]; cursor?: string | null };
-export type TestRequest = {
-  schema_revision: string;
-  auth: string;
-  /** Unsaved API key fields. Omit to test the stored credentials. */
-  fields?: Record<string, string>;
-};
 /** `candidate` is a short-lived handle to tested but unsaved credentials. */
 export type TestResponse =
   | {
@@ -199,7 +184,6 @@ export type SaveRequest = {
   /** Or save the credentials of a passed test. */
   candidate?: string;
 };
-export type ConnectRequest = { revision: number; schema_revision: string; auth: string };
 /** A same-origin path that starts the OAuth redirect or App installation. */
 export type ConnectResponse = { location: string };
 

@@ -49,6 +49,8 @@ pub(crate) struct Notes {
     pub render_failed: bool,
     /// The render was refused because the channel has no Mockups permission.
     pub mockups_off: bool,
+    /// This message used its one `image_generate` request, made or refused.
+    pub image_asked: bool,
 }
 impl Notes {
     pub(crate) fn register(&mut self, url: String) -> Option<String> {
@@ -181,6 +183,8 @@ pub(crate) enum Effect {
     Draft,
     Stage,
     Render,
+    /// One paid image request. Kept last so stored snapshots still load.
+    Image,
 }
 
 // Check the original JSON string before normalization can collapse duplicate
@@ -478,7 +482,10 @@ where
             // proposed: it then always waits for the requester to confirm
             // the exact call (see `Context::native_write`).
             if (offer.imported_used() || offer.native_used())
-                && matches!(effect, Effect::Draft | Effect::Stage | Effect::Render)
+                && matches!(
+                    effect,
+                    Effect::Draft | Effect::Stage | Effect::Render | Effect::Image
+                )
                 && !(effect == Effect::Draft && offer.native_write(name))
             {
                 return None;
@@ -566,6 +573,17 @@ where
                     && crate::plugins::check_ready().await;
                 let waits = interactive
                     .then(|| Arc::new(wait::Waits::new(budget.cutoff(), input.limits.duration)));
+                // Offered only when the person asked for a visual and an admin
+                // picked an image model. The channel permission, the price and
+                // the caps are checked, and audited, at the call itself.
+                let images = if interactive
+                    && budget.artifact_requested
+                    && crate::images::model(&scope.0).await.is_some()
+                {
+                    Some(Arc::new(crate::images::Images::new(budget.cutoff())))
+                } else {
+                    None
+                };
                 let ctx = extra::Context {
                     scope,
                     notes: notes.clone(),
@@ -574,6 +592,7 @@ where
                     review,
                     checks,
                     waits,
+                    images,
                 };
                 let admin = crate::actions::is_admin(&ctx.scope.0, &ctx.scope.1)
                     .await

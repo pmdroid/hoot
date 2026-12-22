@@ -150,6 +150,13 @@
       ]
     },
     {
+      "name": "delegate_to_paws",
+      "instructions": "./skills/delegate-to-paws.md",
+      "tools": [
+        "linear_create_issue"
+      ]
+    },
+    {
       "name": "follow",
       "instructions": "./skills/follow.md",
       "tools": [

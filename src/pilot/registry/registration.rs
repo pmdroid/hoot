@@ -107,9 +107,9 @@ async fn concurrent_registration_login_and_refresh(db: PgPool) -> Result<()> {
                 }
             }
         }))
-        .route("/mcp/support",post(|headers:HeaderMap| async move {
+        .route("/mcp/support",post(|headers:HeaderMap,Json(req):Json<Value>| async move {
             assert_eq!(headers["authorization"],"Bearer renewed");
-            Json(json!({"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"lookup"}]}}))
+            Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{"tools":[{"name":"lookup"}]}}))
         }));
     let server = serve(&mut p, mock).await?;
     let mut replica = p.app.clone();
