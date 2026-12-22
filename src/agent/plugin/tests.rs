@@ -333,7 +333,7 @@ fn disabled_providers_and_write_guidance_are_left_out() {
 fn conflicting_or_unsupported_declarations_reject_the_manifest() {
     catalog(&manifest());
     type Edit = fn(&mut Value);
-    let cases: [(&str, Edit); 23] = [
+    let cases: [(&str, Edit); 21] = [
         ("unsupported version", |m| m["version"] = json!(1)),
         ("provider without bindings or a bundle", |m| {
             m["providers"][1]["id"] = json!("unknown_plugin");

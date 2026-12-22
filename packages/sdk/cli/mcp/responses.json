@@ -1,1 +1,12 @@
-[{"operation":"list","args":{},"response":{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"lookup"}],"nextCursor":"opaque"}},"expected":{"names":["lookup"],"more":true}}]
+[
+  {
+    "operation": "list",
+    "args": {},
+    "response": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": { "tools": [{ "name": "lookup" }], "nextCursor": "opaque" }
+    },
+    "expected": { "names": ["lookup"], "more": true }
+  }
+]

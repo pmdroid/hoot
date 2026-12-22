@@ -1465,36 +1465,36 @@ async fn embedded_upgrade_leaves_a_disabled_unknown_planner_disabled(db: PgPool)
         .execute(&db)
         .await?;
     let mut newer: Value =
-        serde_json::from_slice(include_bytes!("../../tests/fixtures/sentry-8ed7874.json"))?;
+        serde_json::from_slice(include_bytes!("../../tests/fixtures/github-8ed7874.json"))?;
     newer["plugin.js"] = json!("/* a build this binary does not know */");
     let payload = serde_json::to_vec(&newer)?;
     let unknown = digest(&payload);
     sqlx::query("INSERT INTO plugin_versions(team_id,plugin_id,digest,payload,publisher,release,source,reviewed,approval)
-        VALUES ($1,'sentry',$2,$3,'embedded',$2,'embedded',true,'null')")
+        VALUES ($1,'github',$2,$3,'embedded',$2,'embedded',true,'null')")
         .bind(team).bind(&unknown).bind(payload).execute(&db).await?;
     sqlx::query("INSERT INTO plugin_installations SELECT team_id,plugin_id,digest,1,1,'disabled' FROM plugin_versions")
         .execute(&db).await?;
 
     initialize(&app).await?;
-    let sentry = "SELECT digest,revision,state FROM plugin_installations WHERE plugin_id='sentry'";
-    let installed: (String, i64, String) = sqlx::query_as(sentry).fetch_one(&db).await?;
+    let github = "SELECT digest,revision,state FROM plugin_installations WHERE plugin_id='github'";
+    let installed: (String, i64, String) = sqlx::query_as(github).fetch_one(&db).await?;
     assert_eq!(installed, (unknown.clone(), 1, "disabled".into()));
     let error = crate::registry::apply(
         &app,
-        &json!({"plugin":"sentry","action":"enable","expected":1,"actor":"admin"}).to_string(),
+        &json!({"plugin":"github","action":"enable","expected":1,"actor":"admin"}).to_string(),
     )
     .await
     .unwrap_err()
     .to_string();
     assert!(error.contains("incompatible embedded version"), "{error}");
-    let installed: (String, i64, String) = sqlx::query_as(sentry).fetch_one(&db).await?;
+    let installed: (String, i64, String) = sqlx::query_as(github).fetch_one(&db).await?;
     assert_eq!(installed, (unknown, 1, "disabled".into()));
     assert!(
         crate::registry::load(&app, None)
             .await?
             .tools
             .registry
-            .get("sentry")
+            .get("github")
             .is_err()
     );
     Ok(())

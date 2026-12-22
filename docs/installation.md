@@ -589,21 +589,11 @@ journalctl -u hoot --since today -o cat --grep 'event="provider.request".*reason
 journalctl -u hoot --since today -o cat --grep 'event="(connection|oauth|credential)\.[a-z]+" outcome="error"'
 ```
 
-**Example: Datadog found no matching logs.** The model was offered `datadog_search_logs`, called it, and Datadog answered with an empty page:
-
-```text
-INFO hoot{instance=hoot-1}:run{run_id=8f0c2b6e-… stage=read attempt=1}:agent: tools offered to the model event="agent.tools" outcome="offered" count=24 tools=…,datadog_search_logs,…
-INFO hoot{instance=hoot-1}:run{run_id=8f0c2b6e-… stage=read attempt=1}:agent: model call event="model.call" model="google/flash" turn=1 attempt=1 outcome="ok" tools_offered=24 tool_calls=1 finish="tool_calls" elapsed_ms=812
-INFO hoot{instance=hoot-1}:run{run_id=8f0c2b6e-… stage=read attempt=1}:agent: provider request event="provider.request" provider="datadog" operation="logs" outcome="empty" count=0 empty=true partial=false replayable=true elapsed_ms=143
-INFO hoot{instance=hoot-1}:run{run_id=8f0c2b6e-… stage=read attempt=1}:agent: tool call event="tool.call" tool="datadog_search_logs" turn=1 outcome="empty" count=0 empty=true partial=false elapsed_ms=151
-INFO hoot{instance=hoot-1}:run{run_id=8f0c2b6e-… stage=read attempt=1}:agent: investigation finished event="agent.run" model="google/flash" outcome="answered" reason="answered_with_tools" tools_offered=24 tool_calls=1 rounds=2 unavailable=0 elapsed_ms=2210
-```
-
 Hoot skips the entire batch if an offered tool has invalid arguments. It can ask for corrections twice per run within the existing request, time and cost limits. Each skipped call still consumes a call slot. The model receives fixed hints paired with the original call IDs and must use fresh IDs. A later `tool.correction` means the model returned an acceptable reply. Check `tool.call` to see which operations actually ran. After two unsuccessful repairs, `model.synthesis` reports `repair_limit` and Hoot asks for a text answer with tools disabled.
 
 Hoot uses existing evidence for identical reads and checks current access before sending it. Reused IDs and repeated draft attempts stop tool use. A correction cannot approve a draft. Authorization and provider failures never trigger argument repair.
 
-If instead `agent.run` shows `reason="model_chose_no_tools"`, the model answered without calling the tool. `model.call outcome="rejected" reason="invalid_arguments" tool="datadog_search_logs"` means Hoot refused the arguments before anything ran. `reason="unauthorized" status=401` or `status=403` on `provider.request` means Datadog refused the request.
+If instead `agent.run` shows `reason="model_chose_no_tools"`, the model answered without calling the tool. `model.call outcome="rejected" reason="invalid_arguments"` means Hoot refused the arguments before anything ran. `reason="unauthorized" status=401` or `status=403` on `provider.request` means the provider refused the request.
 
 **Example: an installed plugin's search timed out.**
 

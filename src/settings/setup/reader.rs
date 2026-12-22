@@ -138,9 +138,9 @@ mod tests {
 
     #[test]
     fn only_pinned_mcp_setup_reads_are_planned_by_the_broker() {
-        assert!(discovers("sentry", "setup_organizations"));
-        assert!(discovers("sentry", "setup_projects"));
         for (plugin, operation) in [
+            ("sentry", "setup_organizations"),
+            ("sentry", "setup_projects"),
             ("sentry", "setup_environments"),
             ("sentry", "organizations"),
             ("sentry", "setup_unknown"),

@@ -4,14 +4,14 @@ The Rust host serves every plugin's [setup manifest](SETUP_MANIFEST.md) entry an
 
 All routes need a dashboard session of a Hoot admin or the owner. `POST` routes also need the `x-csrf-token` header and a same-origin `Origin`, like the rest of the dashboard API. Bodies are JSON, at most 2 MiB. Every route takes an optional `?connection=` query parameter, the named connection of the plugin. It defaults to `shared` and matches `^[a-z0-9][a-z0-9_-]{0,47}$`. Connections never share values, secrets or credentials.
 
-| Method and path                            | Purpose                                            |
-| ------------------------------------------ | -------------------------------------------------- |
-| `GET /api/apps/setup`                      | Every reviewed entry with its redacted settings    |
-| `GET /api/apps/setup/{plugin}`             | One entry with its redacted settings               |
-| `POST /api/apps/setup/{plugin}/options`    | One page of a dynamic dropdown                     |
+| Method and path                            | Purpose                                             |
+| ------------------------------------------ | --------------------------------------------------- |
+| `GET /api/apps/setup`                      | Every reviewed entry with its redacted settings     |
+| `GET /api/apps/setup/{plugin}`             | One entry with its redacted settings                |
+| `POST /api/apps/setup/{plugin}/options`    | One page of a dynamic dropdown                      |
 | `POST /api/apps/setup/{plugin}/test`       | Run the connection test, optionally on unsaved keys |
-| `POST /api/apps/setup/{plugin}/save`       | Validate and save the whole form                   |
-| `POST /api/apps/setup/{plugin}/disconnect` | Delete this connection's settings and API keys     |
+| `POST /api/apps/setup/{plugin}/save`       | Validate and save the whole form                    |
+| `POST /api/apps/setup/{plugin}/disconnect` | Delete this connection's settings and API keys      |
 
 ## Bundled shared connections
 
@@ -22,7 +22,6 @@ Send `values` and `private` with a test to include the selected site and additio
 `POST /api/apps/setup/{plugin}/connect` takes `revision`, `schema_revision`, `auth`, `values` and optional credential `fields`. Omit fields to use an existing client. Encode PEM bytes as base64. Navigate to the same-origin `location` returned by the host. It checks the session and pending authorization before redirecting to the provider. The registered callback URLs remain unchanged. Disconnect removes the shared grant or installation binding. Client configuration can be deleted separately.
 
 For installed public OAuth plugins with a reviewed `auth.oauth.registration`, echo the displayed `callback` in Connect. Hoot compares it to its own callback and never uses the submitted URL as a destination. Omit `fields` to keep a saved client or register one. To supply a verified manual client, confirm replacement first and send `reviewed_client: true` and `fields: { client_id }`. The response contains only the local login location. Automatic registration never grants channel access. See [MCP gateway setup](BUNDLES.md#connect-an-mcp-gateway) for recovery after an uncertain response.
-
 
 ## Reading settings
 
@@ -89,14 +88,14 @@ The response is `{ options: [{ value, label, detail? }], cursor: string | null }
 
 Every error is `{ "error": "<plain text>" }`. Provider responses, plugin exceptions and submitted values never appear in it.
 
-| Status | Meaning                                                                         |
-| ------ | ------------------------------------------------------------------------------- |
-| 400    | Invalid request or value, unknown field, rejected or unavailable option          |
-| 403    | Not an admin, or a missing or wrong CSRF token or origin                         |
-| 404    | Unknown plugin                                                                  |
+| Status | Meaning                                                                            |
+| ------ | ---------------------------------------------------------------------------------- |
+| 400    | Invalid request or value, unknown field, rejected or unavailable option            |
+| 403    | Not an admin, or a missing or wrong CSRF token or origin                           |
+| 404    | Unknown plugin                                                                     |
 | 409    | Stale `revision` or `schema_revision`, an expired candidate, or an inactive plugin |
-| 429    | More than 60 option pages and tests per admin per minute, or too many candidates  |
-| 502    | The read failed, took longer than 10 seconds, or returned an invalid result      |
+| 429    | More than 60 option pages and tests per admin per minute, or too many candidates   |
+| 502    | The read failed, took longer than 10 seconds, or returned an invalid result        |
 
 On 409, reload and show the new state. Do not resubmit automatically.
 

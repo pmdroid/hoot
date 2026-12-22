@@ -83,7 +83,7 @@ pub(super) async fn check(
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn classified_investigations(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
+    let (p, _, requests) = http::fixture(db).await?;
     let replies = |items: Vec<Value>| p.providers.choices.lock().unwrap().extend(items);
     let question = "Investigate PLANTED-QUESTION";
     let cut =
@@ -108,20 +108,23 @@ async fn classified_investigations(db: PgPool) -> Result<()> {
     check(&p, 5, question, "cost_limit", "cost").await?;
     replies(vec![
         batch(&vec![
-            ("linear_list_open_issues", json!({}));
+            ("http_fixture_items", json!({"project":"p1"}));
             p.app.config.limits.resolve(question).calls + 1
         ]),
         cut.clone(),
     ]);
     check(&p, 6, question, "call_limit", "tool operation budget").await?;
     for n in 1..=3 {
-        let mut bad = batch(&[("linear_get_issue", json!({"identifier":["PLANTED-ARG"]}))]);
+        let mut bad = batch(&[(
+            "http_fixture_detail",
+            json!({"project":"p1","id":["PLANTED-ARG"]}),
+        )]);
         bad["message"]["tool_calls"][0]["id"] = json!(format!("invalid-{n}"));
         replies(vec![bad]);
     }
     replies(vec![cut]);
     check(&p, 7, question, "invalid_arguments", "validate").await?;
-    assert!(p.providers.reads.lock().unwrap().is_empty());
+    assert!(requests.lock().unwrap().is_empty());
     p.renderer.fail.store(true, Ordering::Relaxed);
     replies(vec![
         batch(&[
@@ -142,11 +145,9 @@ async fn classified_investigations(db: PgPool) -> Result<()> {
     )
     .await?;
     assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 1);
-    // connection_missing is covered by
-    // standalone_sources_support_native_and_text_only_followups.
-    *p.providers.next_result.lock().unwrap() = Some(json!({"issues":[]}));
+    *p.providers.next_result.lock().unwrap() = Some(json!({"items":[]}));
     replies(vec![
-        batch(&[("sentry_list_issues", json!({"minutes":30}))]),
+        batch(&[("http_fixture_items", json!({"project":"p1"}))]),
         smart_reply("No matching issues."),
     ]);
     check(&p, 10, question, "empty_result", "No matching issues").await?;
