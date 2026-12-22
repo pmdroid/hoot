@@ -300,7 +300,7 @@ async fn service() -> ExitCode {
                 },
                 _ => return ExitCode::FAILURE,
             };
-            match check(file.as_ref(), trust) {
+            match check(file.as_ref(), trust).await {
                 Ok(hash) => println!("{hash}"),
                 Err(_) => {
                     eprintln!("Bundle rejected");

@@ -270,7 +270,7 @@ async fn stage(State(app): State<App>, headers: HeaderMap, Json(input): Json<Sou
             (v.publisher, v.payload, Some(revision), evidence)
         }
     };
-    let v = candidate(source, payload).map_err(|_| invalid())?;
+    let v = candidate(source, payload).await.map_err(|_| invalid())?;
     let id = &v.plugin_id;
     let validated = v.validate().map_err(|_| invalid())?;
     if destination::unresolved(&validated) {
@@ -574,7 +574,7 @@ async fn commit(
     Ok(Json(json!({"revision":revision})))
 }
 
-pub(super) fn candidate(source: String, payload: Vec<u8>) -> Result<Version> {
+pub(super) async fn candidate(source: String, payload: Vec<u8>) -> Result<Version> {
     archive::decode(&payload)?;
     let data: Value = serde_json::from_slice(&payload)?;
     let m = &data["manifest.json"];
@@ -606,7 +606,7 @@ pub(super) fn candidate(source: String, payload: Vec<u8>) -> Result<Version> {
         release: m["version"].as_str().unwrap().into(),
         approval: approval(m)?,
     };
-    snapshot::check(&v, &data)?;
+    snapshot::check(&v, &data).await?;
     Ok(v)
 }
 
@@ -640,10 +640,10 @@ mod tests {
         data
     }
 
-    fn admit(mut data: Value) -> Result<Version> {
+    async fn admit(mut data: Value) -> Result<Version> {
         let setup = &mut data["manifest.json"]["setup"]["plugins"][0];
         setup["revision"] = json!(revision(setup)?);
-        candidate("Local archive".into(), serde_json::to_vec(&data)?)
+        candidate("Local archive".into(), serde_json::to_vec(&data)?).await
     }
 
     #[test]
@@ -667,28 +667,32 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn registration_requires_exact_review_and_matching_setup() -> Result<()> {
+    #[tokio::test]
+    async fn registration_requires_exact_review_and_matching_setup() -> Result<()> {
         for source in ["explicit", "metadata"] {
             let data = bundle(source);
-            let approved = admit(data.clone())?;
+            let approved = admit(data.clone()).await?;
             let mut changed = data.clone();
             let m = &mut changed["manifest.json"];
             let new_url = json!("https://api.queue.example/other");
             m["access"]["plugins"][0]["credential"]["registration"]["registration_endpoint"] =
                 new_url.clone();
-            assert!(admit(changed.clone()).is_err());
+            assert!(admit(changed.clone()).await.is_err());
             changed["manifest.json"]["setup"]["plugins"][0]["auth"][0]["oauth"]["registration"]["registration_endpoint"] =
                 new_url;
-            let mut updated = admit(changed)?;
+            let mut updated = admit(changed).await?;
             updated.approval = approved.approval;
-            assert!(snapshot::check(&updated, &updated.validate()?).is_err());
+            assert!(
+                snapshot::check(&updated, &updated.validate()?)
+                    .await
+                    .is_err()
+            );
         }
         Ok(())
     }
 
-    #[test]
-    fn registration_rejects_unsafe_declarations_even_when_setup_agrees() {
+    #[tokio::test]
+    async fn registration_rejects_unsafe_declarations_even_when_setup_agrees() {
         for (key, value) in [
             ("issuer", "https://other.example"),
             ("issuer", "http://auth.queue.example"),
@@ -705,15 +709,15 @@ mod tests {
             let m = &mut data["manifest.json"];
             m["access"]["plugins"][0]["credential"]["registration"][key] = json!(value);
             m["setup"]["plugins"][0]["auth"][0]["oauth"]["registration"][key] = json!(value);
-            assert!(admit(data).is_err(), "{key}");
+            assert!(admit(data).await.is_err(), "{key}");
         }
         for key in ["pkce", "public_client"] {
             let mut data = bundle("metadata");
             data["manifest.json"]["access"]["plugins"][0]["credential"][key] = json!(false);
-            assert!(admit(data).is_err());
+            assert!(admit(data).await.is_err());
         }
         let mut data = bundle("explicit");
         data["manifest.json"]["setup"]["plugins"][0]["auth"][0]["oauth"]["scopes"] = json!([]);
-        assert!(admit(data).is_err());
+        assert!(admit(data).await.is_err());
     }
 }

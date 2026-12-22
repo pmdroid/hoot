@@ -343,7 +343,7 @@ pub enum Trust<'a> {
         signature: &'a Path,
     },
 }
-pub fn check(path: &Path, trust: Trust<'_>) -> Result<String> {
+pub async fn check(path: &Path, trust: Trust<'_>) -> Result<String> {
     let bytes = read(path, LIMIT)?;
     let digest = hash(&bytes);
     match trust {
@@ -362,6 +362,6 @@ pub fn check(path: &Path, trust: Trust<'_>) -> Result<String> {
         }
     }
     let archive = decode(&bytes)?;
-    crate::plugins::check_registration(&archive.source)?;
+    crate::plugins::check_registration(&archive.source).await?;
     Ok(digest)
 }
