@@ -1103,6 +1103,17 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     assert!(queue::admit(&p.app, &question(1, "U1", "create")).await?);
     let job = queue::claim(&p.app).await?.unwrap();
     let mut worker = p.app.clone();
+    // The gateway's read-only hints alone would ask first. The operator
+    // reviewed these two tools as reads.
+    let reviewed = || {
+        crate::broker::mcp::reads::policy(
+            r#"{"example":{"endpoint":"https://api.example.example/mcp/support","reads":["lookup","search"]}}"#,
+        )
+    };
+    worker.config = Arc::new(Config {
+        mcp_reads: reviewed()?,
+        ..fixtures::config()
+    });
     worker.tools = load(&worker, Some(&job)).await?.tools.clone();
     let call = Invocation {
         plugin: "example".into(),
@@ -1236,11 +1247,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             test_url: Some(format!("{base}/v1/auth/status").parse()?),
             token: zeroize::Zeroizing::new("status-secret".into()),
         }),
-        // The gateway's read-only hints alone would ask first. The operator
-        // reviewed these two tools as reads.
-        mcp_reads: crate::broker::mcp::reads::policy(
-            r#"{"example":{"endpoint":"https://api.example.example/mcp/support","reads":["lookup","search"]}}"#,
-        )?,
+        mcp_reads: reviewed()?,
         ..fixtures::config()
     });
     let mut ask = question(5, "U1", "which tools did the gateway return?");
@@ -1723,13 +1730,15 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
         )]),
         smart_reply("Saved to MEMORY.md."),
     ]);
-    p.ask(
-        4,
-        "U2",
-        "remember this url works <https://cursor.com/agents/bc-123>",
-    )
-    .await?;
+    let draft = p
+        .ask(
+            4,
+            "U2",
+            "remember this url works <https://cursor.com/agents/bc-123>",
+        )
+        .await?;
     assert_eq!(starts.load(Ordering::SeqCst), 1);
+    // The change waits for approval like any other memory change.
     assert!(
         p.slack
             .sent
@@ -1738,7 +1747,15 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
             .last()
             .unwrap()
             .3
-            .contains("Saved to MEMORY.md.")
+            .starts_with("Proposed action\nChange this channel’s MEMORY.md.")
+    );
+    p.ask(5, "U2", &format!("confirm {draft}")).await?;
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert!(
+        p.slack.updates.lock().unwrap().last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("✅ MEMORY.md updated")
     );
     let scope = crate::notes::Scope::channel(&p.app, "C1").unwrap();
     let mut conn = p.app.db.acquire().await?;
