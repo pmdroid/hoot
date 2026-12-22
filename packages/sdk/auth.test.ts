@@ -1,7 +1,21 @@
 import { expect, test } from "bun:test";
 import { auth, authManifest } from "./auth";
-import linear from "../../plugins/linear/auth";
 import { installation, user } from "../../plugins/github/auth";
+
+// A legacy-style OAuth app registration: comma-separated scopes, an extra
+// authorize parameter and no PKCE.
+const legacy = auth.oauth2({
+  id: "legacy_app",
+  provider: "legacy",
+  label: "Legacy OAuth",
+  authorizationUrl: "https://legacy.example.org/oauth/authorize",
+  tokenUrl: "https://api.legacy.example.org/oauth/token",
+  scopes: ["read"],
+  writeScopes: ["write"],
+  separator: ",",
+  params: { actor: "app" },
+  pkce: false,
+});
 
 const example = {
   id: "sample",
@@ -12,11 +26,11 @@ const example = {
   scopes: ["issues:read"],
 };
 
-test("bundled OAuth registrations retain their existing grant options", () => {
-  expect(linear.auth).toEqual({
+test("OAuth registrations retain their declared grant options", () => {
+  expect(legacy.auth).toEqual({
     kind: "oauth2",
-    authorization_url: "https://linear.app/oauth/authorize",
-    token_url: "https://api.linear.app/oauth/token",
+    authorization_url: "https://legacy.example.org/oauth/authorize",
+    token_url: "https://api.legacy.example.org/oauth/token",
     scopes: ["read"],
     write_scopes: ["write"],
     separator: ",",

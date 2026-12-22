@@ -82,8 +82,7 @@ fn digest(tool: &str, call: &Invocation, target: &Value, request: Option<&str>) 
 }
 
 /// Whether approval sends one planner-built mutation the card can be bound
-/// to. A follow-up subscription writes nothing, and the staged handoff sends
-/// only fixed host documents.
+/// to. A follow-up subscription writes nothing.
 fn plans_mutation(app: &App, call: &Invocation) -> bool {
     // Tests without a provider endpoint replace the workflow with a fixture,
     // exactly as `worker::http::run` does.
@@ -92,7 +91,6 @@ fn plans_mutation(app: &App, call: &Invocation) -> bool {
         return false;
     }
     app.tools.workflow(call) == Some(crate::Access::Write)
-        && !crate::settings::personal_oauth::handoff::requested(call)
 }
 
 async fn mutation(app: &App, call: &Invocation, target: &Value) -> Result<Option<Request>> {

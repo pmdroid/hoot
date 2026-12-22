@@ -178,8 +178,6 @@ pub(crate) async fn current(app: &App, w: &Workspace, grant: &Grant) -> Result<(
 /// committed and how a write is confirmed.
 #[derive(Clone, Copy)]
 enum Engine {
-    /// The staging hand-off of a personal write. It confirms its own proposal.
-    Handoff,
     /// A workflow the plugin drives with the workspace credential. The plugin
     /// renders the proposal of a write and the host checks it.
     Workflow,
@@ -207,9 +205,6 @@ enum Keyed {
 
 impl Engine {
     fn select(app: &App, call: &Invocation) -> Self {
-        if settings::personal_oauth::handoff::requested(call) {
-            return Self::Handoff;
-        }
         if app.tools.workflow(call).is_some() {
             return Self::Workflow;
         }
@@ -296,9 +291,6 @@ pub(super) async fn run(
     // future does not nest every engine's state machine. Its Send check
     // would otherwise exceed the compiler's type depth limit.
     let engine: Engined<'_> = match Engine::select(app, call) {
-        Engine::Handoff => Box::pin(settings::personal_oauth::handoff::run(
-            app, job, live, call, grant, commit,
-        )),
         Engine::Workflow => Box::pin(workflow(request)),
         Engine::Brokered(kind) => Box::pin(brokered(request, kind)),
     };

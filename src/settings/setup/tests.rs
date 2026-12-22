@@ -146,7 +146,7 @@ fn base_values() -> Value {
 fn loads_reviewed_manifests_and_fails_closed() {
     let bundled = Registry::bundled().unwrap();
     // Bundled planners are registered even before any plugin declares setup.
-    assert!(bundled.planner("linear").is_some());
+    assert!(bundled.planner("github").is_some());
     let fixtures = include_str!(concat!(env!("OUT_DIR"), "/setup-fixtures.json"));
     let registry = Registry::load(fixtures, &[]).unwrap();
     assert_eq!(registry.entries().len(), 2);
@@ -1388,10 +1388,7 @@ mod pg {
     async fn shared_oauth_return_survives_restart_and_denial(db: PgPool) -> anyhow::Result<()> {
         let app = fixtures::app(db.clone()).await;
         let headers = auth::admin_headers(&app).await;
-        for (plugin, choice, values) in [
-            ("linear", "linear", json!({"writes":true})),
-            ("github", "github_oauth", json!({"owner":"acme"})),
-        ] {
+        for (plugin, choice, values) in [("github", "github_oauth", json!({"owner":"acme"}))] {
             for granted in [false, true] {
                 let rev = crate::workspace(&app).await?.revision;
                 let input = json!({"revision":rev,"schema_revision":app.setup.registry.entry(plugin).unwrap().revision,"auth":choice,"values":values});

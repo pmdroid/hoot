@@ -84,6 +84,11 @@ async fn handle(
                     p.calls.lock().unwrap().push(("datadog".into(), false));
                     return Err(StatusCode::FORBIDDEN);
                 }
+                // A test may plant the next log page.
+                if let Some(planted) = p.next_result.lock().unwrap().take() {
+                    p.calls.lock().unwrap().push(("datadog".into(), false));
+                    return Ok(Json(planted));
+                }
                 include_str!("../../plugins/datadog/fixtures/logs.json")
             } else {
                 include_str!("../../plugins/datadog/fixtures/spans.json")

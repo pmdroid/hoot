@@ -9,7 +9,16 @@ use std::sync::Mutex;
 
 const PLUGIN: &str = "http_fixture";
 const SOURCE: &str = "https://api.fixture.example/v1/projects/p1/items";
-type Requests = Arc<Mutex<Vec<String>>>;
+pub(super) type Requests = Arc<Mutex<Vec<String>>>;
+
+/// How many confirmed creates reached the fixture service.
+pub(super) fn writes(log: &Requests) -> usize {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|uri| *uri == "/v1/projects/p1/items")
+        .count()
+}
 
 fn catalog() -> Result<Arc<agent::Catalog>> {
     let mut manifest: Value = serde_json::from_str(include_str!(concat!(
@@ -25,22 +34,37 @@ fn catalog() -> Result<Arc<agent::Catalog>> {
     Ok(Arc::new(tools))
 }
 
-async fn fixture(db: PgPool) -> Result<(Pilot, App, Requests)> {
-    let mut p = Pilot::new(db.clone()).await?;
+pub(super) async fn fixture(db: PgPool) -> Result<(Pilot, App, Requests)> {
+    let p = Pilot::new(db.clone()).await?;
+    fixture_from(p, db).await
+}
+
+/// The SDK HTTP fixture plugin, installed and granted for reads (`items`)
+/// and writes (`create`) on project `p1` in C1, with its fake service.
+pub(super) async fn fixture_from(mut p: Pilot, db: PgPool) -> Result<(Pilot, App, Requests)> {
     let log = Requests::default();
     let seen = log.clone();
     let replica = db.clone();
+    let fake = p.providers.clone();
     let router = Router::new().fallback(any(move |headers: HeaderMap, uri: Uri, body: String| {
         let db = replica.clone();
         let seen = seen.clone();
+        let fake = fake.clone();
         async move {
             assert_eq!(headers["authorization"], "Bearer token-canary");
             seen.lock().unwrap().push(uri.to_string());
             match uri.to_string().as_str() {
-                "/v1/projects/p1/items?limit=5&state=open" => axum::Json(
-                    json!({"items":[{"id":"a0","private":"hidden-canary"}],"next":"closed"}),
-                )
-                .into_response(),
+                "/v1/projects/p1/items?limit=5&state=open" => {
+                    // A test may hold the list until it releases the shared gate.
+                    let gate = fake.issue_detail_gate.lock().unwrap().clone();
+                    if let Some(gate) = gate {
+                        gate.notified().await;
+                    }
+                    axum::Json(
+                        json!({"items":[{"id":"a0","private":"hidden-canary"}],"next":"closed"}),
+                    )
+                    .into_response()
+                }
                 "/v1/projects/p1/items?limit=5&state=closed" => {
                     axum::Json(json!({"items":[{"id":"a1"}]})).into_response()
                 }
@@ -52,6 +76,7 @@ async fn fixture(db: PgPool) -> Result<(Pilot, App, Requests)> {
                 "/v1/projects/p1/detail?id=a1" => {
                     axum::Json(json!({"title":"First item"})).into_response()
                 }
+
                 "/v1/projects/p1/detail?id=slow" => {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     "late".into_response()
@@ -76,7 +101,13 @@ async fn fixture(db: PgPool) -> Result<(Pilot, App, Requests)> {
                     if body.contains("ambiguous") {
                         "invalid-canary".into_response()
                     } else {
-                        assert_eq!(body, r#"{"title":"draft-canary"}"#);
+                        // Only the confirmed title is ever sent.
+                        let sent: Value = serde_json::from_str(&body).unwrap();
+                        assert!(sent.as_object().is_some_and(|o| o.len() == 1));
+                        if body.contains("canary") {
+                            assert_eq!(body, r#"{"title":"draft-canary"}"#);
+                        }
+                        assert!(sent["title"].is_string());
                         axum::Json(json!({"id":"created"})).into_response()
                     }
                 }
@@ -103,7 +134,7 @@ async fn fixture(db: PgPool) -> Result<(Pilot, App, Requests)> {
         VALUES ('T1',$1,encode(sha256($2),'hex'),$2,'fixture','1','embedded',true,$3)
         RETURNING team_id,plugin_id,digest)
         INSERT INTO plugin_installations SELECT team_id,plugin_id,digest,1,1,'enabled' FROM fixture")
-        .bind(PLUGIN).bind(crate::broker::bundled_source(PLUGIN).unwrap().source.as_bytes())
+        .bind(PLUGIN).bind(crate::registry::fixture_payload(PLUGIN).unwrap())
         .bind(serde_json::from_str::<Value>(FIXTURE_APPROVAL)?).execute(&db).await?;
     fixture_fields(&other, PLUGIN, 1).await?;
     PgStore(other.clone())
@@ -121,7 +152,7 @@ async fn fixture(db: PgPool) -> Result<(Pilot, App, Requests)> {
     Ok((p, other, log))
 }
 
-fn choose(p: &Pilot, name: &str, args: Value) {
+pub(super) fn choose(p: &Pilot, name: &str, args: Value) {
     p.providers
         .choices
         .lock()

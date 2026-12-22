@@ -1211,9 +1211,16 @@ async fn hosted_mcp_writes_ask_by_default_unless_listed(db: PgPool) -> Result<()
                 choices.clear();
                 choices.extend([batch(&[(&note, args)]), smart_reply("Done.")]);
             }
-            let id = p
-                .ask(n, "U1", &format!("{NOTE_TEXT} titled Synthetic note"))
-                .await?;
+            // Each request opens its own thread, so no earlier turn enters it.
+            let mut event = question(n, "U1", &format!("{NOTE_TEXT} titled Synthetic note"));
+            event.ts = format!("400.{n:06}");
+            event.root = event.ts.clone();
+            event.mention = true;
+            assert!(queue::admit(&p.app, &event).await?);
+            let read = p.take(Stage::Read).await?;
+            worker::process(&p.app, &read).await?;
+            p.step(Stage::Send).await?;
+            let id = read.id;
             anyhow::Ok(
                 sqlx::query_scalar::<_, Option<Value>>(
                     "SELECT proposal FROM queue_runs WHERE id=$1",

@@ -215,7 +215,7 @@ async fn smart_scope_and_storage_failure(db: PgPool) -> Result<()> {
     seed(&p, "Goembed lives in sample-api.").await?;
     p.post(
         "/api/settings/activate",
-        json!({"channel":"C3","revision":workspace(&p.app).await?.revision,"sources":["linear"]}),
+        json!({"channel":"C3","revision":workspace(&p.app).await?.revision,"sources":["datadog"]}),
     )
     .await?;
     let mut other = question(1, "U2", "Where is Goembed?");
@@ -250,8 +250,8 @@ async fn smart_scope_and_storage_failure(db: PgPool) -> Result<()> {
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn smart_clarification_and_short_reply(db: PgPool) -> Result<()> {
-    let p = Pilot::fresh(db).await?;
-    p.connected().await?;
+    // A write-capable plugin lets the router clarify instead of staying silent.
+    let (p, _, _) = super::http::fixture_from(Pilot::fresh(db.clone()).await?, db).await?;
     sqlx::query("UPDATE channel_settings SET reply_mode='smart'")
         .execute(&p.app.db)
         .await?;

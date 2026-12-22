@@ -135,6 +135,24 @@ async fn check_private_question(
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn a_plugin_question_reaches_only_the_requester(db: PgPool) -> Result<()> {
+    let (p, _, _) = super::http::fixture(db).await?;
+    // The model never gets to reword the question, so no reply is scripted.
+    p.providers.choices.lock().unwrap().push_back(batch(&[(
+        "http_fixture_choose_team",
+        json!({"project":"p1"}),
+    )]));
+    check_private_question(
+        &p,
+        1,
+        "Create a ticket",
+        "Which Queue team should handle this?",
+    )
+    .await
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn classified_investigations(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     let replies = |items: Vec<Value>| p.providers.choices.lock().unwrap().extend(items);
@@ -208,20 +226,17 @@ async fn classified_investigations(db: PgPool) -> Result<()> {
     p.configure(json!({"provider":"openrouter","model":"google/flash"}))
         .await?;
     p.connected().await?;
-    *p.providers.next_result.lock().unwrap() = Some(json!({"projects":[],"next_cursor":null}));
+    // Datadog answers with an empty log page.
+    *p.providers.next_result.lock().unwrap() = Some(json!({"data":[],"meta":{"status":"done"}}));
     replies(vec![
-        batch(&[("linear_list_projects", json!({}))]),
-        smart_reply("No matching projects."),
+        batch(&[(
+            "datadog_search_logs",
+            json!({"query":"timeout","minutes":30}),
+        )]),
+        smart_reply("No matching logs."),
     ]);
-    check(&p, 10, question, "empty_result", "No matching projects").await?;
-    // A plugin preview that needs more context asks only the requester. The
-    // model never gets to reword the question, so no reply is scripted.
-    replies(vec![batch(&[(
-        "linear_create_issue",
-        json!({"title":"Fix","description":"Timeout"}),
-    )])]);
-    check_private_question(&p, 11, "Create a ticket", "Which team key").await?;
-    // Any other host question still replaces the model's wording in the thread.
+    check(&p, 10, question, "empty_result", "No matching logs").await?;
+    // A host question replaces the model's wording in the thread.
     replies(vec![
         batch(&[(
             "schedule_thread",

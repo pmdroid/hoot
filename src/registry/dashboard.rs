@@ -56,7 +56,7 @@ async fn list(State(app): State<App>, headers: HeaderMap) -> Response {
     WHERE team_id=$1 AND generation=$2 AND expires_at>now() AND expected=coalesce(i.revision,0) ORDER BY expires_at DESC")
     .bind(team).bind(app.config.generation).fetch_all(&app.db).await?;
     let installed = installed_apps(&app).await?;
-    let discovery:Vec<Value>=sqlx::query_scalar(
+    let mut discovery:Vec<Value>=sqlx::query_scalar(
         "WITH cards AS (
             SELECT plugin_id,publisher,release,digest,state,payload,evidence,approval #>> '{signature,key}' AS signer FROM plugin_installations
             JOIN plugin_versions USING(team_id,plugin_id,digest) LEFT JOIN plugin_provenance USING(team_id,plugin_id,digest)
@@ -71,6 +71,10 @@ async fn list(State(app): State<App>, headers: HeaderMap) -> Response {
             'tools',coalesce(json_array_length(m#>'{tools,providers,0,tools}'),0))
             FROM manifests ORDER BY plugin_id,release")
         .bind(team).bind(app.config.generation).fetch_all(&app.db).await?;
+    // A retired bundle's rows stay for older builds but get no card here.
+    discovery.retain(|card| {
+        card["source"] != "embedded" || card["plugin"].as_str().is_some_and(super::ships)
+    });
     let workers:Vec<Option<Value>>=sqlx::query_scalar("SELECT revisions FROM plugin_workers WHERE team_id=$1 AND seen>now()-interval '90 seconds'")
     .bind(team).fetch_all(&app.db).await?;
     let retired = super::retired::list(&app).await?;

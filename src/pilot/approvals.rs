@@ -3,10 +3,15 @@ use crate::queue::edits;
 use std::time::Duration;
 use uuid::Uuid;
 
+/// The generic plugin write these tests stage: the SDK HTTP fixture's
+/// create tool, through the real broker and a fake service (see
+/// [`super::http::fixture`]).
+const CREATE: &str = "http_fixture_create";
+
 async fn proposal(p: &Pilot, n: u32) -> Result<Uuid> {
     p.providers.choices.lock().unwrap().push_back(batch(&[(
-        "linear_create_issue",
-        json!({"team":"ENG","title":"Confidential title"}),
+        CREATE,
+        json!({"project":"p1","title":"Confidential title"}),
     )]));
     p.ask(n, "U2", "Create a test issue").await
 }
@@ -15,8 +20,8 @@ async fn proposal(p: &Pilot, n: u32) -> Result<Uuid> {
 /// turns, Slack thread or memory are attached.
 async fn fresh_proposal(p: &Pilot, n: u32) -> Result<Uuid> {
     p.providers.choices.lock().unwrap().push_back(batch(&[(
-        "linear_create_issue",
-        json!({"team":"ENG","title":"Confidential title"}),
+        CREATE,
+        json!({"project":"p1","title":"Confidential title"}),
     )]));
     let mut event = question(n, "U2", "Create a test issue");
     event.ts = format!("400.{n:06}");
@@ -40,6 +45,12 @@ async fn drafted(p: &Pilot, id: Uuid) -> Result<bool> {
     )
 }
 
+/// A pilot with the HTTP fixture plugin granted for reads and writes in C1.
+async fn writer(db: PgPool) -> Result<(Pilot, super::http::Requests)> {
+    let (p, _, log) = super::http::fixture(db).await?;
+    Ok((p, log))
+}
+
 async fn due(p: &Pilot, id: Uuid) -> Result<()> {
     sqlx::query("UPDATE queue_runs SET proposal_until=clock_timestamp() WHERE id=$1")
         .bind(id)
@@ -56,14 +67,8 @@ async fn approve(p: &Pilot, n: u32, id: Uuid) -> Result<Job> {
     p.take(Stage::Read).await
 }
 
-fn writes(p: &Pilot) -> usize {
-    p.providers
-        .calls
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(_, commit)| *commit)
-        .count()
+fn writes(log: &super::http::Requests) -> usize {
+    super::http::writes(log)
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -71,8 +76,7 @@ fn writes(p: &Pilot) -> usize {
 async fn durable_dm_decision_and_expiry_use_the_exact_requester_and_receipt(
     db: PgPool,
 ) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
+    let (p, log) = writer(db).await?;
     p.slack.durable_approvals.store(true, Ordering::Relaxed);
     let id = proposal(&p, 1).await?;
     let (card, ts): (Value, String) =
@@ -107,7 +111,7 @@ async fn durable_dm_decision_and_expiry_use_the_exact_requester_and_receipt(
     p.step(Stage::Send).await?;
     slack::commit(&p.app, &accepted).await?;
     assert!(queue::claim(&p.app).await?.is_none());
-    assert_eq!(writes(&p), 1);
+    assert_eq!(writes(&log), 1);
     assert!(
         p.slack
             .updates
@@ -135,8 +139,7 @@ async fn durable_dm_decision_and_expiry_use_the_exact_requester_and_receipt(
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn idle_workers_expire_one_card_without_traffic(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
+    let (p, log) = writer(db).await?;
     let id = proposal(&p, 1).await?;
     edits::sweep(&p.app).await?;
     assert!(queue::claim(&p.app).await?.is_none());
@@ -162,7 +165,7 @@ async fn idle_workers_expire_one_card_without_traffic(db: PgPool) -> Result<()> 
     .await?;
     assert_eq!(count, 1);
     p.ask(2, "U2", &format!("confirm {id}")).await?;
-    assert_eq!(writes(&p), 0);
+    assert_eq!(writes(&log), 0);
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
     let edits = p.slack.updates.lock().unwrap();
     assert_eq!(edits.len(), 1);
@@ -178,17 +181,19 @@ async fn idle_workers_expire_one_card_without_traffic(db: PgPool) -> Result<()> 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn interrupted_approval_never_replays_or_expires(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
-    for (n, status) in [(1, None), (3, Some("succeeded")), (5, Some("failed"))] {
+    let (p, log) = writer(db).await?;
+    for (n, status) in [
+        (1, None),
+        (3, Some("succeeded")),
+        (5, Some("failed")),
+        (7, Some("uncertain")),
+    ] {
         let id = proposal(&p, n).await?;
         let stale = approve(&p, n + 1, id).await?;
         if status.is_none() {
-            let mut replica = p.app.clone();
-            replica.tools = crate::registry::load(&p.app, Some(&stale))
-                .await?
-                .tools
-                .clone();
+            // The fixture catalog carries the test broker approval, which
+            // the pinned registry snapshot of a fixture release does not.
+            let replica = p.app.clone();
             let result = actions::decide(
                 &replica,
                 &stale,
@@ -204,7 +209,7 @@ async fn interrupted_approval_never_replays_or_expires(db: PgPool) -> Result<()>
         } else {
             assert!(queue::consume_proposal(&p.app, &stale, id).await?.is_some());
             sqlx::query("INSERT INTO plugin_write_receipts(team_id,receipt_id,plugin_id,connection_id,operation,request_digest,status)
-                VALUES('T1',$1,'linear','shared','create',repeat('a',64),$2)")
+                VALUES('T1',$1,'http_fixture','shared','create',repeat('a',64),$2)")
                 .bind(id.to_string()).bind(status).execute(&p.app.db).await?;
         }
         due(&p, id).await?;
@@ -220,23 +225,27 @@ async fn interrupted_approval_never_replays_or_expires(db: PgPool) -> Result<()>
         assert!(queue::claim(&p.app).await?.is_none());
         let edits = p.slack.updates.lock().unwrap();
         let last = edits.last().unwrap();
-        assert!(last["text"].as_str().unwrap().contains(match status {
-            Some("succeeded") => "Change applied",
-            Some("failed") => "Could not apply",
-            _ => "could not be verified",
-        }));
+        // The interrupted run's write went through the broker, which keeps a
+        // durable succeeded receipt, so the sweep reports it as applied.
+        assert!(
+            last["text"].as_str().unwrap().contains(match status {
+                Some("succeeded") | None => "Change applied",
+                Some("failed") => "Could not apply",
+                _ => "could not be verified",
+            }),
+            "{status:?}: {last}"
+        );
         assert!(!last.to_string().contains("button"));
     }
-    assert_eq!(writes(&p), 1);
-    assert_eq!(p.slack.sent.lock().unwrap().len(), 3);
+    assert_eq!(writes(&log), 1);
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 4);
     Ok(())
 }
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn boundary_retry_and_revoked_actor(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
+    let (p, log) = writer(db).await?;
     let id = proposal(&p, 1).await?;
     let read = approve(&p, 2, id).await?;
     due(&p, id).await?;
@@ -246,7 +255,7 @@ async fn boundary_retry_and_revoked_actor(db: PgPool) -> Result<()> {
         p.slack.updates.lock().unwrap()[0]["text"],
         "Approval expired. Ask again to request a new approval."
     );
-    assert_eq!(writes(&p), 0);
+    assert_eq!(writes(&log), 0);
 
     let id = proposal(&p, 3).await?;
     let read = approve(&p, 4, id).await?;
@@ -271,10 +280,10 @@ async fn boundary_retry_and_revoked_actor(db: PgPool) -> Result<()> {
     let last = edits.last().unwrap();
     assert_eq!(last["text"], "✅ Change applied");
     assert_eq!(last["user"], "U2");
-    for secret in ["Confidential", "ENG-42", "U2", "button"] {
+    for secret in ["Confidential", "created", "U2", "button"] {
         assert!(!last["blocks"].to_string().contains(secret));
     }
-    assert_eq!(writes(&p), 1);
+    assert_eq!(writes(&log), 1);
     assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
     Ok(())
 }
@@ -282,8 +291,7 @@ async fn boundary_retry_and_revoked_actor(db: PgPool) -> Result<()> {
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn recheck_target_installation_and_grants_before_editing(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
+    let (p, log) = writer(db).await?;
     for n in [1, 2, 3] {
         let id = proposal(&p, n).await?;
         due(&p, id).await?;
@@ -319,7 +327,7 @@ async fn recheck_target_installation_and_grants_before_editing(db: PgPool) -> Re
     assert_eq!(edits.len(), 2);
     assert_eq!(edits[1]["text"], "✅ Change applied");
     assert!(!edits[1].to_string().contains("Confidential"));
-    assert_eq!(writes(&p), 1);
+    assert_eq!(writes(&log), 1);
     assert_eq!(p.slack.sent.lock().unwrap().len(), 4);
     Ok(())
 }
@@ -327,8 +335,7 @@ async fn recheck_target_installation_and_grants_before_editing(db: PgPool) -> Re
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn approved_result_resumes_rig_privately(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
+    let (p, log) = writer(db).await?;
     let id = proposal(&p, 1).await?;
     let card: Value = sqlx::query_scalar("SELECT proposal FROM queue_runs WHERE id=$1")
         .bind(id)
@@ -344,7 +351,7 @@ async fn approved_result_resumes_rig_privately(db: PgPool) -> Result<()> {
         .push_back(smart_reply("The tracker returned ENG-42 after approval."));
     worker::process(&p.app, &j).await?;
     p.step(Stage::Send).await?;
-    assert_eq!(writes(&p), 1);
+    assert_eq!(writes(&log), 1);
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
     let last = p.providers.prompts.lock().unwrap().last().unwrap().clone();
     assert!(
@@ -353,8 +360,8 @@ async fn approved_result_resumes_rig_privately(db: PgPool) -> Result<()> {
             .unwrap()
             .iter()
             .any(|m| m["role"] == "tool"
-                && m["tool_call_id"] == "id_linear_create_issue"
-                && m.to_string().contains("ENG-42")),
+                && m["tool_call_id"] == "id_http_fixture_create"
+                && m.to_string().contains("created")),
         "missing tool result"
     );
     assert!(
@@ -375,7 +382,7 @@ async fn approved_result_resumes_rig_privately(db: PgPool) -> Result<()> {
     assert!(queue::admit(&p.app, &reply).await?);
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
-    assert_eq!(writes(&p), 1);
+    assert_eq!(writes(&log), 1);
     assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
     Ok(())
 }
@@ -385,8 +392,7 @@ async fn approved_result_resumes_rig_privately(db: PgPool) -> Result<()> {
 async fn channel_write_defaults_require_confirmation_and_admin_can_opt_in(
     db: PgPool,
 ) -> Result<()> {
-    let p = Pilot::fresh(db).await?;
-    p.connected().await?;
+    let (p, _, log) = super::http::fixture_from(Pilot::fresh(db.clone()).await?, db).await?;
     let read = json!({"channel":"C1"});
     let review = p.post("/api/channel/actions", read.clone()).await?;
     assert_eq!(review["allow_all"], false);
@@ -400,7 +406,7 @@ async fn channel_write_defaults_require_confirmation_and_admin_can_opt_in(
             .fetch_one(&p.app.db)
             .await?
     );
-    assert_eq!(writes(&p), 0);
+    assert_eq!(writes(&log), 0);
 
     // An admin can opt the channel into writes without a preview.
     let saved = p
@@ -412,7 +418,7 @@ async fn channel_write_defaults_require_confirmation_and_admin_can_opt_in(
     assert_eq!(saved["allow_all"], true);
     assert_eq!(saved["after_outside"], json!([]));
     let id = fresh_proposal(&p, 2).await?;
-    assert_eq!(writes(&p), 1);
+    assert_eq!(writes(&log), 1);
     let (draft, receipts): (bool, i64) = sqlx::query_as(
         "SELECT proposal IS NOT NULL,(SELECT count(*) FROM channel_action_runs WHERE run_id=$1)
          FROM queue_runs WHERE id=$1",
@@ -422,22 +428,21 @@ async fn channel_write_defaults_require_confirmation_and_admin_can_opt_in(
     .await?;
     assert_eq!((draft, receipts), (false, 1));
     assert!(!queue::admit(&p.app, &question(2, "U2", "Create a test issue")).await?);
-    assert_eq!(writes(&p), 1);
+    assert_eq!(writes(&log), 1);
 
     // A reply in the first thread carries its earlier turns, which the
     // requester did not type in this message: the channel asks again.
     let id = proposal(&p, 3).await?;
     assert!(drafted(&p, id).await?);
-    assert_eq!(writes(&p), 1);
+    assert_eq!(writes(&log), 1);
     Ok(())
 }
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn a_write_after_a_read_asks_until_an_admin_excepts_the_tool(db: PgPool) -> Result<()> {
-    let p = Pilot::fresh(db).await?;
-    p.connected().await?;
-    let key = "linear/linear_create_issue";
+    let (p, _, log) = super::http::fixture_from(Pilot::fresh(db.clone()).await?, db).await?;
+    let key = "http_fixture/http_fixture_create";
     let review = p
         .post("/api/channel/actions", json!({"channel":"C1"}))
         .await?;
@@ -448,16 +453,13 @@ async fn a_write_after_a_read_asks_until_an_admin_excepts_the_tool(db: PgPool) -
         )
         .await?;
     let read_then_write = |n: u32| {
-        let mut event = question(n, "U2", "List teams and create a test issue");
+        let mut event = question(n, "U2", "List items and create a test item");
         event.ts = format!("400.{n:06}");
         event.root = event.ts.clone();
         event.mention = true;
         p.providers.choices.lock().unwrap().push_back(batch(&[
-            ("linear_list_teams", json!({})),
-            (
-                "linear_create_issue",
-                json!({"team":"ENG","title":"After a read"}),
-            ),
+            ("http_fixture_items", json!({"project":"p1"})),
+            (CREATE, json!({"project":"p1","title":"After a read"})),
         ]));
         event
     };
@@ -467,7 +469,7 @@ async fn a_write_after_a_read_asks_until_an_admin_excepts_the_tool(db: PgPool) -
     let read = p.take(Stage::Read).await?;
     worker::process(&p.app, &read).await?;
     assert!(drafted(&p, read.id).await?);
-    assert_eq!(writes(&p), 0);
+    assert_eq!(writes(&log), 0);
     let card: Value = sqlx::query_scalar("SELECT proposal FROM queue_runs WHERE id=$1")
         .bind(read.id)
         .fetch_one(&p.app.db)
@@ -480,7 +482,7 @@ async fn a_write_after_a_read_asks_until_an_admin_excepts_the_tool(db: PgPool) -
     // The exception is per tool, must be a write this channel has, and is
     // kept by a save from a dashboard that does not know the field.
     let wrong =
-        json!({"channel":"C1","version":open["version"],"after_outside":["linear/unknown"]});
+        json!({"channel":"C1","version":open["version"],"after_outside":["http_fixture/unknown"]});
     let mut req = Request::post("/api/channel/actions")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(wrong.to_string()))?;
@@ -516,7 +518,7 @@ async fn a_write_after_a_read_asks_until_an_admin_excepts_the_tool(db: PgPool) -
     let read = p.take(Stage::Read).await?;
     worker::process(&p.app, &read).await?;
     assert!(!drafted(&p, read.id).await?);
-    assert_eq!(writes(&p), 1);
+    assert_eq!(writes(&log), 1);
 
     // Narrowing the first exception drops what the second can no longer cover.
     let narrowed = p
@@ -532,8 +534,7 @@ async fn a_write_after_a_read_asks_until_an_admin_excepts_the_tool(db: PgPool) -
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn recalled_channel_memory_makes_the_first_write_of_a_thread_ask(db: PgPool) -> Result<()> {
-    let p = Pilot::fresh(db).await?;
-    p.connected().await?;
+    let (p, _, log) = super::http::fixture_from(Pilot::fresh(db.clone()).await?, db).await?;
     let review = p
         .post("/api/channel/actions", json!({"channel":"C1"}))
         .await?;
@@ -545,7 +546,7 @@ async fn recalled_channel_memory_makes_the_first_write_of_a_thread_ask(db: PgPoo
     super::recall::seed(&p, "File every issue in ENG.").await?;
     let id = fresh_proposal(&p, 1).await?;
     assert!(drafted(&p, id).await?);
-    assert_eq!(writes(&p), 0);
+    assert_eq!(writes(&log), 0);
     Ok(())
 }
 
@@ -553,26 +554,25 @@ async fn recalled_channel_memory_makes_the_first_write_of_a_thread_ask(db: PgPoo
 #[ignore = "requires disposable PostgreSQL"]
 async fn outside_content_and_delegated_work_never_get_a_channel_receipt(db: PgPool) -> Result<()> {
     use crate::settings::approvals::reserve;
-    let p = Pilot::fresh(db).await?;
-    p.connected().await?;
-    let key = "linear/linear_create_issue";
+    let (p, _, log) = super::http::fixture_from(Pilot::fresh(db.clone()).await?, db).await?;
+    let key = "http_fixture/http_fixture_create";
     let action = |args: Value, capabilities: &[&str]| crate::tools::Invocation {
         version: crate::tools::INVOCATION_VERSION,
-        plugin: "linear".into(),
+        plugin: "http_fixture".into(),
         revision: "fixture".into(),
-        tool: "linear_create_issue".into(),
-        operation: "Create".into(),
+        tool: CREATE.into(),
+        operation: "create".into(),
         connection: Some("shared".into()),
         args,
         capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
         writes: true,
     };
-    let plain = action(json!({"team":"ENG","title":"Synthetic"}), &[]);
+    let plain = action(json!({"project":"p1","title":"Synthetic"}), &[]);
     let handoff = action(
-        json!({"team":"ENG","title":"Synthetic","delegate_to_paws":true}),
+        json!({"project":"p1","title":"Synthetic","delegate_to_paws":true}),
         &[],
     );
-    let paid = action(json!({"team":"ENG","title":"Paid"}), &["delegate"]);
+    let paid = action(json!({"project":"p1","title":"Paid"}), &["delegate"]);
     let run = |n: u32| {
         let mut event = question(n, "U3", "Create a test issue");
         event.ts = format!("400.{n:06}");
@@ -674,15 +674,14 @@ async fn outside_content_and_delegated_work_never_get_a_channel_receipt(db: PgPo
         .post("/api/channel/actions", json!({"channel":"C1"}))
         .await?;
     assert_eq!(saved["tools"], json!([key]));
-    assert_eq!(writes(&p), 0);
+    assert_eq!(writes(&log), 0);
     Ok(())
 }
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn channel_write_defaults_require_grants_on_both_run_and_channel(db: PgPool) -> Result<()> {
-    let p = Pilot::fresh(db).await?;
-    p.connected().await?;
+    let (p, _, log) = super::http::fixture_from(Pilot::fresh(db.clone()).await?, db).await?;
     let switch = |on| {
         sqlx::query(
             "UPDATE channel_grants SET approved=$1 WHERE channel='C1' AND operation='write'",
@@ -692,12 +691,12 @@ async fn channel_write_defaults_require_grants_on_both_run_and_channel(db: PgPoo
     };
     let action = crate::tools::Invocation {
         version: crate::tools::INVOCATION_VERSION,
-        plugin: "linear".into(),
+        plugin: "http_fixture".into(),
         revision: "fixture".into(),
-        tool: "linear_create_issue".into(),
-        operation: "Create".into(),
+        tool: CREATE.into(),
+        operation: "create".into(),
         connection: Some("shared".into()),
-        args: json!({"team":"ENG","title":"Synthetic"}),
+        args: json!({"project":"p1","title":"Synthetic"}),
         capabilities: vec![],
         writes: true,
     };
@@ -756,7 +755,7 @@ async fn channel_write_defaults_require_grants_on_both_run_and_channel(db: PgPoo
             .await
             .is_err()
     );
-    assert_eq!(writes(&p), 0);
+    assert_eq!(writes(&log), 0);
     Ok(())
 }
 
@@ -765,12 +764,11 @@ async fn channel_write_defaults_require_grants_on_both_run_and_channel(db: PgPoo
 async fn channel_approval_exceptions_require_review_and_do_not_widen_grants(
     db: PgPool,
 ) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
+    let (p, log) = writer(db).await?;
     let review = p
         .post("/api/channel/actions", json!({"channel":"C1"}))
         .await?;
-    let key = "linear/linear_create_issue";
+    let key = "http_fixture/http_fixture_create";
     assert!(
         review["available"]
             .as_array()
@@ -786,7 +784,7 @@ async fn channel_approval_exceptions_require_review_and_do_not_widen_grants(
         .await?;
     assert_eq!(updated["tools"], json!([key]));
     let id = proposal(&p, 1).await?;
-    assert_eq!(writes(&p), 1);
+    assert_eq!(writes(&log), 1);
     assert!(
         sqlx::query_scalar::<_, bool>("SELECT proposal IS NULL FROM queue_runs WHERE id=$1")
             .bind(id)
@@ -805,18 +803,17 @@ async fn channel_approval_exceptions_require_review_and_do_not_widen_grants(
             .fetch_one(&p.app.db)
             .await?
     );
-    assert_eq!(writes(&p), 1);
+    assert_eq!(writes(&log), 1);
     Ok(())
 }
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn admin_can_allow_for_channel_from_private_card(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
+    let (p, log) = writer(db).await?;
     p.providers.choices.lock().unwrap().push_back(batch(&[(
-        "linear_create_issue",
-        json!({"team":"ENG","title":"Admin test"}),
+        CREATE,
+        json!({"project":"p1","title":"Admin test"}),
     )]));
     let id = p.ask(1, "U1", "Create a test issue").await?;
     let (card, ts): (Value, String) =
@@ -824,7 +821,7 @@ async fn admin_can_allow_for_channel_from_private_card(db: PgPool) -> Result<()>
             .bind(id)
             .fetch_one(&p.app.db)
             .await?;
-    assert_eq!(card["always"]["tool"], "linear/linear_create_issue");
+    assert_eq!(card["always"]["tool"], "http_fixture/http_fixture_create");
     let click = json!({"type":"interactive","envelope_id":"admin","payload":{
        "type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":"U1"},
        "container":{"type":"message","channel_id":"C1","is_ephemeral":true,"message_ts":ts},
@@ -833,16 +830,16 @@ async fn admin_can_allow_for_channel_from_private_card(db: PgPool) -> Result<()>
     slack::commit(&p.app, &click).await?;
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
-    assert_eq!(writes(&p), 1);
+    assert_eq!(writes(&log), 1);
     slack::commit(&p.app, &click).await?;
     assert!(queue::claim(&p.app).await?.is_none());
     fresh_proposal(&p, 3).await?;
-    assert_eq!(writes(&p), 2);
+    assert_eq!(writes(&log), 2);
 
     // In the first thread the earlier turns are outside content, so the same
     // tool asks. The card offers no second "always allow" that would not help.
     let id = proposal(&p, 4).await?;
-    assert_eq!(writes(&p), 2);
+    assert_eq!(writes(&log), 2);
     let card: Value = sqlx::query_scalar("SELECT proposal FROM queue_runs WHERE id=$1")
         .bind(id)
         .fetch_one(&p.app.db)
@@ -854,8 +851,7 @@ async fn admin_can_allow_for_channel_from_private_card(db: PgPool) -> Result<()>
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn cancellation_resumes_with_decline(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
+    let (p, log) = writer(db).await?;
     let id = proposal(&p, 1).await?;
     p.providers
         .choices
@@ -867,7 +863,7 @@ async fn cancellation_resumes_with_decline(db: PgPool) -> Result<()> {
     assert!(queue::admit(&p.app, &event).await?);
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
-    assert_eq!(writes(&p), 0);
+    assert_eq!(writes(&log), 0);
     let prompts = p.providers.prompts.lock().unwrap();
     assert!(
         prompts.last().unwrap()["messages"]
@@ -880,17 +876,13 @@ async fn cancellation_resumes_with_decline(db: PgPool) -> Result<()> {
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn successive_plugin_writes_get_distinct_private_approvals(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
+    let (p, log) = writer(db).await?;
     let id = proposal(&p, 1).await?;
-    let mut next = batch(&[(
-        "linear_create_issue",
-        json!({"team":"ENG","title":"Another issue"}),
-    )]);
+    let mut next = batch(&[(CREATE, json!({"project":"p1","title":"Another issue"}))]);
     next["message"]["tool_calls"][0]["id"] = json!("second-write");
     p.providers.choices.lock().unwrap().push_back(next);
     let second = p.ask(2, "U2", &format!("confirm {id}")).await?;
-    assert_eq!(writes(&p), 1);
+    assert_eq!(writes(&log), 1);
     let card: Value = sqlx::query_scalar("SELECT proposal FROM queue_runs WHERE id=$1")
         .bind(second)
         .fetch_one(&p.app.db)
@@ -907,7 +899,7 @@ async fn successive_plugin_writes_get_distinct_private_approvals(db: PgPool) -> 
         .unwrap()
         .push_back(smart_reply("Both done."));
     p.ask(3, "U2", &format!("confirm {second}")).await?;
-    assert_eq!(writes(&p), 2);
+    assert_eq!(writes(&log), 2);
     assert!(
         p.slack.updates.lock().unwrap().last().unwrap()["blocks"]
             .to_string()
@@ -919,14 +911,13 @@ async fn successive_plugin_writes_get_distinct_private_approvals(db: PgPool) -> 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn broken_checkpoint_reports_the_gap_privately(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
+    let (p, log) = writer(db).await?;
     let id = proposal(&p, 1).await?;
     sqlx::query("UPDATE queue_runs SET proposal=jsonb_set(proposal,'{rig_run}',to_jsonb('invalid'::text)) WHERE id=$1").bind(id).execute(&p.app.db).await?;
     let j = approve(&p, 2, id).await?;
     worker::process(&p.app, &j).await?;
     p.step(Stage::Send).await?;
-    assert_eq!(writes(&p), 1);
+    assert_eq!(writes(&log), 1);
     let edits = p.slack.updates.lock().unwrap();
     let last = edits.last().unwrap();
     assert_eq!(last["user"], "U2");
@@ -947,8 +938,7 @@ async fn broken_checkpoint_reports_the_gap_privately(db: PgPool) -> Result<()> {
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn approval_resume_stops_when_memory_document_changes(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
+    let (p, log) = writer(db).await?;
     p.providers
         .choices
         .lock()
@@ -957,8 +947,8 @@ async fn approval_resume_stops_when_memory_document_changes(db: PgPool) -> Resul
     p.ask(1, "U1", "Where does Goembed live?").await?;
     let pin = super::recall::seed(&p, "Goembed lives in sample-api.").await?;
     p.providers.choices.lock().unwrap().push_back(batch(&[(
-        "linear_create_issue",
-        json!({"team":"ENG","title":"Confidential title"}),
+        CREATE,
+        json!({"project":"p1","title":"Confidential title"}),
     )]));
     let id = p.ask(2, "U2", "Create a test issue about Goembed").await?;
     assert!(
@@ -988,7 +978,7 @@ async fn approval_resume_stops_when_memory_document_changes(db: PgPool) -> Resul
     let job = approve(&p, 3, id).await?;
     worker::process(&p.app, &job).await?;
     p.step(Stage::Send).await?;
-    assert_eq!(writes(&p), 1);
+    assert_eq!(writes(&log), 1);
     assert!(p.providers.prompts.lock().unwrap().is_empty());
     let edits = p.slack.updates.lock().unwrap();
     let last = edits.last().unwrap();
@@ -1000,8 +990,7 @@ async fn approval_resume_stops_when_memory_document_changes(db: PgPool) -> Resul
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn thread_wake_uses_latest_turn_once(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
+    let (p, _) = writer(db).await?;
     p.providers.choices.lock().unwrap().push_back(batch(&[(
         "schedule_thread",
         json!({"delay_seconds":900,"prompt":"Check the build again"}),
@@ -1056,7 +1045,7 @@ async fn thread_wake_uses_latest_turn_once(db: PgPool) -> Result<()> {
         "memory_write",
         "memory_edit",
         "memory_append",
-        "linear_create_issue",
+        CREATE,
         "slack_set_response_mode",
     ] {
         assert!(
@@ -1123,35 +1112,31 @@ async fn thread_wake_respects_mute_and_requester(db: PgPool) -> Result<()> {
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn mixed_batch_approval_keeps_read_and_resumes_once(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
+    let (p, log) = writer(db).await?;
     p.providers.choices.lock().unwrap().push_back(batch(&[
-        ("linear_list_teams", json!({})),
-        (
-            "linear_create_issue",
-            json!({"team":"ENG","title":"Mixed batch"}),
-        ),
-        ("linear_list_projects", json!({})),
+        ("http_fixture_items", json!({"project":"p1"})),
+        (CREATE, json!({"project":"p1","title":"Mixed batch"})),
+        ("http_fixture_detail", json!({"project":"p1","id":"a1"})),
     ]));
     let id = p
         .ask(
             1,
             "U2",
-            "List Linear teams, create a test issue and list projects",
+            "List the items, create a test item and read the first one",
         )
         .await?;
     p.providers
         .choices
         .lock()
         .unwrap()
-        .push_back(smart_reply("Created ENG-42 for Engineering."));
+        .push_back(smart_reply("Created the item after the first read."));
     p.ask(2, "U2", &format!("confirm {id}")).await?;
-    assert_eq!(writes(&p), 1);
+    assert_eq!(writes(&log), 1);
     let last = p.providers.prompts.lock().unwrap().last().unwrap().clone();
     for (id, value) in [
-        ("id_linear_list_teams", "Engineering"),
-        ("id_linear_create_issue", "ENG-42"),
-        ("id_linear_list_projects", "Deferred"),
+        ("id_http_fixture_items", "a0"),
+        ("id_http_fixture_create", "created"),
+        ("id_http_fixture_detail", "Deferred"),
     ] {
         assert!(
             last["messages"]
@@ -1167,128 +1152,26 @@ async fn mixed_batch_approval_keeps_read_and_resumes_once(db: PgPool) -> Result<
     assert!(
         p.slack.updates.lock().unwrap().last().unwrap()["blocks"]
             .to_string()
-            .contains("Created ENG-42")
+            .contains("Created the item")
     );
     Ok(())
 }
 
-#[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL"]
-async fn linear_preview_keeps_project_choice_while_waiting_for_team(db: PgPool) -> Result<()> {
-    const PROJECT: &str = "47ebcb71-012d-415c-8c28-46158ce51c39";
-    let p = Pilot::new(db.clone()).await?;
-    p.connected().await?;
-    p.slack.supports_choices.store(true, Ordering::Relaxed);
-    p.slack.durable_approvals.store(true, Ordering::Relaxed);
-    let prepare = |args: Value, result: Value| {
-        p.providers
-            .choices
-            .lock()
-            .unwrap()
-            .push_back(batch(&[("linear_create_issue", args)]));
-        *p.providers.next_result.lock().unwrap() = Some(result);
-    };
-    let selection = |block: Value| {
-        json!({"type":"interactive","envelope_id":"picker",
-        "payload":{"type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":"U2"},
-        "container":{"type":"message","is_ephemeral":false,"channel_id":"DU2","message_ts":"123.000999"},
-        "actions":[{"type":"static_select","action_id":"hoot_choose","block_id":block,"selected_option":{"value":"0"}}]}})
-    };
-    prepare(
-        json!({"project":"Launch","title":"Refine the release"}),
-        json!({"clarification":"Which Launch project?","choices":[
-            {"label":"Launch Platform","value":PROJECT},
-            {"label":"Launch Desktop","value":"b13262a5-3e40-4721-bad3-28f21bc3898e"}
-        ]}),
-    );
-    assert!(queue::admit(&p.app, &question(1, "U2", "Create an issue for Launch")).await?);
-    let first = p.take(Stage::Read).await?;
-    worker::process(&p.app, &first).await?;
-    let first_block = p.slack.choice_cards.lock().unwrap()[0].3[1]["block_id"].clone();
-    assert_eq!(writes(&p), 0);
-    crate::slack::commit(&p.app, &selection(first_block.clone())).await?;
-
-    prepare(
-        json!({"project":PROJECT,"title":"Refine the release"}),
-        json!({"clarification":"Which team owns this project issue?","choices":[
-            {"label":"Engineering","value":"ENG"}, {"label":"Operations","value":"OPS"}
-        ]}),
-    );
-    let second = p.take(Stage::Read).await?;
-    assert_eq!(second.id, first.id);
-    worker::process(&p.app, &second).await?;
-    let second_block = p.slack.choice_cards.lock().unwrap()[1].3[1]["block_id"].clone();
-    assert_ne!(second_block, first_block);
-    crate::slack::commit(&p.app, &selection(first_block)).await?;
-    let waiting: bool = sqlx::query_scalar(
-        "SELECT stage='read' AND token IS NULL AND ready_at>now() AND mcp_selected IS NULL
-                AND mcp_choice IS NULL AND mcp_delivery_channel='DU2'
-         FROM queue_runs WHERE id=$1",
-    )
-    .bind(first.id)
-    .fetch_one(&db)
-    .await?;
-    assert!(
-        waiting,
-        "stale first-card click must leave the same run parked for its second choice"
-    );
-    crate::slack::commit(&p.app, &selection(second_block)).await?;
-
-    let verified_target = json!({"project":PROJECT,"project_name":"Launch Platform",
-        "team":"ENG","team_id":"88be0f32-94bf-4c30-bf6f-31b9e7030a0c"});
-    prepare(
-        json!({"project":PROJECT,"team":"ENG","title":"Refine the release"}),
-        verified_target.clone(),
-    );
-    let resumed = p.take(Stage::Read).await?;
-    assert_eq!(resumed.id, first.id);
-    worker::process(&p.app, &resumed).await?;
-    assert!(p.providers.prompts.lock().unwrap().iter().any(|prompt| {
-        prompt["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|message| {
-                message["content"].as_str().is_some_and(|text| {
-                    text.contains("Verified choice made by the requester")
-                        && text.contains(&format!("\"value\":\"{PROJECT}\""))
-                        && text.contains("\"value\":\"ENG\"")
-                })
-            })
-    }));
-    assert_eq!(writes(&p), 0);
-    p.step(Stage::Send).await?;
-    let stored_target: Value =
-        sqlx::query_scalar("SELECT proposal->'target' FROM queue_runs WHERE id=$1")
-            .bind(first.id)
-            .fetch_one(&db)
-            .await?;
-    assert_eq!(stored_target, verified_target);
-    // Confirmation first reads the destination again. Return the same
-    // project/team from the fixture; its default project is unrelated.
-    *p.providers.next_result.lock().unwrap() = Some(verified_target);
-    p.confirm_private_proposal(first.id, "U2", "DU2").await?;
-    assert_eq!(writes(&p), 1);
-    let calls = p.providers.calls.lock().unwrap();
-    assert!(calls.ends_with(&[("linear".into(), false), ("linear".into(), true)]));
-    Ok(())
-}
-
-#[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL"]
-async fn staged_linear_handoff_uses_personal_actor_and_records_verified_origin(
-    db: PgPool,
-) -> Result<()> {
+/// A fake Linear GraphQL endpoint for the personal handoff. It accepts only
+/// the requester's personal token and the reviewed documents, commits one
+/// issue and then loses the successful mutation response, so the host must
+/// read the claimed UUID and never resubmit. Returns the observed issue and
+/// the mutation count.
+async fn handoff_linear(
+    p: &mut Pilot,
+) -> Result<(
+    std::sync::Arc<std::sync::Mutex<Option<Value>>>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+)> {
     use anyhow::Context;
     use axum::{Json, Router, http::HeaderMap, response::IntoResponse, routing::post};
     use std::sync::{Arc, Mutex, atomic::AtomicUsize};
-
-    let mut p = Pilot::new(db.clone()).await?;
-    p.connected().await?;
-    let (binding, workspace, project) =
-        crate::paws_webhooks::paired_origin_fixture_for_linear(&p.app).await;
-    crate::settings::personal_oauth::handoff::fixture(&mut p.app, binding, workspace, project)
-        .await?;
     let issue_state = Arc::new(Mutex::new(None::<Value>));
     let writes = Arc::new(AtomicUsize::new(0));
     let observed = issue_state.clone();
@@ -1344,12 +1227,29 @@ async fn staged_linear_handoff_uses_personal_actor_and_records_verified_origin(
     Arc::get_mut(&mut p.app.setup)
         .context("fixture setup has other owners")?
         .endpoint = Some(url);
+    Ok((issue_state, writes, task))
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn staged_linear_handoff_uses_personal_actor_and_records_verified_origin(
+    db: PgPool,
+) -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    // No shared Linear connection, plugin or channel grant: the host-owned
+    // handoff runs only as the requester's own linked Linear account.
+    let mut p = Pilot::new(db.clone()).await?;
+    let (binding, workspace, project) =
+        crate::paws_webhooks::paired_origin_fixture_for_linear(&p.app).await;
+    crate::settings::personal_oauth::handoff::fixture(&mut p.app, binding, workspace, project)
+        .await?;
+    let (issue_state, writes, task) = handoff_linear(&mut p).await?;
+    let human = Uuid::from_u128(105);
+    let org = Uuid::from_u128(101);
     p.providers.choices.lock().unwrap().push_back(batch(&[(
-        "linear_create_issue",
-        json!({
-            "team":"ENG","project":linear_project,"title":"Synthetic Linear handoff",
-            "description":"Test only","delegate_to_paws":true,
-        }),
+        "linear_delegate_to_paws",
+        json!({"title":"Synthetic Linear handoff","description":"Test only"}),
     )]));
     let original = p
         .ask(1, "U2", "File and delegate the synthetic issue to Paws")
@@ -1385,9 +1285,14 @@ async fn staged_linear_handoff_uses_personal_actor_and_records_verified_origin(
     assert_eq!(persisted.3, human);
     assert_eq!(persisted.4, org);
     assert_eq!(
-        persisted.5, 17,
-        "personal settings revision differs from channel credentials"
+        persisted.5, 1,
+        "the personal connection is host-owned, not a shared plugin revision"
     );
+    let shared: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM connection_credentials WHERE provider='linear'")
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(shared, 0, "no shared Linear credential is needed or used");
     p.ask(4, "U2", &format!("confirm {original}")).await?;
     assert_eq!(
         writes.load(Ordering::SeqCst),
@@ -1401,9 +1306,8 @@ async fn staged_linear_handoff_uses_personal_actor_and_records_verified_origin(
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn write_card_is_host_rendered_and_approval_is_bound_to_the_call(db: PgPool) -> Result<()> {
-    let (log, _guard) = crate::telemetry::capture::Capture::start();
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
+    let (events, _guard) = crate::telemetry::capture::Capture::start();
+    let (p, log) = writer(db).await?;
     let last_edit = |p: &Pilot| {
         p.slack.updates.lock().unwrap().last().unwrap()["text"]
             .as_str()
@@ -1421,7 +1325,12 @@ async fn write_card_is_host_rendered_and_approval_is_bound_to_the_call(db: PgPoo
             // The card is the call itself: app, tool, arguments and the
             // resolved target. The plugin's own sentence is not on it.
             let text = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
-            assert!(text.starts_with("Proposed action\nLinear · linear_create_issue\nArguments\n• team: ENG\n• title: Confidential title\nResolved target\n"), "{text}");
+            assert!(
+                text.contains(
+                    "· http_fixture_create\nArguments\n• project: p1\n• title: Confidential title\n"
+                ),
+                "{text}"
+            );
             assert!(text.contains("\n• team_id: team\n"), "{text}");
             assert!(!text.contains("Create a Linear issue"), "{text}");
             let digest: String = sqlx::query_scalar(
@@ -1443,9 +1352,9 @@ async fn write_card_is_host_rendered_and_approval_is_bound_to_the_call(db: PgPoo
             last_edit(&p).contains("no longer matches the action you approved"),
             "{path}"
         );
-        assert_eq!(writes(&p), 0, "{path}");
+        assert_eq!(writes(&log), 0, "{path}");
     }
-    let refused = log.named("run.confirm");
+    let refused = events.named("run.confirm");
     for reason in ["call_changed", "unbound_proposal"] {
         assert!(
             refused
@@ -1458,85 +1367,67 @@ async fn write_card_is_host_rendered_and_approval_is_bound_to_the_call(db: PgPoo
     // The unchanged call still runs.
     let id = proposal(&p, 9).await?;
     p.ask(10, "U2", &format!("confirm {id}")).await?;
-    assert_eq!(writes(&p), 1);
+    assert_eq!(writes(&log), 1);
     assert!(last_edit(&p).starts_with("✅"));
     Ok(())
 }
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn workflow_card_shows_the_planned_mutation_and_only_that_is_sent(db: PgPool) -> Result<()> {
-    let mut p = Pilot::new(db).await?;
-    p.connected().await?;
-    const ISSUE: &str = "11111111-2222-4333-8444-555555555555";
-    let mutations = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
-    let seen = mutations.clone();
-    let router = axum::Router::new().route(
-        "/",
-        axum::routing::post(move |body: String| {
-            let seen = seen.clone();
-            async move {
-                if body.contains("mutation") {
-                    seen.lock().unwrap().push(serde_json::from_str(&body).unwrap());
-                    return axum::Json(json!({"errors":[{"message":"uncertain"}]}));
-                }
-                axum::Json(json!({"data":{"issue":{"identifier":"ENG-42","id":ISSUE,"title":"Fix","project":null,"url":"https://linear.app/team/issue/ENG-42","state":{"name":"Todo"},"team":{"key":"ENG","states":{"nodes":[{"id":ISSUE,"name":"Done"}]}}}}}))
-            }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    Arc::get_mut(&mut p.app.setup).unwrap().endpoint =
-        Some(format!("http://{}", listener.local_addr()?));
-    p.app.http = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let propose = |n: u32| {
-        let change = batch(&[(
-            "linear_update_status",
-            json!({"identifier":"ENG-42","status":"Done"}),
-        )]);
-        p.providers.choices.lock().unwrap().push_back(change);
-        p.ask(n, "U1", "Mark ENG-42 done")
-    };
-    let id = propose(1).await?;
-    let text = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
-    assert!(text.contains("· linear_update_status\nArguments\n• identifier: ENG-42\n• status: Done\nResolved target\n"), "{text}");
-    assert!(
-        text.contains("\nRequest sent on approval · POST "),
-        "{text}"
-    );
-    assert!(text.contains("\n• operation: issueUpdate\n"), "{text}");
-    assert!(text.contains("stateId"), "{text}");
-    let bound: String =
-        sqlx::query_scalar("SELECT proposal#>>'{confirm,request}' FROM queue_runs WHERE id=$1")
-            .bind(id)
-            .fetch_one(&p.app.db)
-            .await?;
-    assert_eq!(bound.len(), 64);
-    // A card bound to another mutation is refused before anything is sent.
-    sqlx::query(
-        "UPDATE queue_runs SET proposal=jsonb_set(proposal,'{confirm,request}',$2) WHERE id=$1",
+async fn linear_handoff_asks_even_where_the_channel_allows_all_writes(db: PgPool) -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let mut p = Pilot::new(db.clone()).await?;
+    let review = p
+        .post("/api/channel/actions", json!({"channel":"C1"}))
+        .await?;
+    p.post(
+        "/api/channel/actions",
+        json!({"channel":"C1","version":review["version"],"allow_all":true,"tools":[]}),
     )
-    .bind(id)
-    .bind(json!("0".repeat(64)))
-    .execute(&p.app.db)
     .await?;
-    p.ask(2, "U1", &format!("confirm {id}")).await?;
-    let edit = |p: &Pilot| {
-        p.slack.updates.lock().unwrap().last().unwrap()["text"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    };
-    assert!(edit(&p).contains("no longer matches"), "{}", edit(&p));
-    assert!(mutations.lock().unwrap().is_empty());
-    let id = propose(3).await?;
-    p.ask(4, "U1", &format!("confirm {id}")).await?;
-    let sent = mutations.lock().unwrap().clone();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0]["variables"]["input"]["stateId"], ISSUE);
-    assert!(edit(&p).contains("won’t retry"), "{}", edit(&p));
+    let (binding, workspace, project) =
+        crate::paws_webhooks::paired_origin_fixture_for_linear(&p.app).await;
+    crate::settings::personal_oauth::handoff::fixture(&mut p.app, binding, workspace, project)
+        .await?;
+    // The fake endpoint replaces every provider origin, so start it last.
+    let (_, writes, task) = handoff_linear(&mut p).await?;
+    p.providers.choices.lock().unwrap().push_back(batch(&[(
+        "linear_delegate_to_paws",
+        json!({"title":"Synthetic Linear handoff","description":"Test only"}),
+    )]));
+    let id = p
+        .ask(1, "U2", "File and delegate the synthetic issue to Paws")
+        .await?;
+    assert_eq!(writes.load(Ordering::SeqCst), 0, "waits for confirmation");
+    let card: Value = sqlx::query_scalar("SELECT proposal FROM queue_runs WHERE id=$1")
+        .bind(id)
+        .fetch_one(&db)
+        .await?;
+    assert!(card["action"]["Handoff"].is_object());
+    assert!(card["always"].is_null());
+    let offered = p.providers.prompts.lock().unwrap().iter().any(|prompt| {
+        prompt["tools"].as_array().is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|t| t["function"]["name"] == "linear_delegate_to_paws")
+        })
+    });
+    assert!(offered, "offered in the configured channel");
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Linear delegated ENG-42."));
+    p.ask(2, "U2", &format!("confirm {id}")).await?;
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    let origins: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM linear_paws_notification_origins WHERE binding_id=$1 AND actor='U2'",
+    )
+    .bind(binding)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(origins, 1);
+    task.abort();
     Ok(())
 }

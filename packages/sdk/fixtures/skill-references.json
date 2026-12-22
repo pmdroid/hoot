@@ -123,48 +123,6 @@
       ]
     }
   ],
-  "linear": [
-    {
-      "name": "linear",
-      "instructions": "./SKILL.md",
-      "tools": [
-        "linear_list_teams",
-        "linear_list_projects",
-        "linear_get_project",
-        "linear_list_open_issues",
-        "linear_search_issue_titles",
-        "linear_get_issue"
-      ]
-    },
-    {
-      "name": "draft_change",
-      "instructions": "./skills/draft-change.md",
-      "tools": [
-        "linear_list_teams",
-        "linear_list_projects",
-        "linear_search_issue_titles",
-        "linear_get_issue",
-        "linear_create_issue",
-        "linear_add_comment",
-        "linear_update_status"
-      ]
-    },
-    {
-      "name": "delegate_to_paws",
-      "instructions": "./skills/delegate-to-paws.md",
-      "tools": [
-        "linear_create_issue"
-      ]
-    },
-    {
-      "name": "follow",
-      "instructions": "./skills/follow.md",
-      "tools": [
-        "linear_get_issue",
-        "linear_follow_issue"
-      ]
-    }
-  ],
   "sentry": [
     {
       "name": "sentry",

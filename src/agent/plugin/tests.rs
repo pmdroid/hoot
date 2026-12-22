@@ -1,6 +1,6 @@
 use super::fake::Host;
 use super::*;
-use crate::{App, Job, Stage, fixtures, fixtures::granted};
+use crate::{App, Job, Stage, fixtures};
 use serde_json::json;
 use std::collections::BTreeSet;
 
@@ -18,8 +18,16 @@ fn tools_of<'a>(m: &'a mut Value, provider: &str) -> &'a mut Vec<Value> {
 }
 
 fn tool<'a>(m: &'a mut Value, name: &str) -> &'a mut Value {
-    let provider = name.split('_').next().unwrap();
-    tools_of(m, provider)
+    let provider = m["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .filter(|id| name.starts_with(&format!("{id}_")))
+        .max_by_key(|id| id.len())
+        .unwrap()
+        .to_owned();
+    tools_of(m, &provider)
         .iter_mut()
         .find(|t| t["name"] == name)
         .unwrap()
@@ -28,9 +36,9 @@ fn tool<'a>(m: &'a mut Value, name: &str) -> &'a mut Value {
 pub(crate) mod generic;
 
 /// The SDK fixtures from `packages/sdk/fixtures`, retargeted at host
-/// bindings. The GraphQL fixture becomes a Linear provider with new names,
-/// and Datadog gains `datadog_recent_errors`, which no Rust code declares.
-/// The generic memo fixture is left out here; see [`generic`].
+/// bindings. Datadog gains `datadog_recent_errors`, which no Rust code
+/// declares. The GraphQL fixture keeps its SDK names. The generic memo
+/// fixture is left out here; see [`generic`].
 pub(crate) fn manifest() -> Value {
     let mut m: Value = serde_json::from_str(FIXTURES).unwrap();
     m["providers"]
@@ -46,34 +54,41 @@ pub(crate) fn manifest() -> Value {
     extra["example"] = json!({"minutes":30,"query":"error","service":"api"});
     extra["parameters"]["examples"] = json!([extra["example"]]);
     tools_of(&mut m, "datadog").push(extra);
-
-    let gql = m["providers"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|p| p["id"] == "graphql_fixture")
-        .unwrap();
-    gql["id"] = json!("linear");
-    gql["display_name"] = json!("Linear");
-    gql["legacy"] = json!([{"name":"linear_lookup_issues","tool":"linear_find_issues"}]);
-    for t in gql["tools"].as_array_mut().unwrap() {
-        let (local, caps) = if t["operation"] == "Search" {
-            ("find_issues", json!(["linear"]))
+    // The SDK GraphQL fixture declares no output schemas, which the host
+    // requires of a generic tool. Give each a small closed one.
+    for t in tools_of(&mut m, "graphql_fixture") {
+        let issue = json!({"type":"object","additionalProperties":false,
+            "properties":{"identifier":{"type":"string","maxLength":40},"title":{"type":"string","maxLength":200}},
+            "required":["identifier","title"]});
+        t["output"] = if t["operation"] == "Search" {
+            json!({"type":"object","additionalProperties":false,
+                "properties":{"issues":{"type":"array","maxItems":10,"items":issue},"more":{"type":"boolean"}},
+                "required":["issues","more"]})
         } else {
-            ("draft_comment", json!(["linear", "writer"]))
+            // A byte budget like the host-typed comment bodies, so the
+            // byte-limit checks below have something to enforce.
+            t["parameters"]["properties"]["body"]["x-maxUtf8Bytes"] = json!(1500);
+            json!({"type":"object","additionalProperties":false,
+                "properties":{"identifier":{"type":"string","maxLength":40}},"required":["identifier"]})
         };
-        let original = linear::declared()
-            .into_iter()
-            .find(|d| d["operation"] == t["operation"])
-            .unwrap();
-        for key in ["parameters", "output", "preview"] {
-            t[key] = original[key].clone();
-        }
-        t["name"] = json!(format!("linear_{local}"));
-        t["local_name"] = json!(local);
-        t["capabilities"] = caps;
     }
+
     m
+}
+
+/// The offline grants for `w`, with the legacy Linear test switches
+/// (`linear_scope`, `linear_writes`) granting the SDK GraphQL fixture.
+pub(crate) fn granted(w: Workspace) -> Workspace {
+    let mut w = fixtures::granted(w);
+    for g in w.grants.0.iter_mut().filter(|g| g.plugin == "linear") {
+        g.plugin = "graphql_fixture".into();
+        for c in &mut g.capabilities {
+            if c == "linear" {
+                *c = "fixture".into();
+            }
+        }
+    }
+    w
 }
 
 fn catalog(m: &Value) -> Arc<Catalog> {
@@ -150,8 +165,8 @@ async fn a_fixture_adds_tools_for_approved_operations_without_rust_tools() {
             "datadog_recent_errors",
             "datadog_search_logs",
             "datadog_search_traces",
-            "linear_draft_comment",
-            "linear_find_issues",
+            "graphql_fixture_comment",
+            "graphql_fixture_search_issues",
         ])
     );
     let host = Host::new(workspace());
@@ -170,8 +185,10 @@ async fn a_fixture_adds_tools_for_approved_operations_without_rust_tools() {
 
     let args = json!({"query":"timeout","minutes":30,"service":"api"});
     call(&tools, "datadog_recent_errors", args).await.unwrap();
+    // The GraphQL fixture has no reviewed broker declaration, so its planner
+    // runs offline and cannot complete; the dispatched call is still recorded.
     let draft = json!({"identifier":"ENG-7","body":"Seen again"});
-    call(&tools, "linear_draft_comment", draft).await.unwrap();
+    let _ = call(&tools, "graphql_fixture_comment", draft).await;
     let calls = host.calls.lock().unwrap().clone();
     let log: Value = serde_json::from_str(&calls[0]).unwrap();
     assert_eq!(log["operation"], "logs");
@@ -184,7 +201,7 @@ async fn a_fixture_adds_tools_for_approved_operations_without_rust_tools() {
     // The write keeps the host's confirmation path: Comment is a preview.
     let comment = tools
         .iter()
-        .find(|t| t.name().as_str() == "linear_draft_comment")
+        .find(|t| t.name().as_str() == "graphql_fixture_comment")
         .unwrap();
     assert_eq!(comment.definition().annotations.read_only_hint, Some(false));
 }
@@ -208,9 +225,9 @@ async fn invalid_arguments_never_reach_the_host() {
             "datadog_query_metrics",
             json!({"metric":"a","aggregation":"p99","minutes":5}),
         ),
-        ("linear_find_issues", json!({"query":"   "})),
+        ("graphql_fixture_search_issues", json!({"query":"   "})),
         (
-            "linear_draft_comment",
+            "graphql_fixture_comment",
             json!({"identifier":"eng-1","body":"x"}),
         ),
     ] {
@@ -221,7 +238,7 @@ async fn invalid_arguments_never_reach_the_host() {
         assert_eq!(host.failure.get(), Some(&Failure::Model));
     }
     assert!(!offer.valid(
-        "linear_find_issues",
+        "graphql_fixture_search_issues",
         r#"{"query":"one","qu\u0065ry":"two"}"#
     ));
     assert!(!offer.valid("datadog_search_traces", r#"["x",5]"#));
@@ -233,12 +250,12 @@ async fn invalid_arguments_never_reach_the_host() {
 
     // A looser character limit still enforces the declared byte limit.
     let mut m = manifest();
-    tool(&mut m, "linear_draft_comment")["parameters"]["properties"]["body"]["maxLength"] =
+    tool(&mut m, "graphql_fixture_comment")["parameters"]["properties"]["body"]["maxLength"] =
         json!(5000);
     let offer = catalog(&m).offer(&workspace());
     let body = |n| json!({"identifier":"ENG-1","body":"x".repeat(n)}).to_string();
-    assert!(offer.valid("linear_draft_comment", &body(1500)));
-    assert!(!offer.valid("linear_draft_comment", &body(2000)));
+    assert!(offer.valid("graphql_fixture_comment", &body(1500)));
+    assert!(!offer.valid("graphql_fixture_comment", &body(2000)));
 }
 
 #[test]
@@ -255,15 +272,23 @@ fn disabled_providers_and_write_guidance_are_left_out() {
     let mut pending = workspace();
     pending.pending_sources = vec!["datadog".into()];
     let offer = catalog.offer(&granted(pending));
-    assert!(names(&offer).iter().all(|n| n.starts_with("linear_")));
+    assert!(
+        names(&offer)
+            .iter()
+            .all(|n| n.starts_with("graphql_fixture_"))
+    );
     assert!(!offer.guidance().contains("Datadog"));
 
     let mut read_only = workspace();
     read_only.linear_writes = false;
     let offer = catalog.offer(&granted(read_only));
-    assert!(names(&offer).contains("linear_find_issues"));
-    assert!(!names(&offer).contains("linear_draft_comment"));
-    assert!(offer.guidance().contains("Linear: Search before answering"));
+    assert!(names(&offer).contains("graphql_fixture_search_issues"));
+    assert!(!names(&offer).contains("graphql_fixture_comment"));
+    assert!(
+        offer
+            .guidance()
+            .contains("GraphQL fixture: Search before answering")
+    );
     assert!(!offer.guidance().contains("Draft a comment"));
 
     let offer = catalog.offer(&workspace());
@@ -279,7 +304,7 @@ fn disabled_providers_and_write_guidance_are_left_out() {
 fn conflicting_or_unsupported_declarations_reject_the_manifest() {
     catalog(&manifest());
     type Edit = fn(&mut Value);
-    let cases: [(&str, Edit); 23] = [
+    let cases: [(&str, Edit); 22] = [
         ("unsupported version", |m| m["version"] = json!(1)),
         ("provider without bindings or a bundle", |m| {
             m["providers"][1]["id"] = json!("unknown_plugin");
@@ -305,7 +330,7 @@ fn conflicting_or_unsupported_declarations_reject_the_manifest() {
         }),
         ("unknown manifest field", |m| m["code"] = json!("x")),
         ("provider id that does not match its tools", |m| {
-            m["providers"][1]["id"] = json!("graphql_fixture")
+            m["providers"][1]["id"] = json!("mismatched_fixture")
         }),
         ("duplicate provider", |m| {
             let copy = m["providers"][0].clone();
@@ -316,7 +341,7 @@ fn conflicting_or_unsupported_declarations_reject_the_manifest() {
             tools_of(m, "datadog").push(copy);
         }),
         ("downgraded write", |m| {
-            tool(m, "linear_draft_comment")["access"] = json!("read")
+            tool(m, "graphql_fixture_comment")["access"] = json!("read")
         }),
         ("upgraded read", |m| {
             tool(m, "datadog_search_traces")["access"] = json!("write")
@@ -330,22 +355,17 @@ fn conflicting_or_unsupported_declarations_reject_the_manifest() {
         ("capability that bypasses grants", |m| {
             tool(m, "datadog_search_traces")["capabilities"] = json!(["always"])
         }),
-        ("host-owned standalone name", |m| {
-            let t = tool(m, "linear_find_issues");
-            t["name"] = json!("linear_get_issue");
-            t["local_name"] = json!("get_issue");
-        }),
         ("host-owned Slack name", |m| {
             tool(m, "datadog_search_traces")["name"] = json!("slack_read_channel")
         }),
         ("advertised legacy name", |m| {
-            m["providers"][1]["legacy"][0]["name"] = json!("linear_find_issues")
+            m["providers"][1]["legacy"][0]["name"] = json!("graphql_fixture_search_issues")
         }),
         ("legacy name for an unknown tool", |m| {
-            m["providers"][1]["legacy"][0]["tool"] = json!("linear_missing")
+            m["providers"][1]["legacy"][0]["tool"] = json!("graphql_fixture_missing")
         }),
         ("example fails host validation", |m| {
-            let t = tool(m, "linear_draft_comment");
+            let t = tool(m, "graphql_fixture_comment");
             t["parameters"]["properties"]["body"]["maxLength"] = json!(5000);
             t["example"]["body"] = json!("x".repeat(2000));
         }),
@@ -404,13 +424,21 @@ async fn revoked_access_between_offer_and_call_is_terminal() {
     let host = Host::new(granted(revoked));
     let tools = offer.tools(&host);
     let draft = json!({"identifier":"ENG-7","body":"x"});
-    assert!(call(&tools, "linear_draft_comment", draft).await.is_err());
+    assert!(
+        call(&tools, "graphql_fixture_comment", draft)
+            .await
+            .is_err()
+    );
     assert_eq!(host.failure.get(), Some(&Failure::Revoked));
     // The failure ends the run. Later calls dispatch nothing.
     assert!(
-        call(&tools, "linear_find_issues", json!({"query":"x"}))
-            .await
-            .is_err()
+        call(
+            &tools,
+            "graphql_fixture_search_issues",
+            json!({"query":"x"})
+        )
+        .await
+        .is_err()
     );
     assert!(host.calls.lock().unwrap().is_empty());
 
@@ -456,13 +484,13 @@ async fn two_instances_offer_the_same_tools_and_honor_revocation_between_them() 
     let reclaimed = Host::new(granted(revoked.clone()));
     let draft = json!({"identifier":"ENG-7","body":"x"});
     assert!(
-        call(&offer_a.tools(&reclaimed), "linear_draft_comment", draft)
+        call(&offer_a.tools(&reclaimed), "graphql_fixture_comment", draft)
             .await
             .is_err()
     );
     assert!(reclaimed.calls.lock().unwrap().is_empty());
     let rebuilt = b.offer(&granted(revoked));
-    assert!(!names(&rebuilt).contains("linear_draft_comment"));
+    assert!(!names(&rebuilt).contains("graphql_fixture_comment"));
     assert!(!rebuilt.guidance().contains("Draft a comment"));
 }
 
@@ -669,11 +697,9 @@ async fn host_and_sdk_runs_offer_each_name_once() {
             .unwrap()
             .contains("datadog_list_monitors")
     );
-    assert!(
-        !unique.iter().any(|n| n.starts_with("github_")
-            || n.starts_with("sentry_")
-            || n.starts_with("linear_"))
-    );
+    assert!(!unique.iter().any(|n| n.starts_with("github_")
+        || n.starts_with("sentry_")
+        || n.starts_with("graphql_fixture_")));
     // Guidance follows the core instructions in the system message, once.
     let system = &requests[0]["messages"][0];
     assert_eq!(system["role"], "system");
@@ -1081,7 +1107,6 @@ async fn natural_language_datadog_requests_reach_the_bound_tools() {
 }
 
 mod diag;
-mod linear;
 
 mod github;
 mod guides;

@@ -1,5 +1,13 @@
 import { test, expect } from "bun:test";
-import { cpSync, mkdtempSync, rmSync, symlinkSync, readFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, basename } from "node:path";
 
@@ -17,6 +25,11 @@ test("a bundle without Datadog drops its tools, skills, destinations and setup c
       recursive: true,
       filter: (path) => basename(path) !== "datadog",
     });
+    const others = readdirSync(join(root, "plugins"), { withFileTypes: true })
+      .filter((e) => e.isDirectory() && e.name !== "datadog")
+      .filter((e) => existsSync(join(root, "plugins", e.name, "setup.ts")))
+      .map((e) => e.name);
+    expect(others.length).toBeGreaterThan(0);
     for (const kind of ["tools", "setup", "access", "fixtures"]) {
       const output = join(dir, kind + ".json");
       const fixture = kind === "fixtures";
@@ -32,7 +45,9 @@ test("a bundle without Datadog drops its tools, skills, destinations and setup c
       expect(result.exitCode, result.stderr.toString()).toBe(0);
       const json = readFileSync(output, "utf8");
       expect(json).not.toContain("datadog");
-      if (kind === "tools" || kind === "setup") expect(json).toContain("linear");
+      // Every other bundled plugin is still built.
+      if (kind === "tools" || kind === "setup")
+        for (const id of others) expect(json).toContain(`"${id}"`);
       if (kind === "tools")
         expect(readFileSync(join(dir, "skills.json"), "utf8")).not.toContain("datadog/");
     }

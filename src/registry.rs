@@ -69,6 +69,73 @@ static DEFAULTS: LazyLock<BTreeMap<String, Vec<u8>>> = LazyLock::new(|| {
     defaults
 });
 
+/// Test-only embedded payloads for the SDK fixture plugins, in the same shape
+/// as [`DEFAULTS`]. They are never seeded; a test installs one explicitly when
+/// it needs a fixture plugin that the registry snapshot can load.
+#[cfg(test)]
+static FIXTURE_DEFAULTS: LazyLock<BTreeMap<String, Vec<u8>>> = LazyLock::new(|| {
+    let tools: Value = serde_json::from_str(include_str!(concat!(
+        env!("OUT_DIR"),
+        "/tool-fixtures.json"
+    )))
+    .unwrap();
+    plugins::FIXTURE_BUNDLES
+        .iter()
+        .filter_map(|&(id, source)| {
+            let provider = tools["providers"]
+                .as_array()?
+                .iter()
+                .find(|p| p["id"] == id)?
+                .clone();
+            let read = provider["tools"]
+                .as_array()?
+                .iter()
+                .find(|t| t["access"] == "read")?["name"]
+                .as_str()?
+                .to_owned();
+            let skills = crate::agent::plugin::skills::fixture_bundle(
+                &provider,
+                &read,
+                "Read before drafting a change.\n",
+            );
+            let data = json!({
+                "plugin.js":source,
+                "manifest.json":{
+                    "id":id,
+                    "tools":{"providers":[provider],"version":2},
+                    "setup":{"plugins":[],"version":1},
+                    "skills":skills
+                }
+            });
+            Some((id.to_owned(), serde_json::to_vec(&data).unwrap()))
+        })
+        .collect()
+});
+
+/// The embedded payload a test installs for an SDK fixture plugin.
+#[cfg(test)]
+pub(crate) fn fixture_payload(id: &str) -> Option<Vec<u8>> {
+    FIXTURE_DEFAULTS.get(id).cloned()
+}
+
+fn embedded(id: &str) -> Option<&'static Vec<u8>> {
+    let found = DEFAULTS.get(id);
+    #[cfg(test)]
+    let found = found.or_else(|| FIXTURE_DEFAULTS.get(id));
+    found
+}
+
+/// An embedded release of a bundle this build no longer ships. Hoot keeps
+/// its rows untouched and loads nothing from it.
+fn retired(v: &Version) -> bool {
+    v.source == "embedded" && !ships(&v.plugin_id)
+}
+
+/// Whether this build embeds a bundle with this identity.
+fn ships(id: &str) -> bool {
+    embedded(id).is_some()
+}
+
 fn reserved(id: &str) -> bool {
     static AUTH: LazyLock<Vec<Value>> = LazyLock::new(|| {
         serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/auth.json"))).unwrap()
@@ -106,7 +173,7 @@ impl Version {
         ensure!(self.digest == hash(&self.payload), "bad plugin digest");
         if self.source == "embedded" {
             ensure!(
-                DEFAULTS.get(&self.plugin_id) == Some(&self.payload),
+                embedded(&self.plugin_id) == Some(&self.payload),
                 "incompatible embedded version"
             );
         } else {
