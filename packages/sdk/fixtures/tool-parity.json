@@ -29,9 +29,6 @@
     "memory_search"
   ],
   "renamed": {
-    "linear_issue": "linear_get_issue",
-    "linear_search_issues": "linear_search_issue_titles",
-    "linear_comment": "linear_add_comment",
     "github_checks": "github_list_checks",
     "github_pull_request_files": "github_list_pull_request_files",
     "datadog_monitors": "datadog_list_alerting_monitors",
@@ -95,18 +92,6 @@
       "github_list_environments": "environments",
       "github_list_deployments": "deployments",
       "github_list_deployment_statuses": "deployment_statuses"
-    },
-    "linear": {
-      "linear_add_comment": "Comment",
-      "linear_create_issue": "Create",
-      "linear_follow_issue": "Follow",
-      "linear_get_project": "GetProject",
-      "linear_get_issue": "issue",
-      "linear_list_open_issues": "OpenIssues",
-      "linear_list_projects": "Projects",
-      "linear_list_teams": "Teams",
-      "linear_search_issue_titles": "Search",
-      "linear_update_status": "Status"
     },
     "sentry": {
       "sentry_get_release": "release",

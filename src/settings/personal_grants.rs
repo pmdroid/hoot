@@ -13,6 +13,13 @@ use crate::broker::{
 };
 use sqlx::{Postgres, Transaction};
 
+/// A personal connection is host-owned and has no shared plugin settings
+/// row. Its registration digest is part of every sealing purpose, so a
+/// changed client, organization, callback or scope makes every stored grant
+/// unreadable; this fixed revision only keeps the stored fence columns.
+/// Grants sealed under a shared plugin's settings revision stay inert.
+pub(super) const CONNECTION_REVISION: i64 = 1;
+
 pub(super) struct PersonalStore<'a> {
     app: &'a App,
     binding: PersonalBinding,
@@ -82,9 +89,7 @@ impl<'a> PersonalStore<'a> {
             .bind(self.binding.workspace_generation)
             .fetch_one(&mut **tx)
             .await?;
-        Ok(sqlx::query_scalar("SELECT revision FROM plugin_settings WHERE team_id=$1 AND plugin_id=$2 AND connection_id=$3 FOR SHARE")
-            .bind(&self.binding.workspace).bind(&self.binding.provider).bind(&self.binding.connection)
-            .fetch_one(&mut **tx).await?)
+        Ok(CONNECTION_REVISION)
     }
 
     async fn lock_grant(&self, tx: &mut Transaction<'_, Postgres>) -> anyhow::Result<GrantFence> {
@@ -374,11 +379,11 @@ impl<'a> PersonalStore<'a> {
         }
         let row: Option<GrantRow> = sqlx::query_as("SELECT g.connection_revision,g.grant_generation AS revision,g.key_id,g.nonce,g.ciphertext
             FROM personal_plugin_grants g JOIN workspace w USING(team_id)
-            JOIN plugin_settings p USING(team_id,plugin_id,connection_id)
             WHERE g.team_id=$1 AND g.workspace_generation=$2 AND w.generation=g.workspace_generation
               AND g.actor=$3 AND g.plugin_id=$4 AND g.connection_id=$5
-              AND p.revision=g.connection_revision AND g.key_id IS NOT NULL")
+              AND g.connection_revision=$6 AND g.key_id IS NOT NULL")
             .bind(&b.workspace).bind(b.workspace_generation).bind(&b.member).bind(&b.provider).bind(&b.connection)
+            .bind(CONNECTION_REVISION)
             .fetch_optional(&self.app.db).await?;
         row.map(|row| {
             let fence = GrantFence {
@@ -405,9 +410,6 @@ mod tests {
         db: sqlx::PgPool,
     ) -> anyhow::Result<()> {
         let app = crate::fixtures::app(db.clone()).await;
-        sqlx::query("INSERT INTO plugin_settings(team_id,plugin_id,connection_id,revision,schema_revision,settings,updated_by)
-            VALUES ('T1','fixture','shared',1,repeat('a',64),'{}','U1')")
-            .execute(&db).await?;
         let binding = PersonalBinding {
             workspace: "T1".into(),
             workspace_generation: 1,
@@ -488,9 +490,6 @@ mod tests {
         db: sqlx::PgPool,
     ) -> anyhow::Result<()> {
         let app = crate::fixtures::app(db.clone()).await;
-        sqlx::query("INSERT INTO plugin_settings(team_id,plugin_id,connection_id,revision,schema_revision,settings,updated_by)
-            VALUES ('T1','fixture','shared',1,repeat('a',64),'{}','U1')")
-            .execute(&db).await?;
         sqlx::query(
             "INSERT INTO dashboard_session(id,actor,team_id,team_name,generation)
             VALUES ('s1','U1','T1','Team',1),('s2','U1','T1','Team',1),('s3','U2','T1','Team',1)",
@@ -561,16 +560,15 @@ mod tests {
         );
         let next = first.fence().await?;
         first.replace(next, Some("relinked-token")).await?;
-        sqlx::query("UPDATE plugin_settings SET revision=2 WHERE plugin_id='fixture'")
-            .execute(&db)
-            .await?;
-        assert!(first.read().await?.is_none());
-        assert!(
-            first
-                .replace(next, Some("stale-installation"))
-                .await
-                .is_err()
-        );
+        // A changed registration (client, organization, callback or scope)
+        // cannot open or reuse a grant sealed under the previous one.
+        let rotated =
+            PersonalStore::new(&app, binding.clone())?.for_registration("registration-b".into());
+        assert!(rotated.read().await.is_err());
+        let after = first.fence().await?;
+        assert!(first.replace(next, Some("stale-generation")).await.is_err());
+        assert_eq!(first.read().await?.unwrap().1.as_str(), "relinked-token");
+        assert!(after != next);
         Ok(())
     }
 }

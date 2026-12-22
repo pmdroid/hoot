@@ -35,6 +35,7 @@ type Api = {
   settings: Settings;
   queue: object;
   extraAdmin?: boolean;
+  serveModelCatalog?: boolean;
   expectPost: (path: string, body: object | null, response: object | null, status?: number) => void;
 };
 
@@ -121,6 +122,12 @@ const test = base.extend<{ api: Api }>({
         return route.fulfill({ json: api.settings.workspace_guidance });
       }
       if (req.method() === "POST") {
+        if (path === "/api/models" && api.serveModelCatalog) {
+          expect.soft(req.headers()["x-csrf-token"]).toBe("test-csrf");
+          expect.soft(req.headers().origin).toBe(origin);
+          expect.soft(req.postDataJSON()).toEqual({});
+          return route.fulfill({ json: { models } });
+        }
         const next = writes.shift();
         if (!next || next.path !== path) return reject();
         expect.soft(req.headers()["x-csrf-token"]).toBe("test-csrf");
@@ -337,7 +344,7 @@ test("sign-in and Apps link to the embedded guides", async ({ page, api }) => {
   api.role = "admin";
   await page.reload();
   await page.getByRole("link", { name: "Connections" }).click();
-  for (const provider of ["Slack", "OpenRouter", "Sentry", "Linear", "Datadog"]) {
+  for (const provider of ["Slack", "OpenRouter", "Sentry", "Datadog"]) {
     const link = page.getByRole("link", { name: new RegExp(provider + " setup guide") });
     await expect(link).toHaveAttribute("href", "/docs/" + provider.toLowerCase());
     await expect(link).toHaveAttribute("target", "_blank");
@@ -445,9 +452,9 @@ test("pause preempts a slow activation", async ({ page, api }) => {
   await expect(page.getByText("Hoot is live")).toHaveCount(0);
 });
 
-for (const provider of ["linear", "datadog"] as const) {
+for (const provider of ["datadog"] as const) {
   test("activate a text-only model with only " + provider, async ({ page, api }) => {
-    const target = provider === "linear" ? "All accessible projects" : "datadoghq.eu";
+    const target = "datadoghq.eu";
     api.settings = { ...empty, openrouter: { model: chat.id, tools: false }, [provider]: target };
     api.expectPost("channel", { channel: channel.id }, channel);
     api.expectPost(
@@ -462,7 +469,7 @@ for (const provider of ["linear", "datadog"] as const) {
     await button(page, /Activate Hoot/).click();
     await expect(page.getByText("Hoot is live")).toBeVisible();
     await expect(
-      page.getByText(provider === "linear" ? "@Hoot linear ENG-42" : "@Hoot datadog", {
+      page.getByText("@Hoot datadog", {
         exact: true,
       }),
     ).toBeVisible();
@@ -494,7 +501,7 @@ test("an invitation preselects a second channel for explicit source approval", a
 }) => {
   const ops = { id: "C456", name: "ops" };
   const first = { ...channel, active: true, reply_mode: "smart", pending_sources: [] };
-  api.settings = { ...live, linear: "All accessible projects", channels: [first] };
+  api.settings = { ...live, datadog: "datadoghq.eu", channels: [first] };
   api.expectPost("channel", { channel: ops.id }, ops);
   api.expectPost(
     "settings/activate",
@@ -505,14 +512,14 @@ test("an invitation preselects a second channel for explicit source approval", a
       revision: 5,
       channels: [
         first,
-        { ...ops, active: true, reply_mode: "mentions", pending_sources: ["linear"] },
+        { ...ops, active: true, reply_mode: "mentions", pending_sources: ["datadog"] },
       ],
     },
   );
   await page.goto("/?setup_channel=C456");
   await expect(page.getByText("#ops · C456")).toBeVisible();
   await expect(page.getByText("C123 · smart")).toBeVisible();
-  await page.getByRole("checkbox", { name: "Linear" }).uncheck();
+  await page.getByRole("checkbox", { name: "Datadog" }).uncheck();
   await button(page, /Activate Hoot →/).click();
   await expect(page.getByText("2 active · 2 configured")).toBeVisible();
 });
@@ -1183,6 +1190,7 @@ test("operator-configured independent reviewer is visible without changing the p
 
 test("an admin picks the image model and sees the spend limits", async ({ page, api }) => {
   api.role = "admin";
+  api.serveModelCatalog = true;
   const off = {
     ...live,
     image_generation: { model: null, price_cap_micro_usd: 100_000, per_channel_per_day: 20 },
@@ -1193,10 +1201,8 @@ test("an admin picks the image model and sees the spend limits", async ({ page, 
     image_generation: { ...off.image_generation, model: "maker/painter" },
   };
   api.settings = off;
-  api.expectPost("models", {}, { models });
   api.expectPost("image-models", {}, { models: [{ id: "maker/painter", name: "Painter" }] });
   api.expectPost("settings/image-model", { revision: 4, model: "maker/painter" }, picked);
-  api.expectPost("models", {}, { models }); // Primary picker after saving.
 
   await page.setViewportSize(desktopViewport);
   await page.goto("/?settings=intelligence");
@@ -1234,6 +1240,7 @@ test("workspace admins can turn independent review off and choose a separate mod
   api,
 }) => {
   api.role = "admin";
+  api.serveModelCatalog = true;
   const inherited = {
     ...live,
     independent_review: {
@@ -1263,17 +1270,12 @@ test("workspace admins can turn independent review off and choose a separate mod
     },
   };
   api.settings = inherited;
-  api.expectPost("models", {}, { models });
   api.expectPost("settings/independent-review", { revision: 4, mode: "off" }, off);
-  api.expectPost("models", {}, { models });
-  api.expectPost("models", {}, { models }); // Reviewer's picker loads on request.
   api.expectPost(
     "settings/independent-review",
     { revision: 5, mode: "selected", model: chat.id },
     selected,
   );
-  api.expectPost("models", {}, { models }); // Primary picker after saving.
-  api.expectPost("models", {}, { models }); // Saved reviewer picker after saving.
 
   await page.setViewportSize(desktopViewport);
   await page.goto("/?settings=intelligence");

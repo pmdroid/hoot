@@ -12,7 +12,8 @@ const PLANTED: &[&str] = &[
     "sk-or-planted",
 ];
 
-/// A Linear projects question through the real Rig agent and transport.
+/// An issue search question through the real Rig agent and transport,
+/// offered the SDK GraphQL fixture as a generic plugin.
 async fn ask(replies: Vec<Result<Value, Failure>>) -> (Capture, Result<Answer, Failure>, usize) {
     let _lock = crate::providers::apps::LOG_TEST.lock().await;
     let (log, _guard) = Capture::start();
@@ -23,19 +24,17 @@ async fn ask(replies: Vec<Result<Value, Failure>>) -> (Capture, Result<Answer, F
         deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(90),
         model: "google/flash",
         tools: true,
-        question: "List our Linear projects PLANTED-PROMPT sk-or-planted",
+        question: "Find our checkout issues PLANTED-PROMPT sk-or-planted",
         history: None,
         explicit: None,
     };
-    let scope = scope(bundled(), &workspace());
+    let fixture = catalog(&manifest());
+    let scope = scope(fixture.clone(), &workspace());
     let span = crate::diag::agent_span(Some(&scope.1));
     let run = crate::agent::execute(
         input,
         Some(scope),
-        Some((
-            workspace(),
-            prepared(&bundled(), &workspace(), &["linear/linear"]).await,
-        )),
+        Some((workspace(), prepared(&fixture, &workspace(), &[]).await)),
         move |_| {
             let mut seen = seen.lock().unwrap();
             let reply = replies[(*seen).min(replies.len() - 1)].clone();
@@ -67,14 +66,17 @@ fn answer(text: &str) -> Value {
 }
 
 #[tokio::test]
-async fn linear_projects_offered_but_not_called() {
+async fn issue_search_offered_but_not_called() {
     let (log, result, _) = ask(vec![Ok(answer("No lookup needed PLANTED-REPLY"))]).await;
     assert!(result.is_ok());
     let offered = one(&log, "agent.tools");
-    has(&offered, &["outcome=offered", "linear_list_projects"]);
+    has(
+        &offered,
+        &["outcome=offered", "graphql_fixture_search_issues"],
+    );
     let gates = one(&log, "agent.scope");
     assert!(
-        gates.contains("linear") && gates.contains("datadog"),
+        gates.contains("graphql_fixture") && gates.contains("datadog"),
         "{gates}"
     );
     has(
@@ -102,9 +104,9 @@ async fn linear_projects_offered_but_not_called() {
 }
 
 #[tokio::test]
-async fn linear_projects_rejected_for_invalid_arguments() {
+async fn issue_search_rejected_for_invalid_arguments() {
     let call = batch(&[(
-        "linear_list_projects",
+        "graphql_fixture_search_issues",
         json!({"query": 42, "after": "PLANTED-ARG"}),
     )]);
     let (log, result, requests) = ask(vec![Ok(call), Ok(text())]).await;
@@ -116,7 +118,7 @@ async fn linear_projects_rejected_for_invalid_arguments() {
             "outcome=rejected",
             "reason=invalid_arguments",
             "cause=schema",
-            "tool=linear_list_projects",
+            "tool=graphql_fixture_search_issues",
             "tool_calls=1",
             "requests_left=10",
             "calls_left=9",
@@ -143,7 +145,7 @@ async fn an_eleventh_call_is_a_call_limit_not_a_model_error() {
     let calls: Vec<_> = (0..11)
         .map(|i| {
             (
-                "linear_list_projects",
+                "graphql_fixture_search_issues",
                 json!({"query": format!("PLANTED-ARG {i}")}),
             )
         })
@@ -217,7 +219,10 @@ async fn html_refusals_separate_unsupported_tags_from_oversize() {
                 "tool=artifact_create_html",
             ],
         );
-        has(&one(&log, "agent.run"), &["corrections=1"]);
+        has(
+            &one(&log, "agent.run"),
+            &["invalid_calls=1", "tool_calls=0"],
+        );
     }
 }
 
@@ -235,10 +240,13 @@ async fn unknown_tool_names_from_the_model_are_never_logged() {
 }
 
 #[tokio::test]
-async fn linear_projects_called_then_denied_when_the_scope_changes() {
+async fn issue_search_called_then_denied_when_the_scope_changes() {
     // The dispatcher rechecks the live channel scope, which the offline pool
     // cannot load, so the call is denied before any provider request.
-    let call = batch(&[("linear_list_projects", json!({"query": "PLANTED-ARG"}))]);
+    let call = batch(&[(
+        "graphql_fixture_search_issues",
+        json!({"query": "PLANTED-ARG"}),
+    )]);
     let (log, result, _) = ask(vec![Ok(call), Ok(text())]).await;
     assert_eq!(result.err(), Some(Failure::Revoked));
     has(
@@ -248,15 +256,15 @@ async fn linear_projects_called_then_denied_when_the_scope_changes() {
     has(
         &one(&log, "tool.denied"),
         &[
-            "tool=linear_list_projects",
-            "provider=linear",
+            "tool=graphql_fixture_search_issues",
+            "provider=graphql_fixture",
             "reason=scope_changed",
         ],
     );
     has(
         &one(&log, "tool.call"),
         &[
-            "tool=linear_list_projects",
+            "tool=graphql_fixture_search_issues",
             "outcome=error",
             "reason=access_revoked",
             "elapsed_ms=",
@@ -294,11 +302,11 @@ async fn model_failures_are_classified() {
     has(&one(&log, "agent.run"), &["reason=model_temporary"]);
 }
 
-/// Stands in for the Linear provider: a successful read with no projects.
+/// Stands in for a tracker provider: a successful read with no projects.
 struct NoProjects;
 
 impl Tool for NoProjects {
-    const NAME: &'static str = "linear_list_projects";
+    const NAME: &'static str = "tracker_list_projects";
     type Args = Value;
     type Output = ToolOutput;
     type Error = Failure;
@@ -316,11 +324,11 @@ impl Tool for NoProjects {
 }
 
 #[tokio::test]
-async fn linear_projects_called_and_returned_zero_projects() {
+async fn tracker_projects_called_and_returned_zero_projects() {
     let _lock = crate::providers::apps::LOG_TEST.lock().await;
     let (log, _guard) = Capture::start();
     let replies = [
-        batch(&[("linear_list_projects", json!({"query": "PLANTED-ARG"}))]),
+        batch(&[("tracker_list_projects", json!({"query": "PLANTED-ARG"}))]),
         answer("There are no projects PLANTED-REPLY"),
     ];
     let count = Arc::new(std::sync::Mutex::new(0));
@@ -349,7 +357,7 @@ async fn linear_projects_called_and_returned_zero_projects() {
     .build();
     let start = std::time::Instant::now();
     let response = agent
-        .prompt("List Linear projects PLANTED-PROMPT")
+        .prompt("List tracker projects PLANTED-PROMPT")
         .add_hook(crate::agent::trace::Trace {
             stats: stats.clone(),
             failure,
@@ -369,7 +377,7 @@ async fn linear_projects_called_and_returned_zero_projects() {
     has(
         &one(&log, "tool.call"),
         &[
-            "tool=linear_list_projects",
+            "tool=tracker_list_projects",
             "outcome=empty",
             "count=0",
             "empty=true",

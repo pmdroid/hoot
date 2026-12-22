@@ -14,7 +14,6 @@ struct Notice {
     scope_revision: i64,
     connection_id: String,
     connection_revision: i64,
-    plugin_revision: i64,
     grant_resource: serde_json::Value,
     answered: bool,
     personal_connection_revision: i64,
@@ -52,27 +51,28 @@ impl Notice {
         {
             return Ok::<bool, anyhow::Error>(false);
         }
-        // The channel grant, both installations and the connection settings
-        // must be exactly the ones the hand-off was recorded under, and the
-        // requester must still hold a personal link under those settings.
+        // The configured destination must still cover this receipt's channel
+        // and resource: removing or changing it stops these notices.
+        let Some((channel, resource)) =
+            crate::settings::personal_oauth::handoff::current_resource(app)
+        else {
+            return Ok(false);
+        };
+        if channel != self.channel || resource != self.grant_resource {
+            return Ok(false);
+        }
         let linked: Option<i64> = sqlx::query_scalar(
             "SELECT p.grant_generation FROM channel_workspace w
-              JOIN channel_grants g USING(team_id,generation,channel,scope_revision)
-              JOIN plugin_installations i USING(team_id,plugin_id)
-              JOIN connection_credentials c ON c.team_id=w.team_id AND c.provider=g.plugin_id
-              JOIN plugin_settings ps ON ps.team_id=w.team_id AND ps.plugin_id=g.plugin_id AND ps.connection_id=g.connection_id
               JOIN personal_plugin_grants p ON p.team_id=w.team_id AND p.workspace_generation=w.generation
-                AND p.actor=$9 AND p.plugin_id=g.plugin_id AND p.connection_id=g.connection_id
+                AND p.actor=$5 AND p.plugin_id='linear' AND p.connection_id=$6
               WHERE w.team_id=$1 AND w.generation=$2 AND w.channel=$3 AND w.scope_revision=$4
-                AND w.active AND g.approved AND g.plugin_id='linear' AND g.operation='write'
-                AND g.connection_id=$5 AND g.connection_revision=$6 AND g.resource=$7
-                AND i.state='enabled' AND i.revision=$8 AND c.revision=$6 AND NOT c.needs_reconnect
-                AND ps.revision=$11 AND p.connection_revision=$11 AND p.grant_generation>=$10 AND p.ciphertext IS NOT NULL
-              LIMIT 1",
+                AND w.active AND p.connection_revision=$7 AND p.connection_revision=$8
+                AND p.grant_generation>=$9 AND p.ciphertext IS NOT NULL LIMIT 1",
         )
         .bind(&cfg.team_id).bind(cfg.generation).bind(&self.channel).bind(self.scope_revision)
-        .bind(&self.connection_id).bind(self.connection_revision).bind(&self.grant_resource)
-        .bind(self.plugin_revision).bind(&self.actor).bind(self.personal_grant_generation).bind(self.personal_connection_revision).fetch_optional(&app.db).await?;
+        .bind(&self.actor).bind(&self.connection_id).bind(self.connection_revision)
+        .bind(self.personal_connection_revision).bind(self.personal_grant_generation)
+        .fetch_optional(&app.db).await?;
         let Some(linked) = linked else {
             return Ok(false);
         };
@@ -131,7 +131,7 @@ pub(super) async fn drain(app: &App, s: &Settings, binding: uuid::Uuid) -> Resul
     let mut tx = app.db.begin().await?;
     let row: Option<Notice> = sqlx::query_as(
         "SELECT e.event_id,e.kind,o.actor,o.channel,o.thread_ts,o.scope_revision,o.connection_id,
-            o.connection_revision,o.plugin_revision,o.grant_resource,
+            o.connection_revision,o.grant_resource,
             o.personal_connection_revision,o.personal_grant_generation,o.binding_revision,o.issue_identifier,
             o.linear_user_id,o.linear_organization_id,
             EXISTS(SELECT 1 FROM paws_notification_events a
@@ -255,21 +255,7 @@ mod tests {
         sqlx::raw_sql("UPDATE workspace SET active=true,channel='C1';
             INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode)
             SELECT team_id,generation,channel,'Engineering',true,scope_revision,'mentions' FROM workspace
-            ON CONFLICT(team_id,generation,channel) DO UPDATE SET active=true;
-            INSERT INTO plugin_versions(team_id,plugin_id,digest,payload,publisher,release,source,reviewed,approval)
-            VALUES('T1','linear',encode(sha256('fixture'::bytea),'hex'),'fixture','fixture','test-return-path','embedded',true,'{}')
-            ON CONFLICT DO NOTHING;
-            INSERT INTO plugin_installations(team_id,plugin_id,digest,revision,epoch,state)
-            VALUES('T1','linear',encode(sha256('fixture'::bytea),'hex'),1,1,'enabled')
-            ON CONFLICT(team_id,plugin_id) DO UPDATE SET state='enabled',revision=1;
-            INSERT INTO connection_credentials(team_id,provider,revision,key_id,nonce,ciphertext)
-            VALUES('T1','linear',1,'fixture',decode(repeat('aa',24),'hex'),decode(repeat('bb',24),'hex'))
-            ON CONFLICT(team_id,provider) DO NOTHING;
-            INSERT INTO channel_grants(team_id,generation,channel,scope_revision,plugin_id,connection_id,operation,resource,connection_revision,approved)
-            SELECT team_id,generation,channel,scope_revision,'linear','shared','write','{}',1,true
-            FROM channel_settings WHERE channel='C1'
-            ON CONFLICT(team_id,generation,channel,plugin_id,connection_id,operation)
-            DO UPDATE SET approved=true,resource='{}',connection_revision=1;")
+            ON CONFLICT(team_id,generation,channel) DO UPDATE SET active=true;")
             .execute(&app.db).await.unwrap();
     }
 
@@ -282,13 +268,27 @@ mod tests {
         s.project = None;
         let binding = paired_origin_fixture(&app, &s).await;
         grant_channel(&app).await;
-        sqlx::raw_sql("INSERT INTO plugin_settings(team_id,plugin_id,connection_id,revision,schema_revision,settings,updated_by)
-                VALUES('T1','linear','shared',5,repeat('a',64),'{}','U1');
-            INSERT INTO personal_plugin_grants(team_id,workspace_generation,actor,plugin_id,connection_id,
+        // No shared Linear plugin, credential or channel grant exists: the
+        // requester's personal grant and the configured destination fence it.
+        sqlx::raw_sql("INSERT INTO personal_plugin_grants(team_id,workspace_generation,actor,plugin_id,connection_id,
                 connection_revision,grant_generation,key_id,nonce,ciphertext)
-            SELECT team_id,generation,'U1','linear','shared',5,7,'fixture',decode(repeat('cc',24),'hex'),decode(repeat('dd',24),'hex')
+            SELECT team_id,generation,'U1','linear','personal',1,7,'fixture',decode(repeat('cc',24),'hex'),decode(repeat('dd',24),'hex')
             FROM workspace WHERE team_id='T1';")
             .execute(&app.db).await.unwrap();
+        let mut config = crate::fixtures::config();
+        config.personal_oauth = Some(crate::settings::personal_oauth::handoff::config_fixture(
+            binding,
+            s.workspace.clone(),
+            Uuid::parse_str(PROJECT).unwrap(),
+        ));
+        app.config = Arc::new(config);
+        let unconfigured = {
+            let mut config = crate::fixtures::config();
+            config.personal_oauth = None;
+            let mut other = app.clone();
+            other.config = Arc::new(config);
+            other
+        };
         let scope_revision: i64 =
             sqlx::query_scalar("SELECT scope_revision FROM channel_settings WHERE channel='C1'")
                 .fetch_one(&app.db)
@@ -297,7 +297,9 @@ mod tests {
         let issue = Uuid::parse_str(ISSUE).unwrap();
         let linear_user = Uuid::new_v4();
         let linear_organization = Uuid::new_v4();
-        let resource = json!({});
+        let resource = crate::settings::personal_oauth::handoff::current_resource(&app)
+            .unwrap()
+            .1;
         let pinned = require_origin_binding(
             &app,
             binding,
@@ -318,11 +320,11 @@ mod tests {
             channel: "C1",
             thread_ts,
             scope_revision,
-            connection_id: "shared",
+            connection_id: "personal",
             connection_revision: 1,
-            plugin_revision: 1,
+            plugin_revision: 0,
             grant_resource: &resource,
-            personal_connection_revision: 5,
+            personal_connection_revision: 1,
             personal_grant_generation: 7,
         };
 
@@ -375,6 +377,19 @@ mod tests {
         }
         drain(&app, &s, binding).await.unwrap();
         assert_eq!(slack.paws_notices.lock().unwrap().len(), 1);
+        // Removing the configured handoff destination stops its notices.
+        assert_eq!(
+            send(
+                &app,
+                &s,
+                binding,
+                question("question.opened", "unconfigured", PROJECT)
+            )
+            .await,
+            StatusCode::ACCEPTED
+        );
+        drain(&unconfigured, &s, binding).await.unwrap();
+        assert_eq!(slack.paws_notices.lock().unwrap().len(), 1);
         assert_eq!(
             send(
                 &app,
@@ -420,7 +435,9 @@ mod tests {
                 .fetch_one(&app.db)
                 .await
                 .unwrap();
-        let resource = json!({});
+        let resource = crate::settings::personal_oauth::handoff::current_resource(&app)
+            .unwrap()
+            .1;
         let pinned = require_origin_binding(&app, binding, &s.workspace, project)
             .await
             .unwrap();
@@ -438,9 +455,9 @@ mod tests {
                 channel: "C1",
                 thread_ts: "123.000456",
                 scope_revision,
-                connection_id: "shared",
+                connection_id: "personal",
                 connection_revision: 1,
-                plugin_revision: 1,
+                plugin_revision: 0,
                 grant_resource: &resource,
                 personal_connection_revision: fence.connection_revision,
                 personal_grant_generation: fence.grant_generation,

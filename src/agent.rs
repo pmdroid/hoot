@@ -660,6 +660,8 @@ where
                 } else {
                     None
                 };
+                let handoff = interactive
+                    && crate::settings::personal_oauth::handoff::offered(&scope.0, &scope.1);
                 let ctx = extra::Context {
                     scope,
                     notes: notes.clone(),
@@ -669,6 +671,7 @@ where
                     checks,
                     waits,
                     images,
+                    handoff,
                 };
                 let admin = crate::actions::is_admin(&ctx.scope.0, &ctx.scope.1)
                     .await

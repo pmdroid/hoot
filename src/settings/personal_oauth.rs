@@ -16,6 +16,10 @@ const TOKEN: &str = "https://api.linear.app/oauth/token";
 const GRAPHQL: &str = "https://api.linear.app/graphql";
 const SCOPE: &str = "read,issues:create";
 const MAX_RESPONSE: usize = 32 * 1024;
+/// The member's own connection. It is host-owned and independent of any
+/// shared workspace connection; the registration digest in every sealing
+/// purpose plays the part a shared connection's revision used to.
+const CONNECTION: &str = "personal";
 
 pub(crate) mod handoff;
 
@@ -95,11 +99,13 @@ async fn approved<'a>(app: &'a App, provider: &str) -> Result<&'a PersonalOAuthC
         .as_ref()
         .filter(|_| provider == PROVIDER)
         .ok_or_else(ApiError::forbidden)?;
-    // The app-actor registration and callbacks cannot be repurposed.
+    // A shared app-actor registration and its callbacks cannot be
+    // repurposed, where one is still declared for this provider.
     if !app.config.public_url.starts_with("https://")
-        || credentials::client(app, provider)
-            .await?
-            .is_some_and(|(id, _)| id == config.client_id)
+        || (credentials::oauth(provider).is_ok()
+            && credentials::client(app, provider)
+                .await?
+                .is_some_and(|(id, _)| id == config.client_id))
     {
         return Err(ApiError::forbidden());
     }
@@ -112,7 +118,7 @@ fn binding(app: &App, session: &auth::Session, provider: &str) -> PersonalBindin
         workspace_generation: app.config.generation,
         member: session.actor.clone(),
         provider: provider.to_owned(),
-        connection: "shared".into(),
+        connection: CONNECTION.into(),
     }
 }
 
@@ -518,9 +524,6 @@ mod tests {
             Ok(app)
         };
         let app = configured(config())?;
-        sqlx::query("INSERT INTO plugin_settings(team_id,plugin_id,connection_id,revision,schema_revision,settings,updated_by)
-            VALUES ('T1','linear','shared',1,repeat('a',64),'{}','U1')")
-            .execute(&db).await?;
         let Json(body) = start(State(app.clone()), Path("linear".into()), headers.clone())
             .await
             .map_err(|e| anyhow!("{e:?}"))?;

@@ -13,6 +13,14 @@ fn plan(title: &str) -> Value {
 #[ignore = "requires disposable PostgreSQL"]
 async fn fast_and_slow_plan_publication_and_privacy(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
+    sqlx::raw_sql(
+        "CREATE FUNCTION plan_age() RETURNS trigger LANGUAGE plpgsql AS
+         $$BEGIN NEW.created_at := clock_timestamp()+interval '10 minutes'; RETURN NEW; END$$;
+         CREATE TRIGGER plan_age BEFORE INSERT ON queue_plans
+           FOR EACH ROW EXECUTE FUNCTION plan_age();",
+    )
+    .execute(&p.app.db)
+    .await?;
     p.providers.choices.lock().unwrap().extend([
         batch(&[("update_plan", plan("Investigate the build"))]),
         smart_reply("Fast answer"),
@@ -21,13 +29,53 @@ async fn fast_and_slow_plan_publication_and_privacy(db: PgPool) -> Result<()> {
     assert!(p.slack.plan_posts.lock().unwrap().is_empty());
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
 
-    p.providers.slow_chat.store(true, Ordering::Relaxed);
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION plan_age() RETURNS trigger LANGUAGE plpgsql AS
+         $$BEGIN NEW.created_at := clock_timestamp()-interval '1 second'; RETURN NEW; END$$;",
+    )
+    .execute(&p.app.db)
+    .await?;
     p.providers.choices.lock().unwrap().extend([
-        batch(&[("update_plan", plan("Investigate the slow build"))]),
         batch(&[("update_plan", plan("Investigate the slow build"))]),
         smart_reply("Slow answer"),
     ]);
-    p.ask(2, "U2", "Slow question").await?;
+    let mut event = question(2, "U2", "Slow question");
+    event.ts = "300.000002".into();
+    event.mention = true;
+    assert!(queue::admit(&p.app, &event).await?);
+    let job = p.take(Stage::Read).await?;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *p.providers.chat_gate.lock().unwrap() = Some(gate.clone());
+    let publish = async {
+        // Let the first model reply record the plan, then hold the final reply
+        // until the publisher has seen the still-active turn.
+        gate.notify_one();
+        let published = async {
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    let recorded: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT FROM queue_plans WHERE origin_run_id=$1)",
+                    )
+                    .bind(job.id)
+                    .fetch_one(&p.app.db)
+                    .await?;
+                    if recorded {
+                        return Ok::<_, sqlx::Error>(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await??;
+            crate::plan::sync(&p.app, job.id, Some(&job), true).await
+        }
+        .await;
+        gate.notify_one();
+        published
+    };
+    let (worked, published) = tokio::join!(worker::process(&p.app, &job), publish);
+    worked?;
+    published?;
+    p.step(Stage::Send).await?;
     {
         let posts = p.slack.plan_posts.lock().unwrap();
         assert_eq!(posts.len(), 1);
@@ -161,13 +209,12 @@ async fn native_stop_fences_only_the_requesters_run_and_replays_once(db: PgPool)
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn approval_pause_uses_generic_plan_and_resumes_same_message(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
+    let (p, _, log) = super::http::fixture(db).await?;
     p.providers.choices.lock().unwrap().push_back(batch(&[
         ("update_plan", plan("Handle the confidential change")),
         (
-            "linear_create_issue",
-            json!({"team":"ENG","title":"Confidential title"}),
+            "http_fixture_create",
+            json!({"project":"p1","title":"Confidential title"}),
         ),
     ]));
     // The posting gate runs on the wall clock. Keep the new plan inside it for
@@ -217,7 +264,7 @@ async fn approval_pause_uses_generic_plan_and_resumes_same_message(db: PgPool) -
         .choices
         .lock()
         .unwrap()
-        .push_back(smart_reply("The issue was created."));
+        .push_back(smart_reply("The item was created."));
     worker::process(&p.app, &read).await?;
     if let Some(send) = queue::claim(&p.app).await?
         && send.edit_of.is_some()
@@ -234,6 +281,7 @@ async fn approval_pause_uses_generic_plan_and_resumes_same_message(db: PgPool) -
     assert_eq!(last["ts"], waiting_ts);
     assert!(!last.to_string().contains("Confidential"));
     drop(updates);
+    assert_eq!(super::http::writes(&log), 1);
     assert_eq!(p.slack.plan_posts.lock().unwrap().len(), 1);
     assert!(
         p.slack
@@ -247,27 +295,31 @@ async fn approval_pause_uses_generic_plan_and_resumes_same_message(db: PgPool) -
 }
 
 async fn host_plan_during_real_reads(db: PgPool, terminal: &str) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    if terminal == "waiting" {
-        p.connected().await?;
-    }
+    // Sentry reads for a final answer. The clarification comes from the
+    // generic HTTP fixture plugin, whose team picker asks for input.
+    let p = if terminal == "waiting" {
+        super::http::fixture(db).await?.0
+    } else {
+        Pilot::new(db).await?
+    };
     let gate = Arc::new(tokio::sync::Notify::new());
     *p.providers.issue_detail_gate.lock().unwrap() = Some(gate.clone());
-    let last = if terminal == "waiting" {
-        batch(&[(
-            "linear_create_issue",
-            json!({"title":"Check timeout","description":"A bounded fix"}),
-        )])
+    if terminal == "waiting" {
+        p.providers.choices.lock().unwrap().extend([
+            batch(&[("http_fixture_detail", json!({"project":"p1","id":"a1"}))]),
+            batch(&[("http_fixture_items", json!({"project":"p1"}))]),
+            batch(&[("http_fixture_choose_team", json!({"project":"p1"}))]),
+            smart_reply("The work is ready for the requester."),
+        ]);
     } else {
-        smart_reply("The synthetic incident is understood.")
-    };
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[("load_skill", json!({"id":"sentry/sentry"}))]),
-        batch(&[("sentry_list_issues", json!({"minutes":30}))]),
-        batch(&[("sentry_get_issue", json!({"issue_id":"17"}))]),
-        last,
-        smart_reply("The work is ready for the requester."),
-    ]);
+        p.providers.choices.lock().unwrap().extend([
+            batch(&[("load_skill", json!({"id":"sentry/sentry"}))]),
+            batch(&[("sentry_list_issues", json!({"minutes":30}))]),
+            batch(&[("sentry_get_issue", json!({"issue_id":"17"}))]),
+            smart_reply("The synthetic incident is understood."),
+            smart_reply("The work is ready for the requester."),
+        ]);
+    }
     assert!(
         queue::admit(
             &p.app,
@@ -332,7 +384,7 @@ async fn host_plan_during_real_reads(db: PgPool, terminal: &str) -> Result<()> {
                 .any(|(channel, actor, text)| {
                     channel == "C1"
                         && actor == "U2"
-                        && text.contains("Which team key should own the issue?")
+                        && text.contains("Which Queue team should handle this?")
                 })
         );
         assert!(p.slack.sent.lock().unwrap().is_empty());

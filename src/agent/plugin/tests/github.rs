@@ -417,8 +417,9 @@ fn unsupported_grants_and_absent_bundle_never_offer_source_access() {
 
 /// The full bundled catalog before and after per-round selection. The
 /// scripted transport reports fixed usage, so serialized bytes are the measure.
-/// Measured on this fixture: 74 tools and 86,355 schema bytes (96,636 request
-/// bytes) before, 21 tools and 16,000 schema bytes (26,396) after.
+/// Measured with the Linear plugin still bundled: 74 tools and 86,355 schema
+/// bytes (96,636 request bytes) before, 21 tools and 16,000 schema bytes
+/// (26,396) after. Without it, 56 tools are offered before selection.
 #[tokio::test]
 async fn the_first_request_offers_a_bounded_selection_of_the_full_catalog() {
     let mut first = vec![];
@@ -433,7 +434,7 @@ async fn the_first_request_offers_a_bounded_selection_of_the_full_catalog() {
     let ((tools_before, all_before), (tools_after, all_after)) =
         (bytes(&first[0]), bytes(&first[1]));
     assert!(
-        before.len() >= 63 && after.len() <= 24,
+        before.len() >= 53 && after.len() <= 24,
         "{} {}",
         before.len(),
         after.len()

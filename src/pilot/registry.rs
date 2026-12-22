@@ -2053,7 +2053,7 @@ async fn generic_destination_installs_cannot_race_two_release_sources(db: PgPool
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn installed_paws_notifications_only_has_no_actions_and_keeps_linear(
+async fn installed_paws_notifications_only_has_no_actions_and_keeps_other_setups(
     db: PgPool,
 ) -> Result<()> {
     use base64::{Engine, engine::general_purpose::STANDARD};
@@ -2101,7 +2101,7 @@ async fn installed_paws_notifications_only_has_no_actions_and_keeps_linear(
             .as_ref()
             .is_some_and(|n| n.origin_operation.is_none())
     );
-    assert!(view.setup.entry("linear").is_some());
+    assert!(view.setup.entry("github").is_some());
     let status = dashboard(
         &p.app,
         &p.headers,
@@ -2111,5 +2111,62 @@ async fn installed_paws_notifications_only_has_no_actions_and_keeps_linear(
     )
     .await?;
     assert_eq!(status, json!({"state":"available"}));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn retired_embedded_bundle_is_skipped_and_its_rows_kept(db: PgPool) -> Result<()> {
+    // An installation upgraded from a build that still bundled Linear keeps
+    // its enabled embedded row. This build no longer embeds that payload.
+    let p = Pilot::new(db.clone()).await?;
+    let payload = br#"{"manifest.json":{"id":"linear","version":"1.0.0"}}"#.as_slice();
+    let old = digest(payload);
+    sqlx::query("INSERT INTO plugin_versions VALUES ('T1','linear',$1,$2,'embedded',$1,'embedded',true,'null')").bind(&old).bind(payload).execute(&db).await?;
+    sqlx::query("INSERT INTO plugin_installations VALUES ('T1','linear',$1,1,1,'enabled')")
+        .bind(&old)
+        .execute(&db)
+        .await?;
+    initialize(&p.app).await?;
+    let view = load(&p.app, None).await?;
+    assert!(view.setup.entry("linear").is_none());
+    assert!(!view.skills.contains_key("linear"));
+    assert!(view.setup.entry("sentry").is_some());
+    // The question still runs with the remaining bundles.
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Checked."));
+    p.ask(1, "U1", "Any errors?").await?;
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
+    // The Apps screens load and show no card for it.
+    for path in ["/api/apps/installs", "/api/apps", "/api/settings"] {
+        let body = dashboard(&p.app, &p.headers, path, None, StatusCode::OK).await?;
+        if path == "/api/apps/installs" {
+            assert!(
+                body["discovery"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|card| card["plugin"] != "linear")
+            );
+            // It is listed with its native replacement instead.
+            assert!(
+                body["retired"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["plugin"] == "linear" && r["state"] == "disabled")
+            );
+        }
+    }
+    // Startup disables it and deletes nothing: its release stays, and an
+    // admin uninstalls it from the retired list (`registry::retired`).
+    let kept: (String, String) =
+        sqlx::query_as("SELECT digest,state FROM plugin_installations WHERE plugin_id='linear'")
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(kept, (old, "disabled".into()));
     Ok(())
 }

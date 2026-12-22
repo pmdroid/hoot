@@ -176,8 +176,8 @@ test("invalid declarations are rejected", () => {
       "reserved tool",
       () =>
         provider({
-          plugin: { id: "linear", operations: ["items"] },
-          tools: [items({ name: "get_issue" })],
+          plugin: { id: "sentry", operations: ["items"] },
+          tools: [items({ name: "list_issues" })],
         }),
     ],
     [
@@ -256,7 +256,7 @@ test("invalid declarations are rejected", () => {
     ],
     ["legacy still advertised", () => provider({ legacy: { sample_list_items: "list_items" } })],
     ["legacy to unknown tool", () => provider({ legacy: { sample_old: "missing" } })],
-    ["legacy reserved", () => provider({ legacy: { linear_get_issue: "list_items" } })],
+    ["legacy reserved", () => provider({ legacy: { sentry_list_issues: "list_items" } })],
     ["non-object output", () => items({ output: z.string() })],
     [
       "non-strict output",

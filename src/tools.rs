@@ -244,6 +244,25 @@ args!(Memory {
     /// itself stays encrypted in the proposal target.
     revision: i64
 });
+args!(Handoff {
+    /// Short issue title, 1–180 UTF-8 bytes. Only LF is allowed among control characters.
+    #[schemars(length(min = 1, max = 180), extend("x-maxUtf8Bytes" = 180))]
+    title: String,
+    /// Optional issue brief in Markdown, up to 1500 UTF-8 bytes. Only LF is allowed among control characters.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schemars(length(max = 1500), extend("x-maxUtf8Bytes" = 1500))]
+    description: String
+});
+impl Handoff {
+    pub fn valid(&self) -> bool {
+        let clean = |v: &str| !v.chars().any(|c| c.is_control() && c != '\n');
+        !self.title.trim().is_empty()
+            && self.title.len() <= 180
+            && clean(&self.title)
+            && self.description.len() <= 1500
+            && clean(&self.description)
+    }
+}
 /// Version of [`Invocation`]. `packages/sdk/index.ts` exports the same value.
 pub const INVOCATION_VERSION: u32 = 1;
 
@@ -381,6 +400,9 @@ pub enum Action {
     Plugin(Invocation),
     /// An approved native MCP write. Never offered to scheduled runs.
     Native(NativeWrite),
+    /// A Linear issue the requester's own linked account creates and
+    /// delegates to Paws in the administrator-configured destination.
+    Handoff(Handoff),
 }
 impl Action {
     pub fn provider(&self) -> &'static str {
@@ -404,11 +426,12 @@ impl Action {
             | Self::Image(_) => "local",
             Self::Plugin(_) => "plugin",
             Self::Native(_) => "native_mcp",
+            Self::Handoff(_) => "linear_handoff",
         }
     }
     pub fn preview(&self) -> bool {
         matches!(self, Self::Plugin(i) if i.writes)
-            || matches!(self, Self::Native(_))
+            || matches!(self, Self::Native(_) | Self::Handoff(_))
             || matches!(self,Self::Manage(m) if m.operation=="disconnect")
             || matches!(self, Self::Project(p) if p.change!=Change::Inspect)
             || matches!(self, Self::Schedule(_) | Self::Memory(_))
@@ -450,6 +473,7 @@ impl Action {
             Self::SlackSearch(a) => text(&a.query, 100),
             Self::Plugin(i) => i.valid(),
             Self::Native(w) => w.valid(),
+            Self::Handoff(h) => h.valid(),
         }
     }
 }
