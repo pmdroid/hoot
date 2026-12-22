@@ -1417,7 +1417,7 @@ mod signatures;
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn embedded_upgrade_rejects_unknown_planner_atomically(db: PgPool) -> Result<()> {
+async fn retired_github_disables_an_unknown_embedded_planner(db: PgPool) -> Result<()> {
     let app = App::new(db.clone(), fixtures::config())?;
     let team = &app.config.team_id;
     sqlx::query("INSERT INTO workspace(team_id,generation) VALUES ($1,$2)")
@@ -1438,16 +1438,12 @@ async fn embedded_upgrade_rejects_unknown_planner_atomically(db: PgPool) -> Resu
     sqlx::query("INSERT INTO plugin_installations SELECT team_id,plugin_id,digest,1,1,'enabled' FROM plugin_versions")
         .execute(&db).await?;
 
-    let error = initialize(&app).await.unwrap_err().to_string();
-    assert!(error.contains("unapproved embedded upgrade") && error.contains(&previous));
-    // The message names the toolchain, because another Bun release alone
-    // changes the planner bytes.
-    assert!(error.contains(concat!("with Bun ", env!("HOOT_BUILD_BUN"), ";")));
+    initialize(&app).await?;
     let installed: Vec<(String, i64, String)> =
         sqlx::query_as("SELECT digest,revision,state FROM plugin_installations")
             .fetch_all(&db)
             .await?;
-    assert_eq!(installed, vec![(previous, 1, "enabled".into())]);
+    assert_eq!(installed, vec![(previous, 2, "disabled".into())]);
     Ok(())
 }
 

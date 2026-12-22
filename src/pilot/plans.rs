@@ -37,10 +37,45 @@ async fn fast_and_slow_plan_publication_and_privacy(db: PgPool) -> Result<()> {
     .await?;
     p.providers.choices.lock().unwrap().extend([
         batch(&[("update_plan", plan("Investigate the slow build"))]),
-        batch(&[("update_plan", plan("Investigate the slow build"))]),
         smart_reply("Slow answer"),
     ]);
-    p.ask(2, "U2", "Slow question").await?;
+    let mut event = question(2, "U2", "Slow question");
+    event.ts = "300.000002".into();
+    event.mention = true;
+    assert!(queue::admit(&p.app, &event).await?);
+    let job = p.take(Stage::Read).await?;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *p.providers.chat_gate.lock().unwrap() = Some(gate.clone());
+    let publish = async {
+        // Let the first model reply record the plan, then hold the final reply
+        // until the publisher has seen the still-active turn.
+        gate.notify_one();
+        let published = async {
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    let recorded: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT FROM queue_plans WHERE origin_run_id=$1)",
+                    )
+                    .bind(job.id)
+                    .fetch_one(&p.app.db)
+                    .await?;
+                    if recorded {
+                        return Ok::<_, sqlx::Error>(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await??;
+            crate::plan::sync(&p.app, job.id, Some(&job), true).await
+        }
+        .await;
+        gate.notify_one();
+        published
+    };
+    let (worked, published) = tokio::join!(worker::process(&p.app, &job), publish);
+    worked?;
+    published?;
+    p.step(Stage::Send).await?;
     {
         let posts = p.slack.plan_posts.lock().unwrap();
         assert_eq!(posts.len(), 1);

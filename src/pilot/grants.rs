@@ -172,44 +172,44 @@ async fn allowed(app: &App, job: &Job, plugin: &str, access: Access) -> Result<b
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn replicas_on_either_build_share_grants_and_revocation(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
-    let mut second = App::new(p.app.db.clone(), fixtures::config())?;
-    second.slack = p.slack.clone();
-    second.providers = p.providers.clone();
-
+async fn replicas_share_grants_and_revocation(db: PgPool) -> Result<()> {
+    let (p, second, _) = http::fixture(db).await?;
     assert!(queue::admit(&p.app, &question(1, "U2", "Any errors?")).await?);
     let job = queue::claim(&second)
         .await?
         .expect("claimed on the second replica");
-    assert!(allowed(&second, &job, "github", Access::Read).await?);
+    assert!(allowed(&second, &job, "http_fixture", Access::Read).await?);
 
-    // The previous build removes GitHub through the legacy column while
-    // the run is leased elsewhere. Both replicas deny at once.
-    sqlx::query("UPDATE workspace SET github_owner='', revision=revision+1")
-        .execute(&p.app.db)
-        .await?;
+    // Revoke the shared grant while the other replica holds the lease.
+    sqlx::query(
+        "UPDATE channel_grants SET approved=false WHERE channel='C1' AND plugin_id='http_fixture'",
+    )
+    .execute(&p.app.db)
+    .await?;
     for app in [&p.app, &second] {
-        assert!(!allowed(app, &job, "github", Access::Read).await?);
+        assert!(!allowed(app, &job, "http_fixture", Access::Read).await?);
     }
     let reason: String = sqlx::query_scalar(
-        "SELECT reason FROM audit_log WHERE run_id=$1 AND plugin_id='github' ORDER BY id DESC LIMIT 1",
+        "SELECT reason FROM audit_log WHERE run_id=$1 AND plugin_id='http_fixture' ORDER BY id DESC LIMIT 1",
     )
     .bind(job.id)
     .fetch_one(&p.app.db)
     .await?;
     assert_eq!(reason, "target");
 
-    // A new run gets the narrower grants. Restoring the owner does not
+    // A new run gets the narrower grants. Restoring the grant does not
     // widen it, because the run keeps the grants it was admitted with.
-    assert!(queue::admit(&p.app, &question(2, "U2", "And now?")).await?);
+    let mut followup = question(2, "U2", "And now?");
+    followup.mention = true;
+    assert!(queue::admit(&p.app, &followup).await?);
     let job = queue::claim(&p.app).await?.expect("second run");
-    assert!(!allowed(&p.app, &job, "github", Access::Read).await?);
-    sqlx::query("UPDATE workspace SET github_owner='acme', revision=revision+1")
-        .execute(&p.app.db)
-        .await?;
-    assert!(!allowed(&second, &job, "github", Access::Read).await?);
+    assert!(!allowed(&p.app, &job, "http_fixture", Access::Read).await?);
+    sqlx::query(
+        "UPDATE channel_grants SET approved=true WHERE channel='C1' AND plugin_id='http_fixture'",
+    )
+    .execute(&p.app.db)
+    .await?;
+    assert!(!allowed(&second, &job, "http_fixture", Access::Read).await?);
     Ok(())
 }
 
