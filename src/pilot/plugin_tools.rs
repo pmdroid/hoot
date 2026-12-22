@@ -90,33 +90,36 @@ async fn malformed_batch_cannot_stage_a_write_or_replay_a_read(db: PgPool) -> Re
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn fifty_calls_and_a_refused_extra_call_produce_one_slack_answer(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
+    let (p, _, requests) = super::http::fixture(db).await?;
     {
         let mut choices = p.providers.choices.lock().unwrap();
         *p.providers.effort.lock().unwrap() = Some("DEEP".into());
         // Classification now uses one request. Batch two reads so all
         // 50 still fit alongside classification and the reserved answer.
         let mut first = batch(&[
-            ("linear_list_open_issues", json!({"team":"T1"})),
-            ("linear_list_open_issues", json!({"team":"T2"})),
+            (
+                "http_fixture_detail",
+                json!({"project":"p1","id":"budget-1"}),
+            ),
+            (
+                "http_fixture_detail",
+                json!({"project":"p1","id":"budget-2"}),
+            ),
         ]);
         first["message"]["tool_calls"][1]["id"] = json!("lookup-2");
         choices.push_back(first);
-        // The Linear guide load spends one of the 50 calls.
-        for n in 3..=49 {
-            let mut read = batch(&[("linear_list_open_issues", json!({"team":format!("T{n}")}))]);
+        for n in 3..=50 {
+            let mut read = batch(&[(
+                "http_fixture_detail",
+                json!({"project":"p1","id":format!("budget-{n}")}),
+            )]);
             read["message"]["tool_calls"][0]["id"] = json!(format!("lookup-{n}"));
             choices.push_back(read);
         }
         choices.push_back(batch(&[("hoot_list_connections", json!({}))]));
     }
     p.ask(1, "U1", "Deep dive into timeouts").await?;
-    assert_eq!(p.providers.reads.lock().unwrap().len(), 49);
-    // Every call was a Linear read; the refused extra call reached no provider.
-    assert!(
-        (p.providers.calls.lock().unwrap().iter())
-            .all(|(provider, write)| provider == "linear" && !write)
-    );
+    assert_eq!(requests.lock().unwrap().len(), 50);
     let prompts = p.providers.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 50);
     assert!(offered(&prompts[49]).is_empty());
@@ -124,7 +127,7 @@ async fn fifty_calls_and_a_refused_extra_call_produce_one_slack_answer(db: PgPoo
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 1);
     let answer = &posts[0].3;
-    assert!(answer.contains("Partial answer") && answer.contains("linear_list_open_issues"));
+    assert!(answer.contains("Partial answer") && answer.contains("http_fixture_detail"));
     assert!(!answer.contains("OpenRouter") && !answer.contains("admin"));
     Ok(())
 }
