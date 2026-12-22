@@ -24,33 +24,35 @@ For optional coding delegation, install the [Cursor Cloud Agents plugin](extensi
 
 ## Build and test
 
-Install stable Rust via rustup, Make, a C toolchain, system CA certificates, Bun 1.3 and Node.js 22.12 or newer with npm. The repository pins Node 24 in `mise.toml`. On Debian, install `build-essential`, `binutils`, `pkg-config` and `ca-certificates`. Rustup reads [rust-toolchain.toml](rust-toolchain.toml).
+Install stable Rust via rustup, Make, a C toolchain, system CA certificates, Bun 1.3.14 and Node.js 22.12 or newer with npm. The repository pins Node 24 and Bun 1.3.14 in `mise.toml`. Use that exact Bun version: Bun minifies the plugin bundles, so with another version the reviewed bundle digests and the committed plugin archives no longer match and their checks fail. On Debian, install `build-essential`, `binutils`, `pkg-config` and `ca-certificates`. Rustup reads [rust-toolchain.toml](rust-toolchain.toml).
 
 ```sh
 make bootstrap
-make check
+DATABASE_URL=postgresql://localhost/hoot_test make check
 cargo build --release --locked
 ./target/release/hoot --help
 ```
 
 `make bootstrap` installs locked dependencies with `npm ci` in the repository root, `ui/` and `packages/sdk/`, then runs Cargo. The root install provides the pinned Oxfmt and Oxlint, so no global tools are needed. Cargo bundles the [React and TypeScript UI](ui/src) and turns the Markdown guides into static HTML in its build directory. Run `make bootstrap` after a clean checkout or lockfile change. Bun bundles every `plugins/<id>/index.ts` found by [build.rs](build.rs), currently the [Linear](plugins/linear/index.ts), [Datadog](plugins/datadog/index.ts), [Sentry](plugins/sentry/index.ts) and [GitHub](plugins/github/index.ts) plugins, into the executable during the Cargo build. Bun and Node.js are needed only for builds and tests. See the [plugin SDK](packages/sdk/README.md) for the host contract.
 
-`make check` runs Oxfmt, Oxlint, the UI type check, rustfmt, Clippy with warnings denied, the Bun tests and the offline Rust test suite. Oxfmt and Oxlint cover TypeScript and JavaScript in `ui/`, `packages/sdk/` and `plugins/`, including tests, configuration, build scripts and new plugins. They use the shared [.oxfmtrc.json](.oxfmtrc.json) and [.oxlintrc.json](.oxlintrc.json). Dependencies, build output, test reports and ignored files are skipped.
+`make check` runs Oxfmt, Oxlint, the UI type check, rustfmt, Clippy with warnings denied, the Bun tests and the Rust tests outside the PostgreSQL suite. A few of those Rust tests create test databases, so `make check` and `make test` need `DATABASE_URL` set to a disposable PostgreSQL server and stop at once without it. `make format-check` and `make lint` need no database. Oxfmt and Oxlint cover TypeScript and JavaScript in `ui/`, `packages/sdk/` and `plugins/`, including tests, configuration, build scripts and new plugins. They use the shared [.oxfmtrc.json](.oxfmtrc.json) and [.oxlintrc.json](.oxlintrc.json). Dependencies, build output, test reports and ignored files are skipped.
 
 To fix a failed check locally:
 
 * Formatting: run `make format`. It rewrites TypeScript with Oxfmt and Rust with rustfmt. `make format-check` changes nothing and prints a diff for each file Oxfmt would change.
 * Lint: `make lint` prints `path:line:column` with the Oxlint rule and a hint. Run `node_modules/.bin/oxlint --fix ui packages/sdk plugins` for the safe automatic fixes and fix the rest by hand. When a finding is deliberate, add `// oxlint-disable-next-line <rule> -- <reason>` above the reported line, or above the dependency array for `react-hooks/exhaustive-deps`.
 
-The [CI workflow](.github/workflows/ci.yml) runs `make format-check-ts` and `make lint-ts` for every pull request and every push to `main`. Paws closeout runs `make format-check` and `make lint` before it opens a pull request.
+The [CI workflow](.github/workflows/ci.yml) runs `make format-check`, `make lint`, `make test`, `make test-db` and `make check-archives` for every pull request and every push to `main`, together with the dashboard browser tests and SQL checks of the migrations. The [audit workflow](.github/workflows/audit.yml) runs `cargo audit` and `npm audit` for the three lockfiles on the same events and once a week. Paws closeout runs `make format-check` and `make lint` before it opens a pull request.
 
 Paws requests the native toolchain from [vm.packages](.agents/paws.yaml) on `main`. Runner installation is asynchronous. Closeout waits up to three minutes for the tools before running `make bootstrap`. For a paused run, verify `command -v make cc ld ar pkg-config` on the assigned runner before retrying.
 
-The PostgreSQL suite needs a **disposable** server and a role with permission to create test databases. It creates and drops isolated databases through SQLx. Never point it at a production instance.
+`make test` and the PostgreSQL suite need a **disposable** server and a role with permission to create test databases. They create and drop isolated databases through SQLx. Never point them at a production instance.
 
 ```sh
 DATABASE_URL=postgresql://localhost/hoot_test make test-db
 ```
+
+`make check-archives` rebuilds the committed plugin archives ([Cursor](extensions/cursor/plugin.hoot), [Paws](extensions/paws/paws.hoot) and the two queue archives in `src/registry/`) from their sources and fails when the bytes differ. It needs the pinned Bun. [tests/archives.sh](tests/archives.sh) lists each archive and how it is built.
 
 To test the production React bundle, install Playwright Chromium once or supply an existing Chromium executable. The tests intercept all browser requests and use synthetic workspace data.
 

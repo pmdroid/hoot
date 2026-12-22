@@ -4,11 +4,8 @@ use crate::{
     providers::openrouter::{self, history as rig_history},
     queue::history,
 };
-use rig::{
-    catalog::ModelSpec,
-    completion::{CompletionRequest, Message},
-    providers::registry::ProviderId,
-};
+use rig_agent::completion::{CompletionRequest, Message};
+use rig_core::{catalog::ModelSpec, providers::registry::ProviderId};
 
 pub(super) const FORMAT: i32 = 1;
 

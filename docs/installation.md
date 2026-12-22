@@ -4,14 +4,16 @@ Hoot runs as one process for one Slack workspace. You need PostgreSQL, a browser
 
 ## 1. Get the executable
 
-Use the release executable for your platform, or build from the repository with stable Rust, a C toolchain, Make, Bun 1.3, Node.js 22.12 or later and npm. Install system CA certificates for outbound HTTPS.
+Use the release executable for your platform, or build from the repository with stable Rust, a C toolchain, Make, Bun 1.3.14, Node.js 22.12 or later and npm. Use that exact Bun version, because the reviewed plugin bundle digests depend on it. Install system CA certificates for outbound HTTPS.
 
 ```sh
 make bootstrap
-make check
+DATABASE_URL=postgresql://localhost/hoot_test make check
 cargo build --release --locked
 ./target/release/hoot --version
 ```
+
+`make check` runs tests that create and drop their own databases, so it needs `DATABASE_URL` set to a disposable PostgreSQL server. Never use the server that holds Hoot's data.
 
 The executable includes the React dashboard, these guides, and SQLx migrations. Copy `target/release/hoot` to a directory on the service user's `PATH`. The host running Hoot needs no Bun or Node.js installation, web assets, source checkout or Rust toolchain.
 

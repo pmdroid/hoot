@@ -22,11 +22,11 @@ pub(super) fn text<'a>(fields: &'a Fields, name: &str) -> Result<&'a str> {
     Ok(value)
 }
 
-pub(super) fn api_headers(d: &Declaration, fields: &Fields) -> Result<Headers> {
-    api_headers_with(d, fields, None)
+fn prefix<'a>(d: &'a Declaration, operation: &str) -> Option<&'a str> {
+    d.operations.get(operation)?.credential_prefix.as_deref()
 }
 
-fn api_headers_with(d: &Declaration, fields: &Fields, prefix: Option<&str>) -> Result<Headers> {
+fn api_headers(d: &Declaration, fields: &Fields, prefix: Option<&str>) -> Result<Headers> {
     let Credential::ApiKey { headers, .. } = &d.credential else {
         anyhow::bail!("unexpected credentials")
     };
@@ -85,11 +85,7 @@ pub(super) async fn headers_for(
                     .context("credential is not configured")?;
                 &stored
             };
-            let prefix = declaration
-                .operations
-                .get(operation)
-                .and_then(|op| op.credential_prefix.as_deref());
-            api_headers_with(declaration, fields, prefix)
+            api_headers(declaration, fields, prefix(declaration, operation))
         }
         Credential::Oauth2 { .. } => {
             let header =
@@ -103,7 +99,7 @@ pub(super) async fn headers_for(
                 .fields(plugin, connection)
                 .await?
                 .context("credential is not configured")?;
-            setup_headers(broker, declaration, &fields).await
+            setup_headers(broker, declaration, &fields, operation).await
         }
     }
 }
@@ -112,6 +108,7 @@ pub(super) async fn setup_headers(
     broker: &Broker,
     declaration: &Declaration,
     fields: &Fields,
+    operation: &str,
 ) -> Result<Headers> {
     match &declaration.credential {
         Credential::PrivateKey {
@@ -138,7 +135,7 @@ pub(super) async fn setup_headers(
                 .context("missing exchanged token")?;
             Ok(vec![("Authorization".into(), bearer(token))])
         }
-        _ => api_headers(declaration, fields),
+        _ => api_headers(declaration, fields, prefix(declaration, operation)),
     }
 }
 

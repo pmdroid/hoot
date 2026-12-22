@@ -60,23 +60,24 @@ pub(super) async fn overview(
         WHERE r.team_id=$1 AND r.generation=$2
           AND r.stage IN ('read','send','reconcile') AND r.expires_at > now()
     ) ";
-    let counts: Vec<(String, String, i64, i64, Option<i64>)> = sqlx::query_as(&format!(
-        "{OPEN} SELECT channel, state, count(*), count(*) FILTER (WHERE budgeted),
+    let counts: Vec<(String, String, i64, i64, Option<i64>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{OPEN} SELECT channel, state, count(*), count(*) FILTER (WHERE budgeted),
             (1000 * extract(epoch FROM now() - min(received_at)))::bigint
          FROM open GROUP BY channel, state"
-    ))
-    .bind(team)
-    .bind(generation)
-    .fetch_all(&app.db)
-    .await?;
-    let runs: Vec<OpenRun> = sqlx::query_as(&format!(
+        )))
+        .bind(team)
+        .bind(generation)
+        .fetch_all(&app.db)
+        .await?;
+    let runs: Vec<OpenRun> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{OPEN} SELECT id, channel, actor, stage, state, kind, attempts, budgeted AS charged,
             greatest(0, 1000 * extract(epoch FROM now() - received_at))::bigint AS age_ms
          FROM open
          ORDER BY array_position(ARRAY['running','queued','waiting','paused','stalled'], state),
             received_at, id
          LIMIT $3"
-    ))
+    )))
     .bind(team)
     .bind(generation)
     .bind(LISTED + 1)

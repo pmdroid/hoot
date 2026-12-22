@@ -1,6 +1,6 @@
 use super::*;
 use crate::{Turn, providers::openrouter::history, slack::Thread};
-use rig::completion::Message;
+use rig_agent::completion::Message;
 use serde_json::{Value, json};
 
 #[derive(Default)]

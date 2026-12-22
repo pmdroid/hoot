@@ -53,7 +53,9 @@ pub trait Reads: Send + Sync {
         credentials: Option<&Fields>,
     ) -> Result<Value>;
 
-    fn uses_http(&self, _plugin: &str) -> bool {
+    /// Whether this reader runs the planner itself and validates the call it
+    /// asks for. Every other plan has to pass `planned`.
+    fn plans(&self, _plugin: &str, _operation: &str) -> bool {
         false
     }
 
@@ -335,7 +337,7 @@ impl Host<'_> {
         credentials: Option<&Fields>,
     ) -> Outcome<Map<String, Value>> {
         let work = async {
-            if self.reads.uses_http(&entry.id) {
+            if self.reads.plans(&entry.id, operation) {
                 let result = self
                     .reads
                     .read(&entry.id, operation, &args, credentials)
@@ -925,4 +927,7 @@ fn http_setup_probe_cannot_redirect_or_supply_request_data() {
         modified["call"][key] = json!({"override":"value"});
         assert!(planned(modified, "setup_validate", None).is_err());
     }
+    let tool = json!({"call":{"operation":"setup_validate","params":{},"query":{},"body":{
+        "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"find_organizations","arguments":{}}}}});
+    assert!(planned(tool, "setup_validate", None).is_err());
 }

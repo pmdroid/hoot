@@ -26,4 +26,4 @@ Status checks are on demand. The provider returns the agent’s current branch a
 
 ## Rebuild locally
 
-From the repository root with Bun and Node installed, run `npm ci --prefix packages/sdk --ignore-scripts` followed by `extensions/cursor/build.sh`. The script runs the SDK CLI fixtures and rebuilds the archive using the local SDK. The tests use recorded example responses and need no API key.
+From the repository root with Bun 1.3.14 and Node installed, run `npm ci --prefix packages/sdk --ignore-scripts` followed by `extensions/cursor/build.sh`. CI rebuilds the archive with that Bun version and fails when the bytes differ from the committed file. The script runs the SDK CLI fixtures and rebuilds the archive using the local SDK. The tests use recorded example responses and need no API key.

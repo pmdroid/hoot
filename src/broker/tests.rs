@@ -1272,11 +1272,11 @@ async fn api_keys_fill_several_headers() {
 #[tokio::test]
 async fn private_keys_sign_on_the_host_and_exchange_for_installation_tokens() {
     use rsa::{
-        RsaPrivateKey,
+        PrivateKey,
         pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey, LineEnding},
     };
     let (service, url, server) = serve().await;
-    let key = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let key = PrivateKey::new(&mut rand10::rng(), 2048).unwrap();
     let pem = key.to_pkcs1_pem(LineEnding::LF).unwrap();
     let public = key.to_public_key().to_pkcs1_pem(LineEnding::LF).unwrap();
     *service.public_key.lock().unwrap() =
@@ -1346,10 +1346,10 @@ async fn private_keys_sign_on_the_host_and_exchange_for_installation_tokens() {
 
 async fn app_fixture_key(service: &Arc<Service>) -> String {
     use rsa::{
-        RsaPrivateKey,
+        PrivateKey,
         pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey, LineEnding},
     };
-    let key = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let key = PrivateKey::new(&mut rand10::rng(), 2048).unwrap();
     let pem = key.to_pkcs1_pem(LineEnding::LF).unwrap();
     let public = key.to_public_key().to_pkcs1_pem(LineEnding::LF).unwrap();
     *service.public_key.lock().unwrap() =

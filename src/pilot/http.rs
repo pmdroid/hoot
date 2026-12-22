@@ -285,9 +285,9 @@ async fn revoked_while_waiting_for_retry_or_delivery(db: PgPool) -> Result<()> {
                         "capability" => "capabilities='{}'",
                         _ => "approved=false",
                     };
-                    sqlx::query(&format!(
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
                         "UPDATE channel_grants SET {change} WHERE plugin_id=$1"
-                    ))
+                    )))
                     .bind(PLUGIN)
                     .execute(&other.db)
                     .await?;

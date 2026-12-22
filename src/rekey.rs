@@ -462,7 +462,7 @@ async fn pass(db: &PgPool, config: &Config, spec: &Spec, write: bool) -> Result<
     );
     let mut cursor = "(0,0)".to_owned();
     loop {
-        let ids: Vec<String> = sqlx::query_scalar(&page)
+        let ids: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(page.as_str()))
             .bind(&config.team_id)
             .bind(config.generation)
             .bind(&cursor)
@@ -472,7 +472,7 @@ async fn pass(db: &PgPool, config: &Config, spec: &Spec, write: bool) -> Result<
         let Some(last) = ids.last() else { break };
         cursor = last.clone();
         let mut tx = db.begin().await?;
-        let rows = sqlx::query(&fetch)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(fetch.as_str()))
             .bind(&config.team_id)
             .bind(config.generation)
             .bind(&ids)
@@ -521,7 +521,7 @@ async fn pass(db: &PgPool, config: &Config, spec: &Spec, write: bool) -> Result<
                 assignments.join(",")
             );
             let address: String = row.try_get("rekey_ctid")?;
-            let mut query = sqlx::query(&sql).bind(address);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(address);
             for (_, value) in update {
                 query = match value {
                     Set::Text(text) => query.bind(text),
@@ -556,7 +556,7 @@ async fn by_key_id(
         "SELECT t.{key_id}, count(*) FROM {table} t
          WHERE $2::bigint IS NOT NULL AND ({filter}) GROUP BY 1"
     );
-    sqlx::query_as(&sql)
+    sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(&config.team_id)
         .bind(config.generation)
         .fetch_all(db)

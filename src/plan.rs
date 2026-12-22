@@ -4,7 +4,7 @@
 use crate::{App, Delivery, EditDelivery, Job};
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
-use rig::schemars::JsonSchema;
+use rig_core::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -18,7 +18,7 @@ const EDIT_GAP_SECS: u64 = 2;
 const CLAIM_SECS: i64 = 15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[schemars(crate = "rig::schemars", inline)]
+#[schemars(crate = "rig_core::schemars", inline)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanStatus {
     Pending,
@@ -38,7 +38,7 @@ impl PlanStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[schemars(crate = "rig::schemars", inline)]
+#[schemars(crate = "rig_core::schemars", inline)]
 #[serde(deny_unknown_fields)]
 pub struct PlanTask {
     /// Stable opaque task identifier.
@@ -52,7 +52,7 @@ pub struct PlanTask {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[schemars(crate = "rig::schemars", inline)]
+#[schemars(crate = "rig_core::schemars", inline)]
 #[serde(deny_unknown_fields)]
 pub struct PlanSnapshot {
     /// Short public title for this checklist.
@@ -510,9 +510,9 @@ struct Claimed {
 
 async fn claim_next(app: &App, origin: Uuid, force: bool) -> Option<Claimed> {
     let mut tx = app.db.begin().await.ok()?;
-    let row: Option<PlanRow> = sqlx::query_as(&format!(
+    let row: Option<PlanRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{SELECT_PLAN} WHERE p.origin_run_id=$1 AND p.team_id=$2 AND p.generation=$3 FOR UPDATE OF p"
-    ))
+    )))
     .bind(origin)
     .bind(&app.config.team_id)
     .bind(app.config.generation)

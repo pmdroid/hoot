@@ -4,12 +4,10 @@ pub(super) mod rank;
 
 use super::*;
 use broker::mcp::reads::Reads;
-use rig::{
-    tool::{ToolSet, server::ToolServerHandle},
-    vector_store::{
-        VectorSearchIdResult, VectorSearchResult, VectorStoreError, VectorStoreIndex,
-        request::{Filter, VectorSearchRequest},
-    },
+use rig_agent::tool::{ToolSet, server::ToolServerHandle};
+use rig_core::vector_store::{
+    VectorSearchIdResult, VectorSearchResult, VectorStoreError, VectorStoreIndex,
+    request::{Filter, VectorSearchRequest},
 };
 
 pub(super) const SEARCH: &str = "hoot_find_mcp_tools";

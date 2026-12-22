@@ -1,0 +1,5 @@
+# An agent run nests deeply enough that its unoptimized frames no longer fit in
+# the 2 MiB a test thread gets by default. rustc reads the same variable, so
+# keep its own 8 MiB.
+[env]
+RUST_MIN_STACK = "8388608"

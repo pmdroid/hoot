@@ -19,10 +19,8 @@ pub(crate) use imports::NAME as LOAD_IMPORTED_SKILL;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use rig::{
-    message::ToolName,
-    tool::{DynamicTool, ToolExecutionError},
-};
+use rig_agent::tool::{DynamicTool, ToolExecutionError};
+use rig_core::message::ToolName;
 use sha2::{Digest, Sha256};
 
 use super::{extra::Context, *};
@@ -1243,9 +1241,9 @@ impl Offer {
     /// Register every offered tool with Rig through one dispatcher.
     pub(super) fn register(
         self: &Arc<Self>,
-        builder: rig::AgentBuilder,
+        builder: rig_agent::AgentBuilder,
         dispatch: Dispatch,
-    ) -> rig::AgentBuilder {
+    ) -> rig_agent::AgentBuilder {
         let native = self.native_definitions(&dispatch);
         let has_native = self.native.lock().is_ok_and(|routes| !routes.is_empty());
         let builder = builder.dynamic_tools(self.definitions(dispatch));

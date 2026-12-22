@@ -1,5 +1,5 @@
 //! Typed extra operations. Only Hoot supplies the credentials and destinations.
-use rig::schemars::JsonSchema;
+use rig_core::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 pub(crate) fn issue_key(id: &str) -> anyhow::Result<(&str, i32)> {
     use anyhow::{Context, ensure};
@@ -21,7 +21,7 @@ macro_rules! args {
     ($name:ident {$($(#[$attr:meta])* $key:ident:$ty:ty),*})=>{
         #[derive(Debug,Clone,Serialize,Deserialize,JsonSchema)]
         #[serde(deny_unknown_fields)]
-        #[schemars(crate="rig::schemars")]
+        #[schemars(crate="rig_core::schemars")]
         pub struct $name {$($(#[$attr])* pub $key:$ty,)*}
     }
 }
@@ -39,12 +39,12 @@ args!(Schedule {
     #[schemars(length(min = 1, max = 500),extend("x-maxUtf8Bytes"=500))]
     prompt: String
 });
-fn schedule_delay(_: &mut rig::schemars::SchemaGenerator) -> rig::schemars::Schema {
-    rig::schemars::json_schema!({"type":"integer","minimum":1,"maximum":2592000})
+fn schedule_delay(_: &mut rig_core::schemars::SchemaGenerator) -> rig_core::schemars::Schema {
+    rig_core::schemars::json_schema!({"type":"integer","minimum":1,"maximum":2592000})
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-#[schemars(crate = "rig::schemars", inline)]
+#[schemars(crate = "rig_core::schemars", inline)]
 pub enum Change {
     Inspect,
     Start,
@@ -71,8 +71,8 @@ args!(Project {
     #[schemars(schema_with="item_number")]
     number:Option<usize>
 });
-fn item_number(_: &mut rig::schemars::SchemaGenerator) -> rig::schemars::Schema {
-    rig::schemars::json_schema!({"type":"integer","minimum":1})
+fn item_number(_: &mut rig_core::schemars::SchemaGenerator) -> rig_core::schemars::Schema {
+    rig_core::schemars::json_schema!({"type":"integer","minimum":1})
 }
 impl Project {
     pub fn valid(&self) -> bool {
@@ -106,7 +106,7 @@ const MODES: [&str; 9] = [
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(crate = "rig::schemars")]
+#[schemars(crate = "rig_core::schemars")]
 pub struct Mode {
     /// Channel modes are smart (observe new messages and help selectively), smart_sleeping (smart until inactivity sleeps it), every_conversation (start a thread for each eligible top-level message), mentions (wait for tags), all (answer every message), threads (30-minute follow-ups) and inspect (read current behavior). Thread-only modes are quiet (mute) and resume (unmute).
     #[schemars(extend("enum" = MODES))]
@@ -236,8 +236,8 @@ args!(Wait {
     #[schemars(schema_with = "wait_seconds")]
     seconds: u64
 });
-fn wait_seconds(_: &mut rig::schemars::SchemaGenerator) -> rig::schemars::Schema {
-    rig::schemars::json_schema!({"type":"integer","minimum":1,"maximum":60})
+fn wait_seconds(_: &mut rig_core::schemars::SchemaGenerator) -> rig_core::schemars::Schema {
+    rig_core::schemars::json_schema!({"type":"integer","minimum":1,"maximum":60})
 }
 args!(Memory {
     /// The MEMORY.md revision the drafted change was made from. The change

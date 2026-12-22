@@ -91,7 +91,7 @@ pub(super) async fn refuse(
     reason: &'static str,
     addressed: bool,
 ) -> Result<bool> {
-    Ok(sqlx::query_scalar(&format!(
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "UPDATE queue_inbox i SET refusal=$4, refused_actor=$5,
             noticed=$6 AND NOT EXISTS (
                 SELECT FROM queue_inbox p
@@ -100,7 +100,7 @@ pub(super) async fn refuse(
                   AND p.received_at > now() - interval '{NOTICE_INTERVAL}')
          WHERE i.team_id=$1 AND i.generation=$2 AND i.event_id=$3
          RETURNING i.noticed"
-    ))
+    )))
     .bind(&event.team_id)
     .bind(generation)
     .bind(&event.event_id)

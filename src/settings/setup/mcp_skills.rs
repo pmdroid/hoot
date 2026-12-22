@@ -320,22 +320,23 @@ impl Stored {
 /// The reads an administrator approved on each current shared connection.
 /// An approval that cannot be loaded or opened grants nothing.
 pub(crate) async fn reviewed_reads(app: &App) -> reads::Reviews {
-    let rows: Vec<Stored> = match sqlx::query_as(&format!("{STORED} AND read_count>0"))
-        .bind(&app.config.team_id)
-        .bind(app.config.generation)
-        .fetch_all(&app.db)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(_) => {
-            tracing::warn!(
-                event = "mcp_reads.review",
-                reason = "unavailable",
-                "reviewed MCP reads unavailable, remote calls ask first"
-            );
-            return Default::default();
-        }
-    };
+    let rows: Vec<Stored> =
+        match sqlx::query_as(sqlx::AssertSqlSafe(format!("{STORED} AND read_count>0")))
+            .bind(&app.config.team_id)
+            .bind(app.config.generation)
+            .fetch_all(&app.db)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(_) => {
+                tracing::warn!(
+                    event = "mcp_reads.review",
+                    reason = "unavailable",
+                    "reviewed MCP reads unavailable, remote calls ask first"
+                );
+                return Default::default();
+            }
+        };
     let mut reviews = reads::Reviews::new();
     for row in rows {
         let Ok(entries) = row.open(app) else {
@@ -408,12 +409,13 @@ pub(super) async fn tool_approval(
     headers: HeaderMap,
 ) -> PrivateResponse {
     auth::require(&app, &headers, true).await?;
-    let active: Option<Stored> = sqlx::query_as(&format!("{STORED} AND plugin_id=$3"))
-        .bind(&app.config.team_id)
-        .bind(app.config.generation)
-        .bind(&plugin)
-        .fetch_optional(&app.db)
-        .await?;
+    let active: Option<Stored> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("{STORED} AND plugin_id=$3")))
+            .bind(&app.config.team_id)
+            .bind(app.config.generation)
+            .bind(&plugin)
+            .fetch_optional(&app.db)
+            .await?;
     let Some(active) = active else {
         return private(json!({"approval":null}));
     };

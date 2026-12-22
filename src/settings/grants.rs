@@ -73,13 +73,15 @@ impl PgStore {
         plugin: &str,
         connection: &str,
     ) -> anyhow::Result<Option<(i64, Zeroizing<String>)>> {
-        let bundle = sqlx::query_as::<_, Bundle>(&format!("{SELECT_GRANT} FOR UPDATE OF g"))
-            .bind(&self.0.config.team_id)
-            .bind(self.0.config.generation)
-            .bind(plugin)
-            .bind(connection)
-            .fetch_optional(&mut **tx)
-            .await?;
+        let bundle = sqlx::query_as::<_, Bundle>(sqlx::AssertSqlSafe(format!(
+            "{SELECT_GRANT} FOR UPDATE OF g"
+        )))
+        .bind(&self.0.config.team_id)
+        .bind(self.0.config.generation)
+        .bind(plugin)
+        .bind(connection)
+        .fetch_optional(&mut **tx)
+        .await?;
         bundle
             .map(|b| {
                 let value = b.open(&self.0.config, plugin, &purpose(connection)?)?;

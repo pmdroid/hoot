@@ -286,11 +286,11 @@ memory_tool!(edit, EditTool, Edit, "memory_edit", false,
     &["revision","old","new"]);
 
 pub(super) fn register(
-    builder: rig::AgentBuilder,
+    builder: rig_agent::AgentBuilder,
     scope: Arc<(App, Job)>,
     notes: Shared,
     write_requested: bool,
-) -> rig::AgentBuilder {
+) -> rig_agent::AgentBuilder {
     let (_, job) = &*scope;
     if !crate::slack::valid_id(&job.channel, "C") || job.grants.is_none() {
         return builder;

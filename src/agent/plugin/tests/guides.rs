@@ -220,17 +220,17 @@ async fn read_only_guidance_omits_protected_references_and_bounds_total_input() 
 }
 
 /// Another hook's per-request patch, composed with the production pause hook.
-struct Patch(Option<rig::agent::RequestPatch>);
+struct Patch(Option<rig_agent::agent::RequestPatch>);
 
-impl rig::agent::AgentHook for Patch {
+impl rig_agent::agent::AgentHook for Patch {
     async fn on_completion_call(
         &self,
-        _: &rig::agent::HookContext,
-        _: rig::agent::CompletionCallEvent<'_>,
-    ) -> rig::agent::CompletionCallAction {
+        _: &rig_agent::agent::HookContext,
+        _: rig_agent::agent::CompletionCallEvent<'_>,
+    ) -> rig_agent::agent::CompletionCallAction {
         match &self.0 {
-            Some(patch) => rig::agent::CompletionCallAction::patch(patch.clone()),
-            None => rig::agent::CompletionCallAction::Continue,
+            Some(patch) => rig_agent::agent::CompletionCallAction::patch(patch.clone()),
+            None => rig_agent::agent::CompletionCallAction::Continue,
         }
     }
 }
@@ -251,7 +251,7 @@ async fn scripted(
     offer: &Arc<Offer>,
     host: &Arc<Host>,
     replies: Vec<Value>,
-    patch: Option<rig::agent::RequestPatch>,
+    patch: Option<rig_agent::agent::RequestPatch>,
     resume: bool,
 ) -> (Vec<Value>, Vec<String>, bool) {
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -291,7 +291,7 @@ async fn scripted(
     let select = Some((rig.tool_server_handle().clone(), offer.clone()));
     let pause = crate::agent::pause::Pause::new(Default::default(), 5, select);
     let ok = if resume {
-        let run = rig::AgentRun::new(rig::completion::Message::user("Investigate"));
+        let run = rig_agent::AgentRun::new(rig_agent::completion::Message::user("Investigate"));
         rig.resume(run.max_turns(5))
             .add_hook(pause)
             .add_hook(Patch(patch))
@@ -392,7 +392,7 @@ async fn hidden_or_guessed_operations_never_execute() {
 
 #[tokio::test]
 async fn hook_allow_lists_intersect_for_advertising_and_dispatch() {
-    use rig::agent::RequestPatch;
+    use rig_agent::agent::RequestPatch;
     let w = generic::read_only();
     let monitors = ("datadog_list_monitors", example("datadog_list_monitors"));
     let hidden = ("datadog_get_monitor", example("datadog_get_monitor"));
@@ -422,7 +422,7 @@ async fn hook_allow_lists_intersect_for_advertising_and_dispatch() {
 
 #[tokio::test]
 async fn a_forced_choice_must_be_in_the_effective_selection() {
-    use rig::{agent::RequestPatch, completion::message::ToolChoice};
+    use rig_agent::{agent::RequestPatch, completion::message::ToolChoice};
     let w = generic::read_only();
     let force = |name: &str| {
         let function_names = vec![ToolName::new(name).unwrap()];
@@ -538,7 +538,7 @@ async fn cached_schemas_require_the_same_connection_and_dispatcher_grant() -> Re
             live.grants.0.retain(|g| g.operation != Write);
         }
         let offer = Arc::new(catalog.offer(&live));
-        let server = rig::tool::server::ToolServer::new()
+        let server = rig_agent::tool::server::ToolServer::new()
             .retrieved_tools(
                 remote::ACTIVE_LIMIT,
                 remote::Index(offer.clone()),

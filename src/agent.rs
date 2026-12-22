@@ -21,7 +21,7 @@ use std::{collections::BTreeMap, sync::Mutex};
 pub(crate) use trace::Stats;
 #[derive(Default)]
 pub(crate) struct Notes {
-    pending: Option<(rig::AgentRun, pause::Binding)>,
+    pending: Option<(rig_agent::AgentRun, pause::Binding)>,
     spare_time: Option<std::time::Duration>,
     pub checkpoint: Option<String>,
     reads: crate::broker::mcp::reads::Reads,
@@ -110,7 +110,7 @@ mod probe;
 use probe::Recent;
 use std::sync::{Arc, OnceLock};
 
-use rig::{
+use rig_agent::{
     agent::{AgentHook, HookContext, OutcomeAction, OutcomeEvent},
     completion::ToolAnnotations,
     tool::{Tool, ToolContext, ToolOutput},
@@ -285,15 +285,15 @@ impl AgentHook for Acted {
     async fn on_dispatch(
         &self,
         _: &HookContext,
-        event: rig::agent::DispatchEvent<'_>,
-    ) -> rig::agent::DispatchAction {
+        event: rig_agent::agent::DispatchEvent<'_>,
+    ) -> rig_agent::agent::DispatchAction {
         if event
             .tool_name()
             .is_some_and(|name| name != LOAD_SKILL && name != plugin::LOAD_IMPORTED_SKILL)
         {
             self.0.store(true, std::sync::atomic::Ordering::Release);
         }
-        rig::agent::DispatchAction::Proceed
+        rig_agent::agent::DispatchAction::Proceed
     }
 }
 

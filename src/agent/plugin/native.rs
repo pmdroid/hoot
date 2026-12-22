@@ -165,8 +165,11 @@ impl Offer {
         selected.shape.check(&args).then_some(effect)
     }
 
-    pub(super) fn native_definitions(self: &Arc<Self>, dispatch: &Dispatch) -> rig::tool::ToolSet {
-        let mut set = rig::tool::ToolSet::default();
+    pub(super) fn native_definitions(
+        self: &Arc<Self>,
+        dispatch: &Dispatch,
+    ) -> rig_agent::tool::ToolSet {
+        let mut set = rig_agent::tool::ToolSet::default();
         let Dispatch::Host(ctx) = dispatch else {
             return set;
         };

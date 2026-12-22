@@ -1154,7 +1154,7 @@ fn quick_checks_and_waits_have_hard_per_run_caps_and_strict_arguments() {
         assert!(offer.validate("wait", bad).is_none(), "{bad}");
     }
     // The advertised schema accepts and rejects the same shapes.
-    let mut schema = rig::schemars::schema_for!(crate::tools::Check).to_value();
+    let mut schema = rig_core::schemars::schema_for!(crate::tools::Check).to_value();
     for key in ["$schema", "title"] {
         schema.as_object_mut().unwrap().remove(key);
     }
