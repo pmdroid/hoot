@@ -15,6 +15,8 @@ export const names = {
   openrouter: "OpenRouter",
   github: "GitHub",
   datadog: "Datadog",
+  linear: "Linear",
+  sentry: "Sentry",
 };
 export function Mark({ name, size = 32 }: { name: string; size?: number }) {
   if (name === "github")
@@ -150,7 +152,11 @@ export function Heading({ children }: { children: string }) {
     </h1>
   );
 }
-export function Guide({ provider }: { provider?: Provider | "slack" | "datadog" }) {
+export function Guide({
+  provider,
+}: {
+  provider?: Provider | "slack" | "linear" | "sentry" | "datadog";
+}) {
   const label = provider ? names[provider] + " setup guide" : "Setup guides";
   return (
     <a
@@ -229,18 +235,12 @@ export function Notice({
 }
 
 export function Preview() {
-  const {
-    settings: { github },
-  } = useDashboard();
-  const messages =
-    github || (!linear && !datadog)
-      ? [
-          ["Alex", "@Hoot is PR 42 ready?"],
-          ["Hoot", "The build passed, but the integration test failed."],
-          ["Sam", "What changed?"],
-          ["Hoot", "The PR updates checkout validation."],
-        ]
-      : [];
+  const messages = [
+    ["Alex", "@Hoot is PR 42 ready?"],
+    ["Hoot", "The build passed, but the integration test failed."],
+    ["Sam", "What changed?"],
+    ["Hoot", "The PR updates checkout validation."],
+  ];
   return (
     <aside className="panel preview stack">
       <div className="row">

@@ -741,7 +741,7 @@ for (const setup of bundled) {
       const choice = setup.auth.find((a) => a.kind === "apiKey") ?? setup.auth[0];
       const auth = choice.id;
       const schema_revision = setup.revision;
-  const values: Record<string, string> = {};
+      const values: Record<string, string> = {};
       const path = "apps/setup/" + id + "/";
       const fresh = { ...state(setup, { revision: 3 }), connected: false };
       const current = {

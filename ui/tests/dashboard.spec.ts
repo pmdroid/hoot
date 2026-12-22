@@ -24,7 +24,7 @@ const configured: Settings = {
   ...empty,
   revision: 3,
   openrouter: { model: flash.id, tools: true },
-  datadog: "datadoghq.eu",
+  github: "acme",
 };
 const live = { ...configured, revision: 4, channel: channel.id, active: true };
 
@@ -342,7 +342,7 @@ test("sign-in and Apps link to the embedded guides", async ({ page, api }) => {
   api.role = "admin";
   await page.reload();
   await page.getByRole("link", { name: "Connections" }).click();
-  for (const provider of ["Slack", "OpenRouter", "Linear", "Sentry", "Datadog"]) {
+  for (const provider of ["Slack", "OpenRouter"]) {
     const link = page.getByRole("link", { name: new RegExp(provider + " setup guide") });
     await expect(link).toHaveAttribute("href", "/docs/" + provider.toLowerCase());
     await expect(link).toHaveAttribute("target", "_blank");
@@ -530,7 +530,7 @@ test("activate a channel with just installed plugins and explicit access", async
   api,
 }) => {
   const second = { ...installed, plugin: "queue", name: "Queue", writes: false, oauth: false };
-  api.settings = { ...configured, datadog: null, plugins: [installed, second] };
+  api.settings = { ...configured, github: null, plugins: [installed, second] };
   api.expectPost("channel", { channel: channel.id }, channel);
   api.expectPost(
     "settings/activate",

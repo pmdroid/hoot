@@ -57,9 +57,8 @@ export function Overview() {
       id: "apps",
       label: "Data sources",
       detail:
-        [github && "GitHub", ...connected]
-          .filter(Boolean)
-          .join(" · ") || "Connect GitHub or a native MCP server.",
+        [github && "GitHub", ...connected].filter(Boolean).join(" · ") ||
+        "Connect GitHub or a native MCP server.",
       page: "apps" as const,
       done: !!(github || connected.length),
     },

@@ -28,8 +28,8 @@ When a job or check failed, use `github_list_check_annotations` with its numeric
 
 Check `partial` and `coverage` before drawing conclusions. Page or narrow the window where possible. If a gap prevents verifying the target or failure, report it and stop before proposing a fix.
 
-* A missing permission, failed tool or `partial: true` result is never “no failures”. Name the failed operation or coverage reason as a gap.
-* Zero runs is different from a completed clean search: say that no workflow runs were found in the window, and do not call the day clean or claim jobs passed.
-* One retry does not make a test flaky, and timing alone does not show a cause.
-* Count failed runs, failed attempts and recovered retries separately.
-* A failed tool means “not checked”, never “none found”.
+- A missing permission, failed tool or `partial: true` result is never “no failures”. Name the failed operation or coverage reason as a gap.
+- Zero runs is different from a completed clean search: say that no workflow runs were found in the window, and do not call the day clean or claim jobs passed.
+- One retry does not make a test flaky, and timing alone does not show a cause.
+- Count failed runs, failed attempts and recovered retries separately.
+- A failed tool means “not checked”, never “none found”.

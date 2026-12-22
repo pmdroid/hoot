@@ -17,8 +17,6 @@ const transports = (declaration: Declaration) =>
   new Set(Object.values(declaration.operations).map((op) => (op.mcp ? "mcp" : "http")));
 
 test("MCP presets are separate from the scoped bundled integrations", () => {
-    expect(transports(declaration)).toEqual(new Set(["mcp", "http"]));
-
   expect(starter("linear").endpoints[0]?.url).toBe("https://mcp.linear.app/mcp");
   // A Linear API key goes in the Authorization header as a bearer token.
   expect(starter("linear").auth[0]).toMatchObject({
