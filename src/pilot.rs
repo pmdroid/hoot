@@ -1864,7 +1864,7 @@ async fn old_slack_alert_precedes_smart_and_text_only_decisions(db: PgPool) -> R
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn thread_reader_isolates_shared_issue_and_rechecks_access(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
+    let (p, _, _) = http::fixture(db).await?;
     let mut first = question(2, "U1", "PAS-1 public update");
     first.mention = true;
     let mut other = question(3, "U1", "PAS-1 other thread");
