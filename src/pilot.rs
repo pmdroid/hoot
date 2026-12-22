@@ -776,9 +776,8 @@ async fn nothing_but_the_sign_in_surface_answers_without_a_login(db: PgPool) -> 
     let session: Value = serde_json::from_slice(&to_bytes(response.into_body(), 2048).await?)?;
     assert_eq!(session, json!({"role":"anonymous","team_id":"T1"}));
     // Sign-in and OAuth return pages only send such a caller back or refuse.
-    let paired = format!("/auth/{}/callback", crate::providers::connection::id());
-    assert!(auth::public_route(&paired), "{paired}");
-    for route in auth::CALLBACKS.iter().copied().chain([paired.as_str()]) {
+    assert!(!auth::public_route("/auth/linear/callback"));
+    for route in auth::CALLBACKS.iter().copied() {
         let path = concrete(route);
         let response = router
             .clone()
