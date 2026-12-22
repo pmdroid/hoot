@@ -1,21 +1,13 @@
 import { expect, test } from "@playwright/test";
 import starters from "../../src/settings/mcp-starters.json" with { type: "json" };
 
-type Declaration = {
-  origins: readonly string[];
-  operations: Readonly<Record<string, { mcp?: string; mcp_tool?: string; route: string }>>;
-};
-
 const starter = (id: string) => {
   const row = starters.find((entry) => entry.id === id);
   if (!row) throw new Error(`Missing native MCP preset for ${id}`);
   return row;
 };
 
-const transports = (declaration: Declaration) =>
-  new Set(Object.values(declaration.operations).map((op) => (op.mcp ? "mcp" : "http")));
-
-test("MCP presets are separate from the scoped bundled integrations", () => {
+test("Native MCP presets cover migrated integrations", () => {
   expect(starter("linear").endpoints[0]?.url).toBe("https://mcp.linear.app/mcp");
   // A Linear API key goes in the Authorization header as a bearer token.
   expect(starter("linear").auth[0]).toMatchObject({

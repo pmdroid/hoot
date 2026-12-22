@@ -4,7 +4,6 @@
 // against the real host, so the renderer and host cannot drift apart. No
 // plugin used here is registered anywhere in ui/src: every card and control
 // comes from metadata.
-import { bundled } from "./bundled";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
