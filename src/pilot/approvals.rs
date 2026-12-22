@@ -1316,7 +1316,7 @@ async fn write_card_is_host_rendered_and_approval_is_bound_to_the_call(db: PgPoo
     };
     for (n, path, value) in [
         (1, "{action,Plugin,args,title}", json!("Another title")),
-        (3, "{target,team_id}", json!("other")),
+        (3, "{target,digest}", json!("0".repeat(64))),
         (5, "{confirm,digest}", json!("0".repeat(64))),
         (7, "{confirm}", Value::Null),
     ] {
@@ -1331,8 +1331,11 @@ async fn write_card_is_host_rendered_and_approval_is_bound_to_the_call(db: PgPoo
                 ),
                 "{text}"
             );
-            assert!(text.contains("\n• team_id: team\n"), "{text}");
-            assert!(!text.contains("Create a Linear issue"), "{text}");
+            assert!(
+                text.contains("\nRequest sent on approval\n• POST "),
+                "{text}"
+            );
+            assert!(text.contains("/v1/projects/p1/items"), "{text}");
             let digest: String = sqlx::query_scalar(
                 "SELECT proposal#>>'{confirm,digest}' FROM queue_runs WHERE id=$1",
             )

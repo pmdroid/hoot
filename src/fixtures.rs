@@ -804,9 +804,7 @@ impl Providers for FakeProviders {
             && messages.last().unwrap()["role"] == "user"
             && prior == 0
         {
-            let (name, args) = match envelope["current"].as_str().unwrap_or(content) {
-                _ => ("github_list_repositories", r#"{}"#),
-            };
+            let (name, args) = ("slack_read_channel", "{}");
             json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{
                 "id":"call","type":"function","function":{"name":name,"arguments":args}
             }]}})

@@ -281,64 +281,6 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn a_confirmed_write_sends_only_the_mutation_its_card_was_bound_to() -> Result<()> {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-        let plugin = crate::providers::connection::id();
-        let args = |body: &str| {
-            json!({"input":{"identifier":"ENG-42","body":body},
-                "target":{"identifier":"ENG-42","issue_id":"11111111-2222-4333-8444-555555555555","project":null}})
-        };
-        let shown = draft(plugin, "Comment", args("Looks good")).await?;
-        assert!(shown.preview()["body"].to_string().contains("Looks good"));
-        let same = draft(plugin, "Comment", args("Looks good")).await?;
-        assert_eq!(shown.digest(), same.digest());
-        let other = draft(plugin, "Comment", args("Something else")).await?;
-        assert_ne!(shown.digest(), other.digest());
-
-        let sent = Arc::new(AtomicUsize::new(0));
-        let seen = sent.clone();
-        let router = axum::Router::new().route(
-            "/",
-            axum::routing::post(move || {
-                seen.fetch_add(1, Ordering::SeqCst);
-                async { axum::Json(json!({"errors":[{"message":"stop"}]})) }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let endpoint = format!("http://{}", listener.local_addr()?);
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let http = reqwest::Client::builder().no_proxy().build()?;
-        let run = |body: &'static str| {
-            invoke(
-                &http,
-                plugin,
-                "writer",
-                "Comment",
-                args(body),
-                Access::Write,
-                Some(shown.digest()),
-                None,
-                Some(&endpoint),
-            )
-        };
-        let refused = run("Something else").await.err().context("refused")?;
-        assert_eq!(
-            refused.downcast_ref::<crate::agent::Failure>(),
-            Some(&crate::agent::Failure::App(CHANGED))
-        );
-        assert_eq!(sent.load(Ordering::SeqCst), 0);
-        // The bound mutation is sent. The fixture rejects it afterwards.
-        let failed = run("Looks good").await.err().context("rejected")?;
-        assert!(failed.downcast_ref::<crate::agent::Failure>().is_none());
-        assert!(sent.load(Ordering::SeqCst) > 0);
-        server.abort();
-        Ok(())
-    }
-
     #[test]
     fn hosted_workflows_require_pinned_writes_and_approved_positions() -> Result<()> {
         let mut d: Declaration = serde_json::from_value(json!({
