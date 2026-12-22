@@ -789,9 +789,7 @@ impl Providers for FakeProviders {
             && messages.last().unwrap()["role"] == "user"
             && prior == 0
         {
-            let (name, args) = match envelope["current"].as_str().unwrap_or(content) {
-                _ => ("sentry_list_issues", r#"{"minutes":30}"#),
-            };
+            let (name, args) = ("sentry_list_issues", r#"{"minutes":30}"#);
             json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{
                 "id":"call","type":"function","function":{"name":name,"arguments":args}
             }]}})
