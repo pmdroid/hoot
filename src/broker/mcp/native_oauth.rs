@@ -1,6 +1,6 @@
 //! Host-only OAuth contract for native remote MCP connections.
 //! This module does not fetch metadata, register clients, persist token grants,
-//! or publish a callback route. See docs/native-mcp-oauth.md for those gates.
+//! or publish a callback route. `src/settings/native_mcp_oauth.rs` does that.
 #![allow(
     dead_code,
     reason = "native OAuth host route integration is a separate slice"

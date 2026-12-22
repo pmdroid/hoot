@@ -624,8 +624,11 @@ them on sign-out.
 ## Connect a hosted MCP server
 
 Use **Connections → Add connection → MCP server** for standard hosted MCP.
-Do not use an archive for an MCP-only server. See the [staging smoke test](https://github.com/pmdroid/hoot/blob/main/docs/try-hosted-mcp.md)
-for review, channel access, and supported authentication.
+Do not use an archive for an MCP-only server. After saving, choose **Discover
+tools** and review the catalog; a review alone grants nothing. Then enable the
+reviewed connection in the channel's **Tools & access → Hosted MCP reads**. If
+outbound traffic is restricted, allow the server's origin in the workspace
+network settings, because saving or enabling a connection does not change them.
 
 ## Install a plugin from Apps
 

@@ -57,7 +57,7 @@ Pin SHA-256 of **all archive bytes**, including the setup and skill revisions.
 Any content change requires a new digest and release. A worker must support
 ABI 1, SDK 0.1.x and every nested manifest version. During rolling upgrades
 keep the old digest available until eligible workers can serve the new one.
-To upgrade, pin the new SDK, refresh the lockfile, check its changelog and
+To upgrade, pin the new SDK, refresh the lockfile, check its
 schema versions, bump the plugin version and repeat the fixture and native
 checks. A new ABI or incompatible schema requires worker support first.
 
