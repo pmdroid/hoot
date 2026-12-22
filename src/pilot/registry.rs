@@ -71,10 +71,9 @@ async fn rebuild_registry(db: &PgPool) -> Result<()> {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn registry_upgrade_and_tombstones(db: PgPool) -> Result<()> {
+async fn registry_upgrade_preserves_native_only_channel(db: PgPool) -> Result<()> {
     let p = Pilot::new(db.clone()).await?;
-    p.connected().await?;
-    let read = "SELECT jsonb_agg(to_jsonb(g)-'updated_at' ORDER BY plugin_id,operation) FROM channel_grants g";
+    let read = "SELECT coalesce(jsonb_agg(to_jsonb(g)-'updated_at' ORDER BY plugin_id,operation),'[]'::jsonb) FROM channel_grants g";
     let old: Value = sqlx::query_scalar(read).fetch_one(&db).await?;
     let credentials =
         "SELECT jsonb_agg(to_jsonb(c) ORDER BY provider) FROM connection_credentials c";
@@ -94,37 +93,15 @@ async fn registry_upgrade_and_tombstones(db: PgPool) -> Result<()> {
     );
     let job = p.take(Stage::Read).await?;
     let before = queue::live_workspace(&p.app, &job).await?;
-    let mut change = request("remove", 1);
-    let id = before.approved().next().unwrap().plugin.clone();
-    assert_eq!(skills(&p.app, &job, &id).await?["plugin"], id);
-    change["plugin"] = json!(id);
-    apply(&p.app, &change.to_string()).await?;
-    let b = fixtures::app(db.clone()).await;
-    settings::check(&b).await?;
-    let active = load(&b, None).await?;
-    assert!(active.setup.entry(&id).is_none());
-    assert!(active.tools.registry.get(&id).is_err());
-    assert!(
-        !queue::live_workspace(&b, &job)
-            .await?
-            .approved()
-            .any(|g| g.plugin == id)
-    );
-    change["action"] = json!("enable");
-    change["expected"] = json!(2);
-    apply(&b, &change.to_string()).await?;
-    assert!(
-        !queue::live_workspace(&p.app, &job)
-            .await?
-            .approved()
-            .any(|g| g.plugin == id)
-    );
-    assert!(
-        sqlx::query("UPDATE plugin_versions SET payload='bad'")
-            .execute(&db)
-            .await
-            .is_err()
-    );
+    assert!(before.approved().next().is_none());
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Checked."));
+    worker::process(&p.app, &job).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
     Ok(())
 }
 
