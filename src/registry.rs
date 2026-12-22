@@ -110,6 +110,17 @@ fn embedded(id: &str) -> Option<&'static Vec<u8>> {
     found
 }
 
+/// An embedded release of a bundle this build no longer ships. Hoot keeps
+/// its rows untouched and loads nothing from it.
+fn retired(v: &Version) -> bool {
+    v.source == "embedded" && !ships(&v.plugin_id)
+}
+
+/// Whether this build embeds a bundle with this identity.
+fn ships(id: &str) -> bool {
+    embedded(id).is_some()
+}
+
 fn reserved(id: &str) -> bool {
     static AUTH: LazyLock<Vec<Value>> = LazyLock::new(|| {
         serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/auth.json"))).unwrap()

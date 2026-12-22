@@ -60,6 +60,11 @@ async fn build(db: &mut PgConnection, team: &str, key: Key) -> Result<Snapshot> 
         .bind(digest)
         .fetch_one(&mut *db)
         .await?;
+        if super::retired(&v) {
+            // A bundle this build no longer ships, such as Linear. Its rows
+            // stay for an older build; this one offers nothing from it.
+            continue;
+        }
         let data = v.validate()?;
         ensure!(
             v.source == "embedded" || !destination::unresolved(&data),
