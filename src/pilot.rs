@@ -2545,18 +2545,7 @@ async fn smart_reasoning_route_keeps_room_for_a_decision(db: PgPool) -> Result<(
         let data: Value =
             serde_json::from_str(request["messages"][1]["content"].as_str().unwrap())?;
         assert_eq!(data["current"], *message);
-        assert!(
-            data["connected_plugins"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("linear"))
-        );
-        assert!(
-            !data["connected_plugins"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("github"))
-        );
+        assert_eq!(data["connected_plugins"], json!(["github"]));
         if i == 0 {
             assert!(
                 log.named("run.smart")
