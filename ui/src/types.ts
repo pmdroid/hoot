@@ -1,4 +1,4 @@
-export type Provider = "openrouter" | "sentry" | "github" | "datadog";
+export type Provider = "openrouter" | "sentry" | "github";
 // `app:<id>` is the generated setup screen of a plugin from the Apps manifest.
 export type AppPage = `app:${string}`;
 export type Page =
@@ -87,7 +87,6 @@ export type Settings = {
     effective_origins?: string[];
   };
   network_policy?: Settings["workspace_network"];
-  datadog?: string | null;
   sentry: Source | null;
   independent_review?: {
     mode: "inherit" | "off" | "selected";

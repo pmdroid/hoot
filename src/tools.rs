@@ -121,16 +121,11 @@ pub struct Mode {
     pub clear_instructions: Option<bool>,
 }
 fn connections() -> Vec<&'static str> {
-    [
-        "sentry",
-        crate::settings::regional_id(),
-        crate::providers::connection::id(),
-        "github",
-    ]
-    .into_iter()
-    .filter(|id| crate::plugins::BUNDLES.iter().any(|(name, _)| name == id))
-    .chain(["openrouter"])
-    .collect()
+    ["sentry", crate::providers::connection::id(), "github"]
+        .into_iter()
+        .filter(|id| crate::plugins::BUNDLES.iter().any(|(name, _)| name == id))
+        .chain(["openrouter"])
+        .collect()
 }
 const OPERATIONS: [&str; 3] = ["test", "setup", "disconnect"];
 args!(Manage {

@@ -32,6 +32,31 @@ async fn sdk_tools_keep_host_policy_and_revocation_across_instances(db: PgPool) 
     let mut p = Pilot::new(db).await?;
     p.app.tools = Arc::new(Catalog::parse(&text)?);
     p.connected().await?;
+    // The test-only `signals` source has no setup: install its planner and
+    // grant it to C1 directly, as an admin's approval would.
+    let payload = crate::broker::bundled_source("signals")
+        .unwrap()
+        .source
+        .as_bytes();
+    sqlx::query(
+        "WITH fixture AS (
+            INSERT INTO plugin_versions(team_id,plugin_id,digest,payload,publisher,release,source,reviewed,approval)
+            VALUES ('T1','signals',encode(sha256($1),'hex'),$1,'fixture','1','embedded',true,'{}')
+            RETURNING team_id,plugin_id,digest)
+         INSERT INTO plugin_installations SELECT team_id,plugin_id,digest,1,1,'enabled' FROM fixture",
+    )
+    .bind(payload)
+    .execute(&p.app.db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO channel_grants (team_id, generation, channel, scope_revision, plugin_id,
+             connection_id, operation, resource, capabilities, connection_revision, approved)
+         SELECT team_id, generation, channel, scope_revision, 'signals', 'shared', 'read',
+             '{}', '{signals}', 1, true
+         FROM channel_settings WHERE channel = 'C1'",
+    )
+    .execute(&p.app.db)
+    .await?;
 
     // Reads run through worker::query with the stored credentials and policy.
     // `datadog_recent_errors` is declared only by this SDK manifest.
@@ -51,7 +76,7 @@ async fn sdk_tools_keep_host_policy_and_revocation_across_instances(db: PgPool) 
         assert_eq!(
             names
                 .iter()
-                .filter(|n| *n == "datadog_list_alerting_monitors")
+                .filter(|n| *n == "signals_list_alerting_monitors")
                 .count(),
             1
         );
@@ -59,6 +84,7 @@ async fn sdk_tools_keep_host_policy_and_revocation_across_instances(db: PgPool) 
         assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
     }
     let calls = |p: &Pilot| p.providers.calls.lock().unwrap().clone();
+    // The signals fixture runs locally; only Linear reaches a provider.
     assert_eq!(
         calls(&p).iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
         ["datadog"]

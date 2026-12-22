@@ -628,7 +628,7 @@ impl Host<'_> {
             .await
             .map_err(|_| Error::Bad("Check the connection fields."))?;
             if let Some(keys) = credentials.as_mut() {
-                super::reader::supplement(entry, keys, &checked);
+                super::reader::supplement(keys, &checked);
             }
         }
         if choice.kind == AuthKind::ApiKey && credentials.is_none() {
@@ -860,7 +860,7 @@ impl Host<'_> {
             let mut keys = credentials
                 .clone()
                 .ok_or(Error::Bad("Enter the keys or use the connect action."))?;
-            super::reader::supplement(entry, &mut keys, &validated);
+            super::reader::supplement(&mut keys, &validated);
             if !self.store.allow_read(who).await? {
                 return Err(Error::Limited);
             }

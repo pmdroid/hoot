@@ -1143,16 +1143,6 @@ mod pg {
                 assert!(request["variables"]["limit"].is_number());
                 json!({"data":{"teams":{"nodes":[{"id":"3f2b8a1e-5c6d-4e7f-8a9b-0c1d2e3f4a5b","name":"Platform","key":"PLT"}],"pageInfo":{"hasNextPage":false}}}})
             }
-            "/api/v2/validate_keys" => {
-                assert_eq!(h["dd-application-key"], "app");
-                assert!(
-                    h["dd-api-key"]
-                        .to_str()
-                        .unwrap()
-                        .starts_with("fixture-secret")
-                );
-                json!({"status":"ok"})
-            }
             "/mcp" => {
                 assert!(
                     h["authorization"]
@@ -1240,12 +1230,6 @@ mod pg {
             .await?;
         fixtures::activate_channel(&a).await;
         for (plugin, choice, values, private) in [
-            (
-                "datadog",
-                "datadog_api_key",
-                json!({"site":"datadoghq.eu"}),
-                json!({"applicationKey":{"action":"replace","value":"app"}}),
-            ),
             ("linear", "linear_api_key", json!({}), json!({})),
             (
                 "sentry",

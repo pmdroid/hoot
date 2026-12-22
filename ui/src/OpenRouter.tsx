@@ -335,7 +335,7 @@ function Details() {
     ["Tool calls", "Hoot can read from the apps approved for this channel."],
     [
       "Text only",
-      "Use @Hoot sentry 30m or @Hoot datadog. The model only sees the approved fields.",
+      "Use @Hoot sentry 30m. The model only sees the approved fields.",
     ],
     [
       "Primary model",

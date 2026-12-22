@@ -248,12 +248,13 @@ environment:
 ```
 
 **Dropping log bodies (Datadog).** Release log metadata without the message
-bodies or attributes:
+bodies or attributes. The pointers depend on the result shape the server
+returns, so check a real result in staging before relying on them:
 
 ```json
 {
   "tools": {
-    "search_logs": {
+    "search_datadog_logs": {
       "result": { "drop": ["/logs/*/message", "/logs/*/attributes"] }
     }
   }

@@ -115,7 +115,7 @@ Use `eligibleSkills(bundle, offered)` for descriptions and `loadSkill(bundle, pi
 
 Hoot registers each authorized plugin operation as a Rig `DynamicTool` before the first model request. The model can call it immediately and on later turns. A fresh Slack message rebuilds the registry from current grants. Text-only requests have no tools.
 
-`load_skill` supplies optional Markdown guidance, for example `{"id":"datadog/investigate_alert"}`. It never changes tool availability. Each load counts against local and total call limits. The 4 KiB guide index counts toward the combined 32 KiB guide budget. Each body is delivered once per run.
+`load_skill` supplies optional Markdown guidance, for example `{"id":"acme/investigate_alert"}`. It never changes tool availability. Each load counts against local and total call limits. The 4 KiB guide index counts toward the combined 32 KiB guide budget. Each body is delivered once per run.
 
 ### MCP tools
 
@@ -149,9 +149,9 @@ For byte-limited text, wrap the string schema with `utf8(z.string().min(1), 100)
 
 When adding or renaming a tool, update the regression fixture [fixtures/tool-parity.json](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/tool-parity.json) in the same change. The GitHub [argument cases](https://github.com/pmdroid/hoot/blob/main/plugins/github/tool-cases.json) exercise the SDK schema and host validation. The Rig tests compare the generated declarations with the actual OpenRouter request.
 
-For regional reads, declare a `regions` map in the operation options. Each site maps to a listed HTTPS `origin` and an approved evidence `link` (empty for no link). Hoot requires a grant containing exactly that site. Use `clock: true` to receive the same host timestamp in `args.now` during planning and projection. One no-argument read can set `defaultRead: true` for text-only conversations. The [Datadog operations](https://github.com/pmdroid/hoot/blob/main/plugins/datadog/access.ts) show how to declare read-only POST searches and two API key headers.
+For regional reads, declare a `regions` map in the operation options. Each site maps to a listed HTTPS `origin` and an approved evidence `link` (empty for no link). Hoot requires a grant containing exactly that site. Use `clock: true` to receive the same host timestamp in `args.now` during planning and projection. One no-argument read can set `defaultRead: true` for text-only conversations. The [HTTP fixture operations](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/http/access.ts) show how to declare read-only POST searches and two API key headers.
 
-The bundled [Datadog](https://github.com/pmdroid/hoot/blob/main/plugins/datadog/tools.ts) HTTP declarations and the [GraphQL](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/graphql/tools.ts) fixture show complete declarations. [tool-cases.json](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/tool-cases.json) lists arguments that the Bun tests check against the generated schemas and the Rust tests check against host validation. Add cases there when you change a constraint.
+The [HTTP](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/http/tools.ts) and [GraphQL](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/graphql/tools.ts) fixture show complete declarations. [tool-cases.json](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/tool-cases.json) lists arguments that the Bun tests check against the generated schemas and the Rust tests check against host validation. Add cases there when you change a constraint.
 
 ## Tools without provider Rust
 

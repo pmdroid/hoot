@@ -77,7 +77,19 @@ async fn upgrade_backfills_grants_keeps_runs_and_rolls_back(db: PgPool) -> Resul
 
     for channel in ["C1", "C2"] {
         let w = channel_grants(&db, channel).await?;
-        assert_eq!(w.grants.0, expected(&w, 4), "{channel}");
+        // The retired Datadog column still maps to a pending legacy row,
+        // which no bundled plugin reads.
+        let (retired, current): (Vec<_>, Vec<_>) = w
+            .grants
+            .0
+            .iter()
+            .cloned()
+            .partition(|g| g.plugin == "datadog");
+        assert!(
+            retired.len() == 1 && !retired[0].approved,
+            "{channel}: {retired:?}"
+        );
+        assert_eq!(current, expected(&w, 4), "{channel}");
     }
     // Nothing pending became approved. C2 keeps Sentry only.
     let c1 = channel_grants(&db, "C1").await?;
@@ -171,8 +183,7 @@ async fn replicas_on_either_build_share_grants_and_revocation(db: PgPool) -> Res
     let job = queue::claim(&second)
         .await?
         .expect("claimed on the second replica");
-    assert!(allowed(&second, &job, "datadog", Access::Read).await?);
-    assert!(allowed(&p.app, &job, "sentry", Access::Read).await?);
+    assert!(allowed(&second, &job, "sentry", Access::Read).await?);
 
     // The previous build removes Datadog through the legacy column while
     // the run is leased elsewhere. Both replicas deny at once.
@@ -180,7 +191,6 @@ async fn replicas_on_either_build_share_grants_and_revocation(db: PgPool) -> Res
         .execute(&p.app.db)
         .await?;
     for app in [&p.app, &second] {
-        assert!(!allowed(app, &job, "datadog", Access::Read).await?);
         assert!(!allowed(app, &job, "sentry", Access::Read).await?);
     }
     let reason: String = sqlx::query_scalar(
@@ -212,7 +222,7 @@ async fn channels_and_new_plugins_are_isolated_without_migrations(db: PgPool) ->
     // A second channel approved for Sentry only, written like the old build.
     sqlx::query(
         "INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources)
-         SELECT team_id,generation,'C3','two',true,scope_revision+100,'mentions','{linear,datadog}' FROM workspace",
+         SELECT team_id,generation,'C3','two',true,scope_revision+100,'mentions','{linear}' FROM workspace",
     )
     .execute(&p.app.db)
     .await?;
@@ -221,13 +231,13 @@ async fn channels_and_new_plugins_are_isolated_without_migrations(db: PgPool) ->
         c3.approved().map(|g| g.plugin.as_str()).collect::<Vec<_>>(),
         ["sentry"]
     );
-    let mut ask = question(9, "U2", "Datadog alerts?");
+    let mut ask = question(9, "U2", "Linear issues?");
     ask.channel = "C3".into();
     ask.mention = true;
     assert!(queue::admit(&p.app, &ask).await?);
     let job = queue::claim(&p.app).await?.expect("C3 run");
     assert_eq!(job.channel, "C3");
-    assert!(!allowed(&p.app, &job, "datadog", Access::Read).await?);
+    assert!(!allowed(&p.app, &job, "linear", Access::Read).await?);
     assert!(allowed(&p.app, &job, "sentry", Access::Read).await?);
 
     // A plugin with no migration, enum or provider switch. It starts

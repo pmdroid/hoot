@@ -1,21 +1,21 @@
 {
   "version": 1,
-  "plugin": "datadog",
-  "tool_revision": "d8ac9b2be0655babcd656e2bb53b08d042a41602980785f3c3c6bb874ee41876",
+  "plugin": "signals",
+  "tool_revision": "4ed9c48245026066633e56678480e1ea32e0c72d7456616dc1923124aba764fc",
   "skills": [
     {
-      "id": "datadog/analyze_latency",
+      "id": "signals/analyze_latency",
       "name": "analyze_latency",
       "description": "Compare latency metrics with slow traces.",
       "instructions": "./skills/analyze-latency.md",
       "default": false,
       "tools": [
         {
-          "name": "datadog_query_metrics",
+          "name": "signals_query_metrics",
           "access": "read"
         },
         {
-          "name": "datadog_search_traces",
+          "name": "signals_search_traces",
           "access": "read"
         }
       ],
@@ -23,80 +23,64 @@
       "sha256": "7d6857e29d06a5d218bf8b8007e229f0d32173b974bd6a494f7f811493b852b3"
     },
     {
-      "id": "datadog/datadog",
-      "name": "datadog",
-      "description": "Investigate monitors, logs, metrics and traces.",
-      "instructions": "./SKILL.md",
-      "default": true,
-      "tools": [
-        {
-          "name": "datadog_get_monitor",
-          "access": "read"
-        },
-        {
-          "name": "datadog_list_alerting_monitors",
-          "access": "read"
-        },
-        {
-          "name": "datadog_query_metrics",
-          "access": "read"
-        },
-        {
-          "name": "datadog_query_metrics_range",
-          "access": "read"
-        },
-        {
-          "name": "datadog_search_events",
-          "access": "read"
-        },
-        {
-          "name": "datadog_search_logs",
-          "access": "read"
-        },
-        {
-          "name": "datadog_search_logs_range",
-          "access": "read"
-        },
-        {
-          "name": "datadog_search_traces",
-          "access": "read"
-        },
-        {
-          "name": "datadog_search_traces_range",
-          "access": "read"
-        }
-      ],
-      "bytes": 72,
-      "sha256": "79cfe78b54119f6e6c593fb6348fb0b202172562924580500532bf38f64a45b8"
-    },
-    {
-      "id": "datadog/investigate_alert",
+      "id": "signals/investigate_alert",
       "name": "investigate_alert",
       "description": "Investigate why a monitor triggered.",
       "instructions": "./skills/investigate-alert.md",
       "default": false,
       "tools": [
         {
-          "name": "datadog_get_monitor",
+          "name": "signals_get_monitor",
           "access": "read"
         },
         {
-          "name": "datadog_list_alerting_monitors",
+          "name": "signals_list_alerting_monitors",
           "access": "read"
         },
         {
-          "name": "datadog_search_logs",
+          "name": "signals_search_logs",
           "access": "read"
         }
       ],
       "bytes": 66,
       "sha256": "639f9f1aa00c1d75638a056ca0065bcdb5dbd12cb140f9e83a7030633a97aa21"
+    },
+    {
+      "id": "signals/signals",
+      "name": "signals",
+      "description": "Investigate monitors, logs, metrics and traces.",
+      "instructions": "./SKILL.md",
+      "default": true,
+      "tools": [
+        {
+          "name": "signals_get_monitor",
+          "access": "read"
+        },
+        {
+          "name": "signals_list_alerting_monitors",
+          "access": "read"
+        },
+        {
+          "name": "signals_query_metrics",
+          "access": "read"
+        },
+        {
+          "name": "signals_search_logs",
+          "access": "read"
+        },
+        {
+          "name": "signals_search_traces",
+          "access": "read"
+        }
+      ],
+      "bytes": 72,
+      "sha256": "79cfe78b54119f6e6c593fb6348fb0b202172562924580500532bf38f64a45b8"
     }
   ],
-  "revision": "0b031345fc6c2ca4beebbfc1994a8639224a1ef809ace569d91e534161bc1ee3",
+  "revision": "11cd0e91be4660c6993e06e47b39498afe45309fd60958eca5aa075dbdb12a2e",
   "bodies": {
-    "datadog/analyze_latency": "Compare the latency spike with slow spans in the same window.\n",
-    "datadog/datadog": "Identify the affected service and time window before choosing a signal.\n",
-    "datadog/investigate_alert": "Check firing monitors and correlate their tags with log metadata.\n"
+    "signals/analyze_latency": "Compare the latency spike with slow spans in the same window.\n",
+    "signals/investigate_alert": "Check firing monitors and correlate their tags with log metadata.\n",
+    "signals/signals": "Identify the affected service and time window before choosing a signal.\n"
   }
 }

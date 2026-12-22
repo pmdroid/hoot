@@ -598,14 +598,14 @@ Hoot uses existing evidence for identical reads and checks current access before
 
 If instead `agent.run` shows `reason="model_chose_no_tools"`, the model answered without calling the tool. `model.call outcome="rejected" reason="invalid_arguments" tool="datadog_search_logs"` means Hoot refused the arguments before anything ran. `reason="unauthorized" status=401` or `status=403` on `provider.request` means Datadog refused the request.
 
-**Example: a Datadog search timed out.**
+**Example: an installed plugin's search timed out.**
 
 ```text
-INFO …:agent: retrying temporary provider failure event="provider.retry" provider="datadog" operation="request" attempt=1 decision="retry" reason="timeout" delay_ms=298
-INFO …:agent: retrying temporary provider failure event="provider.retry" provider="datadog" operation="request" attempt=2 decision="retry" reason="timeout" delay_ms=442
-WARN …:agent: giving up on temporary provider failure event="provider.retry" provider="datadog" operation="request" attempt=3 decision="give_up" reason="timeout" limit="attempts"
-WARN …:agent: provider request event="provider.request" provider="datadog" operation="logs" outcome="error" reason="timeout" replayable=true elapsed_ms=37011 hint="provider slow or unavailable, retry later"
-WARN …:agent: tool call event="tool.call" tool="datadog_search_logs" turn=1 outcome="unavailable" reason="provider_failed" elapsed_ms=37020
+INFO …:agent: retrying temporary provider failure event="provider.retry" provider="acme" operation="request" attempt=1 decision="retry" reason="timeout" delay_ms=298
+INFO …:agent: retrying temporary provider failure event="provider.retry" provider="acme" operation="request" attempt=2 decision="retry" reason="timeout" delay_ms=442
+WARN …:agent: giving up on temporary provider failure event="provider.retry" provider="acme" operation="request" attempt=3 decision="give_up" reason="timeout" limit="attempts"
+WARN …:agent: provider request event="provider.request" provider="acme" operation="logs" outcome="error" reason="timeout" replayable=true elapsed_ms=37011 hint="provider slow or unavailable, retry later"
+WARN …:agent: tool call event="tool.call" tool="acme_search_logs" turn=1 outcome="unavailable" reason="provider_failed" elapsed_ms=37020
 ```
 
 **Example: the model failed.** Temporary failures are retried within the attempt. If no tool has run yet, the queue then schedules the whole read again. The last attempt ends the run with a notice:

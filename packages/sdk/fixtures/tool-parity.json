@@ -26,13 +26,23 @@
     "memory_delete",
     "memory_list",
     "memory_history",
-    "memory_search"
+    "memory_search",
+    "datadog_monitors",
+    "datadog_traces",
+    "datadog_list_monitors",
+    "datadog_list_alerting_monitors",
+    "datadog_get_monitor",
+    "datadog_query_metrics",
+    "datadog_search_logs",
+    "datadog_search_traces",
+    "datadog_search_logs_range",
+    "datadog_query_metrics_range",
+    "datadog_search_traces_range",
+    "datadog_search_events"
   ],
   "renamed": {
     "github_checks": "github_list_checks",
     "github_pull_request_files": "github_list_pull_request_files",
-    "datadog_monitors": "datadog_list_alerting_monitors",
-    "datadog_traces": "datadog_search_traces",
     "sentry_issues": "sentry_list_issues",
     "sentry_project_issues": "sentry_list_project_issues",
     "sentry_issue_details": "sentry_get_issue",
@@ -45,18 +55,6 @@
     "artifact_render": "artifact_render_png"
   },
   "providers": {
-    "datadog": {
-      "datadog_list_monitors": "monitors",
-      "datadog_list_alerting_monitors": "alerts",
-      "datadog_get_monitor": "monitor",
-      "datadog_query_metrics": "metrics",
-      "datadog_search_logs": "logs",
-      "datadog_search_traces": "traces",
-      "datadog_search_logs_range": "logs",
-      "datadog_query_metrics_range": "metrics",
-      "datadog_search_traces_range": "traces",
-      "datadog_search_events": "history"
-    },
     "github": {
       "github_list_checks": "checks",
       "github_get_issue": "issue",

@@ -445,45 +445,26 @@ test("pause preempts a slow activation", async ({ page, api }) => {
   await expect(page.getByText("Hoot is live")).toHaveCount(0);
 });
 
-for (const provider of ["datadog"] as const) {
-  test("activate a text-only model with only " + provider, async ({ page, api }) => {
-    const target = "datadoghq.eu";
-    api.settings = { ...empty, openrouter: { model: chat.id, tools: false }, [provider]: target };
-    api.expectPost("channel", { channel: channel.id }, channel);
-    api.expectPost(
-      "settings/activate",
-      { revision: 1, channel: channel.id },
-      { ...api.settings, active: true, revision: 2, channel: channel.id },
-    );
-    await page.goto("/");
-    await button(page, /Review and activate/).click();
-    await expect(page.getByText(target, { exact: true })).toBeVisible();
-    await page.getByRole("combobox", { name: "Internal public channel" }).selectOption(channel.id);
-    await button(page, /Activate Hoot/).click();
-    await expect(page.getByText("Hoot is live")).toBeVisible();
-    await expect(
-      page.getByText("@Hoot datadog", {
-        exact: true,
-      }),
-    ).toBeVisible();
-  });
-}
 
 test("share one saved source with the active channel", async ({ page, api }) => {
-  const saved: Settings = { ...live, datadog: "datadoghq.eu", pending_sources: ["datadog"] };
+  const saved: Settings = {
+    ...live,
+    linear: "All accessible projects",
+    pending_sources: ["linear"],
+  };
   api.settings = saved;
   api.expectPost("channel", { channel: channel.id }, channel);
   api.expectPost(
     "settings/activate",
-    { revision: 4, channel: channel.id, add_source: "datadog" },
+    { revision: 4, channel: channel.id, add_source: "linear" },
     { ...saved, pending_sources: [], revision: 5 },
   );
   api.expectPost("channel", { channel: channel.id }, channel);
   await page.goto("/");
   await page.getByRole("link", { name: "Connections" }).click();
   await button(page, /^Review channel access$/).click();
-  await button(page, /Add Datadog to #engineering/).click();
-  await expect(page.getByText(/Datadog added to #engineering/)).toBeVisible();
+  await button(page, /Add Linear to #engineering/).click();
+  await expect(page.getByText(/Linear added to #engineering/)).toBeVisible();
   await expect(page.getByText("#engineering", { exact: true }).first()).toBeVisible();
   await expect(page.getByText(/Not shared/)).toHaveCount(0);
 });

@@ -70,22 +70,12 @@ pub(super) async fn headers_for(
         Credential::OriginOnly { .. } => anyhow::bail!("origin-only access has no operations"),
         Credential::HostAuthorization { .. } => anyhow::bail!("requires host connection"),
         Credential::ApiKey { .. } => {
-            let stored;
-            let fields = if let Some((id, fields)) = &broker.legacy {
-                ensure!(
-                    id == plugin && connection == super::SHARED && access == Access::Read,
-                    "wrong credential scope"
-                );
-                fields
-            } else {
-                stored = broker
-                    .store()?
-                    .fields(plugin, connection)
-                    .await?
-                    .context("credential is not configured")?;
-                &stored
-            };
-            api_headers(declaration, fields, prefix(declaration, operation))
+            let fields = broker
+                .store()?
+                .fields(plugin, connection)
+                .await?
+                .context("credential is not configured")?;
+            api_headers(declaration, &fields, prefix(declaration, operation))
         }
         Credential::Oauth2 { .. } => {
             let header =

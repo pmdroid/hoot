@@ -155,7 +155,7 @@ export function Heading({ children }: { children: string }) {
     </h1>
   );
 }
-export function Guide({ provider }: { provider?: Provider | "slack" }) {
+export function Guide({ provider }: { provider?: Provider | "slack" | "datadog" }) {
   const label = provider ? names[provider] + " setup guide" : "Setup guides";
   return (
     <a
@@ -235,7 +235,7 @@ export function Notice({
 
 export function Preview() {
   const {
-    settings: { sentry, datadog, github },
+    settings: { sentry, github },
   } = useDashboard();
   const scope =
     sentry && sentry.project !== "*" ? " in " + sentry.project + " · " + sentry.environment : "";
@@ -247,14 +247,7 @@ export function Preview() {
           ["Sam", "What changed?"],
           ["Hoot", "The PR updates checkout validation."],
         ]
-      : !sentry && datadog
-        ? [
-            ["Alex", "@Hoot datadog"],
-            ["Hoot", "The checkout monitor is in Alert."],
-            ["Sam", "Does that cover the last hour?"],
-            ["Hoot", "That is its current state only."],
-          ]
-        : [
+      : [
             ["Alex", "@Hoot sentry 30m"],
             ["Hoot", "Sentry recorded a timeout" + scope + " in the last 30 minutes."],
             ["Sam", "How many times did it happen?"],
@@ -281,7 +274,7 @@ export function Preview() {
           <div className="tight">
             <strong>{who}</strong>
             <p>{text}</p>
-            {i === 1 && (sentry || (!datadog && !github)) && <small>Sentry · Example issue</small>}
+            {i === 1 && (sentry || !github) && <small>Sentry · Example issue</small>}
           </div>
         </div>
       ))}

@@ -102,7 +102,6 @@ export function Dashboard({
     page === "github" ||
     page === "openrouter" ||
     page === "sentry" ||
-    page === "datadog" ||
     appId(page)
       ? "apps"
       : page;
@@ -123,7 +122,6 @@ export function Dashboard({
     advanced: ["Advanced", session.team + " · Operational controls"],
     openrouter: ["OpenRouter", session.team + " · Chat model"],
     github: ["GitHub", session.team + " · Repository access"],
-    datadog: ["Datadog", session.team + " · Service telemetry"],
     sentry: ["Sentry", session.team + " · Issue summaries"],
   };
   const [heading, subtitle] = appId(page)

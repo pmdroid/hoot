@@ -82,7 +82,7 @@ Choose an OpenRouter model with tool calling. Ask in your own words and follow u
 
 | Slack message | What Hoot can do |
 | --- | --- |
-| `@Hoot what broke in checkout over the last 30 minutes?` | Compare Sentry issues with Datadog telemetry. |
+| `@Hoot what broke in checkout over the last 30 minutes?` | Compare Sentry issues with telemetry from a connected MCP server. |
 | `@Hoot which teams and projects can you see in Linear?` | Discover each independently. |
 | `@Hoot what’s still open for PAS?` | List open Linear issues, including work outside projects. |
 | `Can you draft a test ticket for that team?` | Use the thread context to propose a team issue. By default, the requester confirms before creation. |
@@ -96,7 +96,7 @@ Each question gets a fresh [Rig](https://github.com/0xPlaygrounds/rig) agent. Ho
 
 Slack replies omit source lists by default. Ask for a specific link, such as `@Hoot link me to PR 42 in hoot`. For requested links and material references, the model selects an evidence ID from the current investigation. Hoot inserts the verified link inline. Earlier replies and model-written URLs cannot authorize links. Useful time windows and gaps that affect the conclusion belong in the answer. A failed lookup alone does not establish an outage. If Hoot cannot finish a request, it repeats temporary failures that are safe to repeat and otherwise posts a short notice with a run reference. A requester whose access can no longer be verified gets no reply.
 
-Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare Sentry errors with Datadog traces and find related Linear issues.`
+Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare Sentry errors with recent deploys and find related Linear issues.`
 
 | Capability | Rig tools |
 | --- | --- |

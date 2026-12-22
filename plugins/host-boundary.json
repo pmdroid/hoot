@@ -11,7 +11,7 @@
   "src/paws_webhooks/record_linear_origin.rs": 14,
   "src/providers.rs": 4,
   "src/providers/apps.rs": 6,
-  "src/settings.rs": 150,
+  "src/settings.rs": 131,
   "src/settings/credentials.rs": 25,
   "src/settings/oauth.rs": 39,
   "src/settings/personal_oauth.rs": 6,
