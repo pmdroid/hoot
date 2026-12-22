@@ -34,7 +34,6 @@ pub use process::worker as plugin_worker;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use rquickjs::{Context, Function, Runtime};
 use serde_json::Value;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
@@ -44,52 +43,14 @@ include!(concat!(env!("OUT_DIR"), "/bundles.rs"));
 
 use crate::diag::{Class, Fault};
 
-const HEAP: usize = 32 * 1024 * 1024;
+// The service process never evaluates JavaScript. Plugin bundles, pattern
+// checks and quick checks run in a jailed worker. The engine and its limits
+// live in `process.rs`, reachable only from the worker's entry point after
+// the sandbox is in place.
 const MAX_INPUT: usize = 2 * 1024 * 1024;
-const MAX_OUTPUT: usize = 256 * 1024;
-const LIMIT: Duration = Duration::from_secs(1);
 static SLOTS: Semaphore = Semaphore::const_new(4);
 /// Longest a validation waits for one of the slots before it counts as failed.
 const WAIT: Duration = Duration::from_secs(3);
-
-// No JavaScript exception, input or source text may enter host diagnostics.
-fn execute(source: &str, input: Vec<u8>) -> rquickjs::Result<Option<String>> {
-    with_planner(source, |ctx, run| {
-        let result: rquickjs::Value = run.call((ctx.json_parse(input)?,))?;
-        let json = ctx.json_stringify(result)?;
-        json.map(|s| s.to_string()).transpose()
-    })
-}
-
-pub(crate) fn citation(url: &str, grants: &[crate::Grant]) -> Option<String> {
-    let parsed = url::Url::parse(url).ok()?;
-    if parsed.as_str() != url || url.contains(['|', '<', '>']) {
-        return None;
-    }
-    for &(id, source) in BUNDLES {
-        let Some(scope) = crate::broker::scoped::scope(id) else {
-            continue;
-        };
-        if !parsed.host_str()?.ends_with(&format!(".{}", scope.domain)) {
-            continue;
-        }
-        let grant = grants
-            .iter()
-            .find(|g| g.plugin == id && scope.supports(g))?;
-        let resource = &grant.resource;
-        let input=serde_json::to_vec(&serde_json::json!({"operation":"citation","resource":resource,"args":{"url":url},"results":[]})).ok()?;
-        let output: Value = serde_json::from_str(&execute(source, input).ok()??).ok()?;
-        let label = output["done"]["data"]["label"].as_str()?;
-        if label.len() <= 100
-            && label
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b" #._-".contains(&c))
-        {
-            return Some(label.into());
-        }
-    }
-    None
-}
 
 pub(crate) async fn check_registration(source: &str) -> Result<()> {
     ensure!(
@@ -198,23 +159,6 @@ fn wait_slot(slots: &'static Semaphore, limit: Duration) -> Option<SemaphorePerm
         }
         std::thread::park_timeout(left);
     }
-}
-
-fn with_planner<T>(
-    source: &str,
-    f: impl for<'js> FnOnce(rquickjs::Ctx<'js>, Function<'js>) -> rquickjs::Result<T>,
-) -> rquickjs::Result<T> {
-    let deadline = Instant::now() + LIMIT;
-    let runtime = Runtime::new()?;
-    runtime.set_memory_limit(HEAP);
-    runtime.set_max_stack_size(512 * 1024);
-    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
-    let context = Context::full(&runtime)?;
-    context.with(|ctx| {
-        ctx.eval::<(), _>(source)?;
-        let run: Function = ctx.globals().get("hootRun")?;
-        f(ctx, run)
-    })
 }
 
 const PATTERNS: &str = r#"globalThis.hootRun = (checks) =>
