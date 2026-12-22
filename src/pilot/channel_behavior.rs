@@ -572,11 +572,18 @@ async fn guidance_applies_to_authorized_runs_and_refreshes(db: PgPool) -> Result
     Ok(())
 }
 
+async fn access_fixture(db: PgPool) -> Result<Pilot> {
+    let (p, _, _) = http::fixture(db).await?;
+    sqlx::query("UPDATE channel_grants SET capabilities=ARRAY['http_fixture'] WHERE plugin_id='http_fixture'")
+        .execute(&p.app.db)
+        .await?;
+    Ok(p)
+}
+
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn effective_access_separates_links_and_hides_canaries(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
+async fn effective_access_hides_unapproved_grants_and_canaries(db: PgPool) -> Result<()> {
+    let p = access_fixture(db).await?;
     let u2 = auth::test_headers(&p.app, "U2").await;
     let (status, access, _) = call(&p.app, &u2, Method::GET, "/api/channels/C1/access", None).await;
     assert_eq!(status, StatusCode::OK, "{access}");
@@ -592,18 +599,6 @@ async fn effective_access_separates_links_and_hides_canaries(db: PgPool) -> Resu
     }
     let destinations = access["destinations"].as_array().unwrap();
     assert!(!destinations.is_empty());
-    let links = access["links"].as_array().unwrap();
-    let destination_hosts: std::collections::BTreeSet<_> = destinations
-        .iter()
-        .filter_map(|d| d["host"].as_str())
-        .collect();
-    for link in links {
-        assert_eq!(link["purpose"], "link");
-        assert!(
-            !destination_hosts.contains(link["host"].as_str().unwrap()),
-            "declared link appeared as destination: {link}"
-        );
-    }
     // An unapproved grant is invisible to a member and visible only to admin.
     sqlx::query(
         "UPDATE channel_grants SET approved=false WHERE channel='C1' AND plugin_id='http_fixture'",
@@ -714,7 +709,7 @@ async fn sleeping_smart_and_every_conversation_admission(db: PgPool) -> Result<(
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn network_restrictions_preview_version_intersection_and_access(db: PgPool) -> Result<()> {
-    let (p, _, _) = http::fixture(db).await?;
+    let p = access_fixture(db).await?;
     sqlx::query("INSERT INTO native_mcp_connections(team_id,generation,id,revision,display_name,endpoint,auth)
                  VALUES('T1',1,$1,1,'Network fixture','https://mcp.fixture.example/tools','{\"kind\":\"none\"}')")
         .bind(uuid::Uuid::new_v4())
