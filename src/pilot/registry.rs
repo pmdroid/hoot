@@ -69,36 +69,11 @@ async fn rebuild_registry(db: &PgPool) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn upgrade_embedded(app: &App) -> Result<()> {
-    let db = &app.db;
-    let before = "SELECT jsonb_build_array(
-        (SELECT jsonb_agg(to_jsonb(c) ORDER BY provider) FROM connection_credentials c),
-        (SELECT jsonb_agg(to_jsonb(g)-'updated_at' ORDER BY channel,plugin_id,operation) FROM channel_grants g))";
-    let saved: Value = sqlx::query_scalar(before).fetch_one(db).await?;
-    rebuild_registry(db).await?;
-    let old = include_bytes!("../../tests/fixtures/github-8ed7874.json");
-    sqlx::query("INSERT INTO plugin_versions VALUES($1,'github',$2,$3,'embedded',$2,'embedded',true,'null')")
-        .bind(&app.config.team_id).bind(digest(old)).bind(old.as_slice()).execute(db).await?;
-    sqlx::query("INSERT INTO plugin_installations SELECT team_id,plugin_id,digest,1,1,'enabled' FROM plugin_versions")
-        .execute(db).await?;
-    initialize(app).await?;
-    initialize(app).await?;
-    let upgraded: bool = sqlx::query_scalar("SELECT state='enabled' AND revision=2 AND epoch=2 AND digest<>$1 FROM plugin_installations WHERE plugin_id='github'")
-        .bind(digest(old)).fetch_one(db).await?;
-    assert!(upgraded);
-    assert_eq!(
-        saved,
-        sqlx::query_scalar::<_, Value>(before).fetch_one(db).await?
-    );
-    Ok(())
-}
-
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn registry_upgrade_and_tombstones(db: PgPool) -> Result<()> {
+async fn registry_upgrade_preserves_native_only_channel(db: PgPool) -> Result<()> {
     let p = Pilot::new(db.clone()).await?;
-    p.connected().await?;
-    let read = "SELECT jsonb_agg(to_jsonb(g)-'updated_at' ORDER BY plugin_id,operation) FROM channel_grants g";
+    let read = "SELECT coalesce(jsonb_agg(to_jsonb(g)-'updated_at' ORDER BY plugin_id,operation),'[]'::jsonb) FROM channel_grants g";
     let old: Value = sqlx::query_scalar(read).fetch_one(&db).await?;
     let credentials =
         "SELECT jsonb_agg(to_jsonb(c) ORDER BY provider) FROM connection_credentials c";
@@ -118,37 +93,15 @@ async fn registry_upgrade_and_tombstones(db: PgPool) -> Result<()> {
     );
     let job = p.take(Stage::Read).await?;
     let before = queue::live_workspace(&p.app, &job).await?;
-    let mut change = request("remove", 1);
-    let id = before.approved().next().unwrap().plugin.clone();
-    assert_eq!(skills(&p.app, &job, &id).await?["plugin"], id);
-    change["plugin"] = json!(id);
-    apply(&p.app, &change.to_string()).await?;
-    let b = fixtures::app(db.clone()).await;
-    settings::check(&b).await?;
-    let active = load(&b, None).await?;
-    assert!(active.setup.entry(&id).is_none());
-    assert!(active.tools.registry.get(&id).is_err());
-    assert!(
-        !queue::live_workspace(&b, &job)
-            .await?
-            .approved()
-            .any(|g| g.plugin == id)
-    );
-    change["action"] = json!("enable");
-    change["expected"] = json!(2);
-    apply(&b, &change.to_string()).await?;
-    assert!(
-        !queue::live_workspace(&p.app, &job)
-            .await?
-            .approved()
-            .any(|g| g.plugin == id)
-    );
-    assert!(
-        sqlx::query("UPDATE plugin_versions SET payload='bad'")
-            .execute(&db)
-            .await
-            .is_err()
-    );
+    assert!(before.approved().next().is_none());
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Checked."));
+    worker::process(&p.app, &job).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
     Ok(())
 }
 
@@ -518,7 +471,7 @@ async fn dashboard_install(db: PgPool) -> Result<()> {
     .await?;
     let shared = p.post("/api/settings/activate", activation.clone()).await?;
     assert_eq!(shared["plugins"][0]["channels"], json!(["C1"]));
-    assert_eq!(shared["pending_sources"], json!(["github"]));
+    assert_eq!(shared["pending_sources"], json!([]));
     dashboard(
         &other,
         &p.headers,
@@ -1441,7 +1394,7 @@ mod signatures;
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn embedded_upgrade_rejects_unknown_planner_atomically(db: PgPool) -> Result<()> {
+async fn retired_github_disables_an_unknown_embedded_planner(db: PgPool) -> Result<()> {
     let app = App::new(db.clone(), fixtures::config())?;
     let team = &app.config.team_id;
     sqlx::query("INSERT INTO workspace(team_id,generation) VALUES ($1,$2)")
@@ -1462,16 +1415,12 @@ async fn embedded_upgrade_rejects_unknown_planner_atomically(db: PgPool) -> Resu
     sqlx::query("INSERT INTO plugin_installations SELECT team_id,plugin_id,digest,1,1,'enabled' FROM plugin_versions")
         .execute(&db).await?;
 
-    let error = initialize(&app).await.unwrap_err().to_string();
-    assert!(error.contains("unapproved embedded upgrade") && error.contains(&previous));
-    // The message names the toolchain, because another Bun release alone
-    // changes the planner bytes.
-    assert!(error.contains(concat!("with Bun ", env!("HOOT_BUILD_BUN"), ";")));
+    initialize(&app).await?;
     let installed: Vec<(String, i64, String)> =
         sqlx::query_as("SELECT digest,revision,state FROM plugin_installations")
             .fetch_all(&db)
             .await?;
-    assert_eq!(installed, vec![(previous, 1, "enabled".into())]);
+    assert_eq!(installed, vec![(previous, 2, "disabled".into())]);
     Ok(())
 }
 
@@ -2061,7 +2010,7 @@ async fn installed_paws_notifications_only_has_no_actions_and_keeps_other_setups
             .as_ref()
             .is_some_and(|n| n.origin_operation.is_none())
     );
-    assert!(view.setup.entry("github").is_some());
+    assert!(view.setup.entry("github").is_none());
     let status = dashboard(
         &p.app,
         &p.headers,

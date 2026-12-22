@@ -167,6 +167,10 @@
       {
         "label": "GitHub",
         "url": "https://api.githubcopilot.com/mcp/"
+      },
+      {
+        "label": "GitHub (read-only tools)",
+        "url": "https://api.githubcopilot.com/mcp/readonly"
       }
     ],
     "auth": [
@@ -181,7 +185,7 @@
             "prefix": "Bearer "
           }
         ],
-        "help": "Use a scoped token. Your organization may restrict PATs."
+        "help": "Use a fine-grained token from a dedicated machine account, limited to the repositories Hoot needs. Your organization may restrict PATs."
       },
       {
         "id": "oauth",

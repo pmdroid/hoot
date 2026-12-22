@@ -90,10 +90,6 @@ fn binding(raw: &str, lifetime: i64) -> Result<(&str, Zeroizing<String>)> {
     ))
 }
 
-pub(crate) fn validate(raw: &str) -> Result<()> {
-    binding(raw, 540).map(drop)
-}
-
 fn reduce(value: &mut Value, omit: &[String]) {
     match value {
         Value::Object(map) => {
@@ -262,34 +258,6 @@ impl Broker {
         }
         bail!("read budget exhausted")
     }
-}
-pub(crate) fn validate_config(id: &str, pem: &str) -> Result<()> {
-    ensure!(pem.len() <= 8192, "invalid app key");
-    signed(id, pem, 540).map(|_| ())
-}
-
-pub(crate) async fn prepare(
-    provider: &dyn crate::Providers,
-    plugin: &str,
-    login: &str,
-    id: &str,
-    pem: &str,
-) -> Result<Zeroizing<String>> {
-    ensure!(
-        valid_resource(plugin, login) && pem.len() <= 8192,
-        "invalid installation"
-    );
-    let jwt = signed(id, pem, 540)?;
-    let install = provider.discover_binding(plugin, &jwt, login).await?;
-    Ok(Zeroizing::new(format!("app:{id}:{install}:{pem}")))
-}
-
-pub(crate) fn valid_resource(plugin: &str, id: &str) -> bool {
-    Registry::bundled()
-        .get(plugin)
-        .ok()
-        .and_then(|d| d.connection.as_ref())
-        .is_some_and(|c| c.supports(&json!({&c.resource:id})))
 }
 
 impl Broker {

@@ -39,7 +39,6 @@ export function Overview() {
       channels,
       channel,
       active,
-      github,
       plugins,
       workspace_guidance,
       workspace_network,
@@ -56,11 +55,9 @@ export function Overview() {
     {
       id: "apps",
       label: "Data sources",
-      detail:
-        [github && "GitHub", ...connected].filter(Boolean).join(" · ") ||
-        "Connect GitHub or a native MCP server.",
+      detail: [...connected].filter(Boolean).join(" · ") || "Connect a native MCP server.",
       page: "apps" as const,
-      done: !!(github || connected.length),
+      done: !!connected.length,
     },
     {
       id: "owl",

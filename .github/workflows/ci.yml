@@ -89,7 +89,7 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
       - run: npm ci --prefix packages/sdk --ignore-scripts --no-audit --no-fund
-      - run: bun test plugins/host-boundary.test.ts plugins/github
+      - run: bun test plugins/host-boundary.test.ts
 
   dashboard-browser:
     name: Dashboard browser tests

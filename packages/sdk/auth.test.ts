@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { auth, authManifest } from "./auth";
-import { installation, user } from "../../plugins/github/auth";
+import { installation, user } from "./fixtures/setup/github-auth";
 
 // A legacy-style OAuth app registration: comma-separated scopes, an extra
 // authorize parameter and no PKCE.

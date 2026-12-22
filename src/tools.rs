@@ -121,7 +121,7 @@ pub struct Mode {
     pub clear_instructions: Option<bool>,
 }
 fn connections() -> Vec<&'static str> {
-    [crate::providers::connection::id(), "github"]
+    [crate::providers::connection::id()]
         .into_iter()
         .filter(|id| crate::plugins::BUNDLES.iter().any(|(name, _)| name == id))
         .chain(["openrouter"])

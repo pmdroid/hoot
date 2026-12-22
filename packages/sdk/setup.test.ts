@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { resolve } from "node:path";
 import { auth, authManifest } from "./auth";
+import { installation, user } from "./fixtures/setup/github-auth";
 import {
   defineSetup,
   field,
@@ -17,7 +18,6 @@ import sample, { key } from "./fixtures/setup/setup";
 import github from "./fixtures/setup/github";
 import plugin from "./fixtures/setup/index";
 import options from "./fixtures/setup/options.json";
-import { installation, user } from "../../plugins/github/auth";
 
 // A legacy-style OAuth app registration: comma-separated scopes, an extra
 // authorize parameter and no PKCE.
@@ -524,9 +524,7 @@ test("option sources and tests reference planner operations like tool calls do",
 
 test("credential forms are discovered from reviewed plugins/<id>/auth.ts files", async () => {
   const forms = await authForms();
-  expect(forms.map((f) => f.id)).toEqual(["github_oauth", "github_app"]);
-  expect(forms).toContain(user);
-  expect(forms).toContain(installation);
+  expect(forms).toEqual([]);
   // The build script writes exactly what discovery finds.
   const out = `${Bun.env.TMPDIR ?? "/tmp"}/hoot-auth-${process.pid}.json`;
   const run = Bun.spawnSync(["bun", "packages/sdk/auth-build.ts", out], { cwd: root });

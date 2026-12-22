@@ -13,24 +13,12 @@ export function useDashboard() {
 export const names = {
   slack: "Slack",
   openrouter: "OpenRouter",
-  github: "GitHub",
   datadog: "Datadog",
+  github: "GitHub",
   linear: "Linear",
   sentry: "Sentry",
 };
 export function Mark({ name, size = 32 }: { name: string; size?: number }) {
-  if (name === "github")
-    return (
-      <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true">
-        <rect width="32" height="32" rx="9" fill="#211c38" />
-        <g stroke="white" strokeWidth="2" fill="none">
-          <circle cx="10" cy="8" r="2.5" />
-          <circle cx="10" cy="24" r="2.5" />
-          <circle cx="22" cy="8" r="2.5" />
-          <path d="M10 11v10m12-10v1q0 5-6 5t-6 4" />
-        </g>
-      </svg>
-    );
   if (name === "apps")
     return (
       <svg
@@ -155,7 +143,7 @@ export function Heading({ children }: { children: string }) {
 export function Guide({
   provider,
 }: {
-  provider?: Provider | "slack" | "linear" | "sentry" | "datadog";
+  provider?: Provider | "slack" | "linear" | "sentry" | "datadog" | "github";
 }) {
   const label = provider ? names[provider] + " setup guide" : "Setup guides";
   return (
@@ -236,10 +224,8 @@ export function Notice({
 
 export function Preview() {
   const messages = [
-    ["Alex", "@Hoot is PR 42 ready?"],
-    ["Hoot", "The build passed, but the integration test failed."],
-    ["Sam", "What changed?"],
-    ["Hoot", "The PR updates checkout validation."],
+    ["Alex", "@Hoot can you summarize this thread?"],
+    ["Hoot", "The team agreed to verify the checkout changes before release."],
   ];
   return (
     <aside className="panel preview stack">

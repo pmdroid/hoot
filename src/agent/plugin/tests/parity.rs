@@ -35,7 +35,6 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
         (true, false, false),
     ] {
         let mut w = granted(Workspace {
-            github_owner: "acme".into(),
             linear_writes: writer,
             ..workspace()
         });
@@ -234,7 +233,7 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
     for inventory in matrix.providers.values() {
         assert!(inventory.keys().all(|name| seen.contains(name)));
     }
-    assert_eq!(matrix.renamed.len(), 7);
+    assert_eq!(matrix.renamed.len(), 5);
     for name in matrix.renamed.values() {
         if matches!(
             name.as_str(),

@@ -572,11 +572,18 @@ async fn guidance_applies_to_authorized_runs_and_refreshes(db: PgPool) -> Result
     Ok(())
 }
 
+async fn access_fixture(db: PgPool) -> Result<Pilot> {
+    let (p, _, _) = http::fixture(db).await?;
+    sqlx::query("UPDATE channel_grants SET capabilities=ARRAY['http_fixture'] WHERE plugin_id='http_fixture'")
+        .execute(&p.app.db)
+        .await?;
+    Ok(p)
+}
+
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn effective_access_separates_links_and_hides_canaries(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
+async fn effective_access_hides_unapproved_grants_and_canaries(db: PgPool) -> Result<()> {
+    let p = access_fixture(db).await?;
     let u2 = auth::test_headers(&p.app, "U2").await;
     let (status, access, _) = call(&p.app, &u2, Method::GET, "/api/channels/C1/access", None).await;
     assert_eq!(status, StatusCode::OK, "{access}");
@@ -592,21 +599,9 @@ async fn effective_access_separates_links_and_hides_canaries(db: PgPool) -> Resu
     }
     let destinations = access["destinations"].as_array().unwrap();
     assert!(!destinations.is_empty());
-    let links = access["links"].as_array().unwrap();
-    let destination_hosts: std::collections::BTreeSet<_> = destinations
-        .iter()
-        .filter_map(|d| d["host"].as_str())
-        .collect();
-    for link in links {
-        assert_eq!(link["purpose"], "link");
-        assert!(
-            !destination_hosts.contains(link["host"].as_str().unwrap()),
-            "declared link appeared as destination: {link}"
-        );
-    }
     // An unapproved grant is invisible to a member and visible only to admin.
     sqlx::query(
-        "UPDATE channel_grants SET approved=false WHERE channel='C1' AND plugin_id='github'",
+        "UPDATE channel_grants SET approved=false WHERE channel='C1' AND plugin_id='http_fixture'",
     )
     .execute(&p.app.db)
     .await?;
@@ -618,7 +613,7 @@ async fn effective_access_separates_links_and_hides_canaries(db: PgPool) -> Resu
             .as_array()
             .unwrap()
             .iter()
-            .all(|e| e["plugin"] != "github")
+            .all(|e| e["plugin"] != "http_fixture")
     );
     let u1 = auth::test_headers(&p.app, "U1").await;
     let (status, admin_view, _) =
@@ -628,7 +623,7 @@ async fn effective_access_separates_links_and_hides_canaries(db: PgPool) -> Resu
         .as_array()
         .unwrap()
         .iter()
-        .find(|e| e["plugin"] == "github")
+        .find(|e| e["plugin"] == "http_fixture")
         .expect("admin sees excluded");
     assert_eq!(excluded["status"], "excluded");
     Ok(())
@@ -714,7 +709,7 @@ async fn sleeping_smart_and_every_conversation_admission(db: PgPool) -> Result<(
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn network_restrictions_preview_version_intersection_and_access(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
+    let p = access_fixture(db).await?;
     sqlx::query("INSERT INTO native_mcp_connections(team_id,generation,id,revision,display_name,endpoint,auth)
                  VALUES('T1',1,$1,1,'Network fixture','https://mcp.fixture.example/tools','{\"kind\":\"none\"}')")
         .bind(uuid::Uuid::new_v4())
@@ -723,7 +718,8 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
     let u1 = auth::test_headers(&p.app, "U1").await;
     let u2 = auth::test_headers(&p.app, "U2").await;
     let workspace_allows_api =
-        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.github.com").await?;
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.fixture.example")
+            .await?;
     assert!(
         workspace_allows_api,
         "no restrictions preserves approved behavior"
@@ -747,7 +743,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
         &u1,
         Method::POST,
         "/api/workspace/network",
-        Some(json!({"revision": 1, "origins": ["https://api.github.com:8443"]})),
+        Some(json!({"revision": 1, "origins": ["https://api.fixture.example:8443"]})),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_port}");
@@ -768,7 +764,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
             .as_array()
             .unwrap()
             .iter()
-            .any(|p| p["plugin"] == "github")
+            .any(|p| p["plugin"] == "http_fixture")
     );
     assert!(
         preview["affected_channels"]
@@ -788,7 +784,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
         &u1,
         Method::POST,
         "/api/workspace/network",
-        Some(json!({"revision": 1, "origins": ["https://api.github.com", "https://mcp.fixture.example"]})),
+        Some(json!({"revision": 1, "origins": ["https://api.fixture.example", "https://mcp.fixture.example"]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{workspace}");
@@ -799,8 +795,14 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
             .await?
     );
     assert!(
-        !crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.github.com:8443")
-            .await?
+        !crate::channels::network_allowed(
+            &p.app,
+            "T1",
+            1,
+            "C1",
+            "https://api.fixture.example:8443"
+        )
+        .await?
     );
     // Channel restriction intersects workspace; channel deny wins.
     let (status, channel, _) = call(
@@ -814,7 +816,8 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
     assert_eq!(status, StatusCode::OK, "{channel}");
     assert_eq!(channel["revision"], 2);
     assert!(
-        !crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.github.com").await?
+        !crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.fixture.example")
+            .await?
     );
     assert!(
         crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://mcp.fixture.example")
@@ -836,7 +839,11 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
         call(&p.app, &u2, Method::GET, "/api/channels/C1/access", None).await;
     assert_eq!(status, StatusCode::OK, "{member_view}");
     let member_dest = member_view["destinations"].as_array().unwrap();
-    assert!(member_dest.iter().all(|d| d["host"] != "api.github.com"));
+    assert!(
+        member_dest
+            .iter()
+            .all(|d| d["host"] != "api.fixture.example")
+    );
     assert_eq!(member_view["policy"]["channel"]["restricted"], true);
     assert_eq!(member_view["policy"]["workspace"]["restricted"], true);
     let (status, admin_view, _) =
@@ -846,7 +853,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
         .as_array()
         .unwrap()
         .iter()
-        .find(|d| d["host"] == "api.github.com")
+        .find(|d| d["host"] == "api.fixture.example")
         .expect("admin sees denied destination");
     assert_eq!(denied["policy"]["allowed"], false);
     assert!(
@@ -867,7 +874,8 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
     .await;
     assert_eq!(status, StatusCode::OK, "{cleared_channel}");
     assert!(
-        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.github.com").await?
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.fixture.example")
+            .await?
     );
     let (status, cleared_workspace, _) = call(
         &p.app,
@@ -894,7 +902,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn network_restrictions_channel_modes_preview_save_and_restart(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
+    let (p, _, _) = http::fixture(db).await?;
     p.connected().await?;
     let admin = auth::test_headers(&p.app, "U1").await;
     let member = auth::test_headers(&p.app, "U2").await;
@@ -922,17 +930,18 @@ async fn network_restrictions_channel_modes_preview_save_and_restart(db: PgPool)
             .as_array()
             .unwrap()
             .iter()
-            .any(|origin| origin == "https://api.github.com")
+            .any(|origin| origin == "https://api.fixture.example")
     );
     assert!(
-        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.github.com").await?
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.fixture.example")
+            .await?
     );
     let (status, data, _) = call(
         &p.app,
         &admin,
         Method::POST,
         workspace,
-        Some(json!({"revision":1,"origins":["https://api.github.com"]})),
+        Some(json!({"revision":1,"origins":["https://api.fixture.example"]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{data}");
@@ -940,9 +949,9 @@ async fn network_restrictions_channel_modes_preview_save_and_restart(db: PgPool)
     assert_eq!(status, StatusCode::CONFLICT, "{data}");
     for invalid in [
         json!({"revision":1,"mode":"allowlist","origins":[]}),
-        json!({"revision":1,"mode":"block_all","origins":["https://api.github.com"]}),
+        json!({"revision":1,"mode":"block_all","origins":["https://api.fixture.example"]}),
         json!({"revision":1,"mode":"allowlist","origins":["https://mcp.fixture.example"]}),
-        json!({"revision":1,"mode":"allowlist","origins":["https://api.github.com/issues"]}),
+        json!({"revision":1,"mode":"allowlist","origins":["https://api.fixture.example/issues"]}),
     ] {
         let (status, data, _) = call(&p.app, &admin, Method::POST, channel, Some(invalid)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{data}");
@@ -960,11 +969,11 @@ async fn network_restrictions_channel_modes_preview_save_and_restart(db: PgPool)
     assert_eq!(saved["effective_origins"], json!([]));
     assert_eq!(
         saved["available_origins"],
-        json!(["https://api.github.com"])
+        json!(["https://api.fixture.example"])
     );
     let restarted = App::new(p.app.db.clone(), fixtures::config())?;
     assert!(
-        !crate::channels::network_allowed(&restarted, "T1", 1, "C1", "https://api.github.com")
+        !crate::channels::network_allowed(&restarted, "T1", 1, "C1", "https://api.fixture.example")
             .await?
     );
     let (status, view, _) = call(
@@ -998,7 +1007,7 @@ async fn network_restrictions_channel_modes_preview_save_and_restart(db: PgPool)
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(saved["mode"], "inherit");
     assert!(
-        crate::channels::network_allowed(&restarted, "T1", 1, "C1", "https://api.github.com")
+        crate::channels::network_allowed(&restarted, "T1", 1, "C1", "https://api.fixture.example")
             .await?
     );
     assert!(

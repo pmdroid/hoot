@@ -673,11 +673,6 @@ impl Catalog {
         &self.revision
     }
 
-    #[cfg(test)]
-    pub(super) fn migrated(&self, provider: &str) -> bool {
-        self.providers.iter().any(|p| p.id == provider)
-    }
-
     /// The tools and guidance for one run, from the channel's live workspace.
     #[cfg(test)]
     pub(crate) fn offer(self: &Arc<Self>, w: &Workspace) -> Offer {

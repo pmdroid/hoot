@@ -34,8 +34,6 @@ mod oauth;
 mod personal_grants;
 pub(crate) mod personal_oauth;
 pub(crate) mod rekey;
-#[cfg(test)]
-pub(crate) use oauth::expire_fixture as expire_oauth_fixture;
 pub(crate) use oauth::{AuthorizationFailure as OAuthAuthorizationFailure, RefreshRejected};
 pub(crate) use personal_oauth::PersonalOAuthConfig;
 pub mod setup;
@@ -57,8 +55,6 @@ pub fn routes() -> Router<App> {
             "/auth/me/plugins/{provider}/callback",
             get(personal_oauth::callback),
         )
-        .route("/api/github/authorize", post(oauth::github_start))
-        .route("/auth/github/callback", get(oauth::github_callback))
         .route("/api/plugins/{plugin}/authorize", post(grants::start))
         .route("/auth/plugins/{plugin}/callback", get(grants::callback))
         .route("/api/settings", get(settings))
@@ -340,11 +336,6 @@ async fn response(app: &App, w: &Workspace) -> Response {
     let forms = credentials::forms(app).await?;
     let workspace_guidance = crate::channels::workspace_guidance_json(app).await?;
     let workspace_network = crate::channels::workspace_network_json(app).await?;
-    let configured = |id: &str| {
-        forms
-            .iter()
-            .any(|form| form["id"] == id && form["source"] != "none")
-    };
     Ok(Json(json!({
         "credential_forms":forms,
         "workspace_guidance": workspace_guidance,
@@ -378,9 +369,6 @@ async fn response(app: &App, w: &Workspace) -> Response {
             "price_cap_micro_usd": app.config.limits.image_price_cap(),
             "per_channel_per_day": app.config.limits.images_per_day(),
         },
-        "github_app_available":configured("github_app"),
-        "github_oauth_available": configured("github_oauth"),
-        "github":(!w.github_owner.is_empty()).then_some(&w.github_owner),
         "reply_mode":w.reply_mode,
     })))
 }
@@ -395,13 +383,12 @@ async fn settings(State(app): State<App>, headers: HeaderMap) -> Response {
 enum Provider {
     OpenRouter,
     Shared,
-    Github,
 }
 
 impl TryFrom<String> for Provider {
     type Error = &'static str;
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        [Self::OpenRouter, Self::Shared, Self::Github]
+        [Self::OpenRouter, Self::Shared]
             .into_iter()
             .find(|p| p.name() == value && !value.is_empty())
             .ok_or("unknown provider")
@@ -413,7 +400,6 @@ impl Provider {
         match self {
             Self::OpenRouter => "openrouter",
             Self::Shared => connection::id(),
-            Self::Github => "github",
         }
     }
 }
@@ -527,24 +513,6 @@ pub async fn run_secret(
         .map(Zeroizing::new)
 }
 
-// The grant pins the installation. Resolve its signing key on each use.
-async fn github_key(app: &App, binding: &str) -> anyhow::Result<String> {
-    let cfg = credentials::github_app(app)
-        .await?
-        .context("GitHub App disabled")?;
-    let prefix = format!("server:{}:{}:", cfg.id, cfg.owner);
-    let installation = binding
-        .strip_prefix(&prefix)
-        .context("GitHub App changed")?
-        .parse::<u64>()?;
-    ensure!(installation > 0, "Invalid installation");
-    Ok(format!(
-        "app:{}:{installation}:{}",
-        cfg.id,
-        cfg.pem.as_str()
-    ))
-}
-
 pub(crate) async fn load_secret(
     app: &App,
     provider: &str,
@@ -556,10 +524,7 @@ pub(crate) async fn load_secret(
     }
     let bundle = credential_bundle(app, provider, scope, write).await?;
     let key = bundle.open(&app.config, provider, "active")?;
-    if provider == "github" && key.starts_with("server:") {
-        return github_key(app, &key).await;
-    }
-    if (provider == connection::id() || provider == "github") && key.starts_with("oauth:") {
+    if provider == connection::id() && key.starts_with("oauth:") {
         return oauth::authorization(app, provider, bundle.revision, &Zeroizing::new(key), write)
             .await;
     }
@@ -610,7 +575,7 @@ async fn credential_bundle(
                           = (s.team_id,s.generation,s.channel,s.scope_revision)
                         AND g.plugin_id=c.provider)))))
             AND c.revision = CASE c.provider WHEN 'openrouter' THEN w.openrouter_key_revision
-                    WHEN 'github' THEN w.github_key_revision WHEN $5 THEN w.linear_key_revision END",
+                    WHEN $5 THEN w.linear_key_revision END",
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
@@ -631,7 +596,6 @@ pub async fn check(app: &App) -> anyhow::Result<()> {
     for (provider, configured) in [
         ("openrouter", !w.model.is_empty()),
         (connection::id(), !w.linear_scope.is_empty()),
-        ("github", !w.github_owner.is_empty()),
     ]
     .into_iter()
     // A legacy slot whose bundled plugin was retired has no provider ID;
@@ -654,11 +618,7 @@ pub async fn check(app: &App) -> anyhow::Result<()> {
         if configured && !crate::registry::disabled(app, provider).await? {
             let bundle = stored_bundle(app, provider, None).await?;
             let raw = Zeroizing::new(bundle.open(&app.config, provider, "active")?);
-            if provider == "github" && raw.starts_with("server:") {
-                drop(Zeroizing::new(github_key(app, &raw).await?));
-            } else if provider == "github" && raw.starts_with("app:") {
-                crate::broker::connection::validate(&raw)?;
-            } else if provider == "github" || provider == connection::id() && w.linear_oauth {
+            if provider == connection::id() && w.linear_oauth {
                 oauth::decode(&raw)?;
             }
         }
@@ -720,7 +680,6 @@ impl Selection {
         match self {
             Self::Model { .. } => Provider::OpenRouter,
             Self::App(Target::Shared(_)) => Provider::Shared,
-            Self::App(Target::Github(_)) => Provider::Github,
         }
     }
 
@@ -729,14 +688,6 @@ impl Selection {
             Self::App(target) => {
                 if !target.valid() {
                     return Err(ApiError::bad("Check the connection scope."));
-                }
-                if matches!(target, Target::Github(_)) {
-                    return app
-                        .providers
-                        .read_external(key, target, None)
-                        .await
-                        .map(|_| ())
-                        .map_err(|_| ApiError::bad("Check the installation and resource access."));
                 }
                 app.providers
                     .read_external(key, target, None)
@@ -857,13 +808,9 @@ async fn test_connection(app: &App, session: auth::Session, req: TestRequest) ->
             "Reconnect with OAuth or supply a replacement API key.",
         ));
     }
-    if req.provider == Provider::Github {
-        return Err(ApiError::bad("Log in with GitHub in Apps."));
-    }
     let key = key_for(&app, req.provider, req.key).await?;
     let mut smart = None;
     let selection = match req.provider {
-        Provider::Github => unreachable!(),
         Provider::Shared => {
             if req.target.is_some() {
                 return Err(ApiError::bad(
@@ -949,18 +896,13 @@ async fn persist_checked(
         return Err(stale());
     }
     let key = Zeroizing::new(candidate.key.open(&app.config, provider, &id.to_string())?);
-    let oauth = (provider == connection::id() || provider == "github") && key.starts_with("oauth:");
+    let oauth = provider == connection::id() && key.starts_with("oauth:");
     let token = if oauth {
         Some(oauth::decode(&key)?)
     } else {
         None
     };
-    let server = provider == "github" && key.starts_with("server:");
-    let header = if server {
-        Some(Zeroizing::new(github_key(app, &key).await?))
-    } else {
-        token.as_ref().map(|t| Zeroizing::new(t.header()))
-    };
+    let header = token.as_ref().map(|t| Zeroizing::new(t.header()));
     let credential = header.as_ref().unwrap_or(&key);
     candidate.selection.retest(app, credential).await?;
     let sealed = Bundle::seal(&app.config, provider, w.revision + 1, "active", &key)?;
@@ -976,7 +918,7 @@ async fn persist_checked(
     let (session, consume) = if let Some(input) = setup {
         input
     } else {
-        current = auth::require(app, headers.ok_or_else(stale)?, !oauth && !server).await?;
+        current = auth::require(app, headers.ok_or_else(stale)?, !oauth).await?;
         (&current, None)
     };
 
@@ -995,7 +937,6 @@ async fn persist_checked(
     // The legacy grant trigger approves every non-pending source, including
     // on paused channels. Stage new or expanded scopes before committing.
     let stage = match &candidate.selection {
-        Selection::App(Target::Github(owner)) => owner != &w.github_owner,
         Selection::App(Target::Shared(scope)) => {
             scope != &w.linear_scope || (writes && !w.linear_writes)
         }
@@ -1012,10 +953,8 @@ async fn persist_checked(
         pending.push(provider.to_owned());
     }
     let saved = match &candidate.selection {
-        Selection::App(Target::Shared(target) | Target::Github(target))=>{
+        Selection::App(Target::Shared(target))=>{
             sqlx::query_as::<_,Workspace>("UPDATE workspace SET
-            github_owner=CASE WHEN $4='github' THEN $5 ELSE github_owner END,
-            github_key_revision=CASE WHEN $4='github' THEN revision+1 ELSE github_key_revision END,
             linear_oauth=CASE WHEN $4=$10 THEN $7 ELSE linear_oauth END,
             linear_writes=CASE WHEN $4=$10 THEN $6 ELSE linear_writes END,
             linear_scope=CASE WHEN $4=$10 THEN $5 ELSE linear_scope END,
@@ -1121,7 +1060,6 @@ struct Activation {
 fn without_pending(mut w: Workspace) -> Workspace {
     for provider in &w.pending_sources {
         match provider.as_str() {
-            "github" => w.github_owner.clear(),
             id if id == connection::id() => {
                 w.linear_scope.clear();
                 w.linear_writes = false;
@@ -1179,13 +1117,12 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     } else if !active {
         w.pending_sources.clear();
         if let Some(selected) = req.sources.or_else(|| (!plugins.is_empty()).then(Vec::new)) {
-            for (provider, connected) in [
-                (Provider::Shared, !w.linear_scope.is_empty()),
-                (Provider::Github, !w.github_owner.is_empty()),
-            ] {
-                if connected && !selected.contains(&provider) {
-                    w.pending_sources.push(provider.name().into());
-                }
+            let provider = Provider::Shared;
+            if !w.linear_scope.is_empty()
+                && !provider.name().is_empty()
+                && !selected.contains(&provider)
+            {
+                w.pending_sources.push(provider.name().into());
             }
             w = without_pending(w);
         }
@@ -1219,11 +1156,7 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         tools: w.tools,
     };
     let mut connections = vec![model];
-    if !w.github_owner.is_empty() {
-        connections.push(Selection::App(Target::Github(w.github_owner)));
-    }
-    // Skip the legacy paired slot once no bundled plugin declares it.
-    if !w.linear_scope.is_empty() && connection::scope().is_ok() {
+    if !connection::id().is_empty() && !w.linear_scope.is_empty() {
         connections.push(Selection::App(Target::Shared(w.linear_scope)));
     }
     for connection in connections {
@@ -1300,7 +1233,7 @@ async fn disconnect(
 ) -> Response {
     let admin = auth::require(&app, &headers, true).await?;
     let req = parse(body)?;
-    if !matches!(req.provider, Provider::Shared | Provider::Github) {
+    if !matches!(req.provider, Provider::Shared) {
         return Err(ApiError::bad("Only optional connections can be removed."));
     }
     let provider = req.provider.name();
@@ -1417,7 +1350,7 @@ pub(crate) async fn remove_connection(
     revision: i64,
     provider: &str,
 ) -> Result<Workspace, ApiError> {
-    if provider != connection::id() && !matches!(provider, "github") {
+    if provider != connection::id() {
         return Err(stale());
     }
     let saved = sqlx::query_as::<_, Workspace>(
@@ -1427,8 +1360,6 @@ pub(crate) async fn remove_connection(
         project_id=CASE WHEN $4='sentry' THEN '' ELSE project_id END,
         environment=CASE WHEN $4='sentry' THEN '' ELSE environment END,
         sentry_key_revision=CASE WHEN $4='sentry' THEN 0 ELSE sentry_key_revision END,
-        github_owner=CASE WHEN $4='github' THEN '' ELSE github_owner END,
-        github_key_revision=CASE WHEN $4='github' THEN 0 ELSE github_key_revision END,
         linear_oauth=CASE WHEN $4=$5 THEN false ELSE linear_oauth END,
         linear_writes=CASE WHEN $4=$5 THEN false ELSE linear_writes END,
         linear_scope=CASE WHEN $4=$5 THEN '' ELSE linear_scope END,
@@ -1469,7 +1400,6 @@ pub(crate) async fn test_saved(app: &App, w: &Workspace, provider: &str) -> bool
             id: w.model.clone(),
             tools: w.tools,
         },
-        "github" => Selection::App(Target::Github(w.github_owner.clone())),
         id if id == connection::id() => Selection::App(Target::Shared(w.linear_scope.clone())),
         _ => return false,
     };

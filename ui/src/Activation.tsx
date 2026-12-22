@@ -33,8 +33,7 @@ export function Activation() {
   function unshared(c: NonNullable<Settings["channels"]>[number]) {
     if (!c.active) return "";
     const count =
-      c.pending_sources.length +
-      (settings.plugins?.filter((p) => p.connection && !p.channels.includes(c.id)).length ?? 0);
+      settings.plugins?.filter((p) => p.connection && !p.channels.includes(c.id)).length ?? 0;
     return count ? " · " + count + " unshared" : "";
   }
   const [id, setId] = useState(
@@ -80,7 +79,6 @@ function ChannelEditor({ channel }: { channel: string }) {
   const [verified, setVerified] = useState<Channel | null>(null);
   const selected = settings.channels?.find((c) => c.id === (verified?.id ?? channel));
   const active = selected?.active ?? (settings.active && channel === settings.channel);
-  const sources = (["github"] as const).filter((p) => settings[p]);
   const plugins = settings.plugins ?? [];
   const [changes, setChanges] = useState<Record<string, Access>>({});
   const accessFor = (item: ChannelPlugin): Access =>
@@ -98,7 +96,6 @@ function ChannelEditor({ channel }: { channel: string }) {
   const selectedPlugins = plugins
     .filter((p) => p.connection && accessFor(p) !== "disabled")
     .map(selection);
-  const [excluded, setExcluded] = useState<Provider[]>(selected?.pending_sources ?? []);
   const [channels, setChannels] = useState<Channel[]>([]);
   const [choice, setChoice] = useState("");
   const [channelId, setChannelId] = useState(channel || "");
@@ -155,7 +152,6 @@ function ChannelEditor({ channel }: { channel: string }) {
       const item = await request<Channel>("channel", { channel: id });
       if (!signal.aborted) {
         setVerified(item);
-        setExcluded(settings.channels?.find((c) => c.id === item.id)?.pending_sources ?? []);
       }
     } catch (reason) {
       if (!signal.aborted) setError(reason);
@@ -175,7 +171,7 @@ function ChannelEditor({ channel }: { channel: string }) {
     if (id) void verify(id);
   }
 
-  async function activate(addSource?: Provider, item?: ChannelPlugin) {
+  async function activate(item?: ChannelPlugin) {
     if (!verified || busy || activating) return;
     setActivating(true);
     setError(undefined);
@@ -184,13 +180,9 @@ function ChannelEditor({ channel }: { channel: string }) {
         request<Settings>("settings/activate", {
           revision,
           channel: verified.id,
-          add_source: addSource,
           plugin: item ? selection(item) : undefined,
           plugins: !active && selectedPlugins.length ? selectedPlugins : undefined,
-          sources:
-            !active && (excluded.length || selectedPlugins.length)
-              ? sources.filter((p) => !excluded.includes(p))
-              : undefined,
+          sources: !active && selectedPlugins.length ? [] : undefined,
         }),
       );
       if (!signal.aborted) {
@@ -200,8 +192,6 @@ function ChannelEditor({ channel }: { channel: string }) {
             (item.name || item.plugin) + " access updated for #" + verified.name + ".",
             data,
           );
-        else if (addSource)
-          navigate("activation", names[addSource] + " added to #" + verified.name + ".", data);
         else navigate("home", "Hoot is active. Mention @Hoot in the selected Slack channel.", data);
       }
     } catch (reason) {
@@ -223,9 +213,7 @@ function ChannelEditor({ channel }: { channel: string }) {
   }
 
   const manual = !channels.length || !choice;
-  const pending = active ? (selected?.pending_sources ?? settings.pending_sources ?? []) : [];
-  const hasSource = sources.length || plugins.some((p) => p.connection);
-  const ready = openrouter;
+  const ready = !!openrouter;
   return (
     <div className="grid">
       <section className="panel pad stack">
@@ -336,25 +324,9 @@ function ChannelEditor({ channel }: { channel: string }) {
             “stop reading this channel” to switch to mentions only.
           </p>
         )}
-        {((!active && sources.length > 0) || plugins.length > 0) && (
+        {plugins.length > 0 && (
           <fieldset className="stack" disabled={busy || activating}>
             <legend>Share with this channel</legend>
-            {!active &&
-              sources.map((p) => (
-                <label key={p} className="row">
-                  <input
-                    type="checkbox"
-                    style={{ width: "auto" }}
-                    checked={!excluded.includes(p)}
-                    onChange={(e) =>
-                      setExcluded(
-                        e.target.checked ? excluded.filter((x) => x !== p) : [...excluded, p],
-                      )
-                    }
-                  />{" "}
-                  {names[p]}
-                </label>
-              ))}
             {plugins.map((item) => {
               const name = item.name || item.plugin;
               const access = accessFor(item);
@@ -401,7 +373,7 @@ function ChannelEditor({ channel }: { channel: string }) {
                             type="button"
                             className="button primary"
                             disabled={!verified}
-                            onClick={() => activate(undefined, item)}
+                            onClick={() => activate(item)}
                           >
                             Save {name} access
                           </button>
@@ -417,36 +389,12 @@ function ChannelEditor({ channel }: { channel: string }) {
         {active && verified && (
           <ChannelActions key={verified.id + ":" + revision} channel={verified} />
         )}
-        {!hasSource && !plugins.length && (
+        {!plugins.length && (
           <button type="button" className="button" onClick={() => navigate("apps")}>
             Choose a data source
           </button>
         )}
         <ConnectionSummary provider="openrouter" value={openrouter?.model} />
-        {settings.github && !pending.includes("github") && (
-          <ConnectionSummary provider="github" value={settings.github} />
-        )}
-        {settings.github && !openrouter?.tools && (
-          <small>Choose a tool-capable OpenRouter model for GitHub questions.</small>
-        )}
-        {pending.map((provider) => (
-          <div key={provider} className="stack selection">
-            <strong>{names[provider]} · Not shared</strong>
-            <small>{settings.github}</small>
-            <small>
-              Adding this source keeps the channel active and starts fresh thread context. Pending
-              replies and proposals expire.
-            </small>
-            <button
-              type="button"
-              className="button primary"
-              disabled={busy || !verified || activating}
-              onClick={() => activate(provider)}
-            >
-              Add {names[provider]} to {verified ? "#" + verified.name : "channel"}
-            </button>
-          </div>
-        ))}
         {active ? (
           <button className="button pause" disabled={busy} onClick={pauseChannel}>
             Pause this channel

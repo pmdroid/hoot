@@ -1,4 +1,4 @@
-export type Provider = "openrouter" | "github";
+export type Provider = "openrouter";
 // `app:<id>` is the generated setup screen of a plugin from the Apps manifest.
 export type AppPage = `app:${string}`;
 export type Page =
@@ -65,10 +65,7 @@ export type Settings = {
   active: boolean;
   revision: number;
   channel: string | null;
-  github?: string | null;
   slack_working_scope_missing?: boolean;
-  github_app_available?: boolean;
-  github_oauth_available?: boolean;
   reply_mode?: "smart" | "mentions" | "threads" | "all" | "smart_sleeping" | "every_conversation";
   runtime_policy?: { thread_retention_days: number; diagnostic_filter: string };
   channel_defaults?: { mode: string; mode_locked: boolean };

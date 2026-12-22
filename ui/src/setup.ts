@@ -165,8 +165,6 @@ export type TestResponse =
       ok: true;
       candidate?: string;
       expires_in?: number;
-      repositories?: string[];
-      possibly_more?: boolean;
     }
   | { ok: false; authorization_urls: string[] };
 export type PrivateChange =

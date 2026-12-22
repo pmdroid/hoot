@@ -1,7 +1,6 @@
 //! Only reviewed build-time metadata is trusted. Neither QuickJS nor the
 //! dashboard can choose token destinations or retrieve stored credential fields.
 use super::*;
-use crate::config::GithubApp;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{collections::BTreeMap, sync::LazyLock};
 
@@ -90,7 +89,6 @@ pub(crate) fn oauth_display_name(provider: &str) -> Option<&'static str> {
 fn env_client<'a>(app: &'a App, provider: &str) -> Option<&'a (String, String)> {
     match provider {
         p if p == connection::id() => app.config.linear_client.as_ref(),
-        "github" => app.config.github_client.as_ref(),
         _ => None,
     }
 }
@@ -115,27 +113,6 @@ pub(super) async fn client(
     Ok(env_client(app, provider).map(|(id, key)| (id.clone(), Zeroizing::new(key.clone()))))
 }
 
-fn app_config(fields: &Fields) -> anyhow::Result<GithubApp> {
-    Ok(GithubApp {
-        id: field(fields, "app_id")?.into(),
-        owner: field(fields, "owner")?.into(),
-        slug: field(fields, "slug")?.into(),
-        pem: Zeroizing::new(field(fields, "private_key")?.into()),
-    })
-}
-
-pub(super) async fn github_app(app: &App) -> anyhow::Result<Option<GithubApp>> {
-    if let Some(record) = vault::load(app, "github_app", SHARED).await? {
-        return Ok(Some(app_config(&record.fields)?));
-    }
-    Ok(app.config.github_app.as_ref().map(|cfg| GithubApp {
-        id: cfg.id.clone(),
-        slug: cfg.slug.clone(),
-        owner: cfg.owner.clone(),
-        pem: cfg.pem.clone(),
-    }))
-}
-
 pub(super) async fn forms(app: &App) -> anyhow::Result<Vec<Value>> {
     let stored: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT plugin_id FROM plugin_credentials WHERE team_id=$1 AND connection_id=$2",
@@ -146,11 +123,7 @@ pub(super) async fn forms(app: &App) -> anyhow::Result<Vec<Value>> {
     .await?;
     let mut result = Vec::new();
     for form in FORMS.iter() {
-        let env = if form.auth.kind == "githubApp" {
-            app.config.github_app.is_some()
-        } else {
-            env_client(app, &form.provider).is_some()
-        };
+        let env = env_client(app, &form.provider).is_some();
         let source = if stored.contains(&form.id) {
             "database"
         } else if env {
@@ -201,34 +174,12 @@ fn validate(form: &Form, raw: BTreeMap<String, String>) -> anyhow::Result<Fields
         );
         fields.insert(spec.name.clone(), bytes);
     }
-    if form.auth.kind == "githubApp" {
-        let cfg = app_config(&fields)?;
-        ensure!(
-            crate::broker::connection::valid_resource("github", &cfg.owner)
-                && cfg
-                    .slug
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-            "invalid app identity"
-        );
-        let pem = cfg.pem.trim();
-        ensure!(
-            ["RSA PRIVATE KEY", "PRIVATE KEY"]
-                .iter()
-                .any(|label| pem.starts_with(&format!("-----BEGIN {label}-----"))
-                    && pem.ends_with(&format!("-----END {label}-----")))
-                && pem.matches("-----BEGIN").count() == 1,
-            "invalid PEM"
-        );
-        crate::broker::connection::validate_config(&cfg.id, pem)?;
-    } else {
-        oauth(&form.provider)?;
-    }
+    oauth(&form.provider)?;
     Ok(fields)
 }
 
 // Use the actual persisted grant format, never the presence of another login
-// option. GitHub App and GitHub OAuth configurations may coexist.
+// option.
 fn preserves_grant(
     app: &App,
     form: &Form,
@@ -236,13 +187,6 @@ fn preserves_grant(
     fields: &Fields,
     grant: &str,
 ) -> bool {
-    if form.auth.kind == "githubApp" {
-        if !grant.starts_with("server:") {
-            return true;
-        }
-        return app_config(fields)
-            .is_ok_and(|cfg| grant.starts_with(&format!("server:{}:{}:", cfg.id, cfg.owner)));
-    }
     if !grant.starts_with("oauth:") {
         return true;
     }
@@ -251,43 +195,6 @@ fn preserves_grant(
         None => env_client(app, &form.provider).map(|c| c.0.as_str()),
     };
     existing.is_some_and(|id| field(fields, "client_id").ok() == Some(id))
-}
-
-// For an already bound installation verify that the replacement key can
-// actually see it. Never contact GitHub while holding a database lock.
-async fn verify_rotation(app: &App, revision: i64, fields: &Fields) -> Result<(), ApiError> {
-    let w = workspace(app).await?;
-    if w.revision != revision {
-        return Err(stale());
-    }
-    if w.github_owner.is_empty() {
-        return Ok(());
-    }
-    let grant = stored_bundle(app, "github", None).await?;
-    let binding = Zeroizing::new(grant.open(&app.config, "github", "active")?);
-    if !binding.starts_with("server:") {
-        return Ok(());
-    }
-    let cfg = app_config(fields)?;
-    let prefix = format!("server:{}:{}:", cfg.id, cfg.owner);
-    let installation = binding.strip_prefix(&prefix).ok_or_else(|| {
-        ApiError::bad("Disconnect GitHub before changing the app or installation owner.")
-    })?;
-    let prepared = crate::broker::connection::prepare(
-        &*app.providers,
-        "github",
-        &cfg.owner,
-        &cfg.id,
-        &cfg.pem,
-    )
-    .await
-    .map_err(|_| ApiError::bad("The new key could not verify the connected installation."))?;
-    if !prepared.starts_with(&format!("app:{}:{installation}:", cfg.id)) {
-        return Err(ApiError::bad(
-            "The new key belongs to another installation.",
-        ));
-    }
-    Ok(())
 }
 
 pub(super) async fn save(
@@ -311,9 +218,6 @@ async fn store(app: &App, session: &auth::Session, form: &Form, req: Update) -> 
     let fields = validate(form, req.fields).map_err(|_| {
         ApiError::bad("Check all credential fields and the private key format and size.")
     })?;
-    if form.auth.kind == "githubApp" && !fields.is_empty() {
-        verify_rotation(app, req.revision, &fields).await?;
-    }
     let mut tx = app.db.begin().await?;
     auth::check_write(&mut tx, session).await?;
     let old = vault::load_in(app, &mut tx, &form.id, SHARED).await?;

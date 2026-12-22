@@ -138,7 +138,6 @@ fn workspace() -> Workspace {
         reply_mode: "mentions".into(),
         new_channel_mode: "mentions".into(),
         new_channel_mode_locked: false,
-        github_owner: String::new(),
         pending_sources: vec![],
         grants: Default::default(),
     })
@@ -882,8 +881,6 @@ fn bundled() -> Arc<Catalog> {
 }
 
 mod diag;
-
-mod github;
 mod guides;
 
 #[tokio::test]

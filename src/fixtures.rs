@@ -22,11 +22,9 @@ pub fn config() -> Config {
         client_id: "client".into(),
         linear_client: Some(("test-client".into(), "test-secret".into())),
         personal_oauth: None,
-        github_app: None,
         mcp_reads: Default::default(),
         mcp_status: None,
         plugin_signatures: Default::default(),
-        github_client: Some(("test-client".into(), "test-secret".into())),
         client_secret: "secret".into(),
         public_url: "https://hoot.example".into(),
         key_id: "key1".into(),
@@ -461,7 +459,6 @@ pub struct FakeProviders {
     pub deny_chat: AtomicBool,
     pub grants: Mutex<Vec<String>>,
     pub refresh_scope: Mutex<Option<String>>,
-    pub reject_github_refresh: AtomicBool,
     pub choices: Mutex<std::collections::VecDeque<Value>>,
     pub calls: Mutex<Vec<(String, bool)>>,
     pub next_result: Mutex<Option<Value>>,
@@ -622,38 +619,6 @@ impl Providers for FakeProviders {
         Ok(7)
     }
     async fn oauth_token(&self, plugin: &str, form: &[(&str, &str)]) -> Result<Value> {
-        // The token request is a wire format: its field order stays put.
-        let order: Vec<_> = form.iter().map(|(name, _)| *name).collect();
-        let prefix = ["client_id", "client_secret", "grant_type"];
-        ensure!(
-            order == [&prefix[..], &["refresh_token"]].concat()
-                || order == [&prefix[..], &["code", "redirect_uri"]].concat()
-                || order == [&prefix[..], &["code", "redirect_uri", "code_verifier"]].concat(),
-            "token request order"
-        );
-        if plugin == "github" {
-            if form.contains(&("grant_type", "refresh_token")) {
-                ensure!(form.contains(&("refresh_token", "gh-refresh")), "refresh");
-                self.grants.lock().unwrap().push("github-refresh".into());
-                if self.reject_github_refresh.load(Ordering::Relaxed) {
-                    return Ok(
-                        json!({"error":"bad_refresh_token", "error_description":"private provider information"}),
-                    );
-                }
-                return Ok(
-                    json!({"access_token":"rotated","refresh_token":"next","expires_in":28800}),
-                );
-            }
-            ensure!(
-                form.iter()
-                    .any(|(k, v)| *k == "code_verifier" && v.len() >= 43),
-                "pkce"
-            );
-            self.grants.lock().unwrap().push("github".into());
-            return Ok(
-                json!({"access_token":"original","refresh_token":"gh-refresh","expires_in":28800}),
-            );
-        }
         ensure!(plugin == "linear", "unknown provider");
         let values: std::collections::HashMap<_, _> = form.iter().copied().collect();
         ensure!(
@@ -974,10 +939,6 @@ pub fn granted(mut w: Workspace) -> Workspace {
                 1,
             ));
         }
-    }
-    if !w.github_owner.is_empty() {
-        let owner = json!({ "owner": w.github_owner });
-        grants.push(grant("github", Access::Read, owner, &["github"], 1));
     }
     w.grants = sqlx::types::Json(grants);
     w

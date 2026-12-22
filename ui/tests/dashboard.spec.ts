@@ -24,7 +24,6 @@ const configured: Settings = {
   ...empty,
   revision: 3,
   openrouter: { model: flash.id, tools: true },
-  github: "acme",
 };
 const live = { ...configured, revision: 4, channel: channel.id, active: true };
 
@@ -457,56 +456,14 @@ test("pause preempts a slow activation", async ({ page, api }) => {
   await expect(page.getByText("Hoot is live")).toHaveCount(0);
 });
 
-test("share one saved source with the active channel", async ({ page, api }) => {
-  const saved: Settings = {
-    ...live,
-    github: "acme",
-    pending_sources: ["github"],
-  };
-  api.settings = saved;
+test("activate a model before sharing a native MCP connection", async ({ page, api }) => {
+  api.settings = configured;
   api.expectPost("channel", { channel: channel.id }, channel);
-  api.expectPost(
-    "settings/activate",
-    { revision: 4, channel: channel.id, add_source: "github" },
-    { ...saved, pending_sources: [], revision: 5 },
-  );
-  api.expectPost("channel", { channel: channel.id }, channel);
-  await page.goto("/");
-  await page.getByRole("link", { name: "Connections" }).click();
-  await button(page, /^Review channel access$/).click();
-  await button(page, /Add GitHub to #engineering/).click();
-  await expect(page.getByText(/GitHub added to #engineering/)).toBeVisible();
-  await expect(page.getByText("#engineering", { exact: true }).first()).toBeVisible();
-  await expect(page.getByText(/Not shared/)).toHaveCount(0);
-});
-
-test("an invitation preselects a second channel for explicit source approval", async ({
-  page,
-  api,
-}) => {
-  const ops = { id: "C456", name: "ops" };
-  const first = { ...channel, active: true, reply_mode: "smart", pending_sources: [] };
-  api.settings = { ...live, github: "acme", channels: [first] };
-  api.expectPost("channel", { channel: ops.id }, ops);
-  api.expectPost(
-    "settings/activate",
-    { channel: ops.id, revision: 4, sources: [] },
-    {
-      ...api.settings,
-      channel: ops.id,
-      revision: 5,
-      channels: [
-        first,
-        { ...ops, active: true, reply_mode: "mentions", pending_sources: ["github"] },
-      ],
-    },
-  );
-  await page.goto("/?setup_channel=C456");
-  await expect(page.getByText("#ops · C456")).toBeVisible();
-  await expect(page.getByText("C123 · smart")).toBeVisible();
-  await page.getByRole("checkbox", { name: "GitHub" }).uncheck();
+  api.expectPost("settings/activate", { revision: 3, channel: channel.id }, live);
+  await page.goto("/?setup_channel=C123");
+  await expect(page.getByText("#engineering · C123")).toBeVisible();
   await button(page, /Activate Hoot →/).click();
-  await expect(page.getByText("2 active · 2 configured")).toBeVisible();
+  await expect(page.getByText("Hoot is live")).toBeVisible();
 });
 
 test("a setup link survives Slack login and still waits for activation", async ({ page, api }) => {
@@ -537,7 +494,7 @@ test("activate a channel with just installed plugins and explicit access", async
   api,
 }) => {
   const second = { ...installed, plugin: "queue", name: "Queue", writes: false, oauth: false };
-  api.settings = { ...configured, github: null, plugins: [installed, second] };
+  api.settings = { ...configured, plugins: [installed, second] };
   api.expectPost("channel", { channel: channel.id }, channel);
   api.expectPost(
     "settings/activate",

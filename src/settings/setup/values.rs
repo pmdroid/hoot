@@ -342,8 +342,8 @@ pub(crate) async fn validate(
     Ok(out)
 }
 
-/// Validate replacement credential fields for an API key choice. OAuth and
-/// GitHub App credentials keep their own flows, which preserve live grants.
+/// Validate replacement credential fields for an API key choice. OAuth
+/// credentials keep their own flow, which preserves live grants.
 pub(crate) fn credentials(
     choice: &AuthChoice,
     raw: BTreeMap<String, Zeroizing<String>>,

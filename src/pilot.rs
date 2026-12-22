@@ -54,9 +54,6 @@ impl Pilot {
         Ok(pilot)
     }
     async fn fresh(pool: PgPool) -> Result<Self> {
-        Self::start(pool, true).await
-    }
-    async fn start(pool: PgPool, with_github: bool) -> Result<Self> {
         let slack = Arc::new(FakeSlack::default());
         let providers = Arc::new(FakeProviders::default());
         let renderer = Arc::new(FakeRenderer::default());
@@ -90,9 +87,7 @@ impl Pilot {
                 json!({"provider":"openrouter","key":"fixture-secret-or","model":"google/flash"}),
             )
             .await?;
-        if with_github {
-            credentials::connect(&pilot, "github", json!({"owner":"acme"}), "code=good").await?;
-        }
+
         assert!(!workspace(&pilot.app).await?.active);
         pilot.activate().await?;
         Ok(pilot)
@@ -118,31 +113,6 @@ impl Pilot {
         let proof = self.post("/api/settings/test", req).await?;
         self.post("/api/settings/save", json!({"test_id":proof["test_id"]}))
             .await?;
-        Ok(())
-    }
-    async fn share(&self, provider: &str) -> Result<()> {
-        let w = workspace(&self.app).await?;
-        assert!(w.active && w.pending_sources.iter().any(|p| p == provider));
-        let result = self
-            .post(
-                "/api/settings/activate",
-                json!({"channel":w.channel,"revision":w.revision,"add_source":provider}),
-            )
-            .await?;
-        assert_eq!(result["active"], true);
-        assert_eq!(result["channel"], "C1");
-        Ok(())
-    }
-    /// Approves a staged source. Widening a connection the channel already
-    /// shares pauses the channel, so that case needs the full review again.
-    async fn approve(&self, provider: &str) -> Result<()> {
-        let w = workspace(&self.app).await?;
-        if w.active {
-            return self.share(provider).await;
-        }
-        assert!(w.pending_sources.iter().any(|p| p == provider));
-        self.activate().await?;
-        assert!(workspace(&self.app).await?.active);
         Ok(())
     }
     async fn activate(&self) -> Result<()> {
@@ -1067,8 +1037,6 @@ impl Pilot {
     }
 
     async fn connected(&self) -> Result<()> {
-        let w = workspace(&self.app).await?;
-        anyhow::ensure!(!w.github_owner.is_empty(), "missing GitHub fixture");
         Ok(())
     }
 
@@ -1102,11 +1070,11 @@ async fn admin_setup_keeps_the_configured_dashboard_link(db: PgPool) -> Result<(
     p.providers.choices.lock().unwrap().extend([
         batch(&[(
             "hoot_manage_connection",
-            json!({"provider":"github","operation":"setup"}),
+            json!({"provider":"openrouter","operation":"setup"}),
         )]),
         smart_reply("Use Apps. https://wrong.invalid"),
     ]);
-    p.ask(1, "U1", "Set up GitHub").await?;
+    p.ask(1, "U1", "Set up OpenRouter").await?;
     let posts = p.slack.sent.lock().unwrap();
     assert!(posts[0].3.contains("<https://hoot.example>"));
     assert!(!posts[0].3.contains("wrong.invalid"));
@@ -1246,57 +1214,6 @@ async fn slow_turns_show_thread_status_without_affecting_delivery(db: PgPool) ->
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn adding_sources_preserves_live_channel_until_individual_approval(db: PgPool) -> Result<()> {
-    let p = Pilot::start(db, false).await?;
-    let before = workspace(&p.app).await?;
-    assert!(queue::admit(&p.app, &question(1, "U2", "Check errors")).await?);
-    let job = p.take(Stage::Read).await?;
-    credentials::connect(&p, "github", json!({"owner":"acme"}), "code=good").await?;
-    let w = queue::live_workspace(&p.app, &job).await?;
-    assert_eq!(w.scope_revision, before.scope_revision);
-    assert!(w.active && w.github_owner.is_empty());
-    worker::process(&p.app, &job).await?;
-    p.step(Stage::Send).await?;
-    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
-    let tools = p.providers.prompts.lock().unwrap()[0]["tools"].to_string();
-    assert!(!tools.contains("github_list_repositories"));
-    // The added source waits for its own channel approval.
-    let w = workspace(&p.app).await?;
-    assert_eq!(w.pending_sources, ["github"]);
-    assert!(
-        settings::run_secret(&p.app, "github", w.scope_revision)
-            .await
-            .is_err()
-    );
-    assert!(
-        settings::run_secret(&p.app, "openrouter", w.scope_revision)
-            .await
-            .is_ok()
-    );
-    // Removing a pending source leaves the live channel as it was.
-    let updated = p
-        .post(
-            "/api/settings/disconnect",
-            json!({"provider":"github","revision":w.revision}),
-        )
-        .await?;
-    assert_eq!(updated["active"], true);
-    assert_eq!(updated["pending_sources"], json!([]));
-    // Added again and approved on its own, it becomes usable.
-    credentials::connect(&p, "github", json!({"owner":"acme"}), "code=good").await?;
-    p.share("github").await?;
-    let w = workspace(&p.app).await?;
-    assert!(w.pending_sources.is_empty());
-    assert!(
-        settings::run_secret(&p.app, "github", w.scope_revision)
-            .await
-            .is_ok()
-    );
-    Ok(())
-}
-
-#[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL"]
 async fn socket_and_http_buttons_validate_receipt_actor_expiry_and_first_click(
     db: PgPool,
 ) -> Result<()> {
@@ -1406,169 +1323,6 @@ async fn socket_and_http_buttons_validate_receipt_actor_expiry_and_first_click(
     }
     assert_eq!(http::writes(&log), 1);
     assert_eq!(p.slack.acknowledgements.lock().unwrap().len(), 3);
-    Ok(())
-}
-
-#[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL"]
-async fn github_oauth_and_tool_access_require_separate_channel_approval(db: PgPool) -> Result<()> {
-    let mut p = Pilot::start(db, false).await?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let mut tools = agent::Catalog::bundled()?;
-    tools.endpoint = Some(format!("http://{}", listener.local_addr()?));
-    p.app.tools = Arc::new(tools);
-    p.app.registry = Arc::default();
-    p.app.http = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    let mock=axum::Router::new().fallback(|uri:axum::http::Uri,headers:HeaderMap|async move{
-      assert_eq!(headers["authorization"],"Bearer original");
-      axum::Json(match uri.path(){
-        "/user/installations"=>json!({"installations":[{"id":7,"account":{"login":"acme"}}]}),
-        "/user/installations/7/repositories"=>json!({"repositories":[{"name":"hoot","owner":{"login":"acme"},"default_branch":"main"}]}),
-        "/repos/acme/hoot/pulls/42"=>json!({"number":42,"merged":true}),
-        _=>panic!("unexpected route")
-      })
-    });
-    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
-    let start = p
-        .post(
-            "/api/github/authorize",
-            json!({"revision":workspace(&p.app).await?.revision,"owner":"acme"}),
-        )
-        .await?;
-    let url = url::Url::parse(start["url"].as_str().unwrap())?;
-    assert_eq!(url.origin().ascii_serialization(), "https://github.com");
-    let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
-    assert_eq!(params["code_challenge_method"], "S256");
-    assert!(!url.as_str().contains("test-secret"));
-    let path = format!("/auth/github/callback?code=good&state={}", params["state"]);
-    let callback = |cookie: &header::HeaderValue| {
-        web::router(p.app.clone()).oneshot(
-            Request::get(&path)
-                .header(header::COOKIE, cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-    };
-    let (other, _) = auth::fixture_session(&p.app, "U1").await?;
-    assert_eq!(
-        callback(&other.parse()?).await?.headers()[header::LOCATION],
-        "/?github=failed"
-    );
-    let cookie = &p.headers[header::COOKIE];
-    assert_eq!(
-        callback(cookie).await?.headers()[header::LOCATION],
-        "/?github=connected"
-    );
-    assert_eq!(
-        callback(cookie).await?.headers()[header::LOCATION],
-        "/?github=failed"
-    );
-    assert_eq!(*p.providers.grants.lock().unwrap(), ["github"]);
-    let w = workspace(&p.app).await?;
-    assert_eq!(w.github_owner, "acme");
-    assert!(
-        settings::run_secret(&p.app, "github", w.scope_revision)
-            .await
-            .is_err()
-    );
-    settings::check(&p.app).await?;
-    p.ask(1, "U2", "What is connected?").await?;
-    assert!(
-        !p.providers.prompts.lock().unwrap()[0]["tools"]
-            .to_string()
-            .contains("github_list_repositories")
-    );
-    p.share("github").await?;
-    registry::upgrade_embedded(&p.app).await?;
-    p.providers
-        .choices
-        .lock()
-        .unwrap()
-        .push_back(batch(&[("github_list_repositories", json!({}))]));
-    p.ask(2, "U2", "Which repositories can you see?").await?;
-    let data = serde_json::to_string(&*p.providers.prompts.lock().unwrap())?;
-    assert!(data.contains("default_branch"));
-    assert!(
-        data.contains("github_list_repositories")
-            && data.contains("github_read_file")
-            && !data.contains("Bearer original")
-    );
-    assert!(!p.slack.sent.lock().unwrap()[1].3.contains("github.com"));
-    let url = "https://github.com/acme/hoot/pull/42";
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[
-            ("github_list_repositories", json!({})),
-            (
-                "github_get_pull_request",
-                json!({"repo":"hoot","number":42}),
-            ),
-        ]),
-        smart_reply("Merged in [[ref:e52147213a91c119]]. https://github.com/acme/unrelated"),
-    ]);
-    p.ask(3, "U2", "Link me to hoot PR 42").await?;
-    assert_eq!(
-        p.slack.sent.lock().unwrap()[2].3,
-        format!("Merged in <{url}>.")
-    );
-    let prompt = p.providers.prompts.lock().unwrap().last().unwrap().clone();
-    assert!(prompt["messages"].as_array().unwrap().iter().any(|m| {
-        m["role"] == "tool"
-            && m["content"]
-                .as_str()
-                .is_some_and(|data| data.contains("e52147213a91c119") && !data.contains(url))
-    }));
-    p.providers.choices.lock().unwrap().push_back(smart_reply(
-        "It merged. [[ref:e52147213a91c119]] https://github.com/acme/hoot/pull/42",
-    ));
-    let mut replay = question(4, "U2", "Summarize that.");
-    replay.ts = "300.000004".into();
-    replay.mention = true;
-    assert!(queue::admit(&p.app, &replay).await?);
-    p.step(Stage::Read).await?;
-    p.step(Stage::Send).await?;
-    assert!(
-        p.providers.prompts.lock().unwrap().last().unwrap()["messages"]
-            .to_string()
-            .contains(url)
-    );
-    assert_eq!(p.slack.sent.lock().unwrap()[3].3, "It merged.");
-    let revision = settings::expire_oauth_fixture(&p.app, "github").await?;
-    p.providers
-        .reject_github_refresh
-        .store(true, Ordering::Relaxed);
-    for n in [5, 6] {
-        p.providers
-            .choices
-            .lock()
-            .unwrap()
-            .push_back(batch(&[("github_list_repositories", json!({}))]));
-        p.ask(n, "U2", "Which repositories can you see?").await?;
-        let posts = p.slack.sent.lock().unwrap();
-        let message = &posts.last().unwrap().3;
-        assert!(message.contains("GitHub needs to be reconnected"));
-        assert!(message.contains("in Apps"));
-        assert!(!message.contains("private provider information"));
-    }
-    assert_eq!(
-        *p.providers.grants.lock().unwrap(),
-        ["github", "github-refresh"]
-    );
-    let needs_reconnect: bool = sqlx::query_scalar(
-        "SELECT needs_reconnect FROM connection_credentials WHERE provider='github' AND revision=$1",
-    )
-    .bind(revision)
-    .fetch_one(&p.app.db)
-    .await?;
-    assert!(needs_reconnect);
-    p.post(
-        "/api/settings/disconnect",
-        json!({"provider":"github","revision":workspace(&p.app).await?.revision}),
-    )
-    .await?;
-    assert!(settings::secret(&p.app, "github").await.is_err());
     Ok(())
 }
 
@@ -1855,79 +1609,8 @@ async fn slack_channel_read_request_uses_native_behavior_tool_and_button(db: PgP
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn github_backend_installation_is_bound_once_and_pending(db: PgPool) -> Result<()> {
-    use rsa::{
-        PrivateKey,
-        pkcs1::{EncodeRsaPrivateKey, LineEnding},
-    };
-    let mut p = Pilot::start(db, false).await?;
-    Arc::get_mut(&mut p.app.config).unwrap().github_client = None;
-    let pem = PrivateKey::new(&mut rand10::rng(), 2048)?.to_pkcs1_pem(LineEnding::LF)?;
-    Arc::get_mut(&mut p.app.config).unwrap().github_app = Some(config::GithubApp {
-        id: "123".into(),
-        owner: "acme".into(),
-        slug: "hoot-team".into(),
-        pem,
-    });
-    for install in [8, 7] {
-        let start = p
-            .post(
-                "/api/github/authorize",
-                json!({"revision":workspace(&p.app).await?.revision}),
-            )
-            .await?;
-        let url = url::Url::parse(start["url"].as_str().unwrap())?;
-        assert_eq!(url.path(), "/apps/hoot-team/installations/new");
-        let state = url.query_pairs().find(|p| p.0 == "state").unwrap().1;
-        for retry in [false, true] {
-            let path = format!(
-                "/auth/github/callback?installation_id={install}&setup_action=install&state={state}"
-            );
-            let response = web::router(p.app.clone())
-                .oneshot(
-                    Request::get(path)
-                        .header(header::COOKIE, &p.headers[header::COOKIE])
-                        .body(Body::empty())?,
-                )
-                .await?;
-            assert_eq!(
-                response.headers()[header::LOCATION],
-                if install == 7 && !retry {
-                    "/?github=connected"
-                } else {
-                    "/?github=failed"
-                }
-            );
-        }
-    }
-    let w = workspace(&p.app).await?;
-    assert!(w.active && w.github_owner == "acme");
-    assert!(
-        settings::run_secret(&p.app, "github", w.scope_revision)
-            .await
-            .is_err()
-    );
-    let ciphertext: Vec<u8> =
-        sqlx::query_scalar("SELECT ciphertext FROM connection_credentials WHERE provider='github'")
-            .fetch_one(&p.app.db)
-            .await?;
-    assert!(!String::from_utf8_lossy(&ciphertext).contains("PRIVATE KEY"));
-    settings::check(&p.app).await?;
-    p.share("github").await?;
-    let w = workspace(&p.app).await?;
-    assert!(
-        settings::run_secret(&p.app, "github", w.scope_revision)
-            .await?
-            .starts_with("app:123:7:")
-    );
-    assert!(p.providers.grants.lock().unwrap().is_empty());
-    Ok(())
-}
-
-#[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL"]
 async fn independent_channel_scopes_and_invitation_lifecycle(db: PgPool) -> Result<()> {
-    let p = Pilot::start(db, false).await?;
+    let p = Pilot::fresh(db).await?;
     let app = &p.app;
     sqlx::query("UPDATE channel_settings SET reply_mode='threads' WHERE channel='C1'")
         .execute(&app.db)
@@ -1956,11 +1639,10 @@ async fn independent_channel_scopes_and_invitation_lifecycle(db: PgPool) -> Resu
     assert!(!queue::admit(app, &second).await?);
     assert!(queue::admit(app, &question(1, "U1", "engineering")).await?);
     let first = p.take(Stage::Read).await?;
-    credentials::connect(&p, "github", json!({"owner":"acme"}), "code=good").await?;
     let activate = || async {
         p.post(
             "/api/settings/activate",
-            json!({"channel":"C3","revision":workspace(app).await?.revision,"sources":["github"]}),
+            json!({"channel":"C3","revision":workspace(app).await?.revision}),
         )
         .await
     };
@@ -1973,16 +1655,6 @@ async fn independent_channel_scopes_and_invitation_lifecycle(db: PgPool) -> Resu
     assert_eq!(a.reply_mode, "threads");
     assert_eq!(b.reply_mode, "mentions");
     assert_ne!(first.scope_revision, ops.scope_revision);
-    assert!(
-        settings::run_secret(app, "github", first.scope_revision)
-            .await
-            .is_err()
-    );
-    assert!(
-        settings::run_secret(app, "github", ops.scope_revision)
-            .await
-            .is_ok()
-    );
     let result = p
         .post(
             "/api/settings/pause-channel",
@@ -2007,9 +1679,6 @@ async fn independent_channel_scopes_and_invitation_lifecycle(db: PgPool) -> Resu
     assert_eq!(p.slack.invitations.lock().unwrap().len(), 2);
     Ok(())
 }
-
-mod ci_history;
-mod credentials;
 
 mod failures;
 mod http;
@@ -2195,7 +1864,7 @@ async fn old_slack_alert_precedes_smart_and_text_only_decisions(db: PgPool) -> R
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn thread_reader_isolates_shared_issue_and_rechecks_access(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
+    let (p, _, _) = http::fixture(db).await?;
     let mut first = question(2, "U1", "PAS-1 public update");
     first.mention = true;
     let mut other = question(3, "U1", "PAS-1 other thread");
@@ -2551,7 +2220,7 @@ async fn smart_reasoning_route_keeps_room_for_a_decision(db: PgPool) -> Result<(
         let data: Value =
             serde_json::from_str(request["messages"][1]["content"].as_str().unwrap())?;
         assert_eq!(data["current"], *message);
-        assert_eq!(data["connected_plugins"], json!(["github"]));
+        assert_eq!(data["connected_plugins"], json!([]));
         if i == 0 {
             assert!(
                 log.named("run.smart")

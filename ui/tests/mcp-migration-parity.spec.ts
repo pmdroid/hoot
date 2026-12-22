@@ -1,11 +1,5 @@
 import { expect, test } from "@playwright/test";
-import github from "../../plugins/github/access";
 import starters from "../../src/settings/mcp-starters.json" with { type: "json" };
-
-type Declaration = {
-  origins: readonly string[];
-  operations: Readonly<Record<string, { mcp?: string; mcp_tool?: string; route: string }>>;
-};
 
 const starter = (id: string) => {
   const row = starters.find((entry) => entry.id === id);
@@ -13,10 +7,7 @@ const starter = (id: string) => {
   return row;
 };
 
-const transports = (declaration: Declaration) =>
-  new Set(Object.values(declaration.operations).map((op) => (op.mcp ? "mcp" : "http")));
-
-test("MCP presets are separate from the scoped bundled integrations", () => {
+test("Native MCP presets cover migrated integrations", () => {
   expect(starter("linear").endpoints[0]?.url).toBe("https://mcp.linear.app/mcp");
   // A Linear API key goes in the Authorization header as a bearer token.
   expect(starter("linear").auth[0]).toMatchObject({
@@ -25,19 +16,6 @@ test("MCP presets are separate from the scoped bundled integrations", () => {
   });
 
   expect(starter("github").endpoints[0]?.url).toBe("https://api.githubcopilot.com/mcp/");
-  expect(transports(github)).toEqual(new Set(["http"]));
-  expect(github.origins).toEqual(["https://api.github.com"]);
-  expect(github.credential.kind).toBe("private_key");
-  expect(github.connection).toMatchObject({
-    resource: "owner",
-    exchange_body: { permissions: { contents: "read", issues: "read", pull_requests: "read" } },
-  });
-  expect(github.operations.pull).toMatchObject({
-    origin: "https://api.github.com",
-    route: "/repos/{owner}/{repo}/pulls/{number}",
-    method: "GET",
-  });
-  expect(github.operations.jobs.route).toContain("/actions/runs/");
 
   // Sentry has no bundled integration: the native connection is the only path.
   expect(starter("sentry").endpoints[0]?.url).toBe("https://mcp.sentry.dev/mcp");
