@@ -165,7 +165,7 @@ async fn migration_preserves_deadlines_and_caps_stale_work(db: PgPool) -> Result
         .fetch_one(&app.db)
         .await?
     );
-    sqlx::query("UPDATE channel_grants SET approved=false")
+    sqlx::query("UPDATE channel_settings SET active=false WHERE channel='C1'")
         .execute(&app.db)
         .await?;
     assert!(history(&app, &live).await.is_err());
