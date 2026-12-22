@@ -303,6 +303,13 @@ jobs:
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0078_native_mcp_channel_reads.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/0078_native_mcp_channel_reads.sql
           psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-reads.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_channel_connections'
+          db="${DATABASE_URL%/*}/hoot_native_channel_connections"
+          for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-connections.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0100_native_mcp_channel_connections.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0100_native_mcp_channel_connections.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-connections.sql
       - name: Check MCP tool catalog approval in SQL, with rollback and re-apply
         run: |
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_mcp_tool_catalog'

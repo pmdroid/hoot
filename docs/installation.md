@@ -960,3 +960,20 @@ Stop newer replicas before `migrations/rollback/0097_native_mcp_channel_writes.s
 the rollback removes the switch and the function, and pending native write
 confirmations then abort without contacting the server.
 feature.
+
+Native writes ask for confirmation by default: a channel that never saved a
+write policy, or whose policy lets all plugin writes run without asking, still
+shows a card for every native write. Only a saved policy that lists the tool's
+`native-mcp/{approval id}/{tool}` key as an exception skips the card. This
+needs no migration; plugin write behaviour is unchanged.
+
+### Several native MCP connections per channel
+
+Migration 0100 lets a channel share more than one native MCP connection: one
+grant per approval (and so per connection) instead of one per channel. A run
+pins every live grant of its channel and keeps one delivery receipt per grant
+it used. Existing grants keep their ids, approvals and write switches; no
+grant or credential is copied or removed. It needs no new runtime privileges.
+`migrations/rollback/0100_native_mcp_channel_connections.sql` refuses to run
+while any channel shares more than one connection or any run used more than
+one; remove the extra grants and let pinned runs finish first.

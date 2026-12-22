@@ -359,10 +359,13 @@ pub(crate) async fn reserve(
     Ok(Some(receipt))
 }
 
-/// The native MCP counterpart of [`reserve`]: the same channel write policy
-/// decides whether an approved native write may run without the requester's
-/// confirmation, and the run's reservation makes it at most one attempt.
-/// `outside` narrows that policy exactly as it does for a plugin write.
+/// The native MCP counterpart of [`reserve`], with confirmation as the
+/// default: an approved native write runs without the requester's
+/// confirmation only where the channel's saved write policy lists its exact
+/// key. Neither a channel that never saved a policy nor one that allows all
+/// (plugin) writes exempts a native write. `outside` narrows the exceptions
+/// exactly as it does for a plugin write. The run's reservation makes it at
+/// most one attempt.
 pub(crate) async fn reserve_native(
     app: &App,
     j: &Job,
@@ -385,7 +388,8 @@ pub(crate) async fn reserve_native(
     let cur = current(&mut tx, app, &j.channel)
         .await
         .map_err(|_| anyhow!("channel unavailable"))?;
-    if !cur.permits(std::slice::from_ref(&key), outside) {
+    let exempted = cur.version.is_some() && cur.tools.contains(&key);
+    if !exempted || !cur.permits(std::slice::from_ref(&key), outside) {
         return Ok(None);
     }
     let live = sqlx::query(
