@@ -299,18 +299,33 @@ pub(crate) async fn redeem(
 
     // Fixed host path, HTTPS, no redirects or transparent retries. The code is
     // held only for this request. Paws verifies the callback while staged.
+    let unreachable = || {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "Paws setup could not be reached. Retry with the same code.",
+        )
+    };
+    let refused = || {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "The Paws server URL must be a public HTTPS address. Check the app destination.",
+        )
+    };
+    let redeem = url::Url::parse(&format!("{origin}{REDEEM}")).map_err(|_| unreachable())?;
+    crate::egress::admit(&redeem).map_err(|_| refused())?;
     let response = app
-        .http
-        .post(format!("{origin}{REDEEM}"))
+        .egress
+        .post(redeem)
         .bearer_auth(token.as_str())
         .json(&json!({"url":endpoint,"secret":signer.as_str()}))
         .send()
         .await
-        .map_err(|_| {
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "Paws setup could not be reached. Retry with the same code.",
-            )
+        .map_err(|e| {
+            if crate::egress::refused(&e) {
+                refused()
+            } else {
+                unreachable()
+            }
         })?;
     if response.status() != StatusCode::OK {
         let status = match response.status() {

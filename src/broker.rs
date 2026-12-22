@@ -370,7 +370,7 @@ pub(crate) struct Broker {
     guard: Option<Box<dyn Guard>>,
     registry: Arc<Registry>,
     store: Option<Arc<dyn Store>>,
-    http: reqwest::Client,
+    http: crate::egress::Client,
     paws_grant: Option<Zeroizing<String>>,
     paws_issue_id: Option<Arc<std::sync::Mutex<Option<uuid::Uuid>>>>,
     pub(crate) runtime: Option<crate::registry::Dispatch>,
@@ -407,8 +407,13 @@ pub(crate) fn connection_id(raw: &str) -> bool {
 }
 
 impl Broker {
-    /// Callers must supply the approved revision and a client that refuses redirects.
-    pub fn new(registry: Arc<Registry>, store: Arc<dyn Store>, http: reqwest::Client) -> Self {
+    /// Callers must supply the approved revision and the egress client, which
+    /// refuses redirects and destinations that are not public.
+    pub fn new(
+        registry: Arc<Registry>,
+        store: Arc<dyn Store>,
+        http: impl Into<crate::egress::Client>,
+    ) -> Self {
         Self {
             store: Some(store),
             registry,
@@ -420,14 +425,14 @@ impl Broker {
         self.store.as_deref().context("missing credential store")
     }
 
-    pub(crate) fn stateless(http: reqwest::Client) -> Self {
+    pub(crate) fn stateless(http: impl Into<crate::egress::Client>) -> Self {
         Self {
             resource: Value::Null,
             legacy: None,
             guard: None,
             registry: Registry::bundled(),
             store: None,
-            http,
+            http: http.into(),
             paws_grant: None,
             paws_issue_id: None,
             runtime: None,
@@ -1018,15 +1023,19 @@ impl Broker {
         }
     }
 
-    fn wire(&self, url: &Url) -> Url {
+    /// The address a request is sent to. Every outbound call passes here, so
+    /// a destination that is a non-public address or a local name stops
+    /// before a request is built.
+    fn wire(&self, url: &Url) -> Result<Url> {
+        crate::egress::admit(url)?;
         #[cfg(test)]
         if let Some(base) = &self.rewrite {
             let mut wired = base.clone();
             wired.set_path(url.path());
             wired.set_query(url.query());
-            return wired;
+            return Ok(wired);
         }
-        url.clone()
+        Ok(url.clone())
     }
 
     async fn send(
@@ -1040,7 +1049,10 @@ impl Broker {
             .map_err(Failure::Rejected)?;
         let mut req = self
             .http
-            .request(planned.method.clone(), self.wire(&planned.url))
+            .request(
+                planned.method.clone(),
+                self.wire(&planned.url).map_err(Failure::Rejected)?,
+            )
             .header("Accept", "application/json");
         for (name, value) in headers {
             let mut value = reqwest::header::HeaderValue::from_str(value)
@@ -1121,10 +1133,13 @@ impl Broker {
                 if let Some(runtime) = &self.runtime {
                     runtime.check().await.map_err(Failure::Rejected)?;
                 }
-                let second = self.http.get(self.wire(&target)).header(
-                    reqwest::header::RANGE,
-                    format!("bytes=-{}", text.tail_bytes),
-                );
+                let second = self
+                    .http
+                    .get(self.wire(&target).map_err(Failure::Rejected)?)
+                    .header(
+                        reqwest::header::RANGE,
+                        format!("bytes=-{}", text.tail_bytes),
+                    );
                 let mut response = second
                     .send()
                     .await
@@ -1182,7 +1197,7 @@ impl Broker {
         };
         let mut req = self
             .http
-            .request(plan.method.clone(), self.wire(&plan.url))
+            .request(plan.method.clone(), self.wire(&plan.url)?)
             .header("Accept", "application/json")
             .header("User-Agent", "Hoot");
         for h in headers {
@@ -1225,7 +1240,7 @@ impl Broker {
         let url = Url::parse(url)?;
         let mut req = self
             .http
-            .post(self.wire(&url))
+            .post(self.wire(&url)?)
             .header("Accept", "application/json");
         if let Some(auth) = auth {
             let mut value = reqwest::header::HeaderValue::from_str(auth)?;
@@ -1249,7 +1264,12 @@ impl Broker {
             .await
             .map(|(data, _)| data)
             .map_err(|err| match err {
-                Failure::Rejected(inner) if inner.is::<crate::settings::RefreshRejected>() => inner,
+                Failure::Rejected(inner)
+                    if inner.is::<crate::settings::RefreshRejected>()
+                        || inner.is::<crate::egress::Refused>() =>
+                {
+                    inner
+                }
                 _ => ReadFailure::Denied.into(),
             })
     }
@@ -1355,8 +1375,20 @@ enum ResponseKind {
     PawsIssue,
 }
 
+/// A failed credential request reads as denied, unless Hoot itself refused
+/// the destination, which only the operator can fix.
+fn denied(failure: Failure) -> anyhow::Error {
+    match failure {
+        Failure::Rejected(e) if e.is::<crate::egress::Refused>() => e,
+        _ => ReadFailure::Denied.into(),
+    }
+}
+
 fn send_failure(error: reqwest::Error, retryable: bool) -> Failure {
-    if error.is_builder() {
+    if crate::egress::refused(&error) {
+        // Nothing was sent, so this is neither retried nor left uncertain.
+        Failure::Rejected(crate::egress::Refused.into())
+    } else if error.is_builder() {
         Failure::Rejected(anyhow!("invalid request"))
     } else if retryable && error.is_connect() {
         Failure::Temporary {
@@ -1491,18 +1523,7 @@ async fn receive_page(
     exhausted: Option<&str>,
 ) -> Result<(Value, String), Failure> {
     tokio::time::timeout(deadline, async {
-        let mut response = req.send().await.map_err(|e| {
-            if e.is_builder() {
-                Failure::Rejected(anyhow!("invalid request"))
-            } else if e.is_connect() {
-                Failure::Temporary {
-                    delay: retry::Temporary(Duration::ZERO),
-                    reason: None,
-                }
-            } else {
-                Failure::Unknown(anyhow!("provider request failed"))
-            }
-        })?;
+        let mut response = req.send().await.map_err(|e| send_failure(e, true))?;
         let status = response.status();
         if status.is_redirection() {
             return Err(Failure::Unknown(anyhow!("unauthorized redirect")));

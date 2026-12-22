@@ -822,7 +822,7 @@ async fn candidate_read(
     let broker = crate::broker::Broker::new(
         app.tools.registry.clone(),
         std::sync::Arc::new(grants::PgStore(app.clone())),
-        app.http.clone(),
+        app.egress.clone(),
     );
     #[cfg(test)]
     let broker = match &app.tools.endpoint {

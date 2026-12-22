@@ -1846,6 +1846,22 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
         )
         .await?;
         assert_eq!(notification, json!({"state":"available"}));
+        // The setup code never leaves for a destination that is not public.
+        crate::egress::fake_dns::answer("paws.example.test", &["10.0.0.5"]);
+        let refused = dashboard(
+            &setup_app,
+            &p.headers,
+            "/api/apps/paws/notifications",
+            Some(json!({"setupToken":format!("paws-whs1.01ARZ3NDEKTSV4RRFFQ69G5FAV.{}", "a".repeat(43))})),
+            StatusCode::BAD_GATEWAY,
+        )
+        .await?;
+        assert!(
+            refused
+                .to_string()
+                .contains("must be a public HTTPS address")
+        );
+        assert_eq!(crate::egress::fake_dns::lookups("paws.example.test"), 1);
     }
     let starts = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let writes = starts.clone();
@@ -1955,6 +1971,21 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
         .await?;
     assert!(policy["available"].to_string().contains("paws_start_work"));
 
+    // Without the mock, the member account request stops at the address check.
+    crate::egress::fake_dns::answer("paws.example.test", &["10.0.0.5"]);
+    let connection = plugin["connection"].as_i64().unwrap();
+    let refused = view.installed["paws"]
+        .broker(&p.app, "paws", None)
+        .paws_link::<Value>(
+            crate::broker::paws::Link::Start,
+            connection,
+            Some(&json!({})),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.is::<crate::egress::Refused>(), "{refused:#}");
+    assert_eq!(crate::egress::fake_dns::lookups("paws.example.test"), 1);
     let brief = json!({"title":"Improve empty states","description":"Add a UI regression test."});
     let broker = view.installed["paws"]
         .broker(&p.app, "paws", None)

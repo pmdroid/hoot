@@ -133,7 +133,7 @@ impl Broker {
         let method = reqwest::Method::from_bytes(link.request().0.as_bytes())?;
         let mut req = self
             .http
-            .request(method, self.wire(&url))
+            .request(method, self.wire(&url)?)
             .header(reqwest::header::AUTHORIZATION, auth)
             .header(reqwest::header::ACCEPT, "application/json");
         if let Some(body) = body {
@@ -151,7 +151,7 @@ impl Broker {
             let mut response = req
                 .send()
                 .await
-                .map_err(|_| anyhow!("Paws account request failed"))?;
+                .map_err(|e| crate::egress::or_generic(e, "Paws account request failed"))?;
             if matches!(link, Link::Current)
                 && matches!(
                     response.status(),
