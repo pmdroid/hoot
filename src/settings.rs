@@ -34,8 +34,6 @@ mod oauth;
 mod personal_grants;
 pub(crate) mod personal_oauth;
 pub(crate) mod rekey;
-#[cfg(test)]
-pub(crate) use oauth::expire_fixture as expire_oauth_fixture;
 pub(crate) use oauth::{AuthorizationFailure as OAuthAuthorizationFailure, RefreshRejected};
 pub(crate) use personal_oauth::PersonalOAuthConfig;
 pub mod setup;
