@@ -2091,7 +2091,7 @@ async fn retired_embedded_bundle_is_skipped_and_its_rows_kept(db: PgPool) -> Res
     let view = load(&p.app, None).await?;
     assert!(view.setup.entry("linear").is_none());
     assert!(!view.skills.contains_key("linear"));
-    assert!(view.setup.entry("sentry").is_some());
+    assert!(view.setup.entry("sentry").is_none());
     // The question still runs with the remaining bundles.
     p.providers
         .choices

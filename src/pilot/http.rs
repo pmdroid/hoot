@@ -85,6 +85,9 @@ pub(super) async fn fixture_from(mut p: Pilot, db: PgPool) -> Result<(Pilot, App
                 )
                 .into_response(),
 
+                request if request.starts_with("/v1/projects/p1/detail?id=budget-") => {
+                    axum::Json(json!({"title":"Timeout"})).into_response()
+                }
                 "/v1/projects/p1/detail?id=slow" => {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     "late".into_response()
