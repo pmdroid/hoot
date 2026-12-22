@@ -159,8 +159,11 @@ pub(crate) async fn plugin_scope(
     job: &Job,
     call: &crate::tools::Invocation,
 ) -> Result<crate::Workspace, Failure> {
+    // Scheduled and watch runs never write. A watch may still make its own
+    // poll, which is write-shaped but runs with read access.
+    let own_poll = job.watch_parent.is_some() && app.tools.watch(call);
     if job.paused.load(std::sync::atomic::Ordering::Acquire)
-        || ((job.scheduled || job.watch_parent.is_some()) && call.writes)
+        || ((job.scheduled || job.watch_parent.is_some()) && call.writes && !own_poll)
     {
         return Err(Failure::Revoked);
     }

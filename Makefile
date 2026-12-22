@@ -4,7 +4,7 @@
 # under plugins/ are covered without changes here. Ignore files and
 # .oxfmtrc.json/.oxlintrc.json exclude dependencies, build output and reports.
 TS_SOURCES := '{ui,packages/sdk,plugins}/**/*.{ts,tsx,mts,cts,js,mjs,cjs}'
-# Files Prettier formatted before Oxfmt replaced it.
+# JSON files Oxfmt formats in addition to the sources above.
 FORMAT_EXTRA := ui/package.json ui/tsconfig.json
 OXFMT := node_modules/.bin/oxfmt
 OXLINT := node_modules/.bin/oxlint

@@ -1,5 +1,6 @@
 //! Exercises the MCP Skills import boundary without any real network calls.
 #[path = "../src/broker/mcp/skill_review.rs"]
+#[allow(dead_code, reason = "this test uses only part of the shared module")]
 mod contract;
 
 use anyhow::{Result, bail};

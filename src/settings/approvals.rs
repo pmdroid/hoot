@@ -34,7 +34,7 @@ async fn current(
             FROM plugin_installations i WHERE i.team_id=w.team_id AND i.state='enabled'
             AND EXISTS(SELECT FROM jsonb_array_elements(w.grants) g WHERE g->>'plugin'=i.plugin_id)))::text,'UTF8')),'hex') snapshot
         FROM channel_workspace w WHERE w.team_id=$1 AND w.generation=$2 AND w.channel=$3 AND w.active)
-        SELECT s.snapshot,p.version,coalesce(p.allow_all,true) allow_all,
+        SELECT s.snapshot,p.version,coalesce(p.allow_all,false) allow_all,
             CASE WHEN p.snapshot=s.snapshot THEN p.tools ELSE '{}'::text[] END tools
         FROM s LEFT JOIN channel_action_policy p USING(team_id,generation,channel)")
         .bind(&app.config.team_id).bind(app.config.generation).bind(channel)
@@ -292,9 +292,12 @@ pub(crate) async fn reserve(
     Ok(Some(receipt))
 }
 
-/// The native MCP counterpart of [`reserve`]: the same channel write policy
-/// decides whether an approved native write may run without the requester's
-/// confirmation, and the run's reservation makes it at most one attempt.
+/// The native MCP counterpart of [`reserve`], with confirmation as the
+/// default: an approved native write runs without the requester's
+/// confirmation only where the channel's saved write policy lists its exact
+/// key. Neither a channel that never saved a policy nor one that allows all
+/// (plugin) writes exempts a native write. The run's reservation makes it at
+/// most one attempt.
 pub(crate) async fn reserve_native(
     app: &App,
     j: &Job,
@@ -313,7 +316,7 @@ pub(crate) async fn reserve_native(
     let cur = current(&mut tx, app, &j.channel)
         .await
         .map_err(|_| anyhow!("channel unavailable"))?;
-    if !cur.allow_all && !cur.tools.iter().any(|tool| tool == key) {
+    if cur.version.is_none() || !cur.tools.iter().any(|tool| tool == key) {
         return Ok(None);
     }
     let live = sqlx::query(

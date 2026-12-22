@@ -184,6 +184,13 @@ jobs:
           db="${DATABASE_URL%/*}/hoot_quick_checks"
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0087_mockups_permission.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/0087_mockups_permission.sql
+      - name: Check image generation, its channel permission and its spend caps
+        run: |
+          cargo test --locked --all-features --lib -- openrouter::images::tests images::tests a_generated_image_posts_with_regenerate_alone the_image_tool_takes_a_prompt_alone_and_needs_a_picked_model
+          cargo test --locked --all-features --lib -- --ignored image_generation_follows_the_channel_permission_and_every_decision_is_audited image_generation_follows_the_model_the_permission_and_the_caps an_admin_picks_an_image_model_that_passes_the_free_price_check
+          db="${DATABASE_URL%/*}/hoot_quick_checks"
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0089_image_generation.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0089_image_generation.sql
       - name: Verify integration reliability fixes
         run: |
           cargo test --locked --all-features --lib -- app_installation_uses_jwt_and_read_only_tokens approval_dm_uses_the_verified_one_to_one_conversation_and_durable_post expansion_follows_time_pages_before_sampling_the_tail explicit_expansion_keeps_scoped_replies_when_the_old_root_is_unavailable repeated_memory_schema_errors_still_answer_the_question one_truncated_planning_reply_is_retried_without_partial_arguments answer_output_limits near_65k_answers_keep_the_profile_output_within_every_limit exact_catalog_price_allows_large_context_with_bounded_router_and_missing_cost account_catalog_price_bound_rounds_up_and_rejects_incomplete_or_expensive_quotes synthesis_bound_scales_with_request_budget_and_token_reserve visual_artifact_length_retry_keeps_tools_and_accepts_valid_html_dispatch visual_artifact_retry_never_bypasses_an_offered_revision_step long_answer_retry_timeout_is_scoped_and_clamps_to_run_deadline unaffordable_requests_never_reach_the_provider_and_restores_keep_spend only_final_requests_can_spend_the_deep_output_allowance
@@ -260,7 +267,8 @@ jobs:
       - name: Verify hosted MCP tools through channel dispatch
         run: |
           cargo test --locked --all-features --lib -- native_evidence native_schema_accepts_only_known_dialect_and_reviewed_arguments
-          cargo test --locked --all-features --lib -- --ignored hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals
+          cargo test --locked --all-features --lib -- native_aliases_are_stable_and_distinct_across_connections
+          cargo test --locked --all-features --lib -- --ignored hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals hosted_mcp_channel_shares_several_independent_connections hosted_mcp_writes_ask_by_default_unless_listed
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_channel_runtime'
           db="${DATABASE_URL%/*}/hoot_native_channel_runtime"
           for migration in migrations/*.sql; do
@@ -271,6 +279,13 @@ jobs:
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0078_native_mcp_channel_reads.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/0078_native_mcp_channel_reads.sql
           psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-reads.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_channel_connections'
+          db="${DATABASE_URL%/*}/hoot_native_channel_connections"
+          for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-connections.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0091_native_mcp_channel_connections.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0091_native_mcp_channel_connections.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-connections.sql
       - name: Verify reviewed MCP catalog approval and revocation
         run: |
           cargo test --locked --all-features --lib broker::mcp::catalog_review::tests

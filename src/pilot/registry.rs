@@ -61,9 +61,11 @@ async fn rebuild_registry(db: &PgPool) -> Result<()> {
     sqlx::raw_sql(include_str!("../../migrations/0040_mcp_discovery.sql"))
         .execute(db)
         .await?;
-    sqlx::raw_sql(include_str!("../../migrations/0083_archive_release_identity.sql"))
-        .execute(db)
-        .await?;
+    sqlx::raw_sql(include_str!(
+        "../../migrations/0083_archive_release_identity.sql"
+    ))
+    .execute(db)
+    .await?;
     Ok(())
 }
 
@@ -575,6 +577,37 @@ async fn dashboard_install(db: PgPool) -> Result<()> {
         load(&other, None).await?.installed["queue"].digest,
         digest(FIRST)
     );
+    let connected = dashboard(
+        &other,
+        &p.headers,
+        installs,
+        Some(update.clone()),
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    assert!(
+        connected["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Disconnect the app first"),
+        "{connected}"
+    );
+    let setup = dashboard(
+        &other,
+        &p.headers,
+        "/api/apps/setup/queue",
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    dashboard(
+        &other,
+        &p.headers,
+        "/api/apps/setup/queue/disconnect",
+        Some(json!({"revision":setup["settings"]["revision"]})),
+        StatusCode::OK,
+    )
+    .await?;
     let race = |app: App| {
         let mut req = Request::post(installs)
             .header(header::CONTENT_TYPE, "application/json")
@@ -1680,7 +1713,7 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
         review["candidate"]["access"]["operations"]["create"]["access"],
         "write"
     );
-    assert!(load(&p.app, None).await?.installed.get("paws").is_none());
+    assert!(!load(&p.app, None).await?.installed.contains_key("paws"));
     let not_installed = dashboard(
         &p.app,
         &p.headers,
@@ -2141,7 +2174,7 @@ async fn generic_destination_installs_queue_with_its_reviewed_origin(db: PgPool)
         .await?;
     assert_eq!(bound["candidate"]["access"]["origins"], json!([target]));
     assert!(bound["destinationField"].is_null());
-    assert!(load(&p.app, None).await?.installed.get("queue").is_none());
+    assert!(!load(&p.app, None).await?.installed.contains_key("queue"));
     p.post("/api/apps/installs", json!({"action":"approve","id":bound["id"],"digest":bound["digest"],"approve_capabilities":true})).await?;
     let snapshot = load(&p.app, None).await?;
     let access = snapshot.installed["queue"].access.get("queue")?;
@@ -2169,7 +2202,7 @@ async fn generic_destination_installs_queue_with_its_reviewed_origin(db: PgPool)
         json!({"action":"remove","plugin":"queue","revision":first_revision}),
     )
     .await?;
-    assert!(load(&p.app, None).await?.installed.get("queue").is_none());
+    assert!(!load(&p.app, None).await?.installed.contains_key("queue"));
 
     // A different source can normalize to the exact same effective bytes.
     // It must not inherit the existing approval just because its digest is known.
@@ -2194,7 +2227,7 @@ async fn generic_destination_installs_queue_with_its_reviewed_origin(db: PgPool)
             .contains("different archive or publisher"),
         "{conflict}"
     );
-    assert!(load(&p.app, None).await?.installed.get("queue").is_none());
+    assert!(!load(&p.app, None).await?.installed.contains_key("queue"));
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM plugin_credentials WHERE plugin_id='queue' AND team_id='T1'"

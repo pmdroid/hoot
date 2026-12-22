@@ -234,15 +234,6 @@ impl PinnedTarget {
     /// This transport owns the exact URL so its credential-bearing client
     /// cannot accidentally be reused for another destination. TLS checks the
     /// hostname, not the IP. Retries and redirects cannot escape the pin.
-    pub(crate) fn transport(
-        &self,
-        credentials: HeaderMap,
-        timeout: Duration,
-        response_limit: usize,
-    ) -> Result<StreamableHttpClientTransport<mcp_http::Client>> {
-        self.transport_with(credentials, timeout, response_limit, |client| client)
-    }
-
     /// The host can wrap the pinned client with a per-frame authorization
     /// guard without constructing a new or less restricted HTTP client.
     pub(super) fn transport_with<T: StreamableHttpClient>(
@@ -312,7 +303,7 @@ impl PinnedTarget {
             #[allow(deprecated, reason = "Use the same ring provider as the host and SQLx")]
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
-        Ok(mcp_http::Client::builder()
+        mcp_http::Client::builder()
             .https_only(true)
             .no_proxy()
             .redirect(mcp_http::redirect::Policy::none())
@@ -325,7 +316,7 @@ impl PinnedTarget {
             )
             .default_headers(credentials)
             .build()
-            .context("could not create pinned MCP transport")?)
+            .context("could not create pinned MCP transport")
     }
 }
 

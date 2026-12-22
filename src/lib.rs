@@ -12,6 +12,7 @@ pub(crate) mod broker;
 mod channels;
 pub mod config;
 pub(crate) mod diag;
+mod images;
 mod limits;
 mod mcp_skill_store;
 mod notes;
@@ -20,8 +21,8 @@ mod plugins;
 #[doc(hidden)]
 pub use plugins::plugin_worker;
 mod recall;
-mod review;
 pub mod registry;
+mod review;
 pub use agent::plugin::archive;
 mod notification_setup;
 mod paws_links;
