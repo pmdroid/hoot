@@ -56,6 +56,17 @@ struct Scope {
     personal_grant: Option<uuid::Uuid>,
 }
 
+impl Scope {
+    fn new(app: &App, job: &Job, call: &Invocation, personal_grant: Option<uuid::Uuid>) -> Self {
+        Self {
+            app: app.clone(),
+            job: job.clone(),
+            call: call.clone(),
+            personal_grant,
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl broker::Guard for Scope {
     async fn check(&self) -> Result<()> {
@@ -198,6 +209,107 @@ pub(crate) async fn current(app: &App, w: &Workspace, grant: &Grant) -> Result<(
     Ok(())
 }
 
+/// The engine that answers a plugin call. Every call takes one path through
+/// [`run`]: verify the grant, pick the engine once, let it execute behind the
+/// [`Scope`] guard, then [`recheck`] the live scope against what came back.
+/// The engines differ only in where the credential comes from, what may be
+/// committed and how a write is confirmed.
+#[derive(Clone, Copy)]
+enum Engine {
+    /// The staging hand-off of a personal write. It confirms its own proposal.
+    Handoff,
+    /// A workflow the plugin drives with the workspace credential. The plugin
+    /// renders the proposal of a write and the host checks it.
+    Workflow,
+    /// A call the broker runs from the declaration. `None` when there is no
+    /// declaration: refused once the principal is known.
+    Brokered(Option<Brokered>),
+}
+
+#[derive(Clone, Copy)]
+enum Brokered {
+    /// A read with one sealed workspace key.
+    Keyed(Keyed),
+    /// A planned request. A write runs only against a confirmation the host
+    /// rendered from the plan and bound to its digest.
+    Planned,
+}
+
+#[derive(Clone, Copy)]
+enum Keyed {
+    /// One connection per granted resource.
+    Connection,
+    /// One key with a fixed, reviewed scope.
+    Scoped,
+}
+
+impl Engine {
+    fn select(app: &App, call: &Invocation) -> Self {
+        if settings::personal_oauth::handoff::requested(call) {
+            return Self::Handoff;
+        }
+        if app.tools.workflow(call).is_some() {
+            return Self::Workflow;
+        }
+        Self::Brokered(match app.tools.registry.get(&call.plugin) {
+            Err(_) => None,
+            Ok(declaration) if declaration.connection.is_some() => {
+                Some(Brokered::Keyed(Keyed::Connection))
+            }
+            Ok(_) if broker::scoped::scope(&call.plugin).is_some() => {
+                Some(Brokered::Keyed(Keyed::Scoped))
+            }
+            Ok(_) => Some(Brokered::Planned),
+        })
+    }
+}
+
+/// One verified call, as every engine receives it.
+#[derive(Clone, Copy)]
+struct Request<'a> {
+    app: &'a App,
+    job: &'a Job,
+    live: &'a Workspace,
+    call: &'a Invocation,
+    grant: &'a Grant,
+    commit: Option<(&'a Value, uuid::Uuid)>,
+    reads: Option<&'a broker::mcp::reads::Reads>,
+    /// The write as the person confirmed it, for the plugin's own check.
+    confirmed: Option<&'a str>,
+}
+
+/// How a result is checked against the live scope.
+enum Check {
+    /// A workflow result: a proposal, or a committed write.
+    Workflow { committed: bool },
+    /// A brokered result.
+    Http,
+}
+
+/// Access may be revoked while the provider answers, so every engine reads
+/// the live scope again after it ran and checks its result against it.
+async fn recheck(
+    app: &App,
+    job: &Job,
+    call: &Invocation,
+    data: &Value,
+    check: Check,
+) -> Result<Workspace, Failure> {
+    let live = super::plugin_scope(app, job, call).await?;
+    match check {
+        Check::Workflow { committed } => {
+            app.tools.check_workflow(call, &live, data, committed)?;
+        }
+        Check::Http => {
+            app.tools.verify_http(call, &live, Some(data))?;
+        }
+    }
+    Ok(live)
+}
+
+type Engined<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Summary, Failure>> + Send + 'a>>;
+
 pub(super) async fn run(
     app: &App,
     job: &Job,
@@ -208,67 +320,102 @@ pub(super) async fn run(
     confirmed: Option<&str>,
 ) -> Result<Summary, Failure> {
     let grant = app.tools.verify_http(call, live, None)?;
-    if settings::personal_oauth::handoff::requested(call) {
-        return settings::personal_oauth::handoff::run(app, job, live, call, grant, commit).await;
-    }
-    if app.tools.workflow(call).is_some() {
-        use broker::{graphql, manifest::Access};
-        let scope = Scope {
-            app: app.clone(),
-            job: job.clone(),
-            call: call.clone(),
-            personal_grant: None,
-        };
-        let key = settings::load_secret(
-            app,
-            &call.plugin,
-            Some(job.scope_revision),
-            grant.operation == crate::Access::Write,
-        )
-        .await
-        .map(zeroize::Zeroizing::new)
-        .map_err(|error| super::connection_failure(&call.plugin, &error))?;
-        let (reader, writer) =
-            crate::providers::connection::credentials(&key).map_err(|_| Failure::Revoked)?;
-        let (key, access) = match commit {
-            Some(_) if call.writes && !app.tools.watch(call) => {
-                (writer.ok_or(Failure::Revoked)?, Access::Write)
-            }
-            Some(_) => return Err(Failure::Revoked),
-            None => (reader, Access::Read),
-        };
-        let target = commit.map(|c| c.0);
-        let request = graphql::invoke(
-            &app.egress,
-            &call.plugin,
-            key,
-            &call.operation,
-            json!({"input":call.args,"target":target}),
-            access,
-            confirmed,
-            Some(&scope),
-            #[cfg(test)]
-            app.setup.endpoint.as_deref(),
-        );
-        #[cfg(test)]
-        let request = async {
-            if app.setup.endpoint.is_none() {
-                let action = crate::tools::Action::Plugin(call.clone());
-                return app.providers.query(key, live, &action, target).await;
-            }
-            request.await
-        };
-        let mut row = request
-            .await
-            .map_err(|e| plugin_failure(&e, Failure::App("plugin")))?;
-        let live = super::plugin_scope(app, job, call).await?;
-        app.tools
-            .check_workflow(call, &live, &row.data, commit.is_some())?;
-        if commit.is_some() || !call.writes {
-            app.tools.flag_output_limit(call, &live, &mut row.data);
+    let request = Request {
+        app,
+        job,
+        live,
+        call,
+        grant,
+        commit,
+        reads,
+        confirmed,
+    };
+    // Each engine's future is boxed behind one type, so the worker's own
+    // future does not nest every engine's state machine. Its Send check
+    // would otherwise exceed the compiler's type depth limit.
+    let engine: Engined<'_> = match Engine::select(app, call) {
+        Engine::Handoff => Box::pin(settings::personal_oauth::handoff::run(
+            app, job, live, call, grant, commit,
+        )),
+        Engine::Workflow => Box::pin(workflow(request)),
+        Engine::Brokered(kind) => Box::pin(brokered(request, kind)),
+    };
+    engine.await
+}
+
+async fn workflow(request: Request<'_>) -> Result<Summary, Failure> {
+    use broker::{graphql, manifest::Access};
+    let Request {
+        app,
+        job,
+        // Only the test double of the provider reads the workspace here.
+        live: _live,
+        call,
+        grant,
+        commit,
+        confirmed,
+        ..
+    } = request;
+    let scope = Scope::new(app, job, call, None);
+    let key = settings::load_secret(
+        app,
+        &call.plugin,
+        Some(job.scope_revision),
+        grant.operation == crate::Access::Write,
+    )
+    .await
+    .map(zeroize::Zeroizing::new)
+    .map_err(|error| super::connection_failure(&call.plugin, &error))?;
+    let (reader, writer) =
+        crate::providers::connection::credentials(&key).map_err(|_| Failure::Revoked)?;
+    let (key, access) = match commit {
+        Some(_) if call.writes && !app.tools.watch(call) => {
+            (writer.ok_or(Failure::Revoked)?, Access::Write)
         }
-        return Ok(row);
+        Some(_) => return Err(Failure::Revoked),
+        None => (reader, Access::Read),
+    };
+    let target = commit.map(|c| c.0);
+    let request = graphql::invoke(
+        &app.egress,
+        &call.plugin,
+        key,
+        &call.operation,
+        json!({"input":call.args,"target":target}),
+        access,
+        confirmed,
+        Some(&scope),
+        #[cfg(test)]
+        app.setup.endpoint.as_deref(),
+    );
+    #[cfg(test)]
+    let request = async {
+        if app.setup.endpoint.is_none() {
+            let action = crate::tools::Action::Plugin(call.clone());
+            return app.providers.query(key, _live, &action, target).await;
+        }
+        request.await
+    };
+    let mut row = request
+        .await
+        .map_err(|e| plugin_failure(&e, Failure::App("plugin")))?;
+    let committed = commit.is_some();
+    let live = recheck(app, job, call, &row.data, Check::Workflow { committed }).await?;
+    if commit.is_some() || !call.writes {
+        app.tools.flag_output_limit(call, &live, &mut row.data);
     }
+    Ok(row)
+}
+
+async fn brokered(request: Request<'_>, kind: Option<Brokered>) -> Result<Summary, Failure> {
+    let Request {
+        app,
+        job,
+        live,
+        call,
+        grant,
+        ..
+    } = request;
     let access = if call.writes {
         broker::manifest::Access::Write
     } else {
@@ -297,20 +444,9 @@ pub(super) async fn run(
         )
     }
     .scoped(&grant.resource)
-    .guarded(Scope {
-        app: app.clone(),
-        job: job.clone(),
-        call: call.clone(),
-        personal_grant: None,
-    });
+    .guarded(Scope::new(app, job, call, None));
     #[cfg(test)]
-    let endpoint = if broker::scoped::scope(&call.plugin).is_some()
-        || app
-            .tools
-            .registry
-            .get(&call.plugin)
-            .is_ok_and(|d| d.connection.is_some())
-    {
+    let endpoint = if matches!(kind, Some(Brokered::Keyed(_))) {
         app.tools.endpoint.as_ref()
     } else {
         app.setup.endpoint.as_ref().or(app.broker_endpoint.as_ref())
@@ -329,57 +465,166 @@ pub(super) async fn run(
     } else {
         Failure::App("plugin")
     };
-    if app
-        .tools
-        .registry
-        .get(&call.plugin)
-        .map_err(|_| failed)?
-        .connection
-        .is_some()
-    {
-        if commit.is_some() || call.writes || principal.connection() != broker::SHARED {
-            return Err(Failure::Revoked);
-        }
-        let key = crate::settings::run_secret(app, principal.plugin(), job.scope_revision)
-            .await
-            .map_err(|error| super::connection_failure(principal.plugin(), &error))?;
-        let summary = broker
-            .connected_read(
-                principal.plugin(),
-                &call.operation,
-                call.args.clone(),
-                &grant.resource,
-                &key,
-            )
-            .await
-            .map_err(|e| plugin_failure(&e, failed))?;
-        let live = super::plugin_scope(app, job, call).await?;
-        app.tools.verify_http(call, &live, Some(&summary.data))?;
-        return Ok(summary);
+    match kind.ok_or(failed)? {
+        Brokered::Keyed(kind) => keyed(request, &principal, &broker, failed, kind).await,
+        Brokered::Planned => planned(request, access, principal, broker, failed).await,
     }
-    if broker::scoped::scope(&call.plugin).is_some() {
-        if commit.is_some() || call.writes || principal.connection() != broker::SHARED {
-            return Err(Failure::Revoked);
-        }
-        let key = zeroize::Zeroizing::new(
-            crate::settings::run_secret(app, &call.plugin, job.scope_revision)
+}
+
+/// These engines only read, and only through the shared connection.
+async fn keyed(
+    request: Request<'_>,
+    principal: &Principal,
+    broker: &Broker,
+    failed: Failure,
+    kind: Keyed,
+) -> Result<Summary, Failure> {
+    let Request {
+        app,
+        job,
+        call,
+        grant,
+        commit,
+        ..
+    } = request;
+    if commit.is_some() || call.writes || principal.connection() != broker::SHARED {
+        return Err(Failure::Revoked);
+    }
+    let key = crate::settings::run_secret(app, &call.plugin, job.scope_revision)
+        .await
+        .map_err(|error| super::connection_failure(&call.plugin, &error))?;
+    let read = match kind {
+        Keyed::Connection => {
+            broker
+                .connected_read(
+                    &call.plugin,
+                    &call.operation,
+                    call.args.clone(),
+                    &grant.resource,
+                    &key,
+                )
                 .await
-                .map_err(|error| super::connection_failure(&call.plugin, &error))?,
-        );
-        let summary = broker
-            .scoped_read(
-                &call.plugin,
-                &call.operation,
-                call.args.clone(),
-                Some(grant),
-                &key,
-            )
-            .await
-            .map_err(|e| plugin_failure(&e, failed))?;
-        let live = super::plugin_scope(app, job, call).await?;
-        app.tools.verify_http(call, &live, Some(&summary.data))?;
-        return Ok(summary);
+        }
+        Keyed::Scoped => {
+            broker
+                .scoped_read(
+                    &call.plugin,
+                    &call.operation,
+                    call.args.clone(),
+                    Some(grant),
+                    &key,
+                )
+                .await
+        }
+    };
+    let summary = read.map_err(|e| plugin_failure(&e, failed))?;
+    recheck(app, job, call, &summary.data, Check::Http).await?;
+    Ok(summary)
+}
+
+/// What stands between a plan and its execution.
+enum Gate {
+    /// A write that is not confirmed yet: show this proposal and stop.
+    Propose(Value),
+    /// Run it, with the confirmation a write needs.
+    Run(Option<Confirmation>),
+}
+
+/// The one confirmation rule of the planned engine. The host renders the
+/// proposal from the plan and binds it to the plan's digest. A write runs
+/// only when the confirmed proposal equals the one rendered now. A read that
+/// MCP read-only mode already matched runs without one, and nothing else may
+/// carry a commit.
+fn gate(
+    request: Request<'_>,
+    plan: &broker::Planned,
+    principal: &Principal,
+    personal: Option<&crate::paws_links::PersonalGrant>,
+    failed: Failure,
+) -> Result<Gate, Failure> {
+    let Request {
+        app,
+        call,
+        grant,
+        commit,
+        reads,
+        ..
+    } = request;
+    let direct = call.writes && reads.is_some();
+    if direct {
+        if commit.is_some()
+            || !reads.is_some_and(|r| r.matches(app, call, plan, principal.connection()))
+        {
+            return Err(Failure::Revoked);
+        }
+        return Ok(Gate::Run(None));
     }
+    if !call.writes {
+        if commit.is_some() {
+            return Err(Failure::Revoked);
+        }
+        return Ok(Gate::Run(None));
+    }
+    let preview = plan.preview();
+    let summary = format!(
+        "{} {} {}",
+        preview["method"].as_str().unwrap_or_default(),
+        preview["url"].as_str().unwrap_or_default(),
+        preview["body"]
+    );
+    if summary.len() > 1500 {
+        return Err(failed);
+    }
+    let mut target = json!({"summary":summary, "digest":plan.digest(), "grant": grant});
+    if let Some(p) = personal {
+        // A replacement link requires a new proposal or auto-approval;
+        // the personal bearer never leaves host transport.
+        target["paws_member_link"] = json!(p.id);
+    }
+    if plan.mcp_origin().is_some() {
+        let params = &preview["body"]["params"];
+        let name = params["name"]
+            .as_str()
+            .filter(|n| broker::mcp::tool_name(n))
+            .ok_or(failed)?;
+        target["remote"] = json!(name);
+        if let Some(inner) = params["arguments"].get("tool_name") {
+            target["inner"] = json!(
+                inner
+                    .as_str()
+                    .filter(|n| broker::mcp::tool_name(n))
+                    .ok_or(failed)?
+            );
+        }
+    }
+    let Some((confirmed, receipt)) = commit else {
+        return Ok(Gate::Propose(target));
+    };
+    if confirmed != &target {
+        return Err(Failure::Revoked);
+    }
+    Ok(Gate::Run(Some(Confirmation::approved(
+        receipt.to_string(),
+        plan.digest(),
+    ))))
+}
+
+async fn planned(
+    request: Request<'_>,
+    access: broker::manifest::Access,
+    principal: Principal,
+    broker: Broker,
+    failed: Failure,
+) -> Result<Summary, Failure> {
+    let Request {
+        app,
+        job,
+        call,
+        grant,
+        commit,
+        reads,
+        ..
+    } = request;
     let broker = if broker::approvals()
         .get(&grant.plugin)
         .is_some_and(|a| !a.legacy_fields.is_empty())
@@ -424,61 +669,14 @@ pub(super) async fn run(
         None
     };
     let direct = call.writes && reads.is_some();
-    let approval = if direct {
-        if commit.is_some()
-            || !reads.is_some_and(|r| r.matches(app, call, &plan, principal.connection()))
-        {
-            return Err(Failure::Revoked);
-        }
-        None
-    } else if call.writes {
-        let preview = plan.preview();
-        let summary = format!(
-            "{} {} {}",
-            preview["method"].as_str().unwrap_or_default(),
-            preview["url"].as_str().unwrap_or_default(),
-            preview["body"]
-        );
-        if summary.len() > 1500 {
-            return Err(failed);
-        }
-        let mut target = json!({"summary":summary, "digest":plan.digest(), "grant": grant});
-        if let Some(p) = &personal {
-            // A replacement link requires a new proposal or auto-approval;
-            // the personal bearer never leaves host transport.
-            target["paws_member_link"] = json!(p.id);
-        }
-        if plan.mcp_origin().is_some() {
-            let params = &preview["body"]["params"];
-            let name = params["name"]
-                .as_str()
-                .filter(|n| broker::mcp::tool_name(n))
-                .ok_or(failed)?;
-            target["remote"] = json!(name);
-            if let Some(inner) = params["arguments"].get("tool_name") {
-                target["inner"] = json!(
-                    inner
-                        .as_str()
-                        .filter(|n| broker::mcp::tool_name(n))
-                        .ok_or(failed)?
-                );
-            }
-        }
-        let Some((confirmed, receipt)) = commit else {
+    let approval = match gate(request, &plan, &principal, personal.as_ref(), failed)? {
+        Gate::Propose(target) => {
             return Ok(Summary {
                 data: target,
                 link: String::new(),
             });
-        };
-        if confirmed != &target {
-            return Err(Failure::Revoked);
         }
-        Some(Confirmation::approved(receipt.to_string(), plan.digest()))
-    } else {
-        if commit.is_some() {
-            return Err(Failure::Revoked);
-        }
-        None
+        Gate::Run(approval) => approval,
     };
     let link = plan.source_link();
     let digest = plan.digest().to_owned();
@@ -492,12 +690,7 @@ pub(super) async fn run(
             broker
                 .with_paws_grant(personal.token)
                 .map_err(|_| failed)?
-                .guarded(Scope {
-                    app: app.clone(),
-                    job: job.clone(),
-                    call: call.clone(),
-                    personal_grant: Some(personal.id),
-                }),
+                .guarded(Scope::new(app, job, call, Some(personal.id))),
             Some(personal.id),
         ),
         None => (broker, None),
@@ -581,8 +774,7 @@ pub(super) async fn run(
             });
         }
     };
-    let live = super::plugin_scope(app, job, call).await?;
-    app.tools.verify_http(call, &live, Some(&data))?;
+    let live = recheck(app, job, call, &data, Check::Http).await?;
     let issue_id = issue_id.lock().ok().and_then(|id| *id);
     if let (Some(receipt), Some(issue_id)) = (notice_receipt, issue_id) {
         // The issue was already created; a failed binding must not be

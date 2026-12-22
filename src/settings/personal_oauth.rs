@@ -2,6 +2,7 @@
 //! The approved provider descriptor is host code, never plugin/user input.
 use super::*;
 use crate::broker::personal_oauth::{PersonalBinding, PersonalConsent, StartProof};
+use crate::oauth_flow::{self, Consent, PERSONAL, Presented, Redeem};
 use axum::{
     extract::{Path, Query},
     response::IntoResponse,
@@ -74,19 +75,16 @@ impl PersonalOAuthConfig {
     }
 
     fn authorization(&self, public_url: &str, proof: &StartProof) -> anyhow::Result<Url> {
-        let mut target = Url::parse(AUTHORIZE)?;
-        target
-            .query_pairs_mut()
-            .append_pair("client_id", &self.client_id)
-            .append_pair("redirect_uri", &self.redirect(public_url))
-            .append_pair("response_type", "code")
-            .append_pair("actor", "user")
-            .append_pair("scope", SCOPE)
-            .append_pair("prompt", "consent")
-            .append_pair("state", &proof.state)
-            .append_pair("code_challenge", &proof.challenge)
-            .append_pair("code_challenge_method", "S256");
-        Ok(target)
+        Ok(PERSONAL.authorization_url(Consent {
+            endpoint: Url::parse(AUTHORIZE)?,
+            client_id: &self.client_id,
+            redirect_uri: &self.redirect(public_url),
+            state: &proof.state,
+            scope: Some(SCOPE),
+            resource: None,
+            challenge: Some(&proof.challenge),
+            extra: &[],
+        }))
     }
 }
 
@@ -175,7 +173,7 @@ pub(super) async fn callback(
 }
 
 fn valid_token(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 4096 && value.bytes().all(|b| b.is_ascii_graphic())
+    PERSONAL.token.text.accepts(value)
 }
 
 #[derive(Deserialize)]
@@ -206,10 +204,16 @@ impl TokenResponse {
         actual.sort_unstable();
         ensure!(
             actual == ["issues:create", "read"]
-                && self.token_type.eq_ignore_ascii_case("bearer")
-                && self.expires_in > 60
-                && valid_token(&self.access_token)
-                && valid_token(&self.refresh_token),
+                && PERSONAL
+                    .token
+                    .admits(&Presented {
+                        token_type: Some(&self.token_type),
+                        access: &self.access_token,
+                        refresh: Some(&self.refresh_token),
+                        expires_in: Some(self.expires_in),
+                        scope: Some(&self.scope),
+                    })
+                    .is_ok(),
             "unexpected personal OAuth token"
         );
         now.checked_add((self.expires_in - 30).min(86_400))
@@ -276,7 +280,7 @@ async fn finish(
     let session = auth::member_session(app, headers, false).await?;
     let (state, code) = q.state.zip(q.code).ok_or_else(stale)?;
     let code = Zeroizing::new(code);
-    if !valid_token(&code) {
+    if !PERSONAL.accepts_code(&code) {
         return Err(stale());
     }
     let bound = binding(app, &session, provider);
@@ -295,13 +299,18 @@ async fn finish(
     let token: TokenResponse = response(
         app.http
             .post(TOKEN)
-            .form(&[
-                ("grant_type", "authorization_code"),
-                ("client_id", config.client_id.as_str()),
-                ("redirect_uri", uri.as_str()),
-                ("code", code.as_str()),
-                ("code_verifier", permit.verifier.as_str()),
-            ])
+            .form(&PERSONAL.token_form(
+                &oauth_flow::Client {
+                    id: &config.client_id,
+                    secret: None,
+                    resource: None,
+                },
+                &Redeem::Code {
+                    code: &code,
+                    redirect_uri: &uri,
+                    verifier: Some(&permit.verifier),
+                },
+            ))
             .send()
             .await
             .map_err(anyhow::Error::from)?,
@@ -380,6 +389,91 @@ mod tests {
         token.expires_in = 60;
         assert!(token.expiry(200).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn consent_keeps_its_exact_wire_order() -> anyhow::Result<()> {
+        let target = config().authorization(
+            "https://hoot.example",
+            &StartProof {
+                state: Zeroizing::new("state".into()),
+                challenge: "challenge".into(),
+            },
+        )?;
+        assert_eq!(
+            target.as_str(),
+            "https://linear.app/oauth/authorize?client_id=personal-fixture\
+             &redirect_uri=https%3A%2F%2Fhoot.example%2Fauth%2Fme%2Fplugins%2Flinear%2Fcallback\
+             &response_type=code&actor=user&scope=read%2Cissues%3Acreate&prompt=consent\
+             &state=state&code_challenge=challenge&code_challenge_method=S256"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn token_rule_edges() {
+        let full = json!({
+            "access_token":"fixture", "refresh_token":"refresh-fixture", "expires_in":61,
+            "scope":"issues:create,read", "token_type":"bearer",
+        });
+        let lifetime = |change: &dyn Fn(&mut Value)| {
+            let mut changed = full.clone();
+            change(&mut changed);
+            serde_json::from_value::<TokenResponse>(changed)
+                .map_err(anyhow::Error::from)
+                .and_then(|token| token.expiry(1000))
+        };
+        let accepted =
+            |key: &'static str, value: Value| lifetime(&|data| data[key] = value.clone()).is_ok();
+        // Thirty seconds are held back and a day is the most ever trusted.
+        assert_eq!(lifetime(&|_| {}).unwrap(), 1031);
+        assert_eq!(
+            lifetime(&|data| data["expires_in"] = json!(1_000_000)).unwrap(),
+            87_400
+        );
+        assert!(accepted("token_type", json!("BEARER")));
+        assert!(accepted("scope", json!(" read\tissues:create ")));
+        assert!(accepted("access_token", json!("a".repeat(4096))));
+        assert!(accepted("unknown", json!("ignored")));
+        for (key, bad) in [
+            ("token_type", json!("mac")),
+            ("token_type", json!(null)),
+            ("scope", json!("read")),
+            ("scope", json!("read,issues:create,read")),
+            ("scope", json!(["read", "issues:create"])),
+            ("scope", json!(null)),
+            ("expires_in", json!(60)),
+            ("expires_in", json!("3600")),
+            ("expires_in", json!(null)),
+            ("access_token", json!("")),
+            ("access_token", json!("a".repeat(4097))),
+            ("access_token", json!("two words")),
+            ("access_token", json!(7)),
+            ("refresh_token", json!("")),
+            ("refresh_token", json!("a".repeat(4097))),
+            ("refresh_token", json!("line\nbreak")),
+            ("refresh_token", json!(null)),
+        ] {
+            assert!(!accepted(key, bad.clone()), "{key}: {bad}");
+        }
+        for missing in [
+            "access_token",
+            "refresh_token",
+            "expires_in",
+            "scope",
+            "token_type",
+        ] {
+            assert!(
+                lifetime(&|data| drop(data.as_object_mut().unwrap().remove(missing))).is_err(),
+                "{missing}"
+            );
+        }
+        // The same text rule guards the authorization code and the client ID.
+        assert!(valid_token("code"));
+        for bad in ["", "two words", "line\nbreak"] {
+            assert!(!valid_token(bad), "{bad:?}");
+        }
+        assert!(!valid_token(&"c".repeat(4097)));
     }
 
     #[test]

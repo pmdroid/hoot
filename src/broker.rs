@@ -19,7 +19,6 @@
 //!
 //! No provider-specific code lives here. A new provider adds an access
 //! declaration, a planner and an approval entry.
-#![cfg_attr(not(test), allow(dead_code))]
 
 pub(crate) mod connection;
 mod credential;
@@ -736,6 +735,13 @@ impl Broker {
     /// Send a planned request with the credential of `principal` and let the
     /// plugin project the response. The principal is resolved by the host
     /// from the verified channel, so a plan can never pick another one.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "broker tests drive the engine through this entry point"
+        )
+    )]
     pub async fn execute(
         &self,
         planned: Planned,
@@ -922,6 +928,13 @@ impl Broker {
     }
 
     /// Convenience for reads: plan and execute.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "broker tests drive reads through this entry point"
+        )
+    )]
     pub async fn read_operation(
         &self,
         principal: &Principal,
@@ -1535,12 +1548,9 @@ async fn receive_page(
             }
             if matches!(code, 400 | 401)
                 && matches!(kind, ResponseKind::OAuthRefresh)
-                && response_body(&mut response, limit).await.is_ok_and(|body| {
-                    matches!(
-                        body["error"].as_str(),
-                        Some("invalid_grant" | "bad_refresh_token")
-                    )
-                })
+                && response_body(&mut response, limit)
+                    .await
+                    .is_ok_and(|body| crate::oauth_flow::refresh_rejected(&body))
             {
                 return Err(Failure::Rejected(crate::settings::RefreshRejected.into()));
             }
