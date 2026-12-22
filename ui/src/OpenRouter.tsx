@@ -333,10 +333,7 @@ function Details() {
   const saved = openrouter?.model;
   const details = [
     ["Tool calls", "Hoot can read from the apps approved for this channel."],
-    [
-      "Text only",
-      "Use @Hoot sentry 30m. The model only sees the approved fields.",
-    ],
+    ["Text only", "Use @Hoot sentry 30m. The model only sees the approved fields."],
     [
       "Primary model",
       "Hoot does not switch models automatically. Refresh the catalog and test another choice if its route is unavailable.",

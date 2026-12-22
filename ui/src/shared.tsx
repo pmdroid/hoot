@@ -248,11 +248,11 @@ export function Preview() {
           ["Hoot", "The PR updates checkout validation."],
         ]
       : [
-            ["Alex", "@Hoot sentry 30m"],
-            ["Hoot", "Sentry recorded a timeout" + scope + " in the last 30 minutes."],
-            ["Sam", "How many times did it happen?"],
-            ["Hoot", "Sentry counted seven occurrences in that window."],
-          ];
+          ["Alex", "@Hoot sentry 30m"],
+          ["Hoot", "Sentry recorded a timeout" + scope + " in the last 30 minutes."],
+          ["Sam", "How many times did it happen?"],
+          ["Hoot", "Sentry counted seven occurrences in that window."],
+        ];
   return (
     <aside className="panel preview stack">
       <div className="row">

@@ -58,9 +58,8 @@ export function Overview() {
       id: "apps",
       label: "Data sources",
       detail:
-        [github && "GitHub", sentry && "Sentry", ...connected]
-          .filter(Boolean)
-          .join(" · ") || "Connect GitHub, Sentry or a native MCP server.",
+        [github && "GitHub", sentry && "Sentry", ...connected].filter(Boolean).join(" · ") ||
+        "Connect GitHub, Sentry or a native MCP server.",
       page: "apps" as const,
       done: !!(github || sentry || connected.length),
     },

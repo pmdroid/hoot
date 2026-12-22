@@ -446,9 +446,7 @@ function ChannelEditor({ channel }: { channel: string }) {
         {pending.map((provider) => (
           <div key={provider} className="stack selection">
             <strong>{names[provider]} · Not shared</strong>
-            <small>
-              {provider === "sentry" && sentry ? sourceName(sentry) : settings.github}
-            </small>
+            <small>{provider === "sentry" && sentry ? sourceName(sentry) : settings.github}</small>
             <small>
               Adding this source keeps the channel active and starts fresh thread context. Pending
               replies and proposals expire.
