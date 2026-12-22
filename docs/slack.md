@@ -60,6 +60,8 @@ Slack's native agent indicator reports running, suspended, or clear; the checkli
 
 Short answers stay in one reply. Long answers continue in the same thread, with up to four 3,000-character sections per post. Replies are quiet by default. Hoot can choose to mention the verified requester once on the first post when their attention is needed. Hoot waits for confirmation before scheduling the next part and rechecks access each time. A rate limit retries that part. An uncertain write waits for a verified Slack echo. Earlier posts remain visible if access changes, but only a fully confirmed answer enters shared history.
 
+If Hoot cannot finish a request, it first repeats the request when the failure is temporary and no tool has run. Otherwise it posts one short notice in the thread that ends with `Reference:` and the first characters of the run ID. The notice says when earlier steps may already have run, so check before asking again. A request whose attempts all ended without a result, for example during repeated restarts, gets the same kind of notice within a couple of minutes of the last attempt. Hoot stays silent when the requester's access was denied, was removed or can no longer be verified. See Automatic retries in the [OpenRouter guide](openrouter.md).
+
 ### HTTP setup and rollback
 
 1. Install the app with its bot scopes first. Set the installation variables in section 3 and `SLACK_TRANSPORT=http`. Inject the [signing secret](https://docs.slack.dev/authentication/verifying-requests-from-slack/) from your secret manager. Keep it separate from the OIDC client secret. Never log signatures, bodies or response URLs. Synchronize clocks within five minutes.

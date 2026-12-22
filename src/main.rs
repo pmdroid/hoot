@@ -125,6 +125,8 @@ async fn serve(app: App, tls: Option<RustlsConfig>, schedule: bool) -> Result<()
                         }
                     }
                 }
+                // Reads whose attempts ran out unowned get one notice.
+                worker::report_exhausted(&cleanup).await;
                 sleep(Duration::from_secs(60)).await;
             }
         }

@@ -382,7 +382,7 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 | `queue.claim` | `claimed` by a worker. A failed claim names the database `reason`. |
 | `run.smart` | Smart mode: `engage`, `clarify` or `silent` (`smart_declined`, `smart_unavailable`, `smart_timeout`). |
 | `policy.deny` | The `operation` or `reason` (`audience_unverified`) that stopped the run. |
-| `run.read` | `answered` with `chars`, or `cancelled` with a `reason`. |
+| `run.read` | `answered` with `chars`. `failed` with a `reason` when the read could not finish and a short notice with the run reference is queued for the requester. `cancelled` with a `reason` when the run ends without a reply, for example `policy_denied`, `authorization_lost`, `audience_unverified` or `lease_or_scope_lost`. |
 | `run.investigate` | `failed` or `partial` with a fixed reason listed below. Failure replies end with `Reference: <first 8 characters of run_id>`. |
 | `run.confirm` | `confirmed`, `cancelled` or `ignored` for a proposal button or command. |
 | `check.run` | A quick check finished `ok` or was `refused` with a fixed `reason` such as `timeout`, `exception`, `busy` or `result_too_large`, and `elapsed_ms`. `unavailable` (`jail_unavailable`) means this host cannot isolate scripts, so the tool is not offered. The script and its result are never logged. |
@@ -391,7 +391,7 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 | `agent.wait` | A pause inside a run finished `ok` with `elapsed_ms`, or was `refused` (`too_close_to_time_limit`, `wait_limit_reached`, `waiting_budget_spent`, `too_many_runs_waiting`, `invalid_seconds`). |
 | `slack.reply` | `sent`, `retry` (`rate_limited`), `rejected` (`slack_error` with Slack's `code`, `reply_too_long`, `stale_installation`) or `uncertain`. A truncated reply has `reason="truncated"`. |
 | `slack.receipt` | The reply was `confirmed` by the API `response` or the Slack `echo`. |
-| `queue.retry` | `scheduled` with `delay_ms`, or `waiting` for a Slack receipt. Hoot never posts the same reply twice. |
+| `queue.retry` | `scheduled` with `delay_ms` and a `reason`: a reply waits out a Slack rate limit, or a read is repeated after a temporary failure. `waiting` for a Slack receipt. Hoot never posts the same reply twice. |
 | `queue.lease`, `run.interrupted` | A worker stopped after a lost claim or changed scope (`lease_or_scope_lost`), a deadline (`lease_deadline`), or a database failure (`renew_database`, `renew_timeout`). |
 | `run.finish` | Terminal state: `sent`, `silent`, `cancelled`, `failed`, `exhausted`, `unconfirmed` or `expired` (after 24 hours). |
 | `startup`, `startup.migrate`, `shutdown` | Process start, migration result, listening address and failures with `reason` and `cause`. |
@@ -467,7 +467,8 @@ Read the `run.investigate` reason before changing settings.
 | `access_denied`, `connection_missing` | Check permissions or connect the missing app. If channel authorization changes, expect cancellation without a reply. |
 | `provider_failed` | Check the affected operation in `tool.call`. Other reads can still provide evidence. |
 | `empty_result` | A successful lookup returned zero items. Check filters and time bounds. An empty page alone cannot establish service health. |
-| `upstream_unavailable` | The answer service reported a temporary failure. Check retry events and try later. |
+| `upstream_unavailable`, `provider_timeout`, `model_temporary` | The answer service reported a temporary failure or timed out. Check `provider.retry` and `queue.retry` events and try later. |
+| `read_timeout`, `attempts_exhausted` and database or network reasons on a failed `run.read` | The run could not finish and the requester received a short notice. Use the run reference to inspect preceding events. `attempts_exhausted` means no worker finished any of the five attempts, for example after repeated restarts. |
 | `model_configuration` | The configured model identifier failed validation. Check the model in **Apps**. |
 | `investigation_failed` | No more specific cause was confirmed. Use the run reference to inspect preceding events. |
 
@@ -540,13 +541,14 @@ WARN …:agent: provider request event="provider.request" provider="datadog" ope
 WARN …:agent: tool call event="tool.call" tool="datadog_search_logs" turn=1 outcome="unavailable" reason="provider_failed" elapsed_ms=37020
 ```
 
-**Example: the model failed.** Temporary failures are retried, then the run ends:
+**Example: the model failed.** Temporary failures are retried within the attempt. If no tool has run yet, the queue then schedules the whole read again. The last attempt ends the run with a notice:
 
 ```text
 WARN …:agent: model call event="model.call" model="google/flash" turn=1 attempt=1 outcome="error" reason="model_temporary" tools_offered=24 elapsed_ms=30012
 INFO …:agent: retrying temporary provider failure event="provider.retry" provider="openrouter" operation="chat" attempt=1 decision="retry" reason="upstream_unavailable" delay_ms=240
 WARN …:agent: giving up on temporary provider failure event="provider.retry" provider="openrouter" operation="chat" attempt=3 decision="give_up" reason="upstream_unavailable" limit="attempts"
 WARN …:agent: investigation finished event="agent.run" model="google/flash" outcome="failed" reason="model_temporary" tools_offered=24 tool_calls=0 rounds=1 elapsed_ms=91530
+INFO …: read scheduled for another attempt event="queue.retry" outcome="scheduled" reason="upstream_unavailable" delay_ms=2310 elapsed_ms=91544
 ```
 
 **Example of a batch exceeding the call limit**
