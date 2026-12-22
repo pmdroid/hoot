@@ -15,6 +15,22 @@ pub(super) struct Native {
     scope: Scope,
 }
 
+#[cfg(test)]
+impl Native {
+    pub(super) fn fixture(display: &str, name: &str, recent_priority: Option<usize>) -> Self {
+        let parameters = json!({"type":"object","properties":{},"additionalProperties":false});
+        Self {
+            display: display.into(),
+            name: name.into(),
+            recent_priority,
+            document: remote::rank::Document::new(display, name, "Search the web"),
+            shape: schema::Shape::compile(&parameters).unwrap(),
+            parameters,
+            scope: Default::default(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Activity {
     tools: std::collections::BTreeMap<String, [usize; 3]>,

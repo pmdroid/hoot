@@ -86,6 +86,10 @@ To enable private DM memory, enable the Messages tab and user messages in **App 
 
 With `im:write`, Hoot sends the approval card as a persistent direct message to the requester and links to the original thread. The channel does not receive the proposed details. If the app cannot open the requester’s DM, Hoot uses a requester-only ephemeral message in the original thread instead. Hoot does not fall back after an uncertain send.
 
+Hoot writes the card for an app's write itself, from the call that is waiting: the app and tool, every argument, the target Hoot resolved and, where it is known before approval, the request that will be sent. Long values are clipped with a visible marker and a count, and extra fields are counted, never dropped silently. Text an app supplies appears only under **Note from the app (not verified by Hoot)**. Slack shows the card as plain text, so nothing in it renders as formatting, a link or a mention.
+
+The card is bound to a fingerprint of that call. When the requester approves, Hoot recomputes the fingerprint from what is stored and from the request the app is about to send. If either differs from what the card showed, nothing is changed, the card says the action no longer matches and the requester asks for a fresh proposal. Cards posted by an older Hoot version carry no fingerprint and are refused the same way for the ten minutes they could still be approved.
+
 Only the requester can approve or cancel within ten minutes. Hoot verifies the original workspace, channel, thread, access and exact card receipt on every decision. Another person in the thread, including an admin, cannot approve on the requester’s behalf. An admin who requested an action may still use the channel policy controls on their own private card, when available.
 
 The first accepted decision removes the controls. Hoot updates a durable DM card in place. For ephemeral fallback, it uses Slack’s encrypted, short-lived response URL when available, otherwise it sends a separate private receipt. It never posts proposal details or results publicly as part of approval delivery. A verified issue creation includes the approved title and issue link. A start receipt means the task has started. If access or the proposal changed, review a fresh proposal. If Hoot could not verify the outcome, check the service before requesting another change. Hoot can retry the Slack edit without repeating the operation.
@@ -267,6 +271,16 @@ By default, every plugin write asks first: the requester gets a private preview 
 
 Admins can exempt individual tools in a channel, including by choosing **Always allow in this channel** on an eligible Slack preview. To let every current write run without a preview, open **Review write approvals** in the channel's settings, turn off **Require confirmation for writes**, and save. Exempting a whole MCP dispatcher covers its permitted remote operations, including those used when Hoot engages in Smart mode. Content Hoot reads during a run, such as issue text, comments or channel memory, can steer the model, so keep confirmation on in channels whose sources you do not fully trust.
 
+An exemption covers a write only while the run holds nothing but the request itself. Once outside content has entered a run, every later write in that run asks first, even in a channel that allows all writes. Outside content is anything the model sees that the requester did not type in the current message:
+
+- recalled channel memory;
+- attached thread context: earlier turns and Hoot's earlier answers, the Slack thread, a thread summary, the thread's project record and remembered tool suggestions. Earlier answers carry what earlier runs read, so Hoot does not try to tell the requester's own earlier messages apart;
+- every tool result, including plugin and MCP reads, Slack history reads, memory reads, a reopened mockup, the result of an earlier write and the name of an option picked from a list. The only results that do not count are Hoot's own: the checklist, a wait, a quick check, schedule, response-mode, connection and artifact tools, the independent review and reviewed plugin guides.
+
+The current message, Hoot's instructions, reviewed tool descriptions and workspace and channel guidance are not outside content. In practice an exemption applies to the first message of a thread in a channel without saved memory, when the model writes before it reads anything. A dashboard admin can keep a tool running without a preview after outside content: under **Review write approvals**, tick it under **After outside content**. That list starts empty, also for channels saved earlier with confirmation turned off, so those channels ask again until an admin ticks the tools they trust with content from outside. **Always allow in this channel** on a preview never adds to it. The mark is set by Hoot, never by the model, and a paused run keeps it.
+
+Writes that start paid work or hand work to another agent always ask, whatever the channel allows: a tool whose reviewed declaration carries the `delegate` capability, such as starting a Cursor agent, and a Linear issue created with the Paws hand-off. They get no **Always allow in this channel** button, an existing exemption for one no longer skips the preview, and the dashboard lists them as always confirmed.
+
 Saved policies stay in effect, including channels saved earlier with confirmation turned off. Channel access or installed plugin revision changes clear individual exemptions but do not turn confirmation off. Review channel membership and tool grants before allowing writes without a prompt.
 
 Hoot stores the paused Rig conversation encrypted with the proposal in PostgreSQL. On approval the actual tool result goes back to the model. On cancellation the model receives a decline. Additional proposed changes require another approval. The follow-up stays private. If the model cannot continue after approval, Hoot adds a private notice to the receipt. Check which steps completed before repeating the request.
@@ -284,9 +298,23 @@ Review the time and prompt in the private approval message. A relative delay sta
 
 At the scheduled time Hoot starts a fresh turn with the available thread history and current read access. The reply goes to the original thread. Hoot cannot perform writes or create another schedule during that turn. A muted or forgotten thread, changed channel access or a requester who has lost access can prevent delivery.
 
+### Removing someone from a channel
+
+Hoot answers only people who are active workspace members and are in the channel. Before a request reads Slack history or a connected source, Hoot asks Slack whether the person who asked still qualifies. One request reuses a successful answer for up to 30 seconds, so that its parallel reads do not exhaust Slack's rate limit.
+
+For admins this means that removal is not instant for work already under way. If you remove someone from a channel, or deactivate their account, while Hoot is working on their request, that request can keep reading the channel's approved sources for up to 30 seconds. This is deliberate and has these limits:
+
+- Only a request that had already passed the check is affected. Hoot asks Slack again when it picks the request up for delivery, and for every later request from that person.
+- The window is at most 30 seconds and is not shared between requests or people.
+- It covers Slack membership only. Pausing the channel or Hoot, revoking or changing a source approval, changing a connection and disconnecting a source all take effect on the next read.
+
+To stop a request in progress without waiting for the window, choose **Pause this channel** before you remove the person. The request's next read is then refused.
+
+The dashboard has a window of the same length for pages that only display. After Slack confirms that a signed-in person is an active member, the session, workspace settings, Apps and hosted MCP lists reuse that answer for up to 30 seconds instead of asking Slack for every request. Saving a setting, approving, connecting an app, signing in and choosing admins ask Slack every time, and a refusal there ends the reuse at once. Dashboard roles are read from the database on every request, so removing a Hoot admin is never delayed.
+
 ### Audience throttling
 
-Concurrent reads in one queue lease share a successful Slack membership check for up to 30 seconds. Membership changes can take that long to affect an active read. Delivery and subsequent claims check again. Database grants, connection changes and lease checks remain live.
+Concurrent reads in one queue lease share a successful Slack membership check for up to 30 seconds, as described under Removing someone from a channel. Delivery and subsequent claims check again. Database grants, connection changes and lease checks remain live.
 
 Audience lookups retry the affected request, including the current roster page, up to three attempts within the deadline. If Slack keeps throttling, Hoot withholds the answer and attempts a private notice with the run reference. Look for `reason="slack_rate_limited"` and `notified=false` if Slack also rejected that notice.
 

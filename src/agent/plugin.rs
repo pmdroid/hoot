@@ -688,11 +688,26 @@ impl Catalog {
     }
 
     pub(crate) fn write_names(self: &Arc<Self>, w: &Workspace) -> Vec<String> {
+        self.write_tools(w, |_| true)
+    }
+
+    /// The write tools whose reviewed declaration starts paid or delegated
+    /// work. They ask every time and take no channel exception.
+    pub(crate) fn delegating_names(self: &Arc<Self>, w: &Workspace) -> Vec<String> {
+        self.write_tools(w, |t| crate::tools::delegated(&t.capabilities))
+    }
+
+    fn write_tools(
+        self: &Arc<Self>,
+        w: &Workspace,
+        keep: impl Fn(&Declared) -> bool,
+    ) -> Vec<String> {
         self.scoped_offer(w, |_, _| true)
             .tools
             .iter()
             .filter(|t| {
                 t.writes
+                    && keep(t)
                     && w.grant(&t.provider, crate::Access::Write).is_some()
                     && !matches!(
                         t.host,
@@ -826,6 +841,7 @@ impl Catalog {
             imports: Default::default(),
             remote: Default::default(),
             remote_selected: Default::default(),
+            remote_recent: Default::default(),
             native: Default::default(),
             native_used: Default::default(),
             native_activity: Default::default(),
@@ -894,6 +910,15 @@ fn validate_tool(
 }
 
 impl Catalog {
+    /// The reviewed app name and the advertised tool name behind a call, for
+    /// text the host writes itself. A legacy alias resolves to its tool.
+    pub(crate) fn identity(&self, call: &Invocation) -> Option<(&str, &str)> {
+        let name = self.legacy.get(&call.tool).unwrap_or(&call.tool);
+        let p = self.providers.iter().find(|p| p.id == call.plugin)?;
+        let tool = p.tools.iter().find(|t| t.name == *name)?;
+        Some((&p.display_name, &tool.name))
+    }
+
     pub(crate) fn workflow(&self, call: &Invocation) -> Option<crate::Access> {
         let name = self.legacy.get(&call.tool).unwrap_or(&call.tool);
         let p = self.providers.iter().find(|p| p.id == call.plugin)?;
@@ -1128,6 +1153,8 @@ pub(crate) struct Offer {
     skills: skills::Run,
     remote: Mutex<HashMap<String, Arc<remote::Route>>>,
     remote_selected: Mutex<HashSet<String>>,
+    /// Host-recorded (plugin, route) pairs used earlier in the thread.
+    remote_recent: Mutex<Vec<(String, String)>>,
     native: Mutex<HashMap<String, Arc<native::Native>>>,
     native_used: std::sync::atomic::AtomicBool,
     native_activity: Mutex<native::Activity>,

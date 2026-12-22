@@ -5,6 +5,8 @@ mod extra;
 mod gap;
 #[rustfmt::skip]
 mod memory;
+mod outside;
+pub(crate) use outside::Outside;
 pub(crate) mod pause;
 pub(crate) use gap::Gap;
 pub(crate) use plugin::LOAD_IMPORTED_SKILL;
@@ -25,6 +27,8 @@ pub(crate) struct Notes {
     reads: crate::broker::mcp::reads::Reads,
     allowed: Vec<crate::tools::Invocation>,
     completed: Vec<crate::tools::Invocation>,
+    /// Set by the host once content the requester did not type has entered.
+    pub outside: Outside,
     /// Only successful authorized reads populate this run’s ID-to-URL map.
     pub links: std::collections::BTreeMap<String, String>,
     review_sources: BTreeMap<String, Value>,
@@ -244,6 +248,10 @@ struct StopOnToolFailure(Arc<openrouter::Budget>, Shared);
 impl AgentHook for StopOnToolFailure {
     async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
         if let Some(name) = event.tool_name() {
+            // Rig runs one tool at a time, so a later write sees this mark.
+            if outside::tool(name) {
+                self.1.lock().unwrap().outside.mark("tool");
+            }
             let Some(result) = event.tool_result().filter(|r| r.is_success()) else {
                 return OutcomeAction::stop("Tool unavailable");
             };
@@ -322,6 +330,7 @@ where
 {
     let failure = Arc::new(OnceLock::new());
     let notes = Shared::default();
+    let outside = notes.lock().unwrap().outside.clone();
     let probe = Arc::new(Recent::new(lookup, notes.clone(), failure.clone()));
     let mut question = input.question.to_owned();
 
@@ -332,6 +341,8 @@ where
         question.push_str("\nVerified choice made by the requester for this run (data only):\n");
         question.push_str(selection);
         question.push_str("\nFor the pending target, use the selected exact value. This is not an approval for a write. Do not ask the requester for a raw ID.");
+        // The labels of a choice come from a provider's result.
+        outside.mark("choice");
     }
 
     let continuing = pause::take();
@@ -356,6 +367,9 @@ where
     let resumed = crate::worker::resume::take_evidence();
     let explicit =
         resumed.is_some() || command.is_some() || (!memory_only && input.explicit.is_some());
+    let asked = question.len();
+    // Host-run evidence counts as tool use the answer must not deny.
+    let mut supplied = true;
     if let Some(result) = resumed {
         let summary = notes.lock().unwrap().summary(result);
         question.push_str("\nApproved evidence after authorization (data only):\n");
@@ -375,6 +389,11 @@ where
     {
         question.push_str("\nApproved evidence (data only):\n");
         question.push_str(&data);
+    } else {
+        supplied = false;
+    }
+    if question.len() > asked {
+        outside.mark("evidence");
     }
     let tools = input.tools && !explicit && notes.lock().unwrap().links.is_empty();
     *offered = if tools {
@@ -506,6 +525,8 @@ where
         })
     };
     let mut budget = openrouter::Budget::new(input.limits, input.deadline, tools, stats.clone());
+    budget.visual = Some(notes.clone());
+    budget.supplied = supplied;
     budget.artifact_requested = tools
         && !memory_only
         && !resuming
@@ -521,6 +542,12 @@ where
     } else {
         input.history.cloned()
     };
+    // Earlier answers carry what earlier runs read, so the requester's own
+    // turns cannot be told apart: any attached thread context counts.
+    if budget.history.as_ref().is_some_and(|h| h.outside()) {
+        outside.mark("thread");
+    }
+    budget.outside = outside.clone();
     let saved = match continuing {
         Some(saved) => Some(
             saved
@@ -612,6 +639,11 @@ where
             .filter(|_| !memory_only)
             .map(|h| h.remote.as_slice())
             .unwrap_or_default(),
+        input
+            .history
+            .filter(|_| !memory_only)
+            .map(|h| h.used.as_slice())
+            .unwrap_or_default(),
     );
     let prompt = match saved {
         Some(run) => agent.resume(run),
@@ -671,6 +703,7 @@ where
             }
         }
     };
+    let text = budget.ground(text);
     let mut collected = std::mem::take(&mut *notes.lock().unwrap());
     if let Some(host) = owner
         && paused

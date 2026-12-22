@@ -46,7 +46,7 @@ The Rust host in [rest.rs](https://github.com/pmdroid/hoot/blob/main/src/provide
 
 `build.rs` bundles every directory with a `plugins/<id>/index.ts` as `$OUT_DIR/<id>.js` and registers it in the generated `$OUT_DIR/bundles.rs`. The directory name is the plugin id. No list in Rust needs editing. Test-only bundles are discovered the same way from `packages/sdk/fixtures/<dir>/index.ts`, registered as `<dir>_fixture` in test builds only.
 
-A plugin whose tools use `defineToolPlugin` (see [Tools without provider Rust](#tools-without-provider-rust)) needs nothing else. Providers that predate the generic path still load their bundle in their Rust module and declare a `rest::Spec` list until their migrations remove it. [Sentry](https://github.com/pmdroid/hoot/blob/main/src/providers/sentry.rs) is the reference REST provider. Add Bun tests beside the plugin and Rust tests that run the built bundle.
+A plugin whose tools use `defineToolPlugin` (see [Tools without provider Rust](#tools-without-provider-rust)) needs nothing else. The [broker](https://github.com/pmdroid/hoot/blob/main/src/broker.rs) loads each bundled plugin and performs the calls its [access manifest](#declaring-network-access-and-credentials-access-manifest-v1) declares. The [Sentry plugin](https://github.com/pmdroid/hoot/blob/main/plugins/sentry/index.ts) is the reference for REST reads. Add Bun tests beside the plugin and Rust tests that run the built bundle.
 
 ## Declaring tools and skills
 
@@ -132,7 +132,7 @@ For a gateway that lists remote tools, declare one dynamic MCP call operation wi
 - `input` must be a `z.strictObject`. Every field needs `.describe()` and the constraints the host enforces: ranges, patterns, choices and which fields are optional. Transforms, defaults, dates and other values JSON Schema cannot express are rejected.
 - `example` is checked against the schema. The manifest appends `Example arguments: {...}` to the description Rig sends, because models often ignore JSON Schema `examples`.
 - `access` is `read` or `write`. A write still needs the host's confirmation and receipt. Declaring it does not grant it.
-- `capabilities` names the host connections or permissions that enable the tool, such as `datadog` or `writer`.
+- `capabilities` names the host connections or permissions that enable the tool, such as `datadog` or `writer`. Declare `delegate` on every write that starts work in another agent or spends money. Hoot then asks the requester every time, and no channel setting can skip that preview.
 - `operation` binds the tool to a planner operation. It stays stable when the advertised name changes. `defineRestPlugin` lists its operations automatically. A GraphQL plugin passes `operations` to `definePlugin`.
 - `legacy` maps former advertised names to a current local name. The host accepts them from stored proposals and replays but never advertises them.
 - `instructions` are optional, at most 1,500 characters. Older hosts append them when a provider tool is available.
@@ -379,6 +379,6 @@ Use this only for identifiers within a connection whose entire resource set is s
 
 ### Saved service links
 
-Use `noteLinks` in `defineAccess` when a service has web URLs distinct from its API. For example, `noteLinks: { "https://web.example/items/{number}": "Work item" }` lets people bookmark one item. The dashboard shows these patterns at install review. They grant no outbound HTTP access. Keep labels plain and declare only stable resource pages, never redirects, signed URLs, login flows or credentials.
+Use `noteLinks` in `defineAccess` when a service has web URLs distinct from its API. For example, `noteLinks: { "https://web.example/items/{number}": "Work item" }` names one item page. The dashboard shows these patterns at install review, and a changed pattern needs a new review. A channel's **Tools & access** tab lists them under **App documentation** for apps shared with that channel. They grant no outbound HTTP access. Keep labels plain and declare only stable resource pages, never redirects, signed URLs, login flows or credentials.
 
-Patterns use exact HTTPS origins and slash-separated paths. A placeholder matches one nonempty path segment, optionally after a literal prefix. Use `{number}` for decimal IDs. A matching named field in a channel grant constrains the placeholder. Existing declared read-only GET routes on API origins are eligible too. The host revalidates links on recall. No DNS or service request is needed to save or recall a link.
+Patterns use exact HTTPS origins and slash-separated paths. A placeholder matches one nonempty path segment, optionally after a literal prefix. Use `{number}` for decimal IDs. Patterns do not decide which links a channel's `MEMORY.md` keeps: memory is plain Markdown, and any URL without credentials stays in the document whether or not the app is installed, enabled or shared.

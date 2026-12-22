@@ -80,6 +80,15 @@ Both commands validate before loading the entry in bounded QuickJS and print
 the archive digest. They do not install, issue requests or enable a plugin.
 Keep reviewing code and destinations for every release, including changes to skill text.
 
+The Apps review screen lists, in full, every text of the package that reaches
+the model: the provider name, description and instructions, each tool's
+description, argument schema and result schema, and each skill's index line and
+guide. On an update or rollback each item is marked changed, added or removed
+against the installed version, with the previous text beside the proposed one.
+A write's confirmation card is written by Hoot from the call's arguments, not
+from the plugin's `presentation` or `summary` text, which Hoot shows at most as a
+labelled, unverified note.
+
 Set a unique npm name and keep the scaffold's files allowlist. Add
 `plugin.hoot.sig` to it for signed releases. Inspect the tarball, then
 publish that tarball and attach the identical files to a release.
@@ -106,7 +115,12 @@ Allow process creation by the service and budget four additional processes per
 instance. Test the deployment under the service account and container profile
 with the pinned check-bundle command above. Unsupported platforms or failed
 sandbox setup reject execution, including embedded planner and schema checks.
-This can prevent startup. There is no in-process fallback.
+This can prevent startup. Registrations, ECMAScript checks and planner
+steps never fall back to the service process. One operation runs there: when
+a Slack reply links to the service of a bundled plugin with an approved read
+grant in the channel, Hoot runs that embedded bundle's `citation` operation in
+the service process to label the link, with the same 32 MiB heap, 512 KiB
+stack and one-second deadline.
 
 The parent verifies archive bytes against the PostgreSQL pin and loads
 reviewed Markdown as data. Each registration, ECMAScript check and planner

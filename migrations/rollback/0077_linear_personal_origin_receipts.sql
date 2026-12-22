@@ -7,3 +7,8 @@ ALTER TABLE linear_paws_notification_origins
   DROP COLUMN personal_connection_revision,
   DROP COLUMN binding_revision,
   DROP COLUMN binding_id;
+DO $$ BEGIN
+    IF to_regclass('_sqlx_migrations') IS NOT NULL THEN
+        DELETE FROM _sqlx_migrations WHERE version = 77;
+    END IF;
+END $$;

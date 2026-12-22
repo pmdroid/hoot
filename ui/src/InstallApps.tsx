@@ -99,12 +99,24 @@ type Release = {
   sections: unknown;
   bodies?: Record<string, string>;
 };
+/** One piece of package text the model can read, as the server lists it. */
+type ModelText = {
+  id: string;
+  kind: "provider" | "tool" | "skill";
+  group: string;
+  label: string;
+  text: string | null;
+  bytes: number;
+  status?: "same" | "changed" | "added" | "removed";
+  previous?: string;
+};
 type Review = Pending & {
   callback?: string;
   action: string;
   digest: string;
   candidate: Release;
   prior: Release | null;
+  model?: ModelText[];
   priorSource: string | null;
   evidence?: Evidence | null;
   saved: boolean;
@@ -160,6 +172,82 @@ function permissions(r: Release) {
     permission("Credential requirements", r.access.credential),
     permission("Sign-in requirements", r.auth),
   ];
+}
+
+function textSize(bytes: number) {
+  return bytes < 1024 ? bytes + " B" : (bytes / 1024).toFixed(1) + " kB";
+}
+
+const MODEL_TEXT_KIND = { provider: "Provider", tool: "Tool", skill: "Guide" };
+const MODEL_TEXT_STATUS = { changed: "Changed", added: "Added", removed: "Removed" };
+
+/** The full model-facing text of a package and, on an update, what changed. */
+function ModelTextReview({ items }: { items: ModelText[] }) {
+  const groups = new Map<string, ModelText[]>();
+  for (const item of items) {
+    const key = item.kind + ":" + item.group;
+    groups.set(key, [...(groups.get(key) ?? []), item]);
+  }
+  const count = (status: ModelText["status"]) =>
+    items.filter((item) => item.status === status).length;
+  const total = items.reduce((sum, item) => sum + item.bytes, 0);
+  return (
+    <section className="panel pad stack" aria-label="Text the model will see">
+      <div className="tight">
+        <h2>Text the model will see</h2>
+        <p>
+          Everything this package adds to the model’s instructions and tool definitions, in full.{" "}
+          {items.length} {items.length === 1 ? "item" : "items"} · {textSize(total)}
+        </p>
+        {items.some((item) => item.status) && (
+          <p>
+            <strong>
+              {count("changed")} changed · {count("added")} added · {count("removed")} removed
+            </strong>{" "}
+            since the installed version
+          </p>
+        )}
+      </div>
+      {[...groups].map(([key, rows]) => (
+        <div key={key} className="tight divider" role="group" aria-label={rows[0]!.group}>
+          <h3>
+            {MODEL_TEXT_KIND[rows[0]!.kind]} · {rows[0]!.group}
+          </h3>
+          {rows.map((item) => (
+            <div key={item.id} className="tight" data-model-text={item.id}>
+              <div className="row">
+                <strong>{item.label}</strong>
+                <small>{textSize(item.bytes)}</small>
+                {item.status && item.status !== "same" && (
+                  <span className="badge install-review-write">
+                    {MODEL_TEXT_STATUS[item.status]}
+                  </span>
+                )}
+              </div>
+              {item.previous !== undefined && (
+                <>
+                  <small>
+                    Previous · {textSize(new TextEncoder().encode(item.previous).length)}
+                  </small>
+                  <pre className="install-review-text" tabIndex={0}>
+                    {item.previous}
+                  </pre>
+                </>
+              )}
+              {item.text !== null && (
+                <>
+                  {item.previous !== undefined && <small>Proposed</small>}
+                  <pre className="install-review-text" tabIndex={0}>
+                    {item.text}
+                  </pre>
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+      ))}
+    </section>
+  );
 }
 
 function ReviewDetails({
@@ -471,6 +559,7 @@ function ReviewDetails({
           </AppDetailsDialog>
         </section>
       </div>
+      {!!review.model?.length && <ModelTextReview items={review.model} />}
       <section className="panel pad stack" aria-label="Package fingerprint and approval">
         <div className="tight">
           <h2>Verify the package</h2>

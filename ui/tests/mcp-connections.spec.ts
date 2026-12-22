@@ -218,7 +218,9 @@ async function dashboard(
         tool_count: body.selection.mode === "all" ? 2 : body.selection.names.length,
         read_count: body.read_only.length,
       };
-      return route.fulfill({ json: { approval: receipt } });
+      return route.fulfill({
+        json: { approval: receipt, ...(body.policy ? { policy: body.policy } : {}) },
+      });
     }
     if (withOAuth && pathname === path + "/" + id + "/oauth" && request.method() === "POST") {
       writes.push({ path: pathname, body: request.postDataJSON() });
@@ -816,6 +818,42 @@ test("explicitly reviews native tools, classifies one read and revokes without n
   await expect(review.getByText("Catalog approval revoked.")).toBeVisible();
   expect(log.writes[4]).toEqual({ path: approvalPath + "/revoke", body: { id: approvalId } });
   expect(log.writes).toHaveLength(5);
+  expect(log.errors).toEqual([]);
+});
+
+test("sends an optional connection policy only when it parses as a JSON object", async ({
+  page,
+}) => {
+  const log = await dashboard(page, true, false, {});
+  const row = await saveForReview(page);
+  const review = row.getByRole("region", { name: "Tools for this connection" });
+  await review.getByLabel("Mark search_docs read-only").check();
+  const policy = review.getByLabel("Connection policy (JSON, optional)");
+  await policy.fill('{"tools": [');
+  await review.getByRole("button", { name: "Save tool access" }).click();
+  await expect(
+    review.getByText("Enter the connection policy as a JSON object, or leave it empty."),
+  ).toBeVisible();
+  expect(log.writes).toHaveLength(2);
+  const pinned = {
+    tools: { search_docs: { arguments: [{ pointer: "/site", one_of: ["docs.example.test"] }] } },
+  };
+  await policy.fill(JSON.stringify(pinned));
+  await review.getByRole("button", { name: "Save tool access" }).click();
+  await expect(review.getByText("2 approved · 1 marked read-only")).toBeVisible();
+  await expect(
+    review.getByText("Tool access and a connection policy for 1 entry saved.", { exact: false }),
+  ).toBeVisible();
+  expect(log.writes[2]).toEqual({
+    path: approvalPath,
+    body: {
+      revision: 1,
+      fingerprint: previewHash,
+      selection: { mode: "all" },
+      read_only: ["search_docs"],
+      policy: pinned,
+    },
+  });
   expect(log.errors).toEqual([]);
 });
 

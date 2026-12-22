@@ -29,6 +29,11 @@ GRANT INSERT ON queue_runs TO fixture_native_queue;
 -- Do not add direct privileges on any native MCP relation.
 GRANT SELECT ON channel_workspace, plugin_installations TO fixture_native_queue;
 GRANT SELECT, INSERT ON plugin_pins TO fixture_native_queue;
+-- The owner-rights read functions are callable only by roles granted them
+-- by name once migration 0090 is applied, as the runtime role is in the
+-- documented grant block. CI also runs this file on a schema at 0078.
+GRANT EXECUTE ON FUNCTION public.hoot_native_mcp_live_read(uuid,uuid,text,uuid,boolean),
+ public.hoot_native_mcp_record_read(uuid,uuid,uuid), public.hoot_native_mcp_delivery_read(uuid,uuid) TO fixture_native_queue;
 SET LOCAL ROLE fixture_native_queue;
 INSERT INTO queue_runs(id,team_id,generation,channel,root,scope_revision,actor,ts,text,cutoff,model_revision,model,tools,org,project,project_id,environment,token,lease_until)
 VALUES

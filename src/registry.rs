@@ -16,6 +16,7 @@ mod release;
 pub(crate) mod updates;
 pub use updates::scheduler;
 mod destination;
+mod model_text;
 mod snapshot;
 mod upgrades;
 pub use snapshot::listen;
@@ -135,7 +136,9 @@ pub(crate) async fn seed(app: &App, tx: &mut Tx<'_>) -> Result<()> {
                 {
                     ensure!(
                         state != "enabled",
-                        "unapproved embedded upgrade for {id} from {previous} to {digest}. Check the build and src/registry/upgrades.json"
+                        "unapproved embedded upgrade for {id} from {previous} to {digest}. Check the build and src/registry/upgrades.json. This binary bundled its plugins with Bun {}; reviewed digests come from Bun {}",
+                        env!("HOOT_BUILD_BUN"),
+                        env!("HOOT_PINNED_BUN")
                     );
                     continue;
                 }

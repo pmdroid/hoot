@@ -42,8 +42,10 @@ CREATE ROLE fixture_native_recent;
 DO $acl$ BEGIN
  ASSERT NOT has_function_privilege('fixture_native_recent','public.hoot_native_mcp_recent_tools(uuid,uuid,uuid)','EXECUTE');
  ASSERT NOT has_function_privilege('fixture_native_recent','public.hoot_native_mcp_record_tool(uuid,uuid,uuid,text)','EXECUTE');
+ ASSERT NOT has_function_privilege('fixture_native_recent','public.hoot_native_mcp_record_read(uuid,uuid,uuid)','EXECUTE');
 END; $acl$;
-GRANT EXECUTE ON FUNCTION public.hoot_native_mcp_recent_tools(uuid,uuid,uuid), public.hoot_native_mcp_record_tool(uuid,uuid,uuid,text) TO fixture_native_recent;
+GRANT EXECUTE ON FUNCTION public.hoot_native_mcp_recent_tools(uuid,uuid,uuid), public.hoot_native_mcp_record_tool(uuid,uuid,uuid,text),
+ public.hoot_native_mcp_record_read(uuid,uuid,uuid) TO fixture_native_recent;
 SET LOCAL ROLE fixture_native_recent;
 DO $checks$ BEGIN
  ASSERT NOT has_table_privilege(current_user,'public.native_mcp_delivery_reads','SELECT');
