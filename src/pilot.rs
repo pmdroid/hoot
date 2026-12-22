@@ -471,14 +471,15 @@ async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
         let calls = p.providers.prompts.lock().unwrap();
         // The model selects the Slack read and answers independently for each root.
         assert_eq!(calls.len(), 4);
-        let content = |c: &Value| -> Value {
-            serde_json::from_str(c["messages"][1]["content"].as_str().unwrap()).unwrap()
+        let content = |c: &Value| -> String {
+            let input = c["messages"][1]["content"].as_str().unwrap();
+            serde_json::from_str::<Value>(input)
+                .ok()
+                .and_then(|value| value["current"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| input.to_owned())
         };
         for (own, other) in [(&native, &explicit), (&explicit, &native)] {
-            let mine: Vec<_> = calls
-                .iter()
-                .filter(|c| content(c)["current"] == own.text)
-                .collect();
+            let mine: Vec<_> = calls.iter().filter(|c| content(c) == own.text).collect();
             assert_eq!(mine.len(), 2);
             assert_eq!(mine[0]["messages"].as_array().unwrap().len(), 2);
             assert!(mine.iter().any(|c| c["messages"][3]["role"] == "tool"));
