@@ -379,7 +379,8 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 | `slack.socket` | `connected`, `disconnected` (`refresh_requested`, `slack_warning`, `closed`), `failed` with `attempt` and `delay_ms`, `recovered`, `waiting` (`workspace_not_claimed`). |
 | `slack.admission` | `enqueued` with the new `run_id` (`mention`, `follow_up`, `ambient`, `button`). `ignored`: `channel_not_active`, `mentions_only`, `not_in_thread`, `thread_inactive`, `duplicate`, `policy_denied`, `other_workspace`. `refused`: `actor_budget` or `channel_budget`, see Queue budgets and fair sharing below. `failed`: Slack redelivers the event. |
 | `slack.notice` | The requester-only note after a refused message: `sent`, `skipped` (`audience_unverified`, `channel_not_active`) or `failed` (`timeout`, `slack_error`). |
-| `queue.claim` | `claimed` by a worker. A failed claim names the database `reason`. |
+| `queue.claim` | `claimed` by a worker, with the `claim_source` that woke it (`notified`, `due`, `poll`, `busy`, `startup`, `recovery`). A failed claim names the database `reason`. |
+| `queue.listen` | `listening` (`connected`, `reconnected`) when queue notifications wake this process's workers. `polling` (`connect_failed`, `listen_failed`, `disconnected`, `probe_timeout`) when they do not and workers poll every 400 ms. Logged when the state changes. See **Queue wake-ups**. |
 | `run.smart` | Smart mode: `engage`, `clarify` or `silent` (`smart_declined`, `smart_unavailable`, `smart_timeout`). |
 | `policy.deny` | The `operation` or `reason` (`audience_unverified`) that stopped the run. |
 | `run.read` | `answered` with `chars`. `failed` with a `reason` when the read could not finish and a short notice with the run reference is queued for the requester. `cancelled` with a `reason` when the run ends without a reply, for example `policy_denied`, `authorization_lost`, `audience_unverified` or `lease_or_scope_lost`. |
@@ -781,7 +782,7 @@ For diagnostics, `plugin.discovery` reports failures to read or save metadata. `
 
 Apply migration 0041 and reapply the runtime grants in **Prepare PostgreSQL**. Upgrade all workers together before creating schedules so every worker enforces read-only turns.
 
-Workers poll PostgreSQL alongside the normal queue. No cron process or new Slack scope is required. The pending prompt is encrypted with the workspace key. Proposals and active runs follow the regular queue retention rules. A due prompt becomes a normal queued turn in the same transaction that consumes the schedule. If Hoot is offline, a wake can catch up for up to 24 hours. Check `schedule.wake` for the queued count. Zero means the scheduled turn was no longer eligible.
+Workers pick up due schedules alongside the normal queue. No cron process or new Slack scope is required. The pending prompt is encrypted with the workspace key. Proposals and active runs follow the regular queue retention rules. A due prompt becomes a normal queued turn in the same transaction that consumes the schedule. If Hoot is offline, a wake can catch up for up to 24 hours. Check `schedule.wake` for the queued count. Zero means the scheduled turn was no longer eligible.
 
 Drain pending schedules and scheduled deliveries before running `migrations/rollback/0041_thread_wakes.sql` in a transaction.
 
@@ -824,6 +825,18 @@ It needs no new runtime table grants. Interactive choices use the same Slack DM 
 Stop newer replicas before `migrations/rollback/0061_structured_plugin_choices.sql`; the
 rollback cancels pending choices and preserves ordinary URL sign-in continuations.
 
+
+### Queue wake-ups (0095)
+
+Apply migration 0095 before starting this build. It needs no new runtime grants. Triggers on `queue_runs`, `queue_plans` and `thread_wakes` notify the PostgreSQL channel `hoot_queue` when work appears, and each process that runs workers listens on it. The payload is the workspace ID and its generation, never message content. Any role that can connect to the database can listen on or notify this channel, so a notification only prompts the normal claim and authorizes nothing.
+
+A listening worker wakes on a notification, at the time delayed work becomes due (a retry, a scheduled reply, an expired lease or proposal, a paced plan update) and every 5 seconds as a fallback. Idle workers no longer query PostgreSQL every 400 ms.
+
+The listener keeps one PostgreSQL connection per process, outside the pool of at most 12. Allow 13 connections for each process that runs workers. `HOOT_ROLE=scheduler` runs no workers and uses the pool alone.
+
+Notifications need a session-level connection. A transaction-pooling proxy, such as PgBouncer in transaction mode, accepts `LISTEN` and then delivers nothing. Every 30 seconds Hoot sends a notification through the pool and expects it at the listener within 5 seconds. Until the first one arrives, and whenever the listener is disconnected or stops hearing them, workers poll every 400 ms as before and the listener reconnects with a backoff of up to 30 seconds. After reconnecting, one claim pass covers the notifications it missed. Check `queue.listen` in the logs: `outcome="listening"` means wake-ups work, and a lasting `outcome="polling" reason="probe_timeout"` means `DATABASE_URL` goes through a proxy that cannot deliver them.
+
+To roll back, stop every replica of the newer build. Then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0095_queue_notify.sql) with `psql -1` as the migration role before you start the older binary. Older binaries poll and never listen.
 
 ### Native MCP follow-up tool suggestions
 

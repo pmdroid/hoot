@@ -2,6 +2,7 @@
 //! None of these functions holds a database lock across a provider call.
 mod budget;
 pub(crate) mod edits;
+pub mod events;
 pub mod history;
 mod lease;
 pub(crate) mod wakes;
