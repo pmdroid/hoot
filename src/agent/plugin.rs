@@ -826,6 +826,7 @@ impl Catalog {
             imports: Default::default(),
             remote: Default::default(),
             remote_selected: Default::default(),
+            remote_recent: Default::default(),
             native: Default::default(),
             native_used: Default::default(),
             native_activity: Default::default(),
@@ -1128,6 +1129,8 @@ pub(crate) struct Offer {
     skills: skills::Run,
     remote: Mutex<HashMap<String, Arc<remote::Route>>>,
     remote_selected: Mutex<HashSet<String>>,
+    /// Host-recorded (plugin, route) pairs used earlier in the thread.
+    remote_recent: Mutex<Vec<(String, String)>>,
     native: Mutex<HashMap<String, Arc<native::Native>>>,
     native_used: std::sync::atomic::AtomicBool,
     native_activity: Mutex<native::Activity>,

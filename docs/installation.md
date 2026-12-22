@@ -88,6 +88,27 @@ GRANT EXECUTE ON FUNCTION hoot_native_mcp_record_tool(uuid, uuid, uuid, text),
 
 Keep the runtime role separate from the schema owner. Do not give `hoot_app` direct access to `native_mcp_run_reads` or `native_mcp_delivery_reads`: host functions enforce the current run and lease before reading or recording those receipts.
 
+### Rolling back a migration
+
+At startup Hoot compares the migrations recorded in the database with the ones built into the executable and stops with `Migration mismatch` on any difference. To return to an older executable, undo the newer migrations first:
+
+1. Back up PostgreSQL and stop every replica of the newer release. Drain queued work where the notes for a migration ask for it.
+2. As the migration role, run the script in `migrations/rollback` for each migration the older executable does not have, newest first, in one transaction. Every migration has a script of the same name. For example, to return to the release before 0088:
+
+   ```sh
+   psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -1 \
+     -f migrations/rollback/0089_image_generation.sql \
+     -f migrations/rollback/0088_native_mcp_preview_actors.sql
+   ```
+
+3. Reapply the runtime grants of the older release, then start the older executable.
+
+Each script restores the schema of the migration before it and removes its own row from `_sqlx_migrations`, so the older executable finds exactly the migrations it was built with. The scripts do not open a transaction of their own. Always pass `-1`: with it, a script that fails changes nothing, and neither do the other scripts of the same run. The comment at the top of a script says what it discards, and some scripts refuse to run until pending work is drained or a setting is changed. A rollback does not bring back data that the migration or the script removed; restore the backup if you need it.
+
+The older executable also checks its bundled plugins. If a bundled plugin changed between the two releases and is enabled, the older executable stops with `unapproved embedded upgrade`. Disable that plugin in the newer release before you roll back. It stays disabled under the older executable, which cannot run the newer bundle, until you upgrade again. Never edit database pins by hand.
+
+`tests/check-rollbacks.sh` checks every script against a disposable PostgreSQL server, and CI runs it for every change. It compares schemas and migration records in an empty database. It does not check what a script does to stored rows.
+
 ### Upgrading to named function privileges
 
 Migration 0090 changes who may call four functions that run with the schema owner's rights: `hoot_native_mcp_live_read`, `hoot_native_mcp_record_read`, `hoot_native_mcp_delivery_read` and `hoot_configured_mcp_origins`. Until now every database role could call them. After the migration only the schema owner and the roles named in the grant block above can. The migration changes no table and no data.
@@ -254,7 +275,7 @@ Reapply the database grants above, which now include the three tables, before se
 
 Hoot stores one encrypted `MEMORY.md` body per active channel and one private body per verified direct message. There are no entry rows, per-entry metadata, or background learning and consolidation. Conversation summaries still belong to individual threads.
 
-Drain queued work and stop the older replicas before applying migration 0052 with `hoot migrate`. Repeat the runtime grants for `memory_documents` and `memory_dm_receipts`, and keep the same encryption key and key ID on every replica. Start the new replicas together. The new documents start empty intentionally. The new runtime does not import or read legacy entries, and the upgrade does not delete their historical ciphertext. Keep database snapshots and installation keys protected; don't restore an older binary against the upgraded schema without first verifying a compatible backup and rollback procedure on an isolated database.
+Drain queued work and stop the older replicas before applying migration 0052 with `hoot migrate`. Repeat the runtime grants for `memory_documents` and `memory_dm_receipts`, and keep the same encryption key and key ID on every replica. Start the new replicas together. The new documents start empty intentionally. The new runtime does not import or read legacy entries, and the upgrade does not delete their historical ciphertext. Keep database snapshots and installation keys protected; don't restore an older binary against the upgraded schema without first verifying a compatible backup and rollback procedure on an isolated database. `migrations/rollback/0052_memory_documents.sql` drops both tables and every stored document.
 
 From **Memory**, choose a channel to view the Markdown. A channel you can access appears even when its document is empty. Authorized edits replace the body at its current revision. If a concurrent edit wins, reload and reconcile before saving. Keep requester-only results and secrets out of shared Markdown. DMs are never shown on the shared dashboard. A memory document is context, not permission to use a tool or take an action.
 
@@ -273,7 +294,7 @@ Remove `MIGRATION_DATABASE_URL` from the runtime environment. Hoot rejects it on
 
 ## 3. Configure the service
 
-The repository's `.env.example` lists every variable. Inject values into the Hoot process through your service manager. Hoot reads the environment at startup and does not load dotenv files.
+The repository's `.env.example` lists every variable that configures the `hoot` commands. Optional ones are commented out. Inject values into the Hoot process through your service manager. Hoot reads the environment at startup and does not load dotenv files.
 
 | Runtime variable | What to set |
 | --- | --- |
@@ -753,7 +774,7 @@ Migration 0049 adds workspace and channel network rule tables plus content-free 
 
 Apply 0049 with `hoot migrate` and reapply the runtime grants in **Prepare PostgreSQL**.
 
-Apply migration 0053 with all older replicas stopped; it needs no new runtime table grants. Do not roll back to an older binary while any channel uses Block all: the old binary would inherit workspace rules instead of enforcing the block. Replace those controls with an equivalent restriction before rolling back.
+Apply migration 0053 with all older replicas stopped; it needs no new runtime table grants. Do not roll back to an older binary while any channel uses Block all: the old binary would inherit workspace rules instead of enforcing the block. Replace those controls with an equivalent restriction before rolling back. `migrations/rollback/0053_channel_network_modes.sql` refuses to run while a channel uses Block all.
 
 The broker checks the actual outbound origin before every send and allowed text redirect hop, including retries and hosted MCP, against live rules. OAuth sign-in and installation traffic stay separate and continue to use their existing reviewed destinations. Admin previews show affected plugins and channels; committing requires the current policy revision, so a stale preview cannot overwrite a newer change. Audit rows contain only fixed outcomes/reasons, actor, revision and safe references, never URLs or payloads.
 
@@ -776,8 +797,9 @@ rollback cancels pending choices and preserves ordinary URL sign-in continuation
 ### Native MCP follow-up tool suggestions
 
 Migration 0082 keeps up to three hashes of tools used per authorized native read
-run. A follow-up can reserve one slot inside the existing discovery limit for
-a prior tool from the same requester and exact reviewed connection. Hoot only
+run. A follow-up keeps up to four slots inside the existing discovery limit for
+prior tools: native reads from the same requester and exact reviewed connection,
+and installed MCP routes that the host recorded in the same thread. Hoot only
 uses a confirmed, retained turn; forgetting it, revoking its grant, changing the
 scope, or rotating the connection removes the suggestion. The tool still has to
 pass the current run's full read checks. The hint cannot execute the tool by itself.

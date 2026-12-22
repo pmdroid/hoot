@@ -15,6 +15,10 @@ use rig::{
 pub(super) const SEARCH: &str = "hoot_find_mcp_tools";
 const DISCOVERY_ROUNDS: usize = 6;
 pub(super) const ACTIVE_LIMIT: usize = 8;
+// Tools used earlier in the thread keep at most this many slots.
+const CONTINUITY: usize = 4;
+// Host-recorded routes from earlier answers in the thread.
+const RECENT_ROUTES: usize = 6;
 const CATALOG_LIMIT: usize = 512;
 
 #[derive(Deserialize)]
@@ -49,6 +53,14 @@ pub(super) struct Route {
 }
 
 impl Route {
+    /// The route as the host records a successful call to it.
+    fn recorded(&self) -> String {
+        match &self.selection {
+            Some((via, _)) => format!("{} → {via} / {}", self.dispatcher, self.name),
+            None => format!("{} → {}", self.dispatcher, self.name),
+        }
+    }
+
     fn wrap(&self, args: Value) -> Option<Value> {
         if !self.schema.check(&args) {
             return None;
@@ -191,13 +203,29 @@ impl VectorStoreIndex for Index {
         let words = rank::tokens(&req.query().chars().take(4096).collect::<String>());
         let routes = self.0.remote.lock().unwrap();
         let native = self.0.native.lock().unwrap();
-        // At most one already-approved native read gets a continuity slot.
-        // This is not an invocation or grant and cannot displace an explicit
-        // selection. The rest of the cap is still filled only by BM25 hits.
-        let recent = native
+        // Tools that ran earlier in the thread keep bounded continuity slots
+        // ahead of BM25. Only routes in this run's live offer qualify, so a
+        // hint is never an invocation or grant and cannot displace an
+        // explicit selection.
+        let mut recent: Vec<_> = native
             .iter()
-            .filter_map(|(id, route)| route.recent_priority.map(|rank| (id.as_str(), rank)));
-        add_recent_native(&mut result, limit, recent);
+            .filter_map(|(id, route)| route.recent_priority.map(|rank| (rank, id.as_str())))
+            .collect();
+        recent.sort_unstable();
+        let used = self.0.remote_recent.lock().unwrap();
+        let remote = used.iter().filter_map(|(plugin, recorded)| {
+            let mut matches = routes
+                .iter()
+                .filter(|(_, route)| &route.plugin == plugin && &route.recorded() == recorded)
+                .map(|(id, _)| id.as_str());
+            let id = matches.next()?;
+            matches.next().is_none().then_some(id)
+        });
+        add_recent(
+            &mut result,
+            limit,
+            recent.into_iter().map(|(_, id)| id).chain(remote),
+        );
         let documents = routes
             .iter()
             .map(|(id, route)| (id.as_str(), &route.document))
@@ -221,36 +249,92 @@ impl VectorStoreIndex for Index {
     }
 }
 
-fn add_recent_native<'a>(
+/// Add continuity candidates, most recent first, within the live cap.
+fn add_recent<'a>(
     result: &mut Vec<VectorSearchIdResult>,
     limit: usize,
-    offered: impl Iterator<Item = (&'a str, usize)>,
+    candidates: impl Iterator<Item = &'a str>,
 ) {
-    if result.len() >= limit {
-        return;
-    }
-    let candidate = offered
-        .filter(|(id, _)| !result.iter().any(|item| item.id == *id))
-        .min_by(|(left, a), (right, b)| a.cmp(b).then(left.cmp(right)));
-    if let Some((id, _)) = candidate {
+    let mut added = 0;
+    for id in candidates {
+        if result.len() >= limit || added == CONTINUITY {
+            return;
+        }
+        if result.iter().any(|item| item.id == id) {
+            continue;
+        }
         result.push(VectorSearchIdResult {
             id: id.to_owned(),
             score: f64::MAX / 2.0,
         });
+        added += 1;
     }
 }
 
 #[test]
-fn native_followup_hint_respects_current_offer_and_limit() {
-    let mut result = Vec::new();
+fn recent_tools_respect_current_offer_and_limits() {
+    let mut result = vec![VectorSearchIdResult {
+        id: "selected".into(),
+        score: f64::MAX,
+    }];
     // A revoked or cross-thread hint cannot produce an entry because this
-    // input contains only the current live offer with matched DB hints.
-    add_recent_native(&mut result, 2, [("visible", 1), ("second", 2)].into_iter());
-    assert_eq!(result.len(), 1);
-    assert_eq!(result[0].id, "visible");
-    add_recent_native(&mut result, 1, [("would_exceed_cap", 0)].into_iter());
-    add_recent_native(&mut result, 2, std::iter::empty());
-    assert_eq!(result.len(), 1);
+    // input contains only the current live offer with matched host records.
+    let ids = ["selected", "a", "a", "b", "c", "d", "e"];
+    add_recent(&mut result, 8, ids.into_iter());
+    let names: Vec<_> = result.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(names, ["selected", "a", "b", "c", "d"]);
+    add_recent(&mut result, 5, ["would_exceed_cap"].into_iter());
+    assert_eq!(result.len(), 5);
+    let mut small = Vec::new();
+    add_recent(&mut small, 2, ids.into_iter());
+    assert_eq!(small.len(), 2);
+}
+
+#[tokio::test]
+async fn native_reads_used_earlier_stay_offered_for_an_unrelated_followup() {
+    let offer = Arc::new(Offer::default());
+    {
+        let mut native = offer.native.lock().unwrap();
+        for (id, name, recent) in [
+            ("mcp_native_crawl", "crawling_exa", Some(1)),
+            ("mcp_native_search", "web_search_exa", Some(0)),
+            ("mcp_native_code", "get_code_context_exa", None),
+        ] {
+            native.insert(
+                id.into(),
+                Arc::new(native::Native::fixture("Exa", name, recent)),
+            );
+        }
+    }
+    offer
+        .remote_selected
+        .lock()
+        .unwrap()
+        .insert("explicit".into());
+    let request = |query: &str| {
+        VectorSearchRequest::builder()
+            .query(query)
+            .samples(ACTIVE_LIMIT as u64)
+            .build()
+    };
+    let index = Index(offer.clone());
+    let ids =
+        |found: Vec<VectorSearchIdResult>| found.into_iter().map(|r| r.id).collect::<Vec<_>>();
+    // The explicit selection comes first; both prior reads follow by recency.
+    assert_eq!(
+        ids(index.top_n_ids(request("and then?")).await.unwrap()),
+        ["explicit", "mcp_native_search", "mcp_native_crawl"]
+    );
+    // BM25 still fills the remaining slots.
+    assert_eq!(
+        ids(index.top_n_ids(request("code context")).await.unwrap()),
+        [
+            "explicit",
+            "mcp_native_search",
+            "mcp_native_crawl",
+            "mcp_native_code"
+        ]
+    );
 }
 
 // Keep the live server handle in the hook, never inside a registered
@@ -269,7 +353,9 @@ impl Refresh {
         dispatch: Option<Dispatch>,
         reads: Reads,
         cached: &[(String, String, Value)],
+        used: &[(String, String)],
     ) -> Self {
+        *offer.remote_recent.lock().unwrap() = used.iter().take(RECENT_ROUTES).cloned().collect();
         let hook = Self {
             server,
             offer,

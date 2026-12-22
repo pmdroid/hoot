@@ -1133,11 +1133,25 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     // The discovered name is distinct from the approved dispatcher.
     let login_alias = format!("mcp_example_login_{}", &digest(b"example/login")[..10]);
     // Preserve a real encrypted Rig checkpoint through both pauses.
+    // A discovered tool is offered only once the catalog search selects it.
     p.providers.choices.lock().unwrap().extend([
         batch(&[("example_list", json!({}))]),
+        batch(&[("hoot_find_mcp_tools", json!({"query":"login"}))]),
         batch(&[(&login_alias, json!({}))]),
     ]);
     spawned(&worker, &job).await?;
+    {
+        let prompts = p.providers.prompts.lock().unwrap();
+        let offered = |n: usize| {
+            prompts[n]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["function"]["name"] == login_alias.as_str())
+        };
+        let last = prompts.len() - 1;
+        assert!(!offered(last - 1) && offered(last));
+    }
     let send = queue::claim(&worker).await?.unwrap();
     assert!(queue::mark_sending(&worker, &send).await?);
     queue::confirm(&worker, &send, "100.000002").await?;
@@ -1331,6 +1345,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     let search = format!("mcp_example_search_{}", &digest(b"example/search")[..10]);
     p.providers.choices.lock().unwrap().extend([
         batch(&[("example_list", json!({}))]),
+        batch(&[("hoot_find_mcp_tools", json!({"query":"lookup search"}))]),
         batch(&[(&lookup, json!({}))]),
         batch(&[(&search, json!({}))]),
         smart_reply("Both reads completed."),
@@ -1377,7 +1392,9 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
                 .execute(&db)
                 .await?;
         }
-        let mut follow = question(n, "U1", "Which tool should I use?");
+        // Remembered catalog entries are retrieval-only: a follow-up is
+        // offered an alias when its own words match a still-known tool.
+        let mut follow = question(n, "U1", "Which lookup or search tool should I use?");
         follow.mention = true;
         follow.ts = format!("300.{n:06}");
         if !same_thread {
@@ -1475,11 +1492,63 @@ async fn embedded_upgrade_rejects_unknown_planner_atomically(db: PgPool) -> Resu
 
     let error = initialize(&app).await.unwrap_err().to_string();
     assert!(error.contains("unapproved embedded upgrade") && error.contains(&previous));
+    // The message names the toolchain, because another Bun release alone
+    // changes the planner bytes.
+    assert!(error.contains(concat!("with Bun ", env!("HOOT_BUILD_BUN"), ";")));
     let installed: Vec<(String, i64, String)> =
         sqlx::query_as("SELECT digest,revision,state FROM plugin_installations")
             .fetch_all(&db)
             .await?;
     assert_eq!(installed, vec![(previous, 1, "enabled".into())]);
+    Ok(())
+}
+
+/// What the rollback notes rely on: an older binary starts beside a disabled
+/// plugin whose planner it does not know, leaves that record alone and
+/// cannot enable it.
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn embedded_upgrade_leaves_a_disabled_unknown_planner_disabled(db: PgPool) -> Result<()> {
+    let app = App::new(db.clone(), fixtures::config())?;
+    let team = &app.config.team_id;
+    sqlx::query("INSERT INTO workspace(team_id,generation) VALUES ($1,$2)")
+        .bind(team)
+        .bind(app.config.generation)
+        .execute(&db)
+        .await?;
+    let mut newer: Value =
+        serde_json::from_slice(include_bytes!("../../tests/fixtures/sentry-8ed7874.json"))?;
+    newer["plugin.js"] = json!("/* a build this binary does not know */");
+    let payload = serde_json::to_vec(&newer)?;
+    let unknown = digest(&payload);
+    sqlx::query("INSERT INTO plugin_versions(team_id,plugin_id,digest,payload,publisher,release,source,reviewed,approval)
+        VALUES ($1,'sentry',$2,$3,'embedded',$2,'embedded',true,'null')")
+        .bind(team).bind(&unknown).bind(payload).execute(&db).await?;
+    sqlx::query("INSERT INTO plugin_installations SELECT team_id,plugin_id,digest,1,1,'disabled' FROM plugin_versions")
+        .execute(&db).await?;
+
+    initialize(&app).await?;
+    let sentry = "SELECT digest,revision,state FROM plugin_installations WHERE plugin_id='sentry'";
+    let installed: (String, i64, String) = sqlx::query_as(sentry).fetch_one(&db).await?;
+    assert_eq!(installed, (unknown.clone(), 1, "disabled".into()));
+    let error = crate::registry::apply(
+        &app,
+        &json!({"plugin":"sentry","action":"enable","expected":1,"actor":"admin"}).to_string(),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("incompatible embedded version"), "{error}");
+    let installed: (String, i64, String) = sqlx::query_as(sentry).fetch_one(&db).await?;
+    assert_eq!(installed, (unknown, 1, "disabled".into()));
+    assert!(
+        crate::registry::load(&app, None)
+            .await?
+            .tools
+            .registry
+            .get("sentry")
+            .is_err()
+    );
     Ok(())
 }
 
@@ -1628,13 +1697,34 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
         smart_reply("Done."),
     ]);
     p.ask(3, "U2", "Check bc-first run-one").await?;
-    let before = p.providers.prompts.lock().unwrap().len();
+    // The status read reached the model with the pull request it reported.
+    let before = {
+        let prompts = p.providers.prompts.lock().unwrap();
+        assert!(
+            prompts.last().unwrap()["messages"]
+                .to_string()
+                .contains("example/docs/pull/45")
+        );
+        prompts.len()
+    };
+    // Notes are saved only on an explicit request that opens the message, and
+    // that turn works on the channel document alone: a note that mentions an
+    // agent link offers no Cursor tool and starts no agent.
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("memory_read", json!({}))]),
+        batch(&[(
+            "memory_write",
+            json!({"revision":0,"markdown":"This agent link works: https://cursor.com/agents/bc-123"}),
+        )]),
+        smart_reply("Saved to MEMORY.md."),
+    ]);
     p.ask(
         4,
         "U2",
-        "this url works <https://cursor.com/agents/bc-123> remember this",
+        "remember this url works <https://cursor.com/agents/bc-123>",
     )
     .await?;
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
     assert!(
         p.slack
             .sent
@@ -1643,15 +1733,30 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
             .last()
             .unwrap()
             .3
-            .contains("Note saved")
+            .contains("Saved to MEMORY.md.")
+    );
+    let scope = crate::notes::Scope::channel(&p.app, "C1").unwrap();
+    let mut conn = p.app.db.acquire().await?;
+    let doc = scope.read(&p.app, &mut conn).await.unwrap();
+    assert_eq!(
+        (doc.revision, doc.markdown.as_str()),
+        (1, "This agent link works: https://cursor.com/agents/bc-123")
     );
     let prompts = p.providers.prompts.lock().unwrap();
-    assert!(
-        prompts.last().unwrap()["messages"]
-            .to_string()
-            .contains("example/docs/pull/45")
-    );
-    assert_eq!(prompts.len(), before);
+    assert_eq!(prompts.len(), before + 3);
+    for request in &prompts[before..before + 2] {
+        let names: Vec<_> = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"memory_write"), "{names:?}");
+        assert!(
+            names.iter().all(|name| name.starts_with("memory_")),
+            "{names:?}"
+        );
+    }
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret-cursor"));
     server.abort();
     Ok(())

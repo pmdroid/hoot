@@ -9,4 +9,8 @@
 DROP TABLE plugin_write_receipts;
 DROP TABLE plugin_grants;
 DROP TABLE plugin_oauth_state;
-DELETE FROM _sqlx_migrations WHERE version = 21;
+DO $$ BEGIN
+    IF to_regclass('_sqlx_migrations') IS NOT NULL THEN
+        DELETE FROM _sqlx_migrations WHERE version = 21;
+    END IF;
+END $$;

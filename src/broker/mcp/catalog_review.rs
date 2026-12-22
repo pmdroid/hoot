@@ -35,6 +35,13 @@ pub(crate) struct Reviewed<'a> {
     access: &'static str,
 }
 
+impl Reviewed<'_> {
+    /// An explicitly reviewed read's name, for policy validation.
+    pub(crate) fn read_name(&self) -> Option<&str> {
+        (self.access == "read").then_some(self.tool.name.as_str())
+    }
+}
+
 pub(crate) fn select<'a>(
     catalog: &'a [Tool],
     selection: Selection,
