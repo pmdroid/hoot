@@ -168,18 +168,7 @@ async fn canonical_workspace_root_and_exact_read_fail_closed() {
 }
 
 async fn admitted(db: PgPool, text: String) -> (App, Job, Arc<fixtures::FakeSlack>) {
-    let mut app = fixtures::app(db).await;
-    let slack = Arc::new(fixtures::FakeSlack::default());
-    app.slack = slack.clone();
-    sqlx::query("UPDATE workspace SET active=true,reply_mode='threads',channel='C1',linear_scope='workspace',linear_key_revision=1,model='google/flash',tools=true")
-        .execute(&app.db).await.unwrap();
-    crate::settings::fixture_connection(&app, "linear")
-        .await
-        .unwrap();
-    fixtures::activate_channel(&app).await;
-    sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources)
-        SELECT team_id,generation,'C3','other',true,scope_revision+1,reply_mode,pending_sources FROM workspace")
-        .execute(&app.db).await.unwrap();
+    let (app, slack, _) = crate::pilot::handoff_app(db).await.unwrap();
     let event = Event {
         team_id: "T1".into(),
         event_id: "E1".into(),
@@ -353,7 +342,7 @@ async fn transfer(db: PgPool, cross: bool) -> anyhow::Result<()> {
     };
     if cross {
         sqlx::query("INSERT INTO channel_grants(team_id,generation,channel,scope_revision,plugin_id,connection_id,operation,resource,approved,connection_revision)
-            SELECT team_id,generation,channel,scope_revision,'datadog','extra','read','{}',true,1 FROM channel_settings WHERE channel='C3'")
+            SELECT team_id,generation,channel,scope_revision,'http_fixture','extra','read','{}',true,1 FROM channel_settings WHERE channel='C3'")
             .execute(&app.db).await?;
     }
     let prior = Event {
