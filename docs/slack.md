@@ -60,6 +60,8 @@ Slack's native agent indicator reports running, suspended, or clear; the checkli
 
 Short answers stay in one reply. Long answers continue in the same thread, with up to four 3,000-character sections per post. Replies are quiet by default. Hoot can choose to mention the verified requester once on the first post when their attention is needed. Hoot waits for confirmation before scheduling the next part and rechecks access each time. A rate limit retries that part. An uncertain write waits for a verified Slack echo. Earlier posts remain visible if access changes, but only a fully confirmed answer enters shared history.
 
+If Hoot cannot finish a request, it first repeats the request when the failure is temporary and no tool has run. Otherwise it posts one short notice in the thread that ends with `Reference:` and the first characters of the run ID. The notice says when earlier steps may already have run, so check before asking again. A request whose attempts all ended without a result, for example during repeated restarts, gets the same kind of notice within a couple of minutes of the last attempt. Hoot stays silent when the requester's access was denied, was removed or can no longer be verified. See Automatic retries in the [OpenRouter guide](openrouter.md).
+
 ### HTTP setup and rollback
 
 1. Install the app with its bot scopes first. Set the installation variables in section 3 and `SLACK_TRANSPORT=http`. Inject the [signing secret](https://docs.slack.dev/authentication/verifying-requests-from-slack/) from your secret manager. Keep it separate from the OIDC client secret. Never log signatures, bodies or response URLs. Synchronize clocks within five minutes.
@@ -78,13 +80,17 @@ Use a test app with the same region, proxy, database, worker count, model, chann
 
 ### Channel and private memory
 
-Each active channel has one `MEMORY.md`. Ask Hoot explicitly to add or revise information in that document, or open **Memory** on the channel dashboard to read the Markdown directly. A save updates the document itself, not a separate entry. Keep secrets and private results out of shared memory. The document cannot grant permissions, override a user's request, or approve a tool call.
+Each active channel has one `MEMORY.md`. Ask Hoot explicitly to add or revise information in that document, or open **Memory** on the channel dashboard to read the Markdown directly. When you ask in Slack, Hoot only drafts the change. It shows you the exact lines it would remove and add, and nothing is saved until you choose **Save to memory** within ten minutes. Only the person who asked can approve, and the draft is refused if the document changed in the meantime. Scheduled tasks and triggers cannot change memory. A save updates the document itself, not a separate entry. **Memory** lists recent changes with who saved or approved each one. Keep secrets and private results out of shared memory. Hoot gives the document to the model as quoted notes: it cannot grant permissions, override a user's request, or approve a tool call, and a request written inside it is not followed.
 
 To enable private DM memory, enable the Messages tab and user messages in **App Home**, add `im:history`, subscribe to the bot event `message.im`, and reinstall the app. Try `show MEMORY.md`, `append to MEMORY.md: …`, or `replace MEMORY.md: …` in a one-to-one DM with Hoot. The document belongs to that verified user and exact DM. It is not shown in channel memory or the shared dashboard.
 
 ### Approving a change
 
 With `im:write`, Hoot sends the approval card as a persistent direct message to the requester and links to the original thread. The channel does not receive the proposed details. If the app cannot open the requester’s DM, Hoot uses a requester-only ephemeral message in the original thread instead. Hoot does not fall back after an uncertain send.
+
+Hoot writes the card for an app's write itself, from the call that is waiting: the app and tool, every argument, the target Hoot resolved and, where it is known before approval, the request that will be sent. Long values are clipped with a visible marker and a count, and extra fields are counted, never dropped silently. Text an app supplies appears only under **Note from the app (not verified by Hoot)**. Slack shows the card as plain text, so nothing in it renders as formatting, a link or a mention.
+
+The card is bound to a fingerprint of that call. When the requester approves, Hoot recomputes the fingerprint from what is stored and from the request the app is about to send. If either differs from what the card showed, nothing is changed, the card says the action no longer matches and the requester asks for a fresh proposal. Cards posted by an older Hoot version carry no fingerprint and are refused the same way for the ten minutes they could still be approved.
 
 Only the requester can approve or cancel within ten minutes. Hoot verifies the original workspace, channel, thread, access and exact card receipt on every decision. Another person in the thread, including an admin, cannot approve on the requester’s behalf. An admin who requested an action may still use the channel policy controls on their own private card, when available.
 
@@ -132,7 +138,7 @@ printf 'Authorization: Bearer %s\n' "$SLACK_BOT_TOKEN" |
 1. Run `hoot check` with the runtime environment. Both modes verify the bot, workspace and app identity. Only fresh Socket Mode installations open a probe connection. Verify HTTP reachability and the secret with Slack’s challenge.
 2. If Hoot is not already running, start one instance with `hoot serve`. Hoot starts paused on first setup.
 3. Open your HTTPS dashboard, select **Sign in with Slack** in the installed workspace and choose **Claim ownership**. The first eligible person to confirm becomes Hoot owner. Signing in alone leaves the claim open.
-4. Under **Apps**, test and save [OpenRouter](openrouter.md) and at least one of [Sentry](sentry.md), [Linear](linear.md) or [Datadog](datadog.md). Choose data appropriate for the entire channel.
+4. Under **Apps**, test and save [OpenRouter](openrouter.md) and at least one of [Linear](linear.md) or a native MCP server such as [Datadog](datadog.md). Choose data appropriate for the entire channel.
 5. Invite Hoot to a public internal channel. Hoot posts a setup link addressed to Hoot admins. The link preselects the channel after Slack sign-in. It grants no permissions. If the message is missing, open **Activation** and use **Add channel** or enter the channel ID. Hoot verifies Slack membership again.
 6. Review the audience, select sources and choose **Activate Hoot**. Repeat for additional channels. Each channel starts in Mentions mode and gets its own thread context, proposals and source approvals. The model and service accounts are workspace-wide. New connections await approval in each active channel.
 
@@ -142,7 +148,7 @@ To add a dashboard admin, the Hoot owner copies the member ID from the person’
 
 ## 5. Verify in Slack
 
-This test shares real results with the channel and may incur OpenRouter charges. Send a new message using a real mention from Slack's picker, using a connected app. With a tool-capable model, try `@Hoot what's still open for the Engineering team in Linear?` or `@Hoot which Datadog monitors are alerting?` Expect one reply addressed to you in that thread. Have another active workspace member ask a follow-up in the same thread without mentioning Hoot. In Mentions mode expect no response to that follow-up. In Smart mode, check that a simple “thanks” gets no reaction or reply. Mention Hoot for a direct answer.
+This test shares real results with the channel and may incur OpenRouter charges. Send a new message using a real mention from Slack's picker, using a connected app. With a tool-capable model, try `@Hoot what's still open for the Engineering team in Linear?` Expect one reply addressed to you in that thread. Have another active workspace member ask a follow-up in the same thread without mentioning Hoot. In Mentions mode expect no response to that follow-up. In Smart mode, check that a simple “thanks” gets no reaction or reply. Mention Hoot for a direct answer.
 
 Use **Pause Hoot** to stop new questions and block queued replies. An existing admin session can pause during a Slack outage. Messages already sent to Slack cannot be recalled.
 
@@ -179,12 +185,13 @@ Hoot formats short headings, bold and italic text, lists, inline code and fenced
 ## Work in a shared channel
 
 - Ask `@Hoot search this channel for checkout` or `@Hoot summarize recent channel messages`. The bot reads one recent history page with up to 100 top-level messages in the configured channel. It returns up to ten matching human posts of 400 characters each to OpenRouter. It skips edits and bot posts. This search can surface posts outside the current thread. No user search token is required.
-- Use `@Hoot be quiet` and `@Hoot resume` for the current thread. While quiet, Hoot answers direct mentions. Thread settings expire with inactive thread data.
+- A Hoot admin can use `@Hoot be quiet` and `@Hoot resume` for the current thread. While quiet, Hoot answers direct mentions. Thread settings expire with inactive thread data.
 - **Mentions** is the default for new installations and newly selected channels. Upgrades preserve the existing channel’s mode. Mention Hoot on each message, including follow-ups.
 - With a tool-capable model, ask in your own words. For example, `@Hoot read all messages in this channel` requests **Smart** mode. Hoot uses `slack_set_response_mode` for ongoing participation. For one-time history requests, `slack_read_channel` takes no arguments and `slack_search_messages` accepts a nonblank substring of up to 100 UTF-8 bytes. A Hoot admin must request and confirm the change in the same thread. Text-only models support the fixed fallback `@Hoot follow this channel`. Once enabled, eligible human posts and replies in the approved channel go to the selected OpenRouter model even without a mention. Hoot decides whether it can help before reacting or running tools. Hoot answers the requester’s next reply to a draft, offer, question or action result. A short reply such as “yes” continues the conversation and cannot approve a pending action. In channels with authorized write tools, Hoot can ask a brief question when it is unclear whether someone is requesting an action. Invalid decisions and triage failures stay silent. Direct mentions bypass this decision. Quiet threads still require a mention.
 - Reply `@Hoot stop` in the same thread to cancel your latest queued or running request. In a mode that accepts follow-ups, `stop` also works. This leaves teammates’ requests, other threads, watches and channel settings alone. It cannot undo a provider action or Slack delivery already sent. Use the private Cancel button for pending approval or sign-in prompts.
-- Any eligible member can say `stop reading this channel` as a standalone request. Hoot switches to **Mentions** without confirmation when the tool matches this direct request and cancels pending unmentioned replies. It skips ordinary posts before queueing or inference. Slack still sends events to the bot. Explicitly requested issue watches continue, and a mention can still request a channel history lookup.
-- With a tool-capable model, ask `@Hoot only answer when tagged` to propose mentions only. An admin can ask `@Hoot keep an eye on this channel and jump in when useful`, `@Hoot respond to every message in this channel` (**All**) or `@Hoot switch back to thread follow-ups` (**Threads**, 30 minutes after each accepted question). Confirm the proposal in the same thread within ten minutes. Smart and All can increase costs. Review the mode before activation.
+- Only a Hoot admin can change a channel’s mode. The same rule applies in Slack and in the dashboard, so a member who is not an admin gets an admin-only answer in both places and the mode stays as it was.
+- A Hoot admin can say `stop reading this channel` as a standalone request. Hoot switches to **Mentions** without confirmation when the tool matches this direct request and cancels pending unmentioned replies. It skips ordinary posts before queueing or inference. Slack still sends events to the bot. Explicitly requested issue watches continue, and a mention can still request a channel history lookup.
+- With a tool-capable model, an admin can ask `@Hoot only answer when tagged` to propose mentions only, or `@Hoot keep an eye on this channel and jump in when useful`, `@Hoot respond to every message in this channel` (**All**) or `@Hoot switch back to thread follow-ups` (**Threads**, 30 minutes after each accepted question). Confirm the proposal in the same thread within ten minutes. Smart and All can increase costs. Review the mode before activation.
 - Ask `@Hoot which apps are connected?` to check status. Hoot admins can ask to test an existing connection, get setup instructions or disconnect a data source. Confirming disconnection deletes the credential and immediately pauses Hoot, including its confirmation reply. Review the dashboard and reactivate. Manage app credentials in Apps. Disconnecting leaves separately saved app configuration in place. Never paste them in Slack.
 
 ## Mockups and diagrams
@@ -213,6 +220,23 @@ Hoot accepts one balanced static fragment up to 20 levels deep and 16 KB before 
 A page mockup may add one stylesheet of up to 8 KB and name a screen: phone (390 × 844) or desktop (1440 × 900). The stylesheet takes class and element selectors, `:first-child`, `:last-child` and `:nth-child()`, the same declarations as inline styles, flexbox, grid and `@media` width and height queries. It has no ids, attribute selectors, quotes, `!important`, variables, URLs, fixed positioning or animation. Fonts are the ones installed on the host. A page is captured from the top for up to three screens. After the render Hoot tells the model the page width and height, whether the page overflows sideways and whether the picture was cut off. The model may then send one corrected page. Hoot renders at most twice per request and posts only the last picture. The model may supply the alt text as one plain sentence of up to 300 characters; otherwise Hoot builds it from the page's labels.
 
 PNG capture uses a fresh sandboxed Chromium profile with JavaScript and the network off, at 1200 × 900 for a diagram or at the chosen screen for a page. Hoot stores the request, HTML and PNG encrypted with the installation key for 24 hours. Slack only receives the PNG and an opaque button value. Generated mock HTML never appears in Slack messages or logs. If a mock request ends without a render, Hoot reports that instead of pasting the source. If rendering fails, the host fails the sandbox test, mockups are off in the channel, or `files:write` is missing, Hoot keeps the explanation and includes a text flow from the visual labels in the same reply. Uploaded images follow Slack retention.
+
+## Generated images
+
+Hoot can make a picture from a text prompt, such as an illustration, an icon idea or a hero image, which the mockup renderer cannot draw. Try `@Hoot generate an image of a paper lantern on a desk`. The picture is made by an image model at OpenRouter and every picture is a paid request, so it is off until two switches are set.
+
+- **The image model.** A Hoot owner or admin opens **Apps → OpenRouter → Manage**, selects **Choose an image model**, picks one and selects **Save image model**. Hoot lists only models that can return one square PNG, and saving checks the model's listed price against the price cap. That check is free: Hoot makes no test picture. Picking **Off** turns image generation off for the whole workspace.
+- **The Image generation permission.** A Hoot admin opens **Channels**, picks the channel and turns on **Allow image generation in this channel**. It is off for every channel by default. Members see the state and cannot change it.
+
+The request follows the same rules as a mockup: it mentions Hoot or is a **Threads** follow-up, and the person's own message asks for a visual in words such as image, picture or draw. Scheduled replies and watches never get the tool. Hoot asks for no approval per picture. The person's request and the channel permission are the approval.
+
+Hoot sends OpenRouter the prompt and nothing else: no Slack files, no reference images, and no address, model or size chosen by the model. The prompt is up to 1,000 characters and can carry what the model read during the run, so it goes to the same company that already receives the run's text. The image endpoint has no `data_collection` setting, so the OpenRouter account's [privacy settings](https://openrouter.ai/settings/privacy) decide which providers may serve it. Hoot asks for one 1024 × 1024 PNG from the cheapest provider that lists a price, with fallback off, and never retries the request. One request runs at a time on each Hoot process, with up to 60 seconds, and a run that has less than 15 seconds left is refused instead.
+
+**Spend.** The workspace's OpenRouter key pays. Before each request Hoot reads the provider's listed price and refuses a picture that costs more than `HOOT_IMAGE_MICRO_USD` (USD 0.10 by default) or has no fixed price per picture. A channel gets `HOOT_IMAGES_PER_CHANNEL_DAY` pictures (20 by default) in any 24 hours. Requests the provider refused or failed without billing don't count, and requests that timed out do. After the request Hoot records the cost OpenRouter reported. A picture that cost more than the cap is still posted, because it is already paid for, and the log and the audit log record it. Keep the key's own credit limit as the outer cap.
+
+Hoot keeps the answer only when it is a PNG under 5 MB. It posts the picture in the same thread with a short caption, alt text and one button. **Regenerate** reruns the original request for the person who asked, as a new paid request that counts against both caps. There is no **Download HTML**, because a generated image has no page. The model learns only that a picture was made, never the bytes. One message gets one image request, and one visual, so a mockup and a generated image never come from the same message.
+
+When the provider refuses a prompt, fails or sends something else than a PNG, nothing is posted and Hoot says so with a fixed reason. The provider's own words never reach Slack or the logs. The picture and its prompt are stored encrypted with the installation key for 24 hours, like mockups. The switch, every allowed or refused request and a cost above the cap are written to the audit log, without the prompt. Uploaded images follow Slack retention.
 
 ## Quick checks and waiting
 
@@ -246,11 +270,21 @@ Active projects accept eligible replies after 30 minutes. Mention Hoot if Slack 
 
 ## Channel write approvals
 
-For a channel with no saved confirmation policy, Hoot can perform a requested plugin write without a second prompt if the channel already has live write access. Hoot still checks the requester, the tool and the action target. Read-only connections do not gain write access, and watches and Hoot's own administrative controls keep their separate rules.
+By default, every plugin write asks first: the requester gets a private preview and can confirm or cancel it within ten minutes. Hoot still checks the requester, the tool and the action target, read-only connections never gain write access, and watches and Hoot's own administrative controls keep their separate rules.
 
-To ask before applying changes, open **Review write approvals** in the channel's settings, turn on **Require confirmation for writes**, and save. Requesters can then confirm or cancel a private preview within ten minutes. Admins can exempt individual tools in this mode, including by choosing **Always allow in this channel** on an eligible Slack preview. Exempting a whole MCP dispatcher covers its permitted remote operations, including those used when Hoot engages in Smart mode.
+Admins can exempt individual tools in a channel, including by choosing **Always allow in this channel** on an eligible Slack preview. To let every current write run without a preview, open **Review write approvals** in the channel's settings, turn off **Require confirmation for writes**, and save. Exempting a whole MCP dispatcher covers its permitted remote operations, including those used when Hoot engages in Smart mode. Content Hoot reads during a run, such as issue text, comments or channel memory, can steer the model, so keep confirmation on in channels whose sources you do not fully trust.
 
-Previously saved confirmation policies stay in effect. Channel access or installed plugin revision changes clear individual exemptions but do not turn confirmation off. Review channel membership and tool grants before allowing writes without a prompt.
+An exemption covers a write only while the run holds nothing but the request itself. Once outside content has entered a run, every later write in that run asks first, even in a channel that allows all writes. Outside content is anything the model sees that the requester did not type in the current message:
+
+- recalled channel memory;
+- attached thread context: earlier turns and Hoot's earlier answers, the Slack thread, a thread summary, the thread's project record and remembered tool suggestions. Earlier answers carry what earlier runs read, so Hoot does not try to tell the requester's own earlier messages apart;
+- every tool result, including plugin and MCP reads, Slack history reads, memory reads, a reopened mockup, the result of an earlier write and the name of an option picked from a list. The only results that do not count are Hoot's own: the checklist, a wait, a quick check, schedule, response-mode, connection and artifact tools, the independent review and reviewed plugin guides.
+
+The current message, Hoot's instructions, reviewed tool descriptions and workspace and channel guidance are not outside content. In practice an exemption applies to the first message of a thread in a channel without saved memory, when the model writes before it reads anything. A dashboard admin can keep a tool running without a preview after outside content: under **Review write approvals**, tick it under **After outside content**. That list starts empty, also for channels saved earlier with confirmation turned off, so those channels ask again until an admin ticks the tools they trust with content from outside. **Always allow in this channel** on a preview never adds to it. The mark is set by Hoot, never by the model, and a paused run keeps it.
+
+Writes that start paid work or hand work to another agent always ask, whatever the channel allows: a tool whose reviewed declaration carries the `delegate` capability, such as starting a Cursor agent, and a Linear issue created with the Paws hand-off. They get no **Always allow in this channel** button, an existing exemption for one no longer skips the preview, and the dashboard lists them as always confirmed.
+
+Saved policies stay in effect, including channels saved earlier with confirmation turned off. Channel access or installed plugin revision changes clear individual exemptions but do not turn confirmation off. Review channel membership and tool grants before allowing writes without a prompt.
 
 Hoot stores the paused Rig conversation encrypted with the proposal in PostgreSQL. On approval the actual tool result goes back to the model. On cancellation the model receives a decline. Additional proposed changes require another approval. The follow-up stays private. If the model cannot continue after approval, Hoot adds a private notice to the receipt. Check which steps completed before repeating the request.
 
@@ -267,15 +301,29 @@ Review the time and prompt in the private approval message. A relative delay sta
 
 At the scheduled time Hoot starts a fresh turn with the available thread history and current read access. The reply goes to the original thread. Hoot cannot perform writes or create another schedule during that turn. A muted or forgotten thread, changed channel access or a requester who has lost access can prevent delivery.
 
+### Removing someone from a channel
+
+Hoot answers only people who are active workspace members and are in the channel. Before a request reads Slack history or a connected source, Hoot asks Slack whether the person who asked still qualifies. One request reuses a successful answer for up to 30 seconds, so that its parallel reads do not exhaust Slack's rate limit.
+
+For admins this means that removal is not instant for work already under way. If you remove someone from a channel, or deactivate their account, while Hoot is working on their request, that request can keep reading the channel's approved sources for up to 30 seconds. This is deliberate and has these limits:
+
+- Only a request that had already passed the check is affected. Hoot asks Slack again when it picks the request up for delivery, and for every later request from that person.
+- The window is at most 30 seconds and is not shared between requests or people.
+- It covers Slack membership only. Pausing the channel or Hoot, revoking or changing a source approval, changing a connection and disconnecting a source all take effect on the next read.
+
+To stop a request in progress without waiting for the window, choose **Pause this channel** before you remove the person. The request's next read is then refused.
+
+The dashboard has a window of the same length for pages that only display. After Slack confirms that a signed-in person is an active member, the session, workspace settings, Apps and hosted MCP lists reuse that answer for up to 30 seconds instead of asking Slack for every request. Saving a setting, approving, connecting an app, signing in and choosing admins ask Slack every time, and a refusal there ends the reuse at once. Dashboard roles are read from the database on every request, so removing a Hoot admin is never delayed.
+
 ### Audience throttling
 
-Concurrent reads in one queue lease share a successful Slack membership check for up to 30 seconds. Membership changes can take that long to affect an active read. Delivery and subsequent claims check again. Database grants, connection changes and lease checks remain live.
+Concurrent reads in one queue lease share a successful Slack membership check for up to 30 seconds, as described under Removing someone from a channel. Delivery and subsequent claims check again. Database grants, connection changes and lease checks remain live.
 
 Audience lookups retry the affected request, including the current roster page, up to three attempts within the deadline. If Slack keeps throttling, Hoot withholds the answer and attempts a private notice with the run reference. Look for `reason="slack_rate_limited"` and `notified=false` if Slack also rejected that notice.
 
 ### Channel behavior, instructions and effective access
 
-Open **Channels** from the dashboard, or follow a stable link such as `/?channel=C123&tab=general`. Authorized channel members can view channel context and edit unlocked participation or channel instructions without loading global workspace settings. Workspace owners and admins can edit workspace guidance in **Workspace settings**, change per-field locks, and inspect excluded access entries. Admins without Slack channel membership still retain setup rights but cannot see member-only channel content.
+Open **Channels** from the dashboard, or follow a stable link such as `/?channel=C123&tab=general`. Authorized channel members can view channel context and edit unlocked channel instructions without loading global workspace settings. Participation (the reply mode and its sleep window) is read-only for them: only workspace owners and admins can change it, here and in Slack. Owners and admins can also edit workspace guidance in **Workspace settings**, lock channel instructions, and inspect excluded access entries. There is no separate participation lock to set; a mode lock stored by an earlier version has no effect. Admins without Slack channel membership still retain setup rights but cannot see member-only channel content.
 
 Participation modes:
 

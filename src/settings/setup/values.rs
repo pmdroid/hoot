@@ -148,7 +148,11 @@ fn empty(value: &Value) -> bool {
         || value.as_array().is_some_and(Vec::is_empty)
 }
 
-fn check(field: &Field, value: &Value, dynamic: &mut Vec<(String, Vec<String>)>) -> Result<()> {
+async fn check(
+    field: &Field,
+    value: &Value,
+    dynamic: &mut Vec<(String, Vec<String>)>,
+) -> Result<()> {
     match &field.kind {
         Kind::Text {
             min_length,
@@ -164,8 +168,9 @@ fn check(field: &Field, value: &Value, dynamic: &mut Vec<(String, Vec<String>)>)
                 "invalid text"
             );
             if let Some(p) = pattern {
+                let matched = crate::plugins::whole_matches(p, &[s]).await;
                 ensure!(
-                    crate::plugins::whole_matches(p, &[s]) == Some(vec![true]),
+                    matched == Some(vec![true]),
                     "text does not match its pattern"
                 );
             }
@@ -252,7 +257,7 @@ fn private_bytes(field: &Field, value: &str, name: Option<&str>) -> Result<Zeroi
 /// Validate a full settings submission. `values` holds every non-private
 /// field the renderer shows; a missing field takes its default. `private`
 /// holds actions for secret and file fields; a missing one is kept.
-pub(crate) fn validate(
+pub(crate) async fn validate(
     entry: &Entry,
     saved: &Saved,
     choice: Option<&str>,
@@ -321,7 +326,7 @@ pub(crate) fn validate(
         let value = current.get(&f.id).filter(|_| is_shown);
         match value {
             Some(v) => {
-                check(f, v, &mut out.dynamic)?;
+                check(f, v, &mut out.dynamic).await?;
                 out.values.insert(f.id.clone(), v.clone());
             }
             None => ensure!(!(is_shown && f.required), "missing required value"),

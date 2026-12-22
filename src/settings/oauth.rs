@@ -1,5 +1,6 @@
 //! Shared OAuth grants. Slack remains the dashboard identity.
 use super::*;
+use crate::oauth_flow::{self, Consent, Invalid, Pkce, Redeem, WORKSPACE};
 use axum::{extract::Query, response::Redirect};
 use chrono::Utc;
 use url::Url;
@@ -38,50 +39,45 @@ fn consent(
     state: &str,
     pending: &mut Value,
 ) -> anyhow::Result<Url> {
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    use sha2::{Digest, Sha256};
-
     let spec = credentials::oauth(provider)?;
-    let mut url = Url::parse(&spec.authorization_url)?;
+    let endpoint = Url::parse(&spec.authorization_url)?;
     ensure!(
-        url.scheme() == "https" && url.query().is_none() && url.fragment().is_none(),
+        endpoint.scheme() == "https" && endpoint.query().is_none() && endpoint.fragment().is_none(),
         "invalid authorization URL"
     );
-    {
-        let mut query = url.query_pairs_mut();
-        query
-            .append_pair("client_id", client_id)
-            .append_pair("redirect_uri", &redirect_uri(app, provider))
-            .append_pair("response_type", "code")
-            .append_pair("state", state);
-        for (key, value) in &spec.params {
-            ensure!(
-                matches!(
-                    key.as_str(),
-                    "actor" | "prompt" | "access_type" | "audience"
-                ),
-                "unsupported authorization parameter"
-            );
-            query.append_pair(key, value);
-        }
-        let mut scopes = spec.scopes.clone();
-        if pending["writes"] == true {
-            ensure!(!spec.write_scopes.is_empty(), "missing write scope");
-            scopes.extend_from_slice(&spec.write_scopes);
-        }
-        if !scopes.is_empty() {
-            query.append_pair("scope", &scopes.join(&spec.separator));
-        }
-        if spec.pkce {
-            let verifier = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
-            let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-            query
-                .append_pair("code_challenge", &challenge)
-                .append_pair("code_challenge_method", "S256");
-            pending["verifier"] = json!(verifier);
-        }
+    let mut extra = Vec::with_capacity(spec.params.len());
+    for (key, value) in &spec.params {
+        ensure!(
+            matches!(
+                key.as_str(),
+                "actor" | "prompt" | "access_type" | "audience"
+            ),
+            "unsupported authorization parameter"
+        );
+        extra.push((key.as_str(), value.as_str()));
     }
-    Ok(url)
+    // These providers never write without a declared write scope.
+    let scope = oauth_flow::requested_scope(
+        &spec.scopes,
+        &spec.write_scopes,
+        pending["writes"] == true,
+        false,
+        &spec.separator,
+    )?;
+    let proof = spec.pkce.then(Pkce::new);
+    if let Some(proof) = &proof {
+        pending["verifier"] = json!(proof.verifier.as_str());
+    }
+    Ok(WORKSPACE.authorization_url(Consent {
+        endpoint,
+        client_id,
+        redirect_uri: &redirect_uri(app, provider),
+        state,
+        scope: scope.as_deref(),
+        resource: None,
+        challenge: proof.as_ref().map(|proof| proof.challenge.as_str()),
+        extra: &extra,
+    }))
 }
 
 pub(super) async fn start(
@@ -92,7 +88,7 @@ pub(super) async fn start(
     let session = auth::require(&app, &headers, true).await?;
     let req = parse(body)?;
     let (client, _) = client(&app, connection::id()).await?;
-    let state = Uuid::new_v4().to_string();
+    let state = WORKSPACE.state.mint();
     let mut pending = json!({"state":state,"writes":req.writes,"revision":req.revision,"expires":Utc::now().timestamp()+600});
     let url = consent(&app, connection::id(), &client, &state, &mut pending)?;
     pending["url"] = json!(url.as_str());
@@ -176,25 +172,18 @@ impl Token {
         format!("Bearer {}", self.access)
     }
     fn parse(data: &Value, writes: bool) -> anyhow::Result<Self> {
-        let get = |name: &str| {
-            data[name]
-                .as_str()
-                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
-                .map(str::to_owned)
-                .context("missing token")
-        };
-        let ttl = data["expires_in"]
-            .as_i64()
-            .filter(|n| *n > 120)
-            .context("invalid expiry")?;
-        let expires = Utc::now()
-            .timestamp()
-            .checked_add(ttl)
-            .context("invalid expiry")?;
+        let mut tokens = WORKSPACE.tokens(data).map_err(|invalid| match invalid {
+            Invalid::Lifetime => anyhow!("invalid expiry"),
+            _ => anyhow!("missing token"),
+        })?;
         Ok(Self {
-            access: get("access_token")?,
-            refresh: get("refresh_token")?,
-            expires,
+            access: std::mem::take(&mut *tokens.access),
+            refresh: tokens
+                .refresh
+                .as_mut()
+                .map(|token| std::mem::take(&mut **token))
+                .context("missing token")?,
+            expires: tokens.expires.context("invalid expiry")?,
             writes,
         })
     }
@@ -222,7 +211,7 @@ async fn redeem(
 ) -> Result<Token, ApiError> {
     let code = callback
         .code
-        .filter(|s| !s.is_empty() && s.len() <= 4096)
+        .filter(|code| WORKSPACE.accepts_code(code))
         .ok_or_else(stale)?;
     let verifier = pending["verifier"].as_str();
     if credentials::oauth(provider)?.pkce != verifier.is_some() {
@@ -250,31 +239,24 @@ async fn exchange(
     writes: bool,
 ) -> anyhow::Result<Token> {
     let uri = redirect_uri(app, provider);
-    let mut form = vec![
-        ("client_id", client.as_str()),
-        ("client_secret", secret.as_str()),
-    ];
-    match grant {
-        Grant::Code { code, verifier } => {
-            form.extend([
-                ("grant_type", "authorization_code"),
-                ("code", code),
-                ("redirect_uri", &uri),
-            ]);
-            if let Some(verifier) = verifier {
-                form.push(("code_verifier", verifier));
-            }
-        }
-        Grant::Refresh(refresh) => {
-            form.extend([("grant_type", "refresh_token"), ("refresh_token", refresh)])
-        }
-    }
+    let form = WORKSPACE.token_form(
+        &oauth_flow::Client {
+            id: client,
+            secret: Some(secret),
+            resource: None,
+        },
+        &match grant {
+            Grant::Code { code, verifier } => Redeem::Code {
+                code,
+                redirect_uri: &uri,
+                verifier,
+            },
+            Grant::Refresh(refresh) => Redeem::Refresh(refresh),
+        },
+    );
     let provider = credentials::oauth_form(provider)?.provider.as_str();
     let data = app.providers.oauth_token(provider, &form).await?;
-    if matches!(
-        data["error"].as_str(),
-        Some("bad_refresh_token" | "invalid_grant")
-    ) {
+    if oauth_flow::refresh_rejected(&data) {
         return Err(RefreshRejected.into());
     }
     Token::parse(&data, granted_writes(provider, &data, writes)?)
@@ -359,7 +341,7 @@ pub(super) async fn authorization(
         Ok(token.header())
     };
     let token = decode(raw)?;
-    if token.expires > Utc::now().timestamp() + 120 {
+    if oauth_flow::fresh(token.expires) {
         return header(token);
     }
     let start = std::time::Instant::now();
@@ -443,7 +425,7 @@ async fn refresh(app: &App, provider: &str, revision: i64) -> Result<(Token, boo
         provider,
         "active",
     )?))?;
-    if current.expires > Utc::now().timestamp() + 120 {
+    if oauth_flow::fresh(current.expires) {
         return Ok((current, false));
     }
     let next = match exchange(
@@ -490,271 +472,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn returned_scopes_only_narrow_consent() -> anyhow::Result<()> {
-        let writes =
-            |scope: Value, requested| granted_writes("linear", &json!({"scope":scope}), requested);
-        assert!(writes(json!("read,write"), true)?);
-        assert!(!writes(json!("read write"), false)?);
-        assert!(!writes(json!(["read", "issues:create"]), true)?);
-        assert!(writes(json!("write"), true).is_err());
-        assert!(writes(json!(null), true).is_err());
-        Ok(())
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    #[ignore = "requires disposable PostgreSQL"]
-    async fn database_clients_refresh_prior_grants_without_environment(
-        db: sqlx::PgPool,
-    ) -> anyhow::Result<()> {
-        use std::sync::Arc;
-        let mut app = crate::fixtures::app(db.clone()).await;
-        let config = Arc::get_mut(&mut app.config).unwrap();
-        config.linear_client = None;
-        let fake = Arc::new(crate::fixtures::FakeProviders::default());
-        app.providers = fake.clone();
-        let fields = std::collections::BTreeMap::from([
-            ("client_id".into(), Zeroizing::new(b"test-client".to_vec())),
-            (
-                "client_secret".into(),
-                Zeroizing::new(b"test-secret".to_vec()),
-            ),
-        ]);
-        for (provider, plugin, refresh) in [("linear", "linear", "refresh1")] {
-            let old = Token {
-                access: "expired".into(),
-                refresh: refresh.into(),
-                expires: 0,
-                writes: false,
-            };
-            let sealed = Bundle::seal(&app.config, provider, 1, "active", &old.encode()?)?;
-            sqlx::query(
-                "INSERT INTO connection_credentials(team_id,provider,revision,key_id,nonce,ciphertext)
-                 VALUES('T1',$1,1,$2,$3,$4)",
-            )
-            .bind(provider)
-            .bind(sealed.key_id)
-            .bind(sealed.nonce)
-            .bind(sealed.ciphertext)
-            .execute(&db)
-            .await?;
-            let mut tx = db.begin().await?;
-            vault::replace(&app, &mut tx, plugin, "shared", 2, &fields).await?;
-            tx.commit().await?;
-            let refreshed = authorization(&app, provider, 1, &old.encode()?, false).await?;
-            assert_eq!(refreshed, "Bearer rotated");
-        }
-        assert_eq!(*fake.grants.lock().unwrap(), ["refresh_token"]);
-        Ok(())
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    #[ignore = "requires disposable PostgreSQL"]
-    async fn consent_preserves_registered_redirects_scopes_and_pkce(
-        db: sqlx::PgPool,
-    ) -> anyhow::Result<()> {
-        let app = crate::fixtures::app(db).await;
-        let mut pending = json!({"writes":false});
-        let linear = consent(&app, "linear", "client", "state", &mut pending)?;
-        let params: HashMap<_, _> = linear.query_pairs().collect();
-        assert_eq!(params["scope"], "read");
-        assert_eq!(params["actor"], "app");
-        assert_eq!(
-            params["redirect_uri"],
-            "https://hoot.example/auth/linear/callback"
-        );
-        assert!(pending["verifier"].is_null());
-        assert!(consent(&app, "unknown", "client", "state", &mut pending).is_err());
-        Ok(())
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    #[ignore = "requires disposable PostgreSQL"]
-    async fn pending_read_only_callback_survives_restart(db: sqlx::PgPool) -> anyhow::Result<()> {
-        let old = crate::fixtures::app(db.clone()).await;
-        let headers = auth::admin_headers(&old).await;
-        let revision = workspace(&old).await?.revision;
-        let pending = json!({"state":"existing","writes":false,"revision":revision,"expires":Utc::now().timestamp()+600});
-        sqlx::query("UPDATE dashboard_session SET linear_authorization=$1")
-            .bind(pending)
-            .execute(&db)
-            .await?;
-        drop(old);
-        let app = crate::fixtures::app(db).await;
-        let callback = || Callback {
-            state: Some("existing".into()),
-            code: Some("good".into()),
+    fn token_rule_edges() -> anyhow::Result<()> {
+        let parsed = |change: &dyn Fn(&mut Value)| {
+            let mut data =
+                json!({"access_token":"access","refresh_token":"refresh","expires_in":121});
+            change(&mut data);
+            Token::parse(&data, true)
         };
-        finish(&app, &headers, callback())
-            .await
-            .map_err(|_| anyhow!("callback failed"))?;
-        assert!(finish(&app, &headers, callback()).await.is_err());
-        assert_eq!(secret(&app, "linear").await?, "Bearer original");
-        assert!(!workspace(&app).await?.linear_writes);
-        assert!(load_secret(&app, "linear", None, true).await.is_err());
-        Ok(())
-    }
-
-    // Fixture values intentionally use the pre-plugin wire format, not Token::encode.
-    // A change to the serializer must not silently change these upgrade cases.
-    #[sqlx::test(migrations = "./migrations")]
-    #[ignore = "requires disposable PostgreSQL"]
-    async fn saved_grants_survive_restart_and_refresh_only_in_approved_channels(
-        db: sqlx::PgPool,
-    ) -> anyhow::Result<()> {
-        use crate::fixtures::{FakeProviders, app};
-        use std::sync::Arc;
-
-        let old = app(db.clone()).await;
-        let linear = r#"oauth:{"access":"old","refresh":"refresh1","expires":0,"writes":true}"#;
-        for (provider, raw) in [("linear", linear)] {
-            let sealed = Bundle::seal(&old.config, provider, 1, "active", raw)?;
-            sqlx::query(
-                "INSERT INTO connection_credentials
-                 (team_id,provider,revision,key_id,nonce,ciphertext)
-                 VALUES ('T1',$1,1,$2,$3,$4)",
-            )
-            .bind(provider)
-            .bind(sealed.key_id)
-            .bind(sealed.nonce)
-            .bind(sealed.ciphertext)
-            .execute(&db)
-            .await?;
-        }
-        sqlx::query(
-            "UPDATE workspace SET active=true, channel='C2', scope_revision=2,
-             pending_sources=ARRAY['linear'],
-             linear_key_revision=1, linear_oauth=true, linear_writes=true,
-             linear_scope='workspace'",
-        )
-        .execute(&db)
-        .await?;
-        sqlx::query(
-            "INSERT INTO channel_settings
-             (team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources)
-             VALUES ('T1',1,'C1','engineering',true,1,'mentions','{}'),
-                    ('T1',1,'C2','ops',true,2,'mentions',ARRAY['linear'])",
-        )
-        .execute(&db)
-        .await?;
-        drop(old);
-
-        let fake = Arc::new(FakeProviders::default());
-        for _ in 0..2 {
-            let mut host = app(db.clone()).await;
-            host.providers = fake.clone();
-            check(&host).await?;
-            let before = fake.grants.lock().unwrap().len();
-            assert!(run_secret(&host, "linear", 2).await.is_err());
-            assert_eq!(fake.grants.lock().unwrap().len(), before);
-
-            for (provider, scope) in [("linear", 1)] {
-                let header = run_secret(&host, provider, scope).await?;
-                assert_eq!(header.as_str(), "Bearer rotated");
-                let sealed = stored_bundle(&host, provider, Some(scope)).await?;
-                let token = decode(&sealed.open(&host.config, provider, "active")?)?;
-                assert_eq!(token.writes, provider == "linear");
-            }
-        }
-        let grants = fake.grants.lock().unwrap();
-        assert_eq!(*grants, ["refresh_token"]);
-        Ok(())
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    #[ignore = "requires disposable PostgreSQL"]
-    async fn saved_linear_api_keys_do_not_trigger_oauth(db: sqlx::PgPool) -> anyhow::Result<()> {
-        let mut app = crate::fixtures::app(db).await;
-        let fake = std::sync::Arc::new(crate::fixtures::FakeProviders::default());
-        app.providers = fake.clone();
-        let pair = "fixture-secret-reader:fixture-secret-writer";
-        let sealed = Bundle::seal(&app.config, "linear", 1, "active", pair)?;
-        sqlx::query(
-            "INSERT INTO connection_credentials(team_id,provider,revision,key_id,nonce,ciphertext)
-             VALUES ('T1','linear',1,$1,$2,$3)",
-        )
-        .bind(sealed.key_id)
-        .bind(sealed.nonce)
-        .bind(sealed.ciphertext)
-        .execute(&app.db)
-        .await?;
-        sqlx::query(
-            "UPDATE workspace SET linear_scope='workspace', linear_key_revision=1,
-             linear_oauth=false, linear_writes=true",
-        )
-        .execute(&app.db)
-        .await?;
-        check(&app).await?;
-        assert_eq!(secret(&app, "linear").await?, pair);
-        let before = stored_bundle(&app, "linear", None).await?;
-        sqlx::raw_sql("UPDATE workspace SET active=true;
-            INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources)
-            VALUES ('T1',1,'C1','ops',true,1,'mentions','{}'),('T1',1,'C2','other',true,2,'mentions','{linear}')").execute(&app.db).await?;
-        assert_eq!(run_secret(&app, "linear", 1).await?.as_str(), pair);
-        assert!(run_secret(&app, "linear", 2).await.is_err());
-        assert!(run_secret(&app, "linear", 3).await.is_err());
-        sqlx::query("UPDATE channel_grants SET connection_revision=99 WHERE plugin_id='linear'")
-            .execute(&app.db)
-            .await?;
-        assert!(run_secret(&app, "linear", 1).await.is_err());
+        let now = Utc::now().timestamp();
+        let token = parsed(&|_| {})?;
+        assert!((now + 121..=now + 123).contains(&token.expires));
+        assert!(token.writes);
+        assert_eq!(token.header(), "Bearer access");
         assert_eq!(
-            stored_bundle(&app, "linear", None).await?.ciphertext,
-            before.ciphertext
+            token.encode()?.as_str(),
+            format!(
+                r#"oauth:{{"access":"access","refresh":"refresh","expires":{},"writes":true}}"#,
+                token.expires
+            )
         );
-        assert!(fake.grants.lock().unwrap().is_empty());
-        Ok(())
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    #[ignore = "requires disposable PostgreSQL"]
-    async fn concurrent_refresh_rotates_the_encrypted_pair_once(
-        db: sqlx::PgPool,
-    ) -> anyhow::Result<()> {
-        let mut app = crate::fixtures::app(db).await;
-        let fake = std::sync::Arc::new(crate::fixtures::FakeProviders::default());
-        app.providers = fake.clone();
-        let token = Token {
-            access: "expired".into(),
-            refresh: "refresh1".into(),
-            expires: 0,
-            writes: false,
-        };
-        let sealed = Bundle::seal(&app.config, "linear", 1, "active", &token.encode()?)?;
-        sqlx::query("INSERT INTO connection_credentials(team_id,provider,revision,key_id,nonce,ciphertext) VALUES('T1','linear',1,$1,$2,$3)").bind(sealed.key_id).bind(sealed.nonce).bind(sealed.ciphertext).execute(&app.db).await?;
-        sqlx::query("UPDATE workspace SET linear_key_revision=1,linear_oauth=true")
-            .execute(&app.db)
-            .await?;
-        let (first, second) = tokio::join!(secret(&app, "linear"), secret(&app, "linear"));
-        assert_eq!(first?, "Bearer rotated");
-        assert_eq!(second?, "Bearer rotated");
-        assert_eq!(*fake.grants.lock().unwrap(), ["refresh_token"]);
-        let stored: Bundle =
-            sqlx::query_as("SELECT * FROM connection_credentials WHERE provider='linear'")
-                .fetch_one(&app.db)
-                .await?;
-        let next = decode(&stored.open(&app.config, "linear", "active")?)?;
-        assert_eq!(next.refresh, "refresh2");
-        assert!(!next.writes);
-        assert!(load_secret(&app, "linear", None, true).await.is_err());
-        // A write-enabled grant can lose write scope during renewal.
-        let mut token = token;
-        token.writes = true;
-        let old = Bundle::seal(&app.config, "linear", 1, "active", &token.encode()?)?;
-        sqlx::query(
-            "UPDATE connection_credentials SET nonce=$1,ciphertext=$2 WHERE provider='linear'",
-        )
-        .bind(old.nonce)
-        .bind(old.ciphertext)
-        .execute(&app.db)
-        .await?;
-        sqlx::query("UPDATE workspace SET linear_writes=true,linear_scope='workspace'")
-            .execute(&app.db)
-            .await?;
-        *fake.refresh_scope.lock().unwrap() = Some("read".into());
-        assert!(load_secret(&app, "linear", None, true).await.is_err());
-        assert!(!workspace(&app).await?.linear_writes);
-        assert_eq!(secret(&app, "linear").await?, "Bearer rotated");
-        assert!(load_secret(&app, "linear", None, true).await.is_err());
-        assert_eq!(fake.grants.lock().unwrap().len(), 2);
+        // No length limit applies to these tokens.
+        let long = "a".repeat(10_000);
+        assert!(parsed(&|data| data["access_token"] = json!(long)).is_ok());
+        assert!(parsed(&|data| data["refresh_token"] = json!(long)).is_ok());
+        assert!(parsed(&|data| data["token_type"] = json!("mac")).is_ok());
+        for (key, bad) in [
+            ("access_token", json!("")),
+            ("access_token", json!("two words")),
+            ("access_token", json!("line\nbreak")),
+            ("access_token", json!(7)),
+            ("access_token", json!(null)),
+            ("refresh_token", json!("")),
+            ("refresh_token", json!("two words")),
+            ("refresh_token", json!(null)),
+            ("expires_in", json!(120)),
+            ("expires_in", json!(0)),
+            ("expires_in", json!("3600")),
+            ("expires_in", json!(3600.5)),
+            ("expires_in", json!(null)),
+            ("expires_in", json!(i64::MAX)),
+        ] {
+            assert!(
+                parsed(&|data| data[key] = bad.clone()).is_err(),
+                "{key}: {bad}"
+            );
+        }
+        for missing in ["access_token", "refresh_token", "expires_in"] {
+            assert!(
+                parsed(&|data| drop(data.as_object_mut().unwrap().remove(missing))).is_err(),
+                "{missing}"
+            );
+        }
+        assert!(decode(r#"{"access":"a","refresh":"r","expires":0,"writes":false}"#).is_err());
         Ok(())
     }
 }

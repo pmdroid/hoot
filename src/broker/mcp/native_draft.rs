@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     time::Duration,
 };
 use url::Url;
@@ -205,8 +205,7 @@ impl Validated {
     /// transport must use this pin, not resolve the hostname again.
     pub(crate) fn pin(&self, observed: &[IpAddr]) -> Result<PinnedTarget> {
         ensure!(
-            (1..=MAX_RESOLVED_ADDRESSES).contains(&observed.len())
-                && observed.iter().copied().all(public_address),
+            observed.len() <= MAX_RESOLVED_ADDRESSES && crate::egress::all_public(observed),
             "MCP endpoint must resolve only to public addresses"
         );
         Ok(PinnedTarget {
@@ -234,15 +233,6 @@ impl PinnedTarget {
     /// This transport owns the exact URL so its credential-bearing client
     /// cannot accidentally be reused for another destination. TLS checks the
     /// hostname, not the IP. Retries and redirects cannot escape the pin.
-    pub(crate) fn transport(
-        &self,
-        credentials: HeaderMap,
-        timeout: Duration,
-        response_limit: usize,
-    ) -> Result<StreamableHttpClientTransport<mcp_http::Client>> {
-        self.transport_with(credentials, timeout, response_limit, |client| client)
-    }
-
     /// The host can wrap the pinned client with a per-frame authorization
     /// guard without constructing a new or less restricted HTTP client.
     pub(super) fn transport_with<T: StreamableHttpClient>(
@@ -312,7 +302,7 @@ impl PinnedTarget {
             #[allow(deprecated, reason = "Use the same ring provider as the host and SQLx")]
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
-        Ok(mcp_http::Client::builder()
+        mcp_http::Client::builder()
             .https_only(true)
             .no_proxy()
             .redirect(mcp_http::redirect::Policy::none())
@@ -325,7 +315,7 @@ impl PinnedTarget {
             )
             .default_headers(credentials)
             .build()
-            .context("could not create pinned MCP transport")?)
+            .context("could not create pinned MCP transport")
     }
 }
 
@@ -397,44 +387,6 @@ async fn bounded_oauth_response(
         body.extend_from_slice(&chunk);
     }
     Ok(body)
-}
-
-fn public_address(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let raw = u32::from(ip);
-            // Exclude private, loopback, link-local, CGNAT, IETF special use,
-            // documentation, benchmarking, multicast and class E.
-            ![
-                (Ipv4Addr::new(0, 0, 0, 0), 8),
-                (Ipv4Addr::new(10, 0, 0, 0), 8),
-                (Ipv4Addr::new(100, 64, 0, 0), 10),
-                (Ipv4Addr::new(127, 0, 0, 0), 8),
-                (Ipv4Addr::new(169, 254, 0, 0), 16),
-                (Ipv4Addr::new(172, 16, 0, 0), 12),
-                (Ipv4Addr::new(192, 0, 0, 0), 24),
-                (Ipv4Addr::new(192, 0, 2, 0), 24),
-                (Ipv4Addr::new(192, 88, 99, 0), 24),
-                (Ipv4Addr::new(192, 168, 0, 0), 16),
-                (Ipv4Addr::new(198, 18, 0, 0), 15),
-                (Ipv4Addr::new(198, 51, 100, 0), 24),
-                (Ipv4Addr::new(203, 0, 113, 0), 24),
-                (Ipv4Addr::new(224, 0, 0, 0), 3),
-            ]
-            .into_iter()
-            .any(|(network, prefix)| raw >> (32 - prefix) == u32::from(network) >> (32 - prefix))
-        }
-        IpAddr::V6(ip) => {
-            let [a, b, ..] = ip.segments();
-            // Only ordinary global unicast. Deny IETF reserved allocations,
-            // documentation and 6to4. This also excludes mapped IPv4, ULA,
-            // link-local and NAT64 prefixes.
-            a & 0xe000 == 0x2000
-                && !(a == 0x2001 && (b < 0x0200 || b == 0x0db8))
-                && a != 0x2002
-                && !(a == 0x3fff && b & 0xf000 == 0)
-        }
-    }
 }
 
 #[cfg(test)]

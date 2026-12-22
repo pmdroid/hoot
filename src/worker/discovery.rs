@@ -84,6 +84,7 @@ pub(super) async fn context(
     app: &App,
     job: &Job,
     remote: &mut Vec<(String, String, Value)>,
+    used: &mut Vec<(String, String)>,
 ) -> Result<Option<Value>> {
     if !job.tools
         || !job.pinned_grants().iter().any(|g| {
@@ -134,14 +135,21 @@ pub(super) async fn context(
             continue;
         }
         let key = field(row.run_id, &row.plugin_id, &row.connection_id, &row.kind);
-        let Ok(bytes) = visuals::open(&app.config, &app.config.key_id, row.id, &key, &row.sealed)
-        else {
+        let Ok(bytes) = visuals::open_unlabelled(&app.config, row.id, &key, &row.sealed) else {
             continue;
         };
         let Ok(data) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
         if row.kind == "route" {
+            // Host-recorded successful calls, newest first. A route stays
+            // offered only if this run's live offer registers it.
+            if let Some(route) = data.as_str()
+                && used.len() < 6
+                && !used.iter().any(|(p, r)| p == &row.plugin_id && r == route)
+            {
+                used.push((row.plugin_id.clone(), route.to_owned()));
+            }
             if routes.len() < 6 {
                 routes.push(json!({"reply_ts":row.reply_ts,"route":data}));
             }

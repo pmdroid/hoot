@@ -39,9 +39,6 @@ export function Overview() {
       channels,
       channel,
       active,
-      linear,
-      datadog,
-      sentry,
       plugins,
       workspace_guidance,
       workspace_network,
@@ -58,12 +55,9 @@ export function Overview() {
     {
       id: "apps",
       label: "Data sources",
-      detail:
-        [sentry && "Sentry", linear && "Linear", datadog && "Datadog", ...connected]
-          .filter(Boolean)
-          .join(" · ") || "Connect Sentry, Linear or Datadog.",
+      detail: [...connected].filter(Boolean).join(" · ") || "Connect a native MCP server.",
       page: "apps" as const,
-      done: !!(linear || sentry || datadog || connected.length),
+      done: !!connected.length,
     },
     {
       id: "owl",

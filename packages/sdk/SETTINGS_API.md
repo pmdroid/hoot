@@ -15,7 +15,7 @@ All routes need a dashboard session of a Hoot admin or the owner. `POST` routes 
 
 ## Bundled shared connections
 
-Linear, GitHub, Datadog and Sentry use the existing workspace revision and encrypted connection records. Only `shared` is available. Read `connected` independently of the revision. An entry may include `account`, `problem`, redacted client `forms` and `channels` with name, approved and active flags. A new connection always needs channel review. Rotating credentials for the same scope preserves channel choices.
+GitHub uses the existing workspace revision and encrypted connection records. Only `shared` is available. Read `connected` independently of the revision. An entry may include `account`, `problem`, redacted client `forms` and `channels` with name, approved and active flags. A new connection always needs channel review. Rotating credentials for the same scope preserves channel choices.
 
 Send `values` and `private` with a test to include the selected site and additional key fields. The API key candidate and the submitted private changes are rechecked on save. A page with `complete: false` has filtered or incomplete results. Never automatically select from a search, a partial result or a later page.
 
@@ -44,7 +44,7 @@ For installed public OAuth plugins with a reviewed `auth.oauth.registration`, ec
 }
 ```
 
-OAuth credentials keep their existing flows (`/api/settings/credentials`, `/api/linear/authorize`), which preserve live grants and refresh tokens. Their state appears in `GET /api/settings` as before.
+Archived plugin integrations keep the standard plugin connection APIs.
 
 ## Option discovery
 

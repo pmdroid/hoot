@@ -13,6 +13,9 @@ const oauthId = "ca86bd9b-839b-4ed6-941e-dab82e555005";
 const blockedId = "ca86bd9b-839b-4ed6-941e-dab82e555006";
 const blockedApproval = "ca86bd9b-839b-4ed6-941e-dab82e555007";
 const outdatedId = "ca86bd9b-839b-4ed6-941e-dab82e555008";
+const trackerId = "ca86bd9b-839b-4ed6-941e-dab82e555009";
+const trackerApproval = "ca86bd9b-839b-4ed6-941e-dab82e555010";
+const trackerGrant = "ca86bd9b-839b-4ed6-941e-dab82e555011";
 
 const test = base.extend<{
   mode: Mode;
@@ -42,7 +45,8 @@ const test = base.extend<{
     let networkOrigins: string[] = [];
     const approvedOrigins = ["https://api.linear.app", "https://api.github.com"];
     const blockedOrigin = "https://metrics.example.com";
-    let nativeGrant: { id: string; approval: string; connection: string } | null = null;
+    type NativeGrant = { id: string; approval: string; connection: string; writes: boolean };
+    let nativeGrants: NativeGrant[] = [];
     let conflict = nativeMode === "stale" || nativeMode === "scope-changed";
     let nativeScope: number | null = nativeMode === "inactive" ? null : 12;
     let grants: Record<string, "disabled" | "read" | "write"> = {
@@ -62,12 +66,13 @@ const test = base.extend<{
         instructions: currentMode === "locked",
       },
       capabilities: {
-        edit_mode: true,
+        edit_mode: currentMode === "admin",
         edit_instructions: currentMode !== "locked",
         edit_locks: currentMode === "admin",
         manage_access: currentMode === "admin",
       },
       is_admin: currentMode === "admin",
+      can_edit_mode: currentMode === "admin",
       can_manage_access: currentMode === "admin",
       instructions,
       workspace_guidance: { revision: 2, instructions: "Use the team runbook." },
@@ -151,7 +156,6 @@ const test = base.extend<{
               },
             ],
             openrouter: { model: "test/model", tools: true },
-            sentry: null,
           },
         });
       }
@@ -261,11 +265,11 @@ const test = base.extend<{
           revision: number;
           mode?: string;
           instructions?: string;
-          locks?: { mode: boolean; instructions: boolean };
+          locks?: { mode?: boolean; instructions: boolean };
         };
         writes.push(body);
         if (body.locks) {
-          savedLocks = body.locks;
+          savedLocks = { mode: false, ...body.locks };
           revision += 1;
         }
         if (body.mode) revision += 1;
@@ -281,26 +285,44 @@ const test = base.extend<{
         if (currentMode !== "admin")
           return route.fulfill({ status: 403, json: { error: "Administrator required." } });
         if (req.method() === "GET")
-          return route.fulfill({ json: { scope_revision: nativeScope, grant: nativeGrant } });
+          return route.fulfill({ json: { scope_revision: nativeScope, grants: nativeGrants } });
         const body = req.postDataJSON();
         writes.push({ nativeMcp: body });
         expect.soft(req.headers()["x-csrf-token"]).toBe("test-csrf");
         if (conflict) {
           conflict = false;
           if (nativeMode === "scope-changed") nativeScope = (nativeScope ?? 12) + 1;
-          else nativeGrant = { id: competingGrant, approval: approvalId, connection: nativeId };
+          else
+            nativeGrants = [
+              { id: competingGrant, approval: approvalId, connection: nativeId, writes: false },
+            ];
           return route.fulfill({ status: 409, json: { error: "Channel grant or scope changed." } });
         }
+        // One grant per connection; a change names the grant it replaces.
+        const replaced = nativeGrants.find((grant) => grant.id === body.expected_grant);
         if (
           body.expected_scope_revision !== nativeScope ||
-          body.expected_grant !== (nativeGrant?.id ?? null)
+          (body.expected_grant !== null && !replaced) ||
+          nativeGrants.some(
+            (grant) => grant.approval === body.approval && grant.id !== body.expected_grant,
+          )
         )
           return route.fulfill({ status: 409, json: { error: "Channel grant or scope changed." } });
-        nativeGrant =
+        nativeGrants = nativeGrants.filter((grant) => grant.id !== body.expected_grant);
+        const tracker = body.approval === trackerApproval;
+        const grant =
           body.approval === null
             ? null
-            : { id: savedGrant, approval: approvalId, connection: nativeId };
-        return route.fulfill({ json: { scope_revision: nativeScope, grant: nativeGrant } });
+            : {
+                id: tracker ? trackerGrant : savedGrant,
+                approval: body.approval,
+                connection: tracker ? trackerId : nativeId,
+                writes: body.writes === true,
+              };
+        if (grant) nativeGrants = [...nativeGrants, grant];
+        return route.fulfill({
+          json: { scope_revision: nativeScope, grant, grants: nativeGrants },
+        });
       }
       if (nativeMode !== "off" && path === "/api/apps/mcp-connections") {
         return route.fulfill({
@@ -331,6 +353,14 @@ const test = base.extend<{
                 status: "saved",
               },
               {
+                id: trackerId,
+                revision: 4,
+                display_name: "Issue tracker",
+                endpoint: "https://api.linear.app/tracker/mcp",
+                auth: { kind: "headers", names: ["authorization"] },
+                status: "saved",
+              },
+              {
                 id: outdatedId,
                 revision: 4,
                 display_name: "Stale approval",
@@ -352,7 +382,12 @@ const test = base.extend<{
         return route.fulfill({
           json: {
             approval: {
-              id: id === blockedId ? blockedApproval : approvalId,
+              id:
+                id === blockedId
+                  ? blockedApproval
+                  : id === trackerId
+                    ? trackerApproval
+                    : approvalId,
               revision: id === outdatedId ? 3 : 4,
               read_count: 2,
               tool_count: 3,
@@ -467,6 +502,8 @@ const test = base.extend<{
           },
         });
       }
+      const history = /^\/api\/channels\/(C[A-Z0-9]+)\/memory-changes$/.exec(path);
+      if (history) return route.fulfill({ json: { channel: history[1], changes: [] } });
       const document = /^\/api\/channels\/(C[A-Z0-9]+)\/memory-document$/.exec(path);
       if (document) {
         const wanted = document[1];
@@ -516,7 +553,7 @@ const test = base.extend<{
   },
 });
 
-test("member opens channel without settings, previews scope, saves and navigates tabs", async ({
+test("member opens channel without settings, saves instructions and navigates tabs", async ({
   page,
   writes,
 }) => {
@@ -525,13 +562,11 @@ test("member opens channel without settings, previews scope, saves and navigates
   await page.getByRole("link", { name: /#engineering/ }).click();
   await expect(page).toHaveURL(/channel=C123&tab=general/);
   await expect(page.getByRole("heading", { name: "#engineering" })).toBeVisible();
-  await page.getByLabel("Smart — sleeps after inactivity").check();
-  await expect(page.getByText(/Before saving:/)).toContainText("sleep after 7 inactive days");
   await page.getByLabel("Channel instructions").fill("😀");
   await expect(page.getByText("1 / 8,192 characters")).toBeVisible();
   await page.getByRole("button", { name: "Save changes" }).click();
   await expect(page.getByText("Changes saved.")).toBeVisible();
-  expect(writes).toContainEqual({ revision: 1, mode: "smart_sleeping", instructions: "😀" });
+  expect(writes).toContainEqual({ revision: 1, instructions: "😀" });
 
   await page.getByRole("link", { name: "Tools & access" }).click();
   await expect(page.locator(".access-list").getByText("Linear", { exact: true })).toBeVisible();
@@ -680,8 +715,13 @@ test("the unsaved dialog keeps focus and Escape returns it", async ({ page }) =>
   await expect(browse).toBeFocused();
 });
 
-test("supported participation modes round-trip", async ({ page, writes }) => {
-  await page.goto("/?channel=C123&tab=general");
+test("an admin previews scope and supported participation modes round-trip", async ({
+  page,
+  writes,
+}) => {
+  await page.goto("/?channel=C123&tab=general&test-mode=admin");
+  await page.getByLabel("Smart — sleeps after inactivity").check();
+  await expect(page.getByText(/Before saving:/)).toContainText("sleep after 7 inactive days");
   for (const label of [
     "Smart — sleeps after inactivity",
     "Smart — always awake",
@@ -700,13 +740,40 @@ test("supported participation modes round-trip", async ({ page, writes }) => {
   ]);
 });
 
-test("a locked field stays read-only while an editable one saves", async ({ page, writes }) => {
-  await page.goto("/?channel=C123&tab=general&test-mode=locked");
-  await expect(page.getByLabel("Channel instructions")).toBeDisabled();
-  await page.getByLabel("Smart — always awake").check();
+test("participation is read-only for a member while instructions still save", async ({
+  page,
+  writes,
+}) => {
+  await page.goto("/?channel=C123&tab=general");
+  await expect(
+    page.getByText("Only a Hoot admin can change how Hoot participates in this channel."),
+  ).toBeVisible();
+  for (const label of [
+    "Mentions",
+    "Smart — sleeps after inactivity",
+    "Smart — always awake",
+    "Every conversation",
+  ]) {
+    await expect(page.getByLabel(label)).toBeDisabled();
+  }
+  await expect(page.getByLabel("Mentions")).toBeChecked();
+  await page.getByLabel("Channel instructions").fill("Keep answers short");
   await page.getByRole("button", { name: "Save changes" }).click();
   await expect(page.getByText("Changes saved.")).toBeVisible();
-  expect(writes).toEqual([{ revision: 1, mode: "smart" }]);
+  expect(writes).toEqual([{ revision: 1, instructions: "Keep answers short" }]);
+});
+
+test("a member with locked instructions can change nothing on General", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=general&test-mode=locked");
+  await expect(page.getByLabel("Channel instructions")).toBeDisabled();
+  await expect(page.getByLabel("Smart — always awake")).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Save changes" })).toBeDisabled();
+});
+
+test("an admin is not told participation is admin-only", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=general&test-mode=admin");
+  await expect(page.getByLabel("Smart — always awake")).toBeEnabled();
+  await expect(page.getByText(/Only a Hoot admin can change how Hoot participates/)).toHaveCount(0);
 });
 
 test("pausing one channel leaves the others active and can resume it", async ({ page, writes }) => {
@@ -787,7 +854,7 @@ test("an authenticated workspace root does not reopen a consumed channel address
 test("a new workspace is guided to connect a model before activation", async ({ page }) => {
   await page.route("**/api/settings", (route) =>
     route.fulfill({
-      json: { revision: 3, active: false, channels: [], openrouter: null, sentry: null },
+      json: { revision: 3, active: false, channels: [], openrouter: null },
     }),
   );
   await page.goto("/?channels&test-mode=admin");
@@ -1155,11 +1222,14 @@ test("channel general shows workspace guidance, member locks and channel informa
   await expect(info.getByText("Last engagement")).toBeVisible();
   await expect(info.getByRole("button", { name: "Copy channel ID" })).toBeVisible();
   await expect(page.locator("details, summary")).toHaveCount(0);
-  await page.getByRole("checkbox", { name: "Lock participation for members" }).check();
+  // Participation is always admin-only, so there is no separate lock to set.
+  await expect(page.getByRole("checkbox", { name: "Lock participation for members" })).toHaveCount(
+    0,
+  );
   await page.getByRole("checkbox", { name: "Lock channel instructions for members" }).check();
   await page.getByRole("button", { name: "Save changes" }).click();
   await expect(page.getByText("Changes saved.")).toBeVisible();
-  expect(writes).toEqual([{ revision: 1, locks: { mode: true, instructions: true } }]);
+  expect(writes).toEqual([{ revision: 1, locks: { instructions: true } }]);
 });
 
 test("channel members see reference information without admin lock controls", async ({ page }) => {
@@ -1219,6 +1289,42 @@ test.describe("native MCP channel grants", () => {
     expect(
       writes.some((entry) => typeof entry === "object" && entry !== null && "network" in entry),
     ).toBe(false);
+  });
+
+  test("shares two reviewed servers and removing one keeps the other", async ({ page, writes }) => {
+    await page.goto("/?channel=C123&tab=access&test-mode=admin");
+    const native = page.getByRole("region", { name: "Hosted MCP reads" });
+    const enable = native.getByRole("button", { name: "Enable hosted MCP reads" });
+    await native.getByRole("radio", { name: /Engineering docs/ }).check();
+    await enable.click();
+    await expect(native.getByText("Read access configured", { exact: true })).toBeVisible();
+    // A shared server leaves the list of choices; the other stays available.
+    await expect(native.getByRole("radio", { name: /Engineering docs/ })).toHaveCount(0);
+    await native.getByRole("radio", { name: /Issue tracker/ }).check();
+    await enable.click();
+    await expect(
+      native.getByRole("button", { name: "Disable hosted MCP reads for Engineering docs" }),
+    ).toBeVisible();
+    await expect(
+      native.getByRole("button", { name: "Disable hosted MCP reads for Issue tracker" }),
+    ).toBeVisible();
+    expect(writes).toContainEqual({
+      nativeMcp: { expected_scope_revision: 12, expected_grant: null, approval: trackerApproval },
+    });
+    await native
+      .getByRole("button", { name: "Disable hosted MCP reads for Engineering docs" })
+      .click();
+    expect(writes).toContainEqual({
+      nativeMcp: { expected_scope_revision: 12, expected_grant: savedGrant, approval: null },
+    });
+    await expect(
+      native.getByRole("button", { name: "Disable hosted MCP reads for Issue tracker" }),
+    ).toBeVisible();
+    await expect(
+      native.getByRole("button", { name: "Disable hosted MCP reads for Engineering docs" }),
+    ).toHaveCount(0);
+    await expect(native.getByText("Read access configured", { exact: true })).toBeVisible();
+    await expect(native.getByRole("radio", { name: /Engineering docs/ })).toBeVisible();
   });
 
   test("a channel member does not load the administrator's native MCP inventory", async ({
@@ -1418,4 +1524,61 @@ test("a member sees the mockups state without a switch", async ({ page }) => {
   await expect(mockups.getByText("has not passed the sandbox test")).toBeVisible();
   await expect(mockups.getByText("Only a Hoot admin can change this.")).toBeVisible();
   await expect(mockups.getByRole("checkbox")).toHaveCount(0);
+});
+
+test("an admin turns image generation on for one channel", async ({ page }) => {
+  let state = { enabled: false, revision: 4, available: true };
+  const saves: unknown[] = [];
+  await page.route("**/api/channels/C123/access", (route) =>
+    route.fulfill({ json: { entries: [], admin: true, image_generation: state } }),
+  );
+  await page.route("**/api/channels/C123/image-generation", (route) => {
+    const body = route.request().postDataJSON() as { revision: number; enabled: boolean };
+    saves.push(body);
+    if (body.revision !== state.revision)
+      return route.fulfill({
+        status: 409,
+        json: { error: "Image generation changed. Reload and try again." },
+      });
+    state = { ...state, enabled: body.enabled, revision: state.revision + 1 };
+    return route.fulfill({ json: state });
+  });
+  await page.goto("/?channel=C123&tab=access&test-mode=admin");
+  const images = page.getByRole("region", { name: "Image generation" });
+  await expect(images.getByText("Off", { exact: true })).toBeVisible();
+  await expect(images.getByText("Each picture is a paid request")).toBeVisible();
+  const allow = images.getByRole("checkbox", { name: "Allow image generation in this channel" });
+  await expect(allow).not.toBeChecked();
+  await expect(images.getByRole("button", { name: "Save image generation" })).toBeDisabled();
+  await allow.check();
+  await images.getByRole("button", { name: "Save image generation" }).click();
+  await expect(page.getByText("Image generation is on for this channel.")).toBeVisible();
+  expect(saves).toEqual([{ revision: 4, enabled: true }]);
+  await expect(images.getByText("On", { exact: true })).toBeVisible();
+  await expect(allow).toBeChecked();
+
+  // A change made elsewhere is reported and nothing is overwritten.
+  state = { ...state, revision: 9 };
+  await allow.uncheck();
+  await images.getByRole("button", { name: "Save image generation" }).click();
+  await expect(images.getByRole("alert")).toContainText("Image generation changed.");
+  expect(state.enabled).toBe(true);
+});
+
+test("a member sees the image generation state without a switch", async ({ page }) => {
+  await page.route("**/api/channels/C123/access", (route) =>
+    route.fulfill({
+      json: {
+        entries: [],
+        admin: false,
+        image_generation: { enabled: true, revision: 2, available: false },
+      },
+    }),
+  );
+  await page.goto("/?channel=C123&tab=access");
+  const images = page.getByRole("region", { name: "Image generation" });
+  await expect(images.getByText("Unavailable", { exact: true })).toBeVisible();
+  await expect(images.getByText("No image model is picked for this workspace")).toBeVisible();
+  await expect(images.getByText("Only a Hoot admin can change this.")).toBeVisible();
+  await expect(images.getByRole("checkbox")).toHaveCount(0);
 });

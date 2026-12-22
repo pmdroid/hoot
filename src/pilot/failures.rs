@@ -12,6 +12,14 @@ pub(super) async fn check(
     event.mention = true;
     event.root = event.ts.clone();
     assert!(queue::admit(&p.app, &event).await?);
+    if reason == "upstream_unavailable" {
+        // Earlier attempts are repeated. The last one reports the failure.
+        sqlx::query("UPDATE queue_runs SET attempts=$1 WHERE ts=$2")
+            .bind(queue::MAX_ATTEMPTS - 1)
+            .bind(&event.ts)
+            .execute(&p.app.db)
+            .await?;
+    }
     let job = p.take(Stage::Read).await?;
     let before = p.slack.sent.lock().unwrap().len();
     let (log, _guard) = telemetry::capture::Capture::start();
@@ -100,14 +108,14 @@ async fn classified_investigations(db: PgPool) -> Result<()> {
     check(&p, 5, question, "cost_limit", "cost").await?;
     replies(vec![
         batch(&vec![
-            ("sentry_list_issues", json!({"minutes":5}));
+            ("linear_list_open_issues", json!({}));
             p.app.config.limits.resolve(question).calls + 1
         ]),
         cut.clone(),
     ]);
-    check(&p, 6, question, "call_limit", "call limit").await?;
+    check(&p, 6, question, "call_limit", "tool operation budget").await?;
     for n in 1..=3 {
-        let mut bad = batch(&[("sentry_list_issues", json!({"minutes":"PLANTED-ARG"}))]);
+        let mut bad = batch(&[("linear_get_issue", json!({"identifier":["PLANTED-ARG"]}))]);
         bad["message"]["tool_calls"][0]["id"] = json!(format!("invalid-{n}"));
         replies(vec![bad]);
     }
@@ -134,94 +142,30 @@ async fn classified_investigations(db: PgPool) -> Result<()> {
     )
     .await?;
     assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 1);
-    p.configure(json!({"provider":"openrouter","model":"other/chat"}))
-        .await?;
-    check(
-        &p,
-        9,
-        "datadog",
-        "connection_missing",
-        "connection is missing",
-    )
-    .await?;
-    p.configure(json!({"provider":"openrouter","model":"google/flash"}))
-        .await?;
-    p.connected().await?;
-    *p.providers.next_result.lock().unwrap() = Some(json!({"projects":[],"next_cursor":null}));
+    // connection_missing is covered by
+    // standalone_sources_support_native_and_text_only_followups.
+    *p.providers.next_result.lock().unwrap() = Some(json!({"issues":[]}));
     replies(vec![
-        batch(&[("linear_list_projects", json!({}))]),
-        smart_reply("No matching projects."),
+        batch(&[("sentry_list_issues", json!({"minutes":30}))]),
+        smart_reply("No matching issues."),
     ]);
-    check(&p, 10, question, "empty_result", "No matching projects").await?;
+    check(&p, 10, question, "empty_result", "No matching issues").await?;
     replies(vec![
         batch(&[(
-            "linear_create_issue",
-            json!({"title":"Fix","description":"Timeout"}),
+            "schedule_thread",
+            json!({"prompt":"Check the deploy","at":"PLANTED-TIME"}),
         )]),
-        smart_reply("Which team?"),
+        smart_reply("PLANTED"),
     ]);
     check(
         &p,
-        11,
-        "Create a ticket",
+        12,
+        "Remind me later",
         "missing_context",
-        "Which team key",
+        "What date, time and time zone",
     )
     .await?;
     replies(vec![smart_reply("")]);
-    check(&p, 12, question, "incomplete_reply", "incomplete answer").await?;
-    Ok(())
-}
-
-#[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL"]
-async fn failed_logs_are_a_gap_even_when_synthesis_fails(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
-    p.providers.fail_logs.store(true, Ordering::Relaxed);
-    let cut =
-        json!({"finish_reason":"length","message":{"role":"assistant","content":"PLANTED-CUT"}});
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[("load_skill", json!({"id":"datadog/datadog"}))]),
-        batch(&[("datadog_list_monitors", json!({}))]),
-        batch(&[(
-            "datadog_search_logs",
-            json!({"query":"PLANTED-QUERY","minutes":30}),
-        )]),
-        cut.clone(),
-        cut.clone(),
-        cut,
-    ]);
-    check(
-        &p,
-        1,
-        "Investigate Checkout",
-        "provider_failed",
-        "datadog_list_monitors (2 returned)",
-    )
-    .await?;
-    let prompts = p.providers.prompts.lock().unwrap();
-    assert!((5..=6).contains(&prompts.len()));
-    let final_prompt = prompts.last().unwrap();
-    assert!(final_prompt.get("tools").is_none());
-    let wire = final_prompt["messages"].to_string();
-    assert!(wire.contains("Checkout") && wire.contains("datadog_search_logs"));
-    assert!(
-        !wire.contains(
-            include_str!("../../plugins/datadog/SKILL.md")
-                .lines()
-                .next()
-                .unwrap()
-        )
-    );
-    assert!(!wire.contains("PLANTED") && !wire.contains("operation_failed"));
-    assert_eq!(p.providers.calls.lock().unwrap().len(), 2);
-    let posts = p.slack.sent.lock().unwrap();
-    assert!(
-        posts[0]
-            .3
-            .contains("couldn't verify results from datadog_search_logs")
-    );
-    assert!(!posts[0].3.contains("datadog_search_logs ("));
+    check(&p, 13, question, "incomplete_reply", "incomplete answer").await?;
     Ok(())
 }

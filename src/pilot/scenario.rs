@@ -147,13 +147,13 @@ async fn installation_pool(db: PgPool) -> Result<PgPool> {
     let grants = grants
         .replace("ON DATABASE hoot TO", &format!("ON DATABASE {database} TO"))
         .replace("TO hoot_app;", &format!("TO {role};"));
-    sqlx::raw_sql(&format!("CREATE ROLE {role} NOLOGIN;\n{grants}\nGRANT SELECT, UPDATE ON ticks TO {role}; GRANT {role} TO CURRENT_USER;"))
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE ROLE {role} NOLOGIN;\n{grants}\nGRANT SELECT, UPDATE ON ticks TO {role}; GRANT {role} TO CURRENT_USER;")))
         .execute(&db).await?;
     let options = (*db.connect_options()).clone().options([("search_path", "public,pg_catalog")]);
     let set_role = format!("SET ROLE {role}");
     Ok(sqlx::postgres::PgPoolOptions::new().max_connections(8).after_connect(move |conn, _| {
         let sql = set_role.clone();
-        Box::pin(async move { sqlx::query(&sql).execute(&mut *conn).await?; Ok(()) })
+        Box::pin(async move { sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&mut *conn).await?; Ok(()) })
     }).connect_with(options).await?)
 }
 

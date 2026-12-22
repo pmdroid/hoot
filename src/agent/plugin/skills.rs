@@ -61,6 +61,40 @@ fn digest(bytes: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// A one-skill bundle for an SDK fixture `provider` that declares none, with
+/// the revisions the host checks, so a test can install the fixture as an
+/// embedded release. `tool` names one of the provider's read tools.
+#[cfg(test)]
+pub(crate) fn fixture_bundle(provider: &Value, tool: &str, body: &str) -> Value {
+    let plugin = provider["id"].as_str().unwrap().to_owned();
+    let single = json!({"providers":[provider],"version": VERSION});
+    let mut bundle = Bundle {
+        version: 1,
+        tool_revision: digest(serde_json::to_string_pretty(&single).unwrap() + "\n"),
+        skills: vec![Skill {
+            id: format!("{plugin}/use_fixture"),
+            name: "use_fixture".into(),
+            description: "Use the fixture tools.".into(),
+            instructions: "./SKILL.md".into(),
+            default: true,
+            tools: vec![Reference {
+                name: tool.into(),
+                access: Access::Read,
+            }],
+            bytes: body.len(),
+            sha256: digest(body),
+        }],
+        revision: String::new(),
+        bodies: HashMap::from([(format!("{plugin}/use_fixture"), body.to_owned())]),
+        plugin,
+    };
+    bundle.revision = bundle.revision().unwrap();
+    json!({
+        "version": bundle.version, "plugin": bundle.plugin, "tool_revision": bundle.tool_revision,
+        "skills": bundle.skills, "revision": bundle.revision, "bodies": bundle.bodies,
+    })
+}
+
 impl Bundle {
     pub(super) fn revision(&self) -> Result<String> {
         #[derive(Serialize)]

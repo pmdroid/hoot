@@ -1,4 +1,4 @@
-export type Provider = "openrouter" | "sentry" | "linear" | "datadog";
+export type Provider = "openrouter";
 // `app:<id>` is the generated setup screen of a plugin from the Apps manifest.
 export type AppPage = `app:${string}`;
 export type Page =
@@ -26,7 +26,6 @@ export type Session = Member & {
   slack_role: string;
 };
 export type LoginSession = Session | { role: "anonymous"; team_id: string };
-export type Source = { org: string; project: string; environment: string };
 export type CredentialForm = {
   id: string;
   provider: string;
@@ -67,9 +66,6 @@ export type Settings = {
   revision: number;
   channel: string | null;
   slack_working_scope_missing?: boolean;
-  linear_oauth_available?: boolean;
-  linear_oauth?: boolean;
-  linear_writes?: boolean;
   reply_mode?: "smart" | "mentions" | "threads" | "all" | "smart_sleeping" | "every_conversation";
   runtime_policy?: { thread_retention_days: number; diagnostic_filter: string };
   channel_defaults?: { mode: string; mode_locked: boolean };
@@ -87,14 +83,16 @@ export type Settings = {
     effective_origins?: string[];
   };
   network_policy?: Settings["workspace_network"];
-  linear?: string | null;
-  datadog?: string | null;
-  sentry: Source | null;
   independent_review?: {
     mode: "inherit" | "off" | "selected";
     model: string | null;
     effective_model: string | null;
     default_model: string | null;
+  };
+  image_generation?: {
+    model: string | null;
+    price_cap_micro_usd: number;
+    per_channel_per_day: number;
   };
   openrouter: { model: string; tools: boolean; review_model?: string | null } | null;
 };

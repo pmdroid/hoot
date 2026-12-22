@@ -9,7 +9,16 @@ use std::sync::Mutex;
 
 const PLUGIN: &str = "http_fixture";
 const SOURCE: &str = "https://api.fixture.example/v1/projects/p1/items";
-type Requests = Arc<Mutex<Vec<String>>>;
+pub(super) type Requests = Arc<Mutex<Vec<String>>>;
+
+/// How many confirmed creates reached the fixture service.
+pub(super) fn writes(log: &Requests) -> usize {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|uri| *uri == "/v1/projects/p1/items")
+        .count()
+}
 
 fn catalog() -> Result<Arc<agent::Catalog>> {
     let mut manifest: Value = serde_json::from_str(include_str!(concat!(
@@ -25,22 +34,37 @@ fn catalog() -> Result<Arc<agent::Catalog>> {
     Ok(Arc::new(tools))
 }
 
-async fn fixture(db: PgPool) -> Result<(Pilot, App, Requests)> {
-    let mut p = Pilot::new(db.clone()).await?;
+pub(super) async fn fixture(db: PgPool) -> Result<(Pilot, App, Requests)> {
+    let p = Pilot::new(db.clone()).await?;
+    fixture_from(p, db).await
+}
+
+/// The SDK HTTP fixture plugin, installed and granted for reads (`items`)
+/// and writes (`create`) on project `p1` in C1, with its fake service.
+pub(super) async fn fixture_from(mut p: Pilot, db: PgPool) -> Result<(Pilot, App, Requests)> {
     let log = Requests::default();
     let seen = log.clone();
     let replica = db.clone();
+    let fake = p.providers.clone();
     let router = Router::new().fallback(any(move |headers: HeaderMap, uri: Uri, body: String| {
         let db = replica.clone();
         let seen = seen.clone();
+        let fake = fake.clone();
         async move {
             assert_eq!(headers["authorization"], "Bearer token-canary");
             seen.lock().unwrap().push(uri.to_string());
             match uri.to_string().as_str() {
-                "/v1/projects/p1/items?limit=5&state=open" => axum::Json(
-                    json!({"items":[{"id":"a0","private":"hidden-canary"}],"next":"closed"}),
-                )
-                .into_response(),
+                "/v1/projects/p1/items?limit=5&state=open" => {
+                    // A test may hold the list until it releases the shared gate.
+                    let gate = fake.issue_detail_gate.lock().unwrap().clone();
+                    if let Some(gate) = gate {
+                        gate.notified().await;
+                    }
+                    axum::Json(
+                        json!({"items":[{"id":"a0","private":"hidden-canary"}],"next":"closed"}),
+                    )
+                    .into_response()
+                }
                 "/v1/projects/p1/items?limit=5&state=closed" => {
                     axum::Json(json!({"items":[{"id":"a1"}]})).into_response()
                 }
@@ -52,6 +76,7 @@ async fn fixture(db: PgPool) -> Result<(Pilot, App, Requests)> {
                 "/v1/projects/p1/detail?id=a1" => {
                     axum::Json(json!({"title":"First item"})).into_response()
                 }
+
                 "/v1/projects/p1/detail?id=slow" => {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     "late".into_response()
@@ -76,7 +101,13 @@ async fn fixture(db: PgPool) -> Result<(Pilot, App, Requests)> {
                     if body.contains("ambiguous") {
                         "invalid-canary".into_response()
                     } else {
-                        assert_eq!(body, r#"{"title":"draft-canary"}"#);
+                        // Only the confirmed title is ever sent.
+                        let sent: Value = serde_json::from_str(&body).unwrap();
+                        assert!(sent.as_object().is_some_and(|o| o.len() == 1));
+                        if body.contains("canary") {
+                            assert_eq!(body, r#"{"title":"draft-canary"}"#);
+                        }
+                        assert!(sent["title"].is_string());
                         axum::Json(json!({"id":"created"})).into_response()
                     }
                 }
@@ -103,7 +134,7 @@ async fn fixture(db: PgPool) -> Result<(Pilot, App, Requests)> {
         VALUES ('T1',$1,encode(sha256($2),'hex'),$2,'fixture','1','embedded',true,$3)
         RETURNING team_id,plugin_id,digest)
         INSERT INTO plugin_installations SELECT team_id,plugin_id,digest,1,1,'enabled' FROM fixture")
-        .bind(PLUGIN).bind(crate::broker::bundled_source(PLUGIN).unwrap().source.as_bytes())
+        .bind(PLUGIN).bind(crate::registry::fixture_payload(PLUGIN).unwrap())
         .bind(serde_json::from_str::<Value>(FIXTURE_APPROVAL)?).execute(&db).await?;
     fixture_fields(&other, PLUGIN, 1).await?;
     PgStore(other.clone())
@@ -121,7 +152,7 @@ async fn fixture(db: PgPool) -> Result<(Pilot, App, Requests)> {
     Ok((p, other, log))
 }
 
-fn choose(p: &Pilot, name: &str, args: Value) {
+pub(super) fn choose(p: &Pilot, name: &str, args: Value) {
     p.providers
         .choices
         .lock()
@@ -285,9 +316,9 @@ async fn revoked_while_waiting_for_retry_or_delivery(db: PgPool) -> Result<()> {
                         "capability" => "capabilities='{}'",
                         _ => "approved=false",
                     };
-                    sqlx::query(&format!(
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
                         "UPDATE channel_grants SET {change} WHERE plugin_id=$1"
-                    ))
+                    )))
                     .bind(PLUGIN)
                     .execute(&other.db)
                     .await?;
@@ -390,11 +421,18 @@ async fn changed_write_or_reconnected_account_requires_fresh_approval(db: PgPool
             assert_eq!(changed.rows_affected(), 2);
         }
         p.ask(n + 1, "U1", &format!("confirm {id}")).await?;
+        // A proposal edited after its card was posted no longer matches the
+        // card. A reconnected account changes the fresh preview instead.
+        let expected = if n == 1 {
+            "no longer matches the action you approved"
+        } else {
+            "proposal changed"
+        };
         assert!(
             p.slack.updates.lock().unwrap().last().unwrap()["text"]
                 .as_str()
                 .unwrap()
-                .contains("proposal changed")
+                .contains(expected)
         );
         assert!(log.lock().unwrap().is_empty());
     }
@@ -683,5 +721,67 @@ async fn plugin_choice_fallback_stays_private(db: PgPool) -> Result<()> {
         && text.contains("Platform")
         && !text.contains("p1")));
     assert_eq!(*log.lock().unwrap(), ["/v1/projects/p1/teams"]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_failed_read_preserves_the_earlier_finding_and_relevant_gap(db: PgPool) -> Result<()> {
+    let (p, _, log) = fixture(db).await?;
+    let narrative = "Item a0 is open. I couldn't verify its details.";
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("http_fixture_items", json!({"project":"p1"}))]),
+        batch(&[("http_fixture_detail", json!({"project":"p1","id":"denied"}))]),
+        smart_reply(narrative),
+    ]);
+    failures::check(&p, 1, "Why is the item open?", "provider_failed", narrative).await?;
+    assert_eq!(log.lock().unwrap().len(), 3);
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 3);
+    let final_input = prompts[2]["messages"].to_string();
+    assert!(final_input.contains("a0") && final_input.contains("unavailable"));
+    assert!(!final_input.contains("canary"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_failed_read_is_a_gap_even_when_synthesis_fails(db: PgPool) -> Result<()> {
+    let (p, _, log) = fixture(db).await?;
+    let cut =
+        json!({"finish_reason":"length","message":{"role":"assistant","content":"PLANTED-CUT"}});
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("http_fixture_items", json!({"project":"p1"}))]),
+        batch(&[(
+            "http_fixture_detail",
+            json!({"project":"p1","id":"PLANTED-denied"}),
+        )]),
+        cut.clone(),
+        cut.clone(),
+        cut,
+    ]);
+    failures::check(
+        &p,
+        1,
+        "Investigate the open item",
+        "provider_failed",
+        "http_fixture_items (2 returned)",
+    )
+    .await?;
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert!((4..=5).contains(&prompts.len()), "{}", prompts.len());
+    let final_prompt = prompts.last().unwrap();
+    assert!(final_prompt.get("tools").is_none());
+    let wire = final_prompt["messages"].to_string();
+    assert!(wire.contains("a0") && wire.contains("http_fixture_detail"));
+    assert!(!wire.contains("PLANTED") && !wire.contains("operation_failed"));
+    assert_eq!(log.lock().unwrap().len(), 3);
+    let posts = p.slack.sent.lock().unwrap();
+    assert!(
+        posts[0]
+            .3
+            .contains("couldn't verify results from http_fixture_detail")
+    );
+    assert!(!posts[0].3.contains("http_fixture_detail ("));
     Ok(())
 }

@@ -96,10 +96,10 @@ fn fallback(question: &str, rows: &[Value]) -> String {
         "Which option should I use?"
     };
     let mut text = safe_copy(question);
-    let mut count = 0;
-    for label in rows
+    for (count, label) in rows
         .iter()
         .filter_map(|row| row["label"].as_str().filter(|l| plain(l, 300)))
+        .enumerate()
     {
         let label = safe_copy(label);
         if count == MAX_CHOICES || text.len() + label.len() > 2500 {
@@ -108,7 +108,6 @@ fn fallback(question: &str, rows: &[Value]) -> String {
         }
         text.push_str("\n• ");
         text.push_str(&label);
-        count += 1;
     }
     text.push_str("\nReply in this thread with the name you want, not an ID.");
     text
@@ -390,6 +389,7 @@ pub(super) async fn click(app: &App, p: &Value, action: &Value) -> Result<bool> 
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn continue_choice(
     app: &App,
     job: &Job,
@@ -422,9 +422,8 @@ pub(super) async fn continue_choice(
         super::park(app, job, false).await?;
         return Ok(Read::Silent("choice_waiting"));
     };
-    let bytes = Zeroizing::new(crate::visuals::open(
+    let bytes = Zeroizing::new(crate::visuals::open_unlabelled(
         &app.config,
-        &app.config.key_id,
         job.id,
         &format!("mcp:{ticket}"),
         &sealed.unwrap(),

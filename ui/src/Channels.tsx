@@ -5,6 +5,7 @@ import type { FormEvent, ReactNode } from "react";
 import { ApiError, client } from "./api";
 import { Memory } from "./Memory";
 import { NativeMcpChannelAccess } from "./NativeMcpChannelAccess";
+import { ImageGeneration, type ImageGenerationState } from "./ImageGeneration";
 import { Mockups, type MockupsState } from "./Mockups";
 import { QuickChecks, type QuickChecksState } from "./QuickChecks";
 import { Heading, PluginMark } from "./shared";
@@ -105,7 +106,6 @@ const emptyDraft = {
   mode: "",
   instructions: "",
   sleepDays: "",
-  lockMode: false,
   lockInstructions: false,
 };
 
@@ -355,7 +355,7 @@ function ChannelsDirectory({
             <ul className="plain stack channel-list">
               {rows.map((row) => {
                 const state = stateOf(row);
-                const locked = !!(row.locks?.mode || row.locks?.instructions);
+                const locked = !!row.locks?.instructions;
                 return (
                   <li key={row.id}>
                     <a
@@ -714,7 +714,6 @@ function ChannelPage({
       mode: row.mode,
       instructions: row.channel_instructions ?? row.instructions ?? "",
       sleepDays: String(row.sleep_after_days ?? (row.sleep_after_seconds ?? 604800) / 86400),
-      lockMode: !!row.locks?.mode,
       lockInstructions: !!row.locks?.instructions,
     });
   }
@@ -997,8 +996,8 @@ function General({
     caps.manage_access ||
     detail.can_manage_access,
   );
-  const canMode =
-    caps.edit_mode !== false && detail.can_edit_mode !== false && (isAdmin || !detail.locks?.mode);
+  // Only a Hoot admin can change participation; the server says who that is.
+  const canMode = caps.edit_mode !== false && detail.can_edit_mode !== false;
   const canInstructions =
     caps.edit_instructions !== false &&
     detail.can_edit_instructions !== false &&
@@ -1025,16 +1024,14 @@ function General({
   const limit = detail.instruction_char_limit ?? 8192;
   const instructionsTooLong = instructionCount > limit;
   const sleepSeconds = Math.round(Number(draft.sleepDays || "7") * 86400);
-  const modeChanged = draft.mode !== detail.mode;
+  const modeChanged = canMode && draft.mode !== detail.mode;
   const instructionsChanged = draft.instructions !== savedInstructions;
   const sleepChanged =
+    canMode &&
     Number.isFinite(sleepSeconds) &&
     sleepSeconds > 0 &&
     sleepSeconds !== (detail.sleep_after_seconds ?? 604800);
-  const locksChanged =
-    isAdmin &&
-    (draft.lockMode !== !!detail.locks?.mode ||
-      draft.lockInstructions !== !!detail.locks?.instructions);
+  const locksChanged = isAdmin && draft.lockInstructions !== !!detail.locks?.instructions;
   const changed = modeChanged || instructionsChanged || sleepChanged || locksChanged;
   useUnsavedChanges(changed);
   const workspace = detail.workspace_guidance;
@@ -1106,11 +1103,7 @@ function General({
     if (modeChanged) body.mode = draft.mode;
     if (instructionsChanged) body.instructions = draft.instructions;
     if (sleepChanged) body.sleep_after_seconds = sleepSeconds;
-    if (locksChanged)
-      body.locks = {
-        mode: draft.lockMode,
-        instructions: draft.lockInstructions,
-      };
+    if (locksChanged) body.locks = { instructions: draft.lockInstructions };
     try {
       const row = await client(new AbortController().signal, csrf)<Summary>(
         "channels/" + encodeURIComponent(detail.id) + "/behavior",
@@ -1168,7 +1161,6 @@ function General({
       mode: detail.mode,
       instructions: savedInstructions,
       sleepDays: String(detail.sleep_after_days ?? (detail.sleep_after_seconds ?? 604800) / 86400),
-      lockMode: !!detail.locks?.mode,
       lockInstructions: !!detail.locks?.instructions,
     });
     setError(undefined);
@@ -1308,7 +1300,7 @@ function General({
               <legend className="mock-visually-hidden">Participation</legend>
               {!canMode && (
                 <p className="locked-reason">
-                  Participation is locked by a Hoot admin, so only an admin can change this field.
+                  Only a Hoot admin can change how Hoot participates in this channel.
                 </p>
               )}
               {modes.map((option) => (
@@ -1340,17 +1332,6 @@ function General({
                   disabled={busy || !canMode}
                   onChange={(event) => setDraft({ ...draft, sleepDays: event.target.value })}
                 />
-              </label>
-            )}
-            {isAdmin && (
-              <label className="row channel-member-lock">
-                <input
-                  type="checkbox"
-                  checked={draft.lockMode}
-                  disabled={busy}
-                  onChange={(event) => setDraft({ ...draft, lockMode: event.target.checked })}
-                />
-                <span>Lock participation for members</span>
               </label>
             )}
             {modeChanged && (
@@ -1504,6 +1485,7 @@ function AccessTab({
     policy?: NetworkPolicyData;
     quick_checks?: QuickChecksState;
     mockups?: MockupsState;
+    image_generation?: ImageGenerationState;
     admin?: boolean;
     unknown?: boolean;
   }>(csrf, path, null, onDenied);
@@ -1513,6 +1495,7 @@ function AccessTab({
   const [networkNotice, setNetworkNotice] = useState<string>();
   const [checksNotice, setChecksNotice] = useState<string>();
   const [mockupsNotice, setMockupsNotice] = useState<string>();
+  const [imagesNotice, setImagesNotice] = useState<string>();
   const admin = !!data?.admin;
   useEffect(() => {
     if (!admin) return;
@@ -1612,6 +1595,21 @@ function AccessTab({
         />
       )}
       {mockupsNotice && <p role="status">{mockupsNotice}</p>}
+      {data?.image_generation && !data.unknown && (
+        <ImageGeneration
+          key={channel + ":" + data.image_generation.revision}
+          csrf={csrf}
+          channel={channel}
+          state={data.image_generation}
+          admin={admin}
+          onChanged={(notice) => {
+            setImagesNotice(notice);
+            retry();
+          }}
+          onEditing={() => setImagesNotice(undefined)}
+        />
+      )}
+      {imagesNotice && <p role="status">{imagesNotice}</p>}
       <AppAccess entries={entries}>
         {admin && settings?.plugins?.some((plugin) => plugin.connection != null) && (
           <div className="stack channel-app-manage">
@@ -2770,8 +2768,4 @@ export function WorkspaceGuidance({
       </button>
     </section>
   );
-}
-
-export function useWorkspaceGuidance() {
-  return WorkspaceGuidance;
 }

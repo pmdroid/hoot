@@ -69,7 +69,6 @@ function App() {
   const route = useNavigate();
   const [destination, setDestination] = useState<Destination>(() => {
     const query = new URLSearchParams(location.search);
-    const linear = query.get("linear");
     const app = appDestination();
     const nativeOAuth = query.get("native_mcp_oauth");
     if (nativeOAuth === "connected" || nativeOAuth === "failed")
@@ -82,17 +81,6 @@ function App() {
             : "OAuth sign-in did not complete. Review the registered app and try again.",
       };
     if (app) return { ...app, failedLogin: false };
-    if (linear)
-      return {
-        page: linear === "connected" ? "apps" : "linear",
-        message:
-          linear === "connected"
-            ? "Linear app connected. Review channel access in Apps."
-            : linear === "failed"
-              ? "Linear authorization failed. Check workspace access and try again."
-              : undefined,
-        failedLogin: false,
-      };
     return {
       page: workspacePageFromSearch(location.search),
       failedLogin: query.get("auth") === "denied",
@@ -107,8 +95,7 @@ function App() {
   const { message, page, failedLogin } = destination;
 
   useEffect(() => {
-    const query = new URLSearchParams(location.search);
-    if (failedLogin || query.has("linear")) void route("/", { replace: true });
+    if (failedLogin) void route("/", { replace: true });
     else if (
       destination.page.startsWith("app:") &&
       new URLSearchParams(location.search).has("connect")

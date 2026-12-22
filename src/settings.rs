@@ -13,17 +13,13 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
-use chacha20poly1305::{
-    XChaCha20Poly1305, XNonce,
-    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::{ApiError, App, Config, Source, Workspace, audit, auth, policy, workspace};
+use crate::{ApiError, App, Config, Workspace, audit, auth, policy, workspace};
 
 pub(crate) mod approvals;
 mod apps;
@@ -37,23 +33,13 @@ mod native_mcp_oauth;
 mod oauth;
 mod personal_grants;
 pub(crate) mod personal_oauth;
+pub(crate) mod rekey;
+#[cfg(test)]
+pub(crate) use oauth::expire_fixture as expire_oauth_fixture;
 pub(crate) use oauth::{AuthorizationFailure as OAuthAuthorizationFailure, RefreshRejected};
 pub(crate) use personal_oauth::PersonalOAuthConfig;
 pub mod setup;
 mod vault;
-// The legacy schema has one site-scoped key pair. Keep the slot bound
-// to the independent approval even when its plugin is omitted.
-pub(crate) fn regional_id() -> &'static str {
-    let mut ids = crate::broker::approvals()
-        .plugins
-        .iter()
-        .filter(|(_, approval)| !approval.legacy_fields.is_empty())
-        .map(|(id, _)| id.as_str());
-    let id = ids.next().unwrap_or_default();
-    assert!(ids.next().is_none(), "ambiguous regional credential slot");
-    id
-}
-
 pub fn routes() -> Router<App> {
     let mut routes = Router::new();
     let id = connection::id();
@@ -90,6 +76,8 @@ pub fn routes() -> Router<App> {
         .route("/api/channel", post(preview))
         .route("/api/channel/actions", post(approvals::configure))
         .route("/api/models", post(models))
+        .route("/api/image-models", post(image_models))
+        .route("/api/settings/image-model", post(save_image_model))
         .route("/api/settings/credentials", post(credentials::save))
         .route("/api/settings/test", post(test))
         .route("/api/settings/save", post(save))
@@ -240,6 +228,93 @@ async fn save_independent_review(
     response(&app, &saved).await
 }
 
+/// The image models an admin may pick: those that fit Hoot's one fixed
+/// request. Reads OpenRouter's public listing with the saved key and makes
+/// no paid request.
+async fn image_models(State(app): State<App>, headers: HeaderMap) -> Response {
+    auth::require(&app, &headers, true).await?;
+    let key = key_for(&app, Provider::OpenRouter, None).await?;
+    let models = app.providers.image_models(&key).await.map_err(|_| {
+        ApiError::bad("Cannot load OpenRouter image models. Check the API key and retry.")
+    })?;
+    Ok(Json(json!({ "models": models })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageModelChange {
+    revision: i64,
+    /// `None` turns image generation off for the whole workspace.
+    model: Option<String>,
+}
+
+/// Pick or clear the workspace's image model. Picking one tests it without
+/// spending: the model must fit the fixed request, and it needs a route
+/// whose listed price for one picture is within the price cap.
+async fn save_image_model(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Body<ImageModelChange>,
+) -> Response {
+    let admin = auth::require(&app, &headers, true).await?;
+    let req = parse(body)?;
+    let w = workspace(&app).await?;
+    if w.revision != req.revision {
+        return Err(stale());
+    }
+    let chosen = match req.model.as_deref() {
+        None => "",
+        Some(model) if crate::providers::openrouter::images::valid_model(model) => {
+            let key = key_for(&app, Provider::OpenRouter, None).await?;
+            if !app
+                .providers
+                .image_models(&key)
+                .await
+                .map_err(|_| ApiError::bad("Cannot load the OpenRouter image catalog."))?
+                .into_iter()
+                .any(|candidate| candidate.id == model)
+            {
+                return Err(ApiError::bad(
+                    "Choose an image model from the available list.",
+                ));
+            }
+            // The longest prompt, so the listed price is the most a request costs.
+            let route = app
+                .providers
+                .image_route(&key, model, crate::images::MAX_PROMPT * 4)
+                .await
+                .map_err(|_| {
+                    ApiError::bad(
+                        "This model has no route with a price Hoot can check before a request. Choose another.",
+                    )
+                })?;
+            if route.micro_usd > app.config.limits.image_price_cap() {
+                return Err(ApiError::bad(
+                    "This model's listed price for one picture is above the price cap. Choose another, or raise HOOT_IMAGE_MICRO_USD.",
+                ));
+            }
+            model
+        }
+        Some(_) => return Err(ApiError::bad("Invalid image model.")),
+    };
+    let mut tx = app.db.begin().await?;
+    auth::check_write(&mut tx, &admin).await?;
+    let saved = sqlx::query_as::<_, Workspace>(
+        "UPDATE workspace SET image_model=$4,revision=revision+1
+         WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *",
+    )
+    .bind(&w.team_id)
+    .bind(w.generation)
+    .bind(req.revision)
+    .bind(chosen)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(stale)?;
+    audit(&mut tx, &w.team_id, &admin.actor, "settings.image_model").await?;
+    tx.commit().await?;
+    response(&app, &saved).await
+}
+
 async fn response(app: &App, w: &Workspace) -> Response {
     let override_model = crate::review::model_override(app).await?;
     let operator_model = app.config.review_model.as_deref();
@@ -263,11 +338,6 @@ async fn response(app: &App, w: &Workspace) -> Response {
     let forms = credentials::forms(app).await?;
     let workspace_guidance = crate::channels::workspace_guidance_json(app).await?;
     let workspace_network = crate::channels::workspace_network_json(app).await?;
-    let configured = |id: &str| {
-        forms
-            .iter()
-            .any(|form| form["id"] == id && form["source"] != "none")
-    };
     Ok(Json(json!({
         "credential_forms":forms,
         "workspace_guidance": workspace_guidance,
@@ -296,20 +366,17 @@ async fn response(app: &App, w: &Workspace) -> Response {
             "effective_model": review_model,
             "default_model": operator_model,
         },
-        "linear_oauth_available":configured(connection::id()),"linear_oauth":w.linear_oauth,
-        "linear_writes": w.linear_writes, "reply_mode":w.reply_mode,
-        "linear": (connection::scope().is_ok() && !w.linear_scope.is_empty()).then_some("All accessible projects"),
-        (regional_id()): (app.tools.registry.get(regional_id()).is_ok() && !w.datadog_site.is_empty()).then_some(&w.datadog_site),
-        "sentry": (!w.project_id.is_empty()).then(|| json!({
-            "org": w.org,
-            "project": w.project,
-            "environment": w.environment,
-        })),
+        "image_generation": {
+            "model": crate::images::model(app).await,
+            "price_cap_micro_usd": app.config.limits.image_price_cap(),
+            "per_channel_per_day": app.config.limits.images_per_day(),
+        },
+        "reply_mode":w.reply_mode,
     })))
 }
 
 async fn settings(State(app): State<App>, headers: HeaderMap) -> Response {
-    auth::require(&app, &headers, false).await?;
+    auth::require_read(&app, &headers).await?;
     response(&app, &workspace(&app).await?).await
 }
 
@@ -317,23 +384,16 @@ async fn settings(State(app): State<App>, headers: HeaderMap) -> Response {
 #[serde(try_from = "String")]
 enum Provider {
     OpenRouter,
-    Sentry,
     Shared,
-    Regional,
 }
 
 impl TryFrom<String> for Provider {
     type Error = &'static str;
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        [
-            Self::OpenRouter,
-            Self::Sentry,
-            Self::Shared,
-            Self::Regional,
-        ]
-        .into_iter()
-        .find(|p| p.name() == value && !value.is_empty())
-        .ok_or("unknown provider")
+        [Self::OpenRouter, Self::Shared]
+            .into_iter()
+            .find(|p| p.name() == value && !value.is_empty())
+            .ok_or("unknown provider")
     }
 }
 
@@ -341,9 +401,7 @@ impl Provider {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::OpenRouter => "openrouter",
-            Self::Sentry => "sentry",
             Self::Shared => connection::id(),
-            Self::Regional => regional_id(),
         }
     }
 }
@@ -392,19 +450,13 @@ impl Bundle {
         purpose: &str,
         key: &str,
     ) -> anyhow::Result<Self> {
-        let aad = Self::context(&config.team_id, provider, revision, &config.key_id, purpose)?;
-        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
-        let ciphertext = XChaCha20Poly1305::new((&config.key).into())
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: key.as_bytes(),
-                    aad: &aad,
-                },
-            )
+        let sealing = config.sealing_key();
+        let aad = Self::context(&config.team_id, provider, revision, sealing.id(), purpose)?;
+        let (nonce, ciphertext) = sealing
+            .seal(&aad, key.as_bytes())
             .map_err(|_| anyhow!("credential encryption failed"))?;
         Ok(Self {
-            key_id: config.key_id.clone(),
+            key_id: sealing.id().to_owned(),
             revision,
             nonce: nonce.to_vec(),
             ciphertext,
@@ -412,25 +464,37 @@ impl Bundle {
     }
 
     fn open(&self, config: &Config, provider: &str, purpose: &str) -> anyhow::Result<String> {
-        ensure!(self.key_id == config.key_id, "wrong credential key version");
+        // The stored ID selects the key, so values sealed before a rotation
+        // keep opening until `hoot rekey` has moved them.
+        let key = config.opening_key(&self.key_id)?;
         ensure!(self.nonce.len() == 24, "invalid credential nonce");
         let aad = Self::context(
             &config.team_id,
             provider,
             self.revision,
-            &config.key_id,
+            &self.key_id,
             purpose,
         )?;
-        let bytes = XChaCha20Poly1305::new((&config.key).into())
-            .decrypt(
-                XNonce::from_slice(&self.nonce),
-                Payload {
-                    msg: &self.ciphertext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| anyhow!("credential authentication failed"))?;
-        String::from_utf8(bytes).map_err(|_| anyhow!("invalid credential encoding"))
+        let bytes = key
+            .open(&self.nonce, &aad, &self.ciphertext)
+            .ok_or_else(|| anyhow!("credential authentication failed"))?;
+        String::from_utf8(bytes.to_vec()).map_err(|_| anyhow!("invalid credential encoding"))
+    }
+
+    /// The same value under the current key, or `None` when it already is.
+    fn resealed(
+        &self,
+        config: &Config,
+        provider: &str,
+        purpose: &str,
+    ) -> anyhow::Result<Option<Self>> {
+        if self.key_id == config.key_id {
+            // Still authenticate, so the report counts only rows that open.
+            self.open(config, provider, purpose)?;
+            return Ok(None);
+        }
+        let plain = Zeroizing::new(self.open(config, provider, purpose)?);
+        Self::seal(config, provider, self.revision, purpose, &plain).map(Some)
     }
 }
 
@@ -513,8 +577,7 @@ async fn credential_bundle(
                           = (s.team_id,s.generation,s.channel,s.scope_revision)
                         AND g.plugin_id=c.provider)))))
             AND c.revision = CASE c.provider WHEN 'openrouter' THEN w.openrouter_key_revision
-                                            WHEN 'sentry' THEN w.sentry_key_revision
-                    WHEN $5 THEN w.linear_key_revision WHEN $8 THEN w.datadog_key_revision END",
+                    WHEN $5 THEN w.linear_key_revision END",
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
@@ -523,7 +586,6 @@ async fn credential_bundle(
     .bind(connection::id())
     .bind(resource)
     .bind(if write {"write"}else{"read"})
-    .bind(regional_id())
     .fetch_optional(&app.db)
     .await?
     .context("credential is missing or out of date")
@@ -535,10 +597,18 @@ pub async fn check(app: &App) -> anyhow::Result<()> {
     let w = workspace(app).await?;
     for (provider, configured) in [
         ("openrouter", !w.model.is_empty()),
-        ("sentry", !w.project_id.is_empty()),
         (connection::id(), !w.linear_scope.is_empty()),
-        (regional_id(), !w.datadog_site.is_empty()),
-    ] {
+    ]
+    .into_iter()
+    // A legacy slot whose bundled plugin was retired has no provider ID;
+    // its stored columns and credential stay untouched and unused.
+    .filter(|(provider, _)| !provider.is_empty())
+    {
+        // A retired bundle's stored key is the admin's to uninstall, and an
+        // uninstall leaves its legacy workspace columns behind.
+        if crate::registry::retired::retired(provider).is_some() {
+            continue;
+        }
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM connection_credentials WHERE team_id=$1 AND provider=$2)",
         )
@@ -599,36 +669,24 @@ struct TestRequest {
     provider: Provider,
     key: Option<String>,
     model: Option<String>,
-    org: Option<String>,
-    project: Option<String>,
-    environment: Option<String>,
     target: Option<String>,
 }
 
 enum Selection {
     Model { id: String, tools: bool },
-    Source(Source),
     App(Target),
-    Regional(String),
 }
 
 impl Selection {
     fn provider(&self) -> Provider {
         match self {
             Self::Model { .. } => Provider::OpenRouter,
-            Self::Source(_) => Provider::Sentry,
             Self::App(Target::Shared(_)) => Provider::Shared,
-            Self::Regional(_) => Provider::Regional,
         }
     }
 
     async fn retest(&self, app: &App, key: &str) -> Result<(), ApiError> {
         let matches = match self {
-            Self::Regional(site) => {
-                return Box::pin(grants::test_keys(app, regional_id(), key, site))
-                    .await
-                    .map_err(|_| ApiError::bad("Check the selected site and both keys."));
-            }
             Self::App(target) => {
                 if !target.valid() {
                     return Err(ApiError::bad("Check the connection scope."));
@@ -644,7 +702,6 @@ impl Selection {
                 true
             }
             Self::Model { id, tools } => verify_model(app, key, id).await?.tools == *tools,
-            Self::Source(source) => verify_source(app, key, source).await? == source.project_id,
         };
         if !matches {
             return Err(stale());
@@ -670,39 +727,6 @@ async fn verify_model(app: &App, key: &str, model_id: &str) -> Result<crate::Mod
         )
     })?;
     Ok(model)
-}
-
-// Compatibility bridge for the old Apps form until generated setup is active.
-async fn candidate_read(
-    app: &App,
-    provider: &str,
-    key: &str,
-    operation: &str,
-    args: Value,
-) -> anyhow::Result<Value> {
-    let broker = crate::broker::Broker::new(
-        app.tools.registry.clone(),
-        std::sync::Arc::new(grants::PgStore(app.clone())),
-        app.http.clone(),
-    );
-    #[cfg(test)]
-    let broker = match &app.tools.endpoint {
-        Some(url) => broker.with_rewrite(url),
-        None => broker,
-    };
-    Ok(broker
-        .scoped_read(provider, operation, args, None, key)
-        .await?
-        .data)
-}
-
-async fn verify_source(app: &App, key: &str, source: &Source) -> Result<String, ApiError> {
-    let result = candidate_read(app, Provider::Sentry.name(), key, "verify", json!(source))
-        .await
-        .map_err(|_| {
-            ApiError::bad("Cannot verify issue access. Check the saved connection and scope.")
-        })?;
-    field(result["project_id"].as_str().map(str::to_owned))
 }
 
 const TEST_TTL: Duration = Duration::from_secs(300);
@@ -789,17 +813,13 @@ async fn test_connection(app: &App, session: auth::Session, req: TestRequest) ->
     let key = key_for(&app, req.provider, req.key).await?;
     let mut smart = None;
     let selection = match req.provider {
-        Provider::Shared | Provider::Regional => {
-            let selection = if req.provider == Provider::Shared {
-                if req.target.is_some() {
-                    return Err(ApiError::bad(
-                        "Refresh Hoot to review workspace access before connecting.",
-                    ));
-                }
-                Selection::App(Target::Shared(connection::scope()?))
-            } else {
-                Selection::Regional(field(req.target)?)
-            };
+        Provider::Shared => {
+            if req.target.is_some() {
+                return Err(ApiError::bad(
+                    "Refresh Hoot to review workspace access before connecting.",
+                ));
+            }
+            let selection = Selection::App(Target::Shared(connection::scope()?));
             selection.retest(&app, &key).await?;
             selection
         }
@@ -820,28 +840,12 @@ async fn test_connection(app: &App, session: auth::Session, req: TestRequest) ->
                 tools: model.tools,
             }
         }
-        Provider::Sentry => {
-            let args = json!({"target":req.target,"org":req.org,"project":req.project,"environment":req.environment});
-            let result=candidate_read(&app,req.provider.name(),&key,"configure",args).await
-                .map_err(|_|ApiError::bad("Cannot verify Sentry access. Check the token, organization, project and environment."))?;
-            if result.get("choose").is_some() {
-                return Ok(Json(result));
-            }
-            Selection::Source(
-                serde_json::from_value(result)
-                    .map_err(|_| ApiError::bad("Invalid connection scope."))?,
-            )
-        }
     };
     let id = Uuid::new_v4();
     let mut reply = json!({"test_id":id, "expires_in":TEST_TTL.as_secs()});
     if let Selection::Model { tools, .. } = &selection {
         reply["tools"] = json!(tools);
         reply["smart"] = json!(smart);
-    }
-    if let Selection::Source(source) = &selection {
-        reply["source"] =
-            json!({"org":source.org,"project":source.project,"environment":source.environment});
     }
     let candidate = Candidate {
         session_id: session.id,
@@ -935,13 +939,6 @@ async fn persist_checked(
     // The legacy grant trigger approves every non-pending source, including
     // on paused channels. Stage new or expanded scopes before committing.
     let stage = match &candidate.selection {
-        Selection::Source(s) => {
-            s.project_id != w.project_id
-                || s.environment != w.environment
-                || s.org != w.org
-                || s.project != w.project
-        }
-        Selection::Regional(site) => site != &w.datadog_site,
         Selection::App(Target::Shared(scope)) => {
             scope != &w.linear_scope || (writes && !w.linear_writes)
         }
@@ -958,17 +955,15 @@ async fn persist_checked(
         pending.push(provider.to_owned());
     }
     let saved = match &candidate.selection {
-        Selection::App(Target::Shared(target)) | Selection::Regional(target)=>{
+        Selection::App(Target::Shared(target))=>{
             sqlx::query_as::<_,Workspace>("UPDATE workspace SET
             linear_oauth=CASE WHEN $4=$10 THEN $7 ELSE linear_oauth END,
             linear_writes=CASE WHEN $4=$10 THEN $6 ELSE linear_writes END,
             linear_scope=CASE WHEN $4=$10 THEN $5 ELSE linear_scope END,
-            datadog_site=CASE WHEN $4=$11 THEN $5 ELSE datadog_site END,
             linear_key_revision=CASE WHEN $4=$10 THEN revision+1 ELSE linear_key_revision END,
-            datadog_key_revision=CASE WHEN $4=$11 THEN revision+1 ELSE datadog_key_revision END,
             revision=revision+1,active=$8, pending_sources=$9,scope_revision=scope_revision+(NOT $8)::int
             WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *")
-            .bind(&w.team_id).bind(w.generation).bind(w.revision).bind(provider).bind(target).bind(writes).bind(oauth).bind(w.active && !pause).bind(&pending).bind(connection::id()).bind(regional_id()).fetch_optional(&mut *tx).await?
+            .bind(&w.team_id).bind(w.generation).bind(w.revision).bind(provider).bind(target).bind(writes).bind(oauth).bind(w.active && !pause).bind(&pending).bind(connection::id()).fetch_optional(&mut *tx).await?
         }
         Selection::Model { id, tools } => {
             sqlx::query_as::<_, Workspace>(
@@ -984,24 +979,6 @@ async fn persist_checked(
             .bind(id)
             .bind(tools)
             .bind(candidate.supplied)
-            .fetch_optional(&mut *tx)
-            .await?
-        }
-        Selection::Source(source) => {
-            sqlx::query_as::<_, Workspace>(
-                "UPDATE workspace
-                SET org=$4, project=$5, project_id=$6, environment=$7,
-                    sentry_key_revision=revision+1, revision=revision+1,
-                    active=$8, pending_sources=$9, scope_revision=scope_revision+(NOT $8)::int
-              WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *",
-            )
-            .bind(&w.team_id)
-            .bind(w.generation)
-            .bind(w.revision)
-            .bind(&source.org)
-            .bind(&source.project)
-            .bind(&source.project_id)
-            .bind(&source.environment).bind(w.active && !pause).bind(&pending)
             .fetch_optional(&mut *tx)
             .await?
         }
@@ -1085,18 +1062,11 @@ struct Activation {
 fn without_pending(mut w: Workspace) -> Workspace {
     for provider in &w.pending_sources {
         match provider.as_str() {
-            "sentry" => {
-                w.org.clear();
-                w.project.clear();
-                w.project_id.clear();
-                w.environment.clear();
-            }
             id if id == connection::id() => {
                 w.linear_scope.clear();
                 w.linear_writes = false;
                 w.linear_oauth = false;
             }
-            id if id == regional_id() => w.datadog_site.clear(),
             _ => {}
         }
     }
@@ -1149,26 +1119,17 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     } else if !active {
         w.pending_sources.clear();
         if let Some(selected) = req.sources.or_else(|| (!plugins.is_empty()).then(Vec::new)) {
-            for (provider, connected) in [
-                (Provider::Sentry, !w.project_id.is_empty()),
-                (Provider::Shared, !w.linear_scope.is_empty()),
-                (Provider::Regional, !w.datadog_site.is_empty()),
-            ] {
-                if connected && !selected.contains(&provider) {
+            for (provider, connected) in [(Provider::Shared, !w.linear_scope.is_empty())] {
+                if connected && !provider.name().is_empty() && !selected.contains(&provider) {
                     w.pending_sources.push(provider.name().into());
                 }
             }
             w = without_pending(w);
         }
     }
-    if w.model.is_empty()
-        || (plugins.is_empty()
-            && w.project_id.is_empty()
-            && w.linear_scope.is_empty()
-            && w.datadog_site.is_empty())
-    {
+    if w.model.is_empty() {
         return Err(ApiError::bad(
-            "Set up OpenRouter and at least one data source first.",
+            "Set up OpenRouter before activating a channel.",
         ));
     }
 
@@ -1195,19 +1156,8 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         tools: w.tools,
     };
     let mut connections = vec![model];
-    if !w.project_id.is_empty() {
-        connections.push(Selection::Source(Source {
-            org: w.org,
-            project: w.project,
-            project_id: w.project_id,
-            environment: w.environment,
-        }));
-    }
-    if !w.linear_scope.is_empty() {
+    if !connection::id().is_empty() && !w.linear_scope.is_empty() {
         connections.push(Selection::App(Target::Shared(w.linear_scope)));
-    }
-    if !w.datadog_site.is_empty() {
-        connections.push(Selection::Regional(w.datadog_site));
     }
     for connection in connections {
         if active && !plugins.is_empty() {
@@ -1283,10 +1233,7 @@ async fn disconnect(
 ) -> Response {
     let admin = auth::require(&app, &headers, true).await?;
     let req = parse(body)?;
-    if !matches!(
-        req.provider,
-        Provider::Shared | Provider::Regional | Provider::Sentry
-    ) {
+    if !matches!(req.provider, Provider::Shared) {
         return Err(ApiError::bad("Only optional connections can be removed."));
     }
     let provider = req.provider.name();
@@ -1403,7 +1350,7 @@ pub(crate) async fn remove_connection(
     revision: i64,
     provider: &str,
 ) -> Result<Workspace, ApiError> {
-    if provider != connection::id() && provider != regional_id() && provider != "sentry" {
+    if provider != connection::id() {
         return Err(stale());
     }
     let saved = sqlx::query_as::<_, Workspace>(
@@ -1416,9 +1363,7 @@ pub(crate) async fn remove_connection(
         linear_oauth=CASE WHEN $4=$5 THEN false ELSE linear_oauth END,
         linear_writes=CASE WHEN $4=$5 THEN false ELSE linear_writes END,
         linear_scope=CASE WHEN $4=$5 THEN '' ELSE linear_scope END,
-        datadog_site=CASE WHEN $4=$6 THEN '' ELSE datadog_site END,
         linear_key_revision=CASE WHEN $4=$5 THEN 0 ELSE linear_key_revision END,
-        datadog_key_revision=CASE WHEN $4=$6 THEN 0 ELSE datadog_key_revision END,
         active=active AND NOT EXISTS(SELECT 1 FROM channel_settings s WHERE s.team_id=$1 AND s.generation=$2
            AND s.active AND NOT ($4=ANY(s.pending_sources))),
         scope_revision=scope_revision+($4<>ALL(pending_sources))::int,
@@ -1430,7 +1375,6 @@ pub(crate) async fn remove_connection(
     .bind(revision)
     .bind(provider)
     .bind(connection::id())
-    .bind(regional_id())
     .fetch_optional(&mut **tx)
     .await?
     .ok_or_else(stale)?;
@@ -1456,13 +1400,6 @@ pub(crate) async fn test_saved(app: &App, w: &Workspace, provider: &str) -> bool
             id: w.model.clone(),
             tools: w.tools,
         },
-        "sentry" => Selection::Source(Source {
-            org: w.org.clone(),
-            project: w.project.clone(),
-            project_id: w.project_id.clone(),
-            environment: w.environment.clone(),
-        }),
-        id if id == regional_id() => Selection::Regional(w.datadog_site.clone()),
         id if id == connection::id() => Selection::App(Target::Shared(w.linear_scope.clone())),
         _ => return false,
     };

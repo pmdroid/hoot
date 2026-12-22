@@ -1,8 +1,13 @@
 name: CI
-# Runs the same non-mutating TypeScript checks as make format-check and make
-# lint for every pull request and every push to main, including UI-only,
-# SDK-only, plugin-only and tooling changes. npm publishing stays in
-# publish-sdk.yml with its own environment and permissions.
+# Runs the repository's checks for every pull request and every push to main.
+# The lint and tests jobs together run what make check runs, split so that
+# Clippy and the tests build in parallel. The database job runs make test-db
+# and the archives job runs make check-archives. Dependency audits are in
+# audit.yml. npm publishing stays in publish-sdk.yml with its own environment
+# and permissions.
+#
+# Actions are pinned to a commit. The comment after each one names the release
+# that commit belongs to.
 on:
   pull_request:
   push:
@@ -15,15 +20,21 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # The version in mise.toml. Bun minifies the plugin bundles, so the reviewed
+  # digests and the committed archives only match with this exact version.
+  # The archives job fails when this and mise.toml differ.
+  BUN_VERSION: 1.3.14
+
 jobs:
   typescript:
     name: Oxfmt and Oxlint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
           cache: npm
@@ -36,13 +47,47 @@ jobs:
         if: success() || failure()
         run: make lint-ts
 
+  lint:
+    name: Format, lint and Clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            ui/package-lock.json
+            packages/sdk/package-lock.json
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Install locked dependencies
+        # Clippy runs the Cargo build script, which bundles the plugins with
+        # Bun and builds the dashboard.
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm ci --prefix ui --ignore-scripts --no-audit --no-fund
+          npm ci --prefix packages/sdk --ignore-scripts --no-audit --no-fund
+      - name: Check formatting with Oxfmt and rustfmt (make format to fix)
+        run: make format-check
+      - name: Lint with Oxlint, the dashboard type check and Clippy
+        # Report lint diagnostics even when the format check fails.
+        if: success() || failure()
+        run: make lint
+
   host-boundary:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
       - run: npm ci --prefix packages/sdk --ignore-scripts --no-audit --no-fund
       - run: bun test plugins/host-boundary.test.ts plugins/github
 
@@ -50,19 +95,19 @@ jobs:
     name: Dashboard browser tests
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: |
             ui/package-lock.json
             packages/sdk/package-lock.json
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.3.14
+          bun-version: ${{ env.BUN_VERSION }}
       - run: npm ci --prefix packages/sdk --ignore-scripts
       - run: npm ci --ignore-scripts
         working-directory: ui
@@ -72,13 +117,43 @@ jobs:
         working-directory: ui
         env:
           HOOT_MCP_PREVIEW_ERROR_SHOT: ${{ runner.temp }}/mcp-preview-error.png
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mcp-preview-error
           path: ${{ runner.temp }}/mcp-preview-error.png
           if-no-files-found: error
 
-  embedded-upgrades:
+  archives:
+    name: Committed archives rebuild to the same bytes
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: npm ci --prefix packages/sdk --ignore-scripts --no-audit --no-fund
+      - name: Rebuild every committed .hoot archive and compare the bytes
+        run: make check-archives
+      - name: Keep the rebuilt archives when they differ
+        # Built with the pinned Bun, so they can be reviewed and committed.
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rebuilt-archives
+          path: |
+            extensions/cursor/plugin.hoot
+            extensions/paws/paws.hoot
+            src/registry/queue.hoot
+            src/registry/queue-new.hoot
+          if-no-files-found: ignore
+
+  tests:
+    name: Tests and SQL checks
     runs-on: ubuntu-24.04
     services:
       postgres:
@@ -92,17 +167,17 @@ jobs:
       DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
           fetch-depth: 2
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.3.14
-      - name: Check that all previously supported versions still have an upgrade path
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Check that the previous bundled builds still have an upgrade path
         run: |
           git show HEAD^1:src/registry/upgrades.json > "$RUNNER_TEMP/previous.json"
           python3 - "$RUNNER_TEMP/previous.json" <<'PY'
@@ -110,23 +185,34 @@ jobs:
           from pathlib import Path
           previous = json.loads(Path(sys.argv[1]).read_text())
           current = json.loads(Path("src/registry/upgrades.json").read_text())
-          def versions(entry):
-              return set(entry["from"]) | {entry["current"]}
+          retired = {entry["id"] for entry in json.loads(Path("src/registry/retired.json").read_text())}
+          # Older entries in from may be retired. The build the previous
+          # commit shipped must stay current or move into from. A plugin may
+          # leave the release only when the retired list says what replaces it.
           for plugin, entry in previous.items():
-              if isinstance(entry, str):
-                  # Legacy digest-to-digest map on the migration PR.
-                  assert any({plugin, entry} <= versions(p) for p in current.values())
-              else:
-                  missing = versions(entry) - versions(current[plugin])
-                  assert not missing, f"{plugin} missing upgrade paths for {missing}"
+              if plugin not in current and plugin in retired:
+                  continue
+              accepted = set(current[plugin]["from"]) | {current[plugin]["current"]}
+              assert entry["current"] in accepted, f"{plugin} has no upgrade path from {entry['current']}"
           PY
-      - name: Check actual bundled digests and upgrade existing PostgreSQL installations
+      - name: Install locked dependencies
         run: |
           npm ci --prefix packages/sdk --ignore-scripts
           npm ci --prefix ui --ignore-scripts
-      - name: Check native MCP follow-up preference and SQL access fences
+      - name: Allow sandboxed renders and find the browser
         run: |
-          cargo test --locked --all-features --lib -- native_followup_hint_respects_current_offer_and_limit
+          # Each render runs the browser in its own user and network namespace.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          test -x /usr/bin/chromium || sudo ln -s "$(command -v chromium-browser || command -v google-chrome)" /usr/bin/chromium
+          /usr/bin/chromium --version
+      - name: Run the Bun tests and every Rust test outside the PostgreSQL suite (make test)
+        # All test targets, including the bundle digest test and
+        # tests/mcp_skill_review.rs. The database job runs the ignored tests.
+        run: make test
+      - name: Render mockups with the real browser
+        run: HOOT_TEST_RENDER=1 cargo test --locked --all-features --lib -- --exact artifacts::tests::screenshot --nocapture
+      - name: Check native MCP recent reads in SQL, with rollback and re-apply
+        run: |
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_recent'
           db="${DATABASE_URL%/*}/hoot_native_recent"
           for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
@@ -134,78 +220,37 @@ jobs:
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0082_native_mcp_recent_reads.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/0082_native_mcp_recent_reads.sql
           psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-recent-reads.sql
-      - name: Check bounded MCP discovery and BM25 in Rig
+      - name: Roll back and re-apply quick checks, the Mockups permission and image generation
         run: |
-          cargo test --locked --all-features --lib -- rig_retrieves_bounded_matches_from_all_pages hosted_catalog_follows_empty_middle_page_without_changing_plugin_reply broker::mcp::reads::tests remote::rank::tests cached_schemas_require_the_same_connection_and_dispatcher_grant
-      - name: Check native MCP source receipts and retained follow-ups
-        run: |
-          cargo test --locked --all-features --lib -- native_sources_distinguish_outcomes_and_keep_no_provider_data native_sources_footer_is_host_owned
-          cargo test --locked --all-features --lib -- --ignored native_sources_survive_delivery_and_reach_the_followup hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads
-      - name: Verify bundled upgrades after dependencies install
-        run: |
-          cargo test --locked --all-features --lib embedded_upgrade_targets
-          cargo test --locked --all-features --lib channel_plugin_identity_uses_bundled_branding_and_installed_overrides
-          cargo test --locked --all-features --lib -- --ignored embedded_upgrade_rejects embedded_read_upgrade reviewed_embedded_upgrade github_oauth_and_tool_access_require_separate_channel_approval
-      - name: Check plain Markdown storage, audience and stale approval behavior
-        run: |
-          cargo test --locked --all-features --lib -- plain_memory_ bundled_requests_match_the_reviewed_inventory_and_live_grants the_first_request_offers_a_bounded_selection_of_the_full_catalog
-          cargo test --locked --all-features --lib -- --ignored plain_memory_ approval_resume_stops_when_memory_document_changes channel_write_defaults_ channel_approval_exceptions_require_review_and_do_not_widen_grants signed_events_commit_once_before_ack threads_workers_clock_plugin_and_duplicate_delivery smart_scope_and_storage_failure smart_clarification_and_short_reply
-      - name: Check Slack working indicator and cleanup
-        run: |
-          cargo test --locked --all-features --lib working_indicator
-          cargo test --locked --all-features --lib -- --ignored progress_tracks_real_work progress_clears_when_synthesis_times_out
-      - name: Check observed Slack progress and status retries
-        run: |
-          cargo test --locked --all-features --lib progress_plan_falls_back
-          cargo test --locked --all-features --lib -- --ignored progress_checklist_ progress_native_ progress_never_overwrites_the_model_owned_checklist
-      - name: Check independent review and worker isolation
-        run: |
-          cargo test --locked --all-features --lib review::tests
-          cargo test --locked --all-features --lib -- independent_review_through_worker independent_review_workspace_ui_writes_require_admin_and_exact_revision
-      - name: Check quick checks, waiting and the channel permission
-        run: |
-          cargo test --locked --all-features --lib -- quick_check agent::wait a_wait_ the_quick_check_needs_the_channel_permission
-          cargo test --locked --all-features --lib -- --ignored quick_checks_are_off_until_an_admin_change quick_check_and_wait_through_worker
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_quick_checks'
           db="${DATABASE_URL%/*}/hoot_quick_checks"
           for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0086_quick_checks.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/0086_quick_checks.sql
-      - name: Check the sandboxed mockup renderer and the Mockups permission
-        run: |
-          # Each render runs the browser in its own user and network namespace.
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          test -x /usr/bin/chromium || sudo ln -s "$(command -v chromium-browser || command -v google-chrome)" /usr/bin/chromium
-          /usr/bin/chromium --version
-          cargo test --locked --all-features --lib -- --include-ignored artifacts::
-          HOOT_TEST_RENDER=1 cargo test --locked --all-features --lib -- --exact artifacts::tests::screenshot --nocapture
-          cargo test --locked --all-features --lib -- visuals::tests page_intent_is_distinct_from_a_test_mock_or_source_request
-          cargo test --locked --all-features --lib -- --ignored mockups_follow_the_channel_permission_and_every_decision_is_audited channels_from_before_the_permission_keep_mockups a_channel_without_the_mockups_permission_gets_the_text_diagram a_mock_page_gets_layout_facts_and_posts_only_its_corrected_render an_unrendered_html_mock_never_pastes_source_into_slack clipped_html_mock_posts_the_png_instead_of_the_partial_markup a_second_person_changes_the_mockup_and_gets_the_next_version changes_at_the_same_time_keep_their_parent_and_only_posted_versions_count
-          db="${DATABASE_URL%/*}/hoot_quick_checks"
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0087_mockups_permission.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/0087_mockups_permission.sql
-      - name: Verify integration reliability fixes
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0089_image_generation.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0089_image_generation.sql
+      - name: Roll back and re-apply the queue wake-up triggers
         run: |
-          cargo test --locked --all-features --lib -- app_installation_uses_jwt_and_read_only_tokens approval_dm_uses_the_verified_one_to_one_conversation_and_durable_post expansion_follows_time_pages_before_sampling_the_tail explicit_expansion_keeps_scoped_replies_when_the_old_root_is_unavailable repeated_memory_schema_errors_still_answer_the_question one_truncated_planning_reply_is_retried_without_partial_arguments answer_output_limits near_65k_answers_keep_the_profile_output_within_every_limit exact_catalog_price_allows_large_context_with_bounded_router_and_missing_cost account_catalog_price_bound_rounds_up_and_rejects_incomplete_or_expensive_quotes synthesis_bound_scales_with_request_budget_and_token_reserve visual_artifact_length_retry_keeps_tools_and_accepts_valid_html_dispatch visual_artifact_retry_never_bypasses_an_offered_revision_step long_answer_retry_timeout_is_scoped_and_clamps_to_run_deadline unaffordable_requests_never_reach_the_provider_and_restores_keep_spend only_final_requests_can_spend_the_deep_output_allowance
-          cargo test --locked --all-features --lib -- --ignored durable_dm_decision_and_expiry_use_the_exact_requester_and_receipt revoked_before_dispatch
-      - name: Requester-only plugin choices
-        run: cargo test --locked --all-features --lib -- --ignored requester_choice_continues_same_run_but_does_not_approve_the_write plugin_choice_fallback_stays_private linear_preview_keeps_project_choice_while_waiting_for_team
-      - name: Check Slack settings authorization and stale approvals
-        run: cargo test --locked --all-features --lib -- --ignored admin_response_mode_requires_confirmation participant_stops_channel_and_admin_restores_smart_by_tool slack_unlocked_member_guidance_requires_same_person
-      - name: Check channel network restrictions against PostgreSQL
-        run: cargo test --locked --all-features --lib -- --ignored network_restrictions
-      - name: Check isolated Linear member authorization
+          db="${DATABASE_URL%/*}/hoot_quick_checks"
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0095_queue_notify.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0095_queue_notify.sql
+      - name: Check the old memory schema removal, its rollback and reapply
         run: |
-          bun test plugins/linear
-          cargo test --locked --all-features --lib settings::personal_oauth::tests
-          cargo test --locked --all-features --lib -- --ignored personal_grants_are_encrypted_bound_and_single_use personal_write_spends_receipt_once_and_binds_exact_operation member_start_is_distinct_from_shared_admin_and_callback_is_private staged_linear_handoff_uses_personal_actor_and_records_verified_origin
-      - name: Check plugin review identity and permissions
-        run: cargo test --locked --all-features --lib package_review_uses_candidate_branding_and_keeps_exact_permissions
-      - name: Check admin MCP skill discovery and preview
-        run: |
-          cargo test --locked --test mcp_skill_review
-          cargo test --locked --all-features --lib admin_skill_transport_reads_one_reviewed_endpoint_and_stops_on_key_change
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_memory_drop'
+          db="${DATABASE_URL%/*}/hoot_memory_drop"
+          MIGRATION_DATABASE_URL="$db" cargo run --locked --all-features --bin hoot -- migrate
+          gone="SELECT to_regclass('note_files') IS NULL AND NOT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public' AND column_name IN ('learn_pending','workspace_memory'))"
+          test "$(psql "$db" -v ON_ERROR_STOP=1 -tAc "$gone")" = t
+          psql "$db" -v ON_ERROR_STOP=1 -1 -f migrations/rollback/0098_drop_unused_memory_schema.sql
+          test "$(psql "$db" -v ON_ERROR_STOP=1 -tAc "$gone")" = f
+          MIGRATION_DATABASE_URL="$db" cargo run --locked --all-features --bin hoot -- migrate
+          test "$(psql "$db" -v ON_ERROR_STOP=1 -tAc "$gone")" = t
       - name: Verify the documented PostgreSQL runtime role grants
+        # With pipefail, a failed assertion in the Python driver fails the
+        # step. The default shell would only report psql's exit status.
+        shell: bash
         run: |
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE ROLE hoot_app NOLOGIN'
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot'
@@ -234,19 +279,12 @@ jobs:
           claim = Path("src/settings/native_mcp_oauth/dcr_claim.sql").read_text()
           print(test.replace(marker, "PREPARE hoot_claim_dcr AS " + claim + ";"))
           PY
-      - name: Verify native MCP settings and discovery
+      - name: Check native MCP preview actors in SQL
         run: |
           db="${DATABASE_URL%/*}/hoot"
           psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-preview-actors.sql
-          cargo test --locked --all-features --lib -- native_draft::tests native_oauth::tests native_catalog_
-          cargo test --locked --all-features --lib -- --ignored native_mcp_settings_save_redact_and_disconnect native_discovery_oauth_status_follows_the_current_actor_and_grant
-          cargo test --locked --all-features --lib native_oauth
-          cargo test --locked --all-features --lib -- --ignored native_oauth_apps_route_denies_unchosen_egress_and_stale_callback native_oauth_dcr_reserves_one_concurrent_provider_attempt
-      - name: Check shared MCP read transport
-        run: cargo test --locked --all-features --lib -- runtime_frame_is_exactly_once native_reviewed_read_rechecks_catalog native_write_runs_once
-      - name: Verify native MCP catalog review and revocation
+      - name: Check native MCP catalog approvals in SQL, with rollback and re-apply
         run: |
-          cargo test --locked --all-features --lib -- --ignored native_mcp_catalog_admin_can_review_and_revoke_exact_receipt native_preview_keeps_permission_failure_internal
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_catalog'
           db="${DATABASE_URL%/*}/hoot_native_catalog"
           for migration in migrations/*.sql; do
@@ -257,10 +295,8 @@ jobs:
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0072_native_mcp_catalog_approvals.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/0072_native_mcp_catalog_approvals.sql
           psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-catalog-approvals.sql
-      - name: Verify hosted MCP tools through channel dispatch
+      - name: Check native MCP channel reads in SQL, with rollback and re-apply
         run: |
-          cargo test --locked --all-features --lib -- native_evidence native_schema_accepts_only_known_dialect_and_reviewed_arguments
-          cargo test --locked --all-features --lib -- --ignored hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_channel_runtime'
           db="${DATABASE_URL%/*}/hoot_native_channel_runtime"
           for migration in migrations/*.sql; do
@@ -271,9 +307,15 @@ jobs:
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0078_native_mcp_channel_reads.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/0078_native_mcp_channel_reads.sql
           psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-reads.sql
-      - name: Verify reviewed MCP catalog approval and revocation
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_channel_connections'
+          db="${DATABASE_URL%/*}/hoot_native_channel_connections"
+          for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-connections.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0100_native_mcp_channel_connections.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0100_native_mcp_channel_connections.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-connections.sql
+      - name: Check MCP tool catalog approval in SQL, with rollback and re-apply
         run: |
-          cargo test --locked --all-features --lib broker::mcp::catalog_review::tests
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_mcp_tool_catalog'
           db="${DATABASE_URL%/*}/hoot_mcp_tool_catalog"
           for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
@@ -281,23 +323,45 @@ jobs:
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0066_mcp_tool_catalog_approvals.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/0066_mcp_tool_catalog_approvals.sql
           psql "$db" -v ON_ERROR_STOP=1 -f tests/mcp-tool-catalog-approval.sql
-      - name: Check gated imported skill use and rollback
+      - name: Check MCP skill approval in SQL, with rollback
         run: |
-          cargo test --locked --all-features --lib -- overlay_never_registers_a_plugin_operation_or_unlocks_a_guide imported_overlay_does_not_unlock_an_existing_shipped_guide imported_references_and_side_effects_cannot_share_a_run
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_mcp_approval'
           db="${DATABASE_URL%/*}/hoot_mcp_approval"
           for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
           psql "$db" -v ON_ERROR_STOP=1 -f tests/mcp-skill-approval.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0064_mcp_skill_snapshots.sql
-      - name: Check the Paws plugin from install to confirmed write
+
+  database:
+    name: PostgreSQL suite
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Install locked dependencies
         run: |
-          extensions/paws/build.sh
-          cargo test --locked --all-features --lib generic_destination_
-          cargo test --locked --all-features --lib -- --ignored generic_destination_installs
-          git diff --exit-code -- extensions/paws/paws.hoot
-          cargo test --locked --all-features --lib -- --ignored installed_paws_confirms_issue_creation_and_reports_status installed_paws_notifications_only_has_no_actions_and_keeps_linear
-          cargo test --locked --all-features --lib paws_webhooks::tests
-          cargo test --locked --all-features --lib the_paws_workflow_guide_is_available_from_linear_without_direct_paws_tools
-          cargo test --locked --all-features --lib -- paws_webhooks::setup::tests paws_webhooks::handoff_origin::tests paws_webhooks::handoff_origin::tests
-      - name: Check that only the sign-in surface answers without a login
-        run: cargo test --locked --all-features --lib -- --ignored nothing_but_the_sign_in_surface_answers_without_a_login embedded_dashboard_starts_at_slack_sign_in
+          npm ci --prefix packages/sdk --ignore-scripts
+          npm ci --prefix ui --ignore-scripts
+      - name: Allow sandboxed renders
+        # Seven ignored renderer tests run a stand-in browser in its own user
+        # and network namespace.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Run every ignored Rust test against PostgreSQL (make test-db)
+        run: make test-db

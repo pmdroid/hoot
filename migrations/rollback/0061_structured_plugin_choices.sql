@@ -11,3 +11,8 @@ BEGIN
 END $$;
 ALTER TABLE queue_runs DROP CONSTRAINT mcp_choice_shape,
   DROP COLUMN mcp_options, DROP COLUMN mcp_selected, DROP COLUMN mcp_message_ts, DROP COLUMN mcp_delivery_channel;
+DO $$ BEGIN
+    IF to_regclass('_sqlx_migrations') IS NOT NULL THEN
+        DELETE FROM _sqlx_migrations WHERE version = 61;
+    END IF;
+END $$;

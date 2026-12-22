@@ -61,9 +61,11 @@ async fn rebuild_registry(db: &PgPool) -> Result<()> {
     sqlx::raw_sql(include_str!("../../migrations/0040_mcp_discovery.sql"))
         .execute(db)
         .await?;
-    sqlx::raw_sql(include_str!("../../migrations/0083_archive_release_identity.sql"))
-        .execute(db)
-        .await?;
+    sqlx::raw_sql(include_str!(
+        "../../migrations/0083_archive_release_identity.sql"
+    ))
+    .execute(db)
+    .await?;
     Ok(())
 }
 
@@ -492,7 +494,7 @@ async fn dashboard_install(db: PgPool) -> Result<()> {
     .await?;
     let shared = p.post("/api/settings/activate", activation.clone()).await?;
     assert_eq!(shared["plugins"][0]["channels"], json!(["C1"]));
-    assert_eq!(shared["pending_sources"], json!(["sentry"]));
+    assert_eq!(shared["pending_sources"], json!(["linear"]));
     dashboard(
         &other,
         &p.headers,
@@ -551,6 +553,37 @@ async fn dashboard_install(db: PgPool) -> Result<()> {
         load(&other, None).await?.installed["queue"].digest,
         digest(FIRST)
     );
+    let connected = dashboard(
+        &other,
+        &p.headers,
+        installs,
+        Some(update.clone()),
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    assert!(
+        connected["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Disconnect the app first"),
+        "{connected}"
+    );
+    let setup = dashboard(
+        &other,
+        &p.headers,
+        "/api/apps/setup/queue",
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    dashboard(
+        &other,
+        &p.headers,
+        "/api/apps/setup/queue/disconnect",
+        Some(json!({"revision":setup["settings"]["revision"]})),
+        StatusCode::OK,
+    )
+    .await?;
     let race = |app: App| {
         let mut req = Request::post(installs)
             .header(header::CONTENT_TYPE, "application/json")
@@ -800,46 +833,6 @@ async fn release_failover(db: PgPool) -> Result<()> {
     Ok(())
 }
 
-#[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL"]
-async fn embedded_read_upgrade_keeps_grants_and_secrets(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db.clone()).await?;
-    let grants = "SELECT jsonb_agg(to_jsonb(g)-'updated_at' ORDER BY plugin_id,operation) FROM channel_grants g";
-    let keys = "SELECT jsonb_agg(to_jsonb(c) ORDER BY provider) FROM connection_credentials c";
-    let before: Value = sqlx::query_scalar(grants).fetch_one(&db).await?;
-    let encrypted: Value = sqlx::query_scalar(keys).fetch_one(&db).await?;
-    rebuild_registry(&db).await?;
-    let payload = include_bytes!("../../tests/fixtures/sentry-8ed7874.json").as_slice();
-    let old = digest(payload);
-    sqlx::query("INSERT INTO plugin_versions VALUES ('T1','sentry',$1,$2,'embedded',$1,'embedded',true,'null')").bind(&old).bind(payload).execute(&db).await?;
-    sqlx::query("INSERT INTO plugin_installations VALUES ('T1','sentry',$1,1,1,'enabled')")
-        .bind(&old)
-        .execute(&db)
-        .await?;
-    initialize(&p.app).await?;
-    initialize(&p.app).await?;
-    let (version, revision, epoch, state): (String, i64, i64, String) = sqlx::query_as(
-        "SELECT digest,revision,epoch,state FROM plugin_installations WHERE plugin_id='sentry'",
-    )
-    .fetch_one(&db)
-    .await?;
-    assert_ne!(version, old);
-    assert_eq!((revision, epoch, state.as_str()), (2, 2, "enabled"));
-    assert_eq!(
-        before,
-        sqlx::query_scalar::<_, Value>(grants)
-            .fetch_one(&db)
-            .await?
-    );
-    assert_eq!(
-        encrypted,
-        sqlx::query_scalar::<_, Value>(keys).fetch_one(&db).await?
-    );
-    p.ask(1, "U1", "sentry 5m").await?;
-    assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
-    Ok(())
-}
-
 /// Poll a run from a spawned task's shallow stack. The guide load adds a Rig
 /// round, which pushes this large debug test future past the default stack.
 async fn spawned(app: &App, job: &Job) -> Result<()> {
@@ -1046,6 +1039,17 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     assert!(queue::admit(&p.app, &question(1, "U1", "create")).await?);
     let job = queue::claim(&p.app).await?.unwrap();
     let mut worker = p.app.clone();
+    // The gateway's read-only hints alone would ask first. The operator
+    // reviewed these two tools as reads.
+    let reviewed = || {
+        crate::broker::mcp::reads::policy(
+            r#"{"example":{"endpoint":"https://api.example.example/mcp/support","reads":["lookup","search"]}}"#,
+        )
+    };
+    worker.config = Arc::new(Config {
+        mcp_reads: reviewed()?,
+        ..fixtures::config()
+    });
     worker.tools = load(&worker, Some(&job)).await?.tools.clone();
     let call = Invocation {
         plugin: "example".into(),
@@ -1076,11 +1080,25 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     // The discovered name is distinct from the approved dispatcher.
     let login_alias = format!("mcp_example_login_{}", &digest(b"example/login")[..10]);
     // Preserve a real encrypted Rig checkpoint through both pauses.
+    // A discovered tool is offered only once the catalog search selects it.
     p.providers.choices.lock().unwrap().extend([
         batch(&[("example_list", json!({}))]),
+        batch(&[("hoot_find_mcp_tools", json!({"query":"login"}))]),
         batch(&[(&login_alias, json!({}))]),
     ]);
     spawned(&worker, &job).await?;
+    {
+        let prompts = p.providers.prompts.lock().unwrap();
+        let offered = |n: usize| {
+            prompts[n]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["function"]["name"] == login_alias.as_str())
+        };
+        let last = prompts.len() - 1;
+        assert!(!offered(last - 1) && offered(last));
+    }
     let send = queue::claim(&worker).await?.unwrap();
     assert!(queue::mark_sending(&worker, &send).await?);
     queue::confirm(&worker, &send, "100.000002").await?;
@@ -1165,6 +1183,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             test_url: Some(format!("{base}/v1/auth/status").parse()?),
             token: zeroize::Zeroizing::new("status-secret".into()),
         }),
+        mcp_reads: reviewed()?,
         ..fixtures::config()
     });
     let mut ask = question(5, "U1", "which tools did the gateway return?");
@@ -1263,7 +1282,6 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
                 .any(|e| e["text"] == text && e["blocks"] == json!([]))
         );
     }
-    assert!(worker.config.mcp_reads.is_empty());
     let receipts = "SELECT count(*) FROM plugin_write_receipts";
     let before: i64 = sqlx::query_scalar(receipts).fetch_one(&db).await?;
     let mut event = question(50, "U1", "Check two remote lookups");
@@ -1274,6 +1292,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     let search = format!("mcp_example_search_{}", &digest(b"example/search")[..10]);
     p.providers.choices.lock().unwrap().extend([
         batch(&[("example_list", json!({}))]),
+        batch(&[("hoot_find_mcp_tools", json!({"query":"lookup search"}))]),
         batch(&[(&lookup, json!({}))]),
         batch(&[(&search, json!({}))]),
         smart_reply("Both reads completed."),
@@ -1320,7 +1339,9 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
                 .execute(&db)
                 .await?;
         }
-        let mut follow = question(n, "U1", "Which tool should I use?");
+        // Remembered catalog entries are retrieval-only: a follow-up is
+        // offered an alias when its own words match a still-known tool.
+        let mut follow = question(n, "U1", "Which lookup or search tool should I use?");
         follow.mention = true;
         follow.ts = format!("300.{n:06}");
         if !same_thread {
@@ -1392,6 +1413,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     Ok(())
 }
 mod registration;
+mod signatures;
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
@@ -1406,23 +1428,75 @@ async fn embedded_upgrade_rejects_unknown_planner_atomically(db: PgPool) -> Resu
 
     // Keep the entire reviewed manifest, changing only planner bytes.
     let mut old: Value =
-        serde_json::from_slice(include_bytes!("../../tests/fixtures/sentry-8ed7874.json"))?;
+        serde_json::from_slice(include_bytes!("../../tests/fixtures/github-8ed7874.json"))?;
     old["plugin.js"] = json!("/* unknown build */");
     let payload = serde_json::to_vec(&old)?;
     let previous = digest(&payload);
     sqlx::query("INSERT INTO plugin_versions(team_id,plugin_id,digest,payload,publisher,release,source,reviewed,approval)
-        VALUES ($1,'sentry',$2,$3,'embedded',$2,'embedded',true,'null')")
+        VALUES ($1,'github',$2,$3,'embedded',$2,'embedded',true,'null')")
         .bind(team).bind(&previous).bind(payload).execute(&db).await?;
     sqlx::query("INSERT INTO plugin_installations SELECT team_id,plugin_id,digest,1,1,'enabled' FROM plugin_versions")
         .execute(&db).await?;
 
     let error = initialize(&app).await.unwrap_err().to_string();
     assert!(error.contains("unapproved embedded upgrade") && error.contains(&previous));
+    // The message names the toolchain, because another Bun release alone
+    // changes the planner bytes.
+    assert!(error.contains(concat!("with Bun ", env!("HOOT_BUILD_BUN"), ";")));
     let installed: Vec<(String, i64, String)> =
         sqlx::query_as("SELECT digest,revision,state FROM plugin_installations")
             .fetch_all(&db)
             .await?;
     assert_eq!(installed, vec![(previous, 1, "enabled".into())]);
+    Ok(())
+}
+
+/// What the rollback notes rely on: an older binary starts beside a disabled
+/// plugin whose planner it does not know, leaves that record alone and
+/// cannot enable it.
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn embedded_upgrade_leaves_a_disabled_unknown_planner_disabled(db: PgPool) -> Result<()> {
+    let app = App::new(db.clone(), fixtures::config())?;
+    let team = &app.config.team_id;
+    sqlx::query("INSERT INTO workspace(team_id,generation) VALUES ($1,$2)")
+        .bind(team)
+        .bind(app.config.generation)
+        .execute(&db)
+        .await?;
+    let mut newer: Value =
+        serde_json::from_slice(include_bytes!("../../tests/fixtures/sentry-8ed7874.json"))?;
+    newer["plugin.js"] = json!("/* a build this binary does not know */");
+    let payload = serde_json::to_vec(&newer)?;
+    let unknown = digest(&payload);
+    sqlx::query("INSERT INTO plugin_versions(team_id,plugin_id,digest,payload,publisher,release,source,reviewed,approval)
+        VALUES ($1,'sentry',$2,$3,'embedded',$2,'embedded',true,'null')")
+        .bind(team).bind(&unknown).bind(payload).execute(&db).await?;
+    sqlx::query("INSERT INTO plugin_installations SELECT team_id,plugin_id,digest,1,1,'disabled' FROM plugin_versions")
+        .execute(&db).await?;
+
+    initialize(&app).await?;
+    let sentry = "SELECT digest,revision,state FROM plugin_installations WHERE plugin_id='sentry'";
+    let installed: (String, i64, String) = sqlx::query_as(sentry).fetch_one(&db).await?;
+    assert_eq!(installed, (unknown.clone(), 1, "disabled".into()));
+    let error = crate::registry::apply(
+        &app,
+        &json!({"plugin":"sentry","action":"enable","expected":1,"actor":"admin"}).to_string(),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("incompatible embedded version"), "{error}");
+    let installed: (String, i64, String) = sqlx::query_as(sentry).fetch_one(&db).await?;
+    assert_eq!(installed, (unknown, 1, "disabled".into()));
+    assert!(
+        crate::registry::load(&app, None)
+            .await?
+            .tools
+            .registry
+            .get("sentry")
+            .is_err()
+    );
     Ok(())
 }
 
@@ -1571,13 +1645,36 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
         smart_reply("Done."),
     ]);
     p.ask(3, "U2", "Check bc-first run-one").await?;
-    let before = p.providers.prompts.lock().unwrap().len();
-    p.ask(
-        4,
-        "U2",
-        "this url works <https://cursor.com/agents/bc-123> remember this",
-    )
-    .await?;
+    // The status read reached the model with the pull request it reported.
+    let before = {
+        let prompts = p.providers.prompts.lock().unwrap();
+        assert!(
+            prompts.last().unwrap()["messages"]
+                .to_string()
+                .contains("example/docs/pull/45")
+        );
+        prompts.len()
+    };
+    // Notes are saved only on an explicit request that opens the message, and
+    // that turn works on the channel document alone: a note that mentions an
+    // agent link offers no Cursor tool and starts no agent.
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("memory_read", json!({}))]),
+        batch(&[(
+            "memory_write",
+            json!({"revision":0,"markdown":"This agent link works: https://cursor.com/agents/bc-123"}),
+        )]),
+        smart_reply("Saved to MEMORY.md."),
+    ]);
+    let draft = p
+        .ask(
+            4,
+            "U2",
+            "remember this url works <https://cursor.com/agents/bc-123>",
+        )
+        .await?;
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    // The change waits for approval like any other memory change.
     assert!(
         p.slack
             .sent
@@ -1586,15 +1683,38 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
             .last()
             .unwrap()
             .3
-            .contains("Note saved")
+            .starts_with("Proposed action\nChange this channel’s MEMORY.md.")
+    );
+    p.ask(5, "U2", &format!("confirm {draft}")).await?;
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert!(
+        p.slack.updates.lock().unwrap().last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("✅ MEMORY.md updated")
+    );
+    let scope = crate::notes::Scope::channel(&p.app, "C1").unwrap();
+    let mut conn = p.app.db.acquire().await?;
+    let doc = scope.read(&p.app, &mut conn).await.unwrap();
+    assert_eq!(
+        (doc.revision, doc.markdown.as_str()),
+        (1, "This agent link works: https://cursor.com/agents/bc-123")
     );
     let prompts = p.providers.prompts.lock().unwrap();
-    assert!(
-        prompts.last().unwrap()["messages"]
-            .to_string()
-            .contains("example/docs/pull/45")
-    );
-    assert_eq!(prompts.len(), before);
+    assert_eq!(prompts.len(), before + 3);
+    for request in &prompts[before..before + 2] {
+        let names: Vec<_> = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"memory_write"), "{names:?}");
+        assert!(
+            names.iter().all(|name| name.starts_with("memory_")),
+            "{names:?}"
+        );
+    }
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret-cursor"));
     server.abort();
     Ok(())
@@ -1602,468 +1722,83 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -> Result<()> {
-    use crate::paws_webhooks::{self, ISSUE, issue_event, send_fixture_event};
+async fn retired_paws_archive_is_refused_and_upgrades_to_notifications(db: PgPool) -> Result<()> {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    let mut p = Pilot::new(db.clone()).await?;
-    let notification_config = Arc::new(paws_webhooks::fixture_settings());
-    p.app.paws_notifications = Some(notification_config.clone());
-    let bytes = include_bytes!("../../tests/fixtures/paws-actions-1.7.0.hoot").to_vec();
+    const RETIRED: &str =
+        "Paws archives before 1.8.0 are no longer supported. Install the Paws 1.8.0 archive.";
+    let p = Pilot::new(db).await?;
     let local = |bytes: &[u8]| json!({"kind":"local","bytes":STANDARD.encode(bytes)});
-    let staged = p.post("/api/apps/stage", local(&bytes)).await?;
-    let review = p.post("/api/apps/review", staged).await?;
-    let approve = |review: &Value| json!({"action":"approve","id":review["id"],"digest":review["digest"],"approve_capabilities":true});
-    let bind = |review: &Value, origin: &str| json!({"id":review["id"],"destination":{"origin":origin,"digest":review["digest"]}});
-    assert_eq!(review["destinationField"]["label"], "Paws server URL");
-    for (path, request) in [
-        ("/api/apps/installs", approve(&review)),
-        (
-            "/api/apps/review",
-            bind(&review, "https://paws.example.test/wrong"),
-        ),
-    ] {
-        dashboard(
-            &p.app,
-            &p.headers,
-            path,
-            Some(request),
-            StatusCode::BAD_REQUEST,
-        )
-        .await?;
-    }
-    let unresolved = review;
-    let review = p
-        .post(
-            "/api/apps/review",
-            bind(&unresolved, "https://paws.example.test"),
-        )
-        .await?;
-    assert!(review["destinationField"].is_null());
-    assert_eq!(review["evidence"]["templateDigest"], digest(&bytes));
-    assert_ne!(review["digest"], unresolved["digest"]);
-    dashboard(
+    let old = include_bytes!("../../tests/fixtures/paws-actions-1.7.0.hoot");
+    let refused = dashboard(
         &p.app,
         &p.headers,
-        "/api/apps/installs",
-        Some(approve(&unresolved)),
-        StatusCode::CONFLICT,
+        "/api/apps/stage",
+        Some(local(old)),
+        StatusCode::BAD_REQUEST,
     )
     .await?;
-    let installed_digest = review["digest"].as_str().unwrap().to_owned();
-    let origin = &review["candidate"]["access"]["origins"][0];
-    assert_eq!(origin, "https://paws.example.test");
-    assert_eq!(
-        review["candidate"]["access"]["operations"]["create"]["access"],
-        "write"
-    );
-    assert!(load(&p.app, None).await?.installed.get("paws").is_none());
-    let not_installed = dashboard(
-        &p.app,
-        &p.headers,
-        "/api/apps/setup/paws",
-        None,
-        StatusCode::NOT_FOUND,
-    )
-    .await?;
-    assert!(!not_installed.to_string().contains("credential"));
-    p.post("/api/apps/installs", approve(&review)).await?;
-    let view = load(&p.app, None).await?;
-    let schema = &view.setup.entry("paws").unwrap().revision;
-    // The generic origin also feeds the merged notification setup declaration;
-    // resolving it must not depend on an integration key or an env subscription.
-    {
-        let mut setup_app = p.app.clone();
-        setup_app.paws_notifications = None;
-        let notification = dashboard(
-            &setup_app,
-            &p.headers,
-            "/api/apps/paws/notifications",
-            None,
-            StatusCode::OK,
-        )
-        .await?;
-        assert_eq!(notification, json!({"state":"available"}));
-    }
-    let starts = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
-    let writes = starts.clone();
-    let consent = Arc::new(std::sync::Mutex::new(Value::Null));
-    let starts_consent = consent.clone();
-    let exchanges_consent = consent.clone();
-    let user_grant = "G".repeat(43);
-    let creates_grant = user_grant.clone();
-    let revokes_grant = user_grant.clone();
-    let revokes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let revoke_calls = revokes.clone();
-    let live_link = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let check_link = live_link.clone();
-    let check_grant = user_grant.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}", listener.local_addr()?);
-    let router = axum::Router::new()
-        .route("/api/integrations/hoot/v1/connection", axum::routing::get(|headers: HeaderMap| async move {
-            assert_eq!(headers["authorization"], "Bearer fixture-secret-paws");
-            axum::Json(json!({"ok":true}))
-        }))
-        .route("/api/integrations/hoot/v1/links/start", axum::routing::post(
-            move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
-                let state = starts_consent.clone();
-                async move {
-                    assert_eq!(headers["authorization"], "Bearer fixture-secret-paws");
-                    assert_eq!(body.as_object().unwrap().len(), 2);
-                    assert!(body.get("actor").is_none());
-                    *state.lock().unwrap() = body;
-                    axum::Json(json!({"authorization_url": format!("https://paws.example.test/api/integrations/hoot/v1/links/authorize/{}", "A".repeat(43))}))
-                }
-            }
-        ))
-        .route("/api/integrations/hoot/v1/links/exchange", axum::routing::post(
-            move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
-                let state = exchanges_consent.clone();
-                async move {
-                    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-                    assert_eq!(headers["authorization"], "Bearer fixture-secret-paws");
-                    assert_eq!(body.as_object().unwrap().len(), 2);
-                    assert_eq!(body["code"], "C".repeat(43));
-                    let verifier = body["code_verifier"].as_str().unwrap();
-                    assert_eq!(state.lock().unwrap()["code_challenge"], URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())));
-                    axum::Json(json!({
-                        "user_grant": "G".repeat(43),
-                        "expires_at": (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp_millis()
-                    }))
-                }
-            }
-        ))
-        .route("/api/integrations/hoot/v1/links/current", axum::routing::get(
-            move |headers: HeaderMap| {
-                let valid = check_link.load(Ordering::SeqCst);
-                let grant = check_grant.clone();
-                async move {
-                    assert_eq!(headers["authorization"], "Bearer fixture-secret-paws");
-                    assert_eq!(headers["x-paws-user-grant"], grant);
-                    if valid { (StatusCode::OK, axum::Json(json!({"valid":true}))) }
-                    else { (StatusCode::UNAUTHORIZED, axum::Json(json!({}))) }
-                }
-            }
-        ))
-        .route("/api/integrations/hoot/v1/links/revoke", axum::routing::post(
-            move |headers: HeaderMap| {
-                let grant = revokes_grant.clone();
-                let calls = revoke_calls.clone();
-                async move {
-                    assert_eq!(headers["authorization"], "Bearer fixture-secret-paws");
-                    assert_eq!(headers["x-paws-user-grant"], grant);
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    axum::Json(json!({"revoked":true}))
-                }
-            }
-        ))
-        .route("/api/integrations/hoot/v1/issues", axum::routing::post(
-            move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
-                let writes = writes.clone();
-                let grant = creates_grant.clone();
-                async move {
-                    assert_eq!(headers["authorization"], "Bearer fixture-secret-paws");
-                    assert_eq!(headers["x-paws-user-grant"], grant);
-                    let mut writes = writes.lock().unwrap();
-                    writes.push(body);
-                    let issue_id = if writes.len() == 1 { ISSUE } else { "6f66e684-fd29-4b17-89b2-e6be5fb24ff2" };
-                    axum::Json(json!({
-                        "issue_id":issue_id,
-                        "identifier":"DEMO-41","status":"delegated","url":"https://linear.app/demo/issue/DEMO-41"
-                    }))
-                }
-            }
-        ))
-        .route("/api/integrations/hoot/v1/issues/DEMO-41", axum::routing::get(|headers: HeaderMap| async move {
-            assert_eq!(headers["authorization"], "Bearer fixture-secret-paws");
-            axum::Json(json!({"identifier":"DEMO-41","status":"verifying","url":"https://linear.app/demo/issue/DEMO-41"}))
-        }));
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    p.app.http = crate::broker::tests::client();
-    Arc::get_mut(&mut p.app.setup).unwrap().endpoint = Some(url);
-    let tested = p.post("/api/apps/setup/paws/test",json!({"schema_revision":schema,"auth":"paws","fields":{"api_key":"fixture-secret-paws"}})).await?;
-    p.post("/api/apps/setup/paws/save",json!({"revision":0,"schema_revision":schema,"auth":"paws","candidate":tested["candidate"]})).await?;
-    let paused = p.post("/api/settings/pause", json!({})).await?;
-    let plugin = &paused["plugins"][0];
-    assert_eq!(plugin["plugin"], "paws");
-    p.post("/api/settings/activate",json!({"revision":paused["revision"],"channel":"C1","sources":[],"plugins":[{"id":"paws","revision":plugin["revision"],"connection":plugin["connection"],"access":"write"}]})).await?;
-    let policy = p
-        .post("/api/channel/actions", json!({"channel":"C1"}))
-        .await?;
-    assert!(policy["available"].to_string().contains("paws_start_work"));
+    assert_eq!(refused, json!({"error":RETIRED}));
+    assert!(!load(&p.app, None).await?.installed.contains_key("paws"));
 
-    let brief = json!({"title":"Improve empty states","description":"Add a UI regression test."});
-    let broker = view.installed["paws"]
-        .broker(&p.app, "paws", None)
-        .scoped(&json!({}));
-    let plan = broker.plan("paws", "create", brief.clone()).await?;
-    assert_eq!(plan.preview()["body"], brief);
-    assert!(!serde_json::to_string(&review["candidate"]["tools"])?.contains("request_id"));
-    assert!(starts.lock().unwrap().is_empty());
-
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[("paws_start_work", brief.clone())]),
-        smart_reply("I sent you a private sign-in link."),
-    ]);
-    p.ask(
-        1,
-        "U2",
-        "Ask Paws to improve empty states and add a regression test.",
-    )
-    .await?;
-    assert!(starts.lock().unwrap().is_empty());
-    let invite = {
-        let notices = p.slack.ephemerals.lock().unwrap();
-        let entry = notices
-            .iter()
-            .find(|(_, actor, text)| actor == "U2" && text.contains("Connect your Paws account"))
-            .unwrap();
-        entry
-            .2
-            .split_once('<')
-            .unwrap()
-            .1
-            .split_once('|')
-            .unwrap()
-            .0
-            .to_owned()
+    // An older Hoot may have left the archive enabled. The new host refuses to
+    // start rather than offer issue actions it can no longer authorize.
+    crate::registry::install_retired_paws_fixture(&p.app, "https://paws.example.test").await?;
+    let startup = crate::initialize(&p.app).await.unwrap_err();
+    assert!(format!("{startup:#}").contains(RETIRED), "{startup:#}");
+    assert!(load(&p.app, None).await.is_err());
+    let change = |action: &str, expected: i64| {
+        json!({"action":action,"plugin":"paws","actor":"operator","expected":expected}).to_string()
     };
-    assert!(
-        !p.slack
-            .sent
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(_, _, _, text)| text.contains(&invite))
-    );
-    let invite_url = url::Url::parse(&invite)?;
-    let invite = format!("{}?{}", invite_url.path(), invite_url.query().unwrap());
-    async fn browser(
-        app: &App,
-        path: &str,
-        cookie: Option<&str>,
-    ) -> Result<axum::response::Response> {
-        let mut req = Request::get(path);
-        if let Some(cookie) = cookie {
-            req = req.header(header::COOKIE, cookie);
-        }
-        Ok(web::router(app.clone())
-            .oneshot(req.body(Body::empty())?)
-            .await?)
-    }
-    assert!(
-        browser(&p.app, &invite, None).await?.headers()[header::LOCATION]
-            .to_str()?
-            .starts_with("/auth/slack?paws_ticket=")
-    );
-    let foreign = p.headers[header::COOKIE].to_str()?;
-    assert_eq!(
-        browser(&p.app, &invite, Some(foreign)).await?.status(),
-        StatusCode::FORBIDDEN
-    );
-    let (member, csrf) = auth::fixture_session(&p.app, "U2").await?;
-    let connected = browser(&p.app, &invite, Some(&member)).await?;
-    assert_eq!(connected.status(), StatusCode::SEE_OTHER);
-    assert!(
-        connected.headers()[header::LOCATION]
-            .to_str()?
-            .starts_with("https://paws.example.test/")
-    );
-    let state = consent.lock().unwrap()["state"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let callback = format!("/auth/paws/callback?state={state}&code={}", "C".repeat(43));
-    let (other_session, _) = auth::fixture_session(&p.app, "U2").await?;
-    assert_eq!(
-        browser(&p.app, &callback, Some(&other_session))
-            .await?
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        browser(&p.app, &callback, Some(&member)).await?.status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        browser(&p.app, &callback, Some(&member)).await?.status(),
-        StatusCode::FORBIDDEN
-    );
-    assert!(starts.lock().unwrap().is_empty());
-    let sealed: Vec<u8> =
-        sqlx::query_scalar("SELECT sealed_grant FROM paws_member_grants WHERE actor='U2'")
-            .fetch_one(&db)
-            .await?;
-    assert!(
-        !sealed
-            .windows(user_grant.len())
-            .any(|bytes| bytes == user_grant.as_bytes())
-    );
+    apply(&p.app, &change("disable", 1)).await?;
+    crate::initialize(&p.app).await?;
+    let enable = apply(&p.app, &change("enable", 2)).await.unwrap_err();
+    assert!(format!("{enable:#}").contains(RETIRED), "{enable:#}");
 
-    p.providers
-        .choices
-        .lock()
-        .unwrap()
-        .push_back(batch(&[("paws_start_work", brief.clone())]));
-    let id = p
-        .ask(
-            2,
-            "U2",
-            "Ask Paws to improve empty states and add a regression test.",
-        )
-        .await?;
-    assert!(starts.lock().unwrap().is_empty());
-    assert!(
-        p.slack
-            .sent
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .3
-            .contains("Improve empty states")
-    );
-    p.providers
-        .choices
-        .lock()
-        .unwrap()
-        .push_back(smart_reply("Delegated DEMO-41."));
-    p.ask(3, "U2", &format!("confirm {id}")).await?;
-    let receipt: String = sqlx::query_scalar("SELECT receipt_id FROM plugin_write_receipts WHERE plugin_id='paws' AND status='succeeded'")
-        .fetch_one(&db).await?;
-    let mut expected = brief;
-    let request_id = crate::broker::state_digest(&format!("hoot/paws-create/v1:{receipt}"));
-    expected["request_id"] = json!(request_id);
-    assert_eq!(*starts.lock().unwrap(), vec![expected]);
-    let event = issue_event();
-    for _ in 0..2 {
-        assert_eq!(
-            send_fixture_event(&p.app, &event).await,
-            StatusCode::ACCEPTED
-        );
-    }
-    paws_webhooks::drain(&p.app, &notification_config).await?;
-    paws_webhooks::drain(&p.app, &notification_config).await?;
-    assert_eq!(*p.slack.paws_notices.lock().unwrap(), vec![(
-        "U2".into(),
-        "Your Paws pull request is ready for review: https://github.com/demo/public-repo/pull/2".into(),
-    )]);
-    let mut question = event.clone();
-    question["id"] = json!("01ARZ3NDEKTSV4RRFFQ69G5FAC");
-    question["type"] = json!("question.opened");
-    question["data"] = json!({
-        "issue_id":ISSUE,"issue_key":"DEMO-2","url":"https://linear.app/issue/DEMO-2",
-        "question_id":"question_1"
-    });
-    for _ in 0..2 {
-        assert_eq!(
-            send_fixture_event(&p.app, &question).await,
-            StatusCode::ACCEPTED
-        );
-    }
-    paws_webhooks::drain(&p.app, &notification_config).await?;
-    paws_webhooks::drain(&p.app, &notification_config).await?;
-    {
-        let notices = p.slack.paws_notices.lock().unwrap();
-        assert_eq!(notices.len(), 2);
-        assert_eq!(notices[1].0, "U2");
-        assert!(notices[1].1.contains("https://linear.app/issue/DEMO-2"));
-        assert!(!notices[1].1.contains("question_1"));
-    }
-    let mut remotely_revoked = event.clone();
-    remotely_revoked["id"] = json!("01ARZ3NDEKTSV4RRFFQ69G5FAA");
-    live_link.store(false, Ordering::SeqCst);
-    assert_eq!(
-        send_fixture_event(&p.app, &remotely_revoked).await,
-        StatusCode::ACCEPTED
-    );
-    paws_webhooks::drain(&p.app, &notification_config).await?;
-    assert_eq!(p.slack.paws_notices.lock().unwrap().len(), 2);
-    live_link.store(true, Ordering::SeqCst);
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[("paws_issue_status", json!({"identifier":"DEMO-41"}))]),
-        smart_reply("DEMO-41 is verifying."),
-    ]);
-    p.ask(4, "U2", "Check the Paws status of DEMO-41").await?;
-    let prompts = serde_json::to_string(&*p.providers.prompts.lock().unwrap())?;
-    assert!(
-        prompts.contains("verifying") && prompts.contains("https://linear.app/demo/issue/DEMO-41")
-    );
-    assert!(!prompts.contains("fixture-secret-paws") && !prompts.contains(request_id.as_str()));
-    assert!(
-        !prompts.contains(&user_grant) && !prompts.contains(&invite) && !prompts.contains(ISSUE)
-    );
-    let policy = p
-        .post("/api/channel/actions", json!({"channel":"C1"}))
-        .await?;
-    p.post(
-        "/api/channel/actions",
-        json!({"channel":"C1","version":policy["version"],"tools":["paws/paws_start_work"]}),
-    )
-    .await?;
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[(
-            "paws_start_work",
-            json!({"title":"Improve search hints","description":"Add a regression test."}),
-        )]),
-        smart_reply("Paws accepted the new issue."),
-    ]);
-    p.ask(5, "U2", "Ask Paws to improve search hints.").await?;
-    assert_eq!(starts.lock().unwrap().len(), 2);
-    assert_ne!(starts.lock().unwrap()[1]["request_id"], request_id);
-    let unlinked = web::router(p.app.clone())
-        .oneshot(
-            Request::post("/auth/paws/unlink")
-                .header(header::COOKIE, &member)
-                .header(header::ORIGIN, &p.app.config.public_url)
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(format!("csrf={csrf}")))?,
-        )
-        .await?;
-    assert_eq!(unlinked.status(), StatusCode::OK);
-    assert_eq!(revokes.load(Ordering::SeqCst), 1);
-    let mut locally_revoked = event;
-    locally_revoked["id"] = json!("01ARZ3NDEKTSV4RRFFQ69G5FAB");
-    assert_eq!(
-        send_fixture_event(&p.app, &locally_revoked).await,
-        StatusCode::ACCEPTED
-    );
-    paws_webhooks::drain(&p.app, &notification_config).await?;
-    assert_eq!(p.slack.paws_notices.lock().unwrap().len(), 2);
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[(
-            "paws_start_work",
-            json!({"title":"Fix placeholder","description":"Update the docs."}),
-        )]),
-        smart_reply("You need to link your Paws account again."),
-    ]);
-    p.ask(6, "U2", "Ask Paws to fix placeholder documentation.")
-        .await?;
-    assert_eq!(starts.lock().unwrap().len(), 2);
-
-    // Reviewing a moved destination is not authorization to send it the old
-    // instance's token. Disconnect the Paws app before approving that update.
+    // The documented path: install 1.8.0 as an update, then enable it.
+    let bytes = std::fs::read("extensions/paws/paws.hoot")?;
     let staged = p.post("/api/apps/stage", local(&bytes)).await?;
     let unbound = p.post("/api/apps/review", staged).await?;
-    let review = p
+    let reviewed = p
         .post(
             "/api/apps/review",
-            bind(&unbound, "https://other-paws.example.test"),
+            json!({"id":unbound["id"],
+                "destination":{"origin":"https://paws.example.test","digest":unbound["digest"]}}),
         )
         .await?;
-    dashboard(
-        &p.app,
-        &p.headers,
+    let updated = p.post("/api/apps/installs", json!({
+        "action":"approve","id":reviewed["id"],"digest":reviewed["digest"],"approve_capabilities":true
+    })).await?;
+    p.post(
         "/api/apps/installs",
-        Some(approve(&review)),
-        StatusCode::CONFLICT,
+        json!({"action":"enable","plugin":"paws","revision":updated["revision"]}),
     )
     .await?;
-    assert_eq!(
-        load(&p.app, None).await?.installed["paws"].digest,
-        installed_digest
+    crate::initialize(&p.app).await?;
+    let view = load(&p.app, None).await?;
+    assert!(
+        view.installed["paws"]
+            .access
+            .get("paws")?
+            .operations
+            .is_empty()
     );
-    server.abort();
+
+    // The setup code never leaves for a destination that is not public.
+    crate::egress::fake_dns::answer("paws.example.test", &["10.0.0.5"]);
+    let refused = dashboard(
+        &p.app,
+        &p.headers,
+        "/api/apps/paws/notifications",
+        Some(json!({"setupToken":format!("paws-whs1.01ARZ3NDEKTSV4RRFFQ69G5FAV.{}", "a".repeat(43))})),
+        StatusCode::BAD_GATEWAY,
+    )
+    .await?;
+    assert!(
+        refused
+            .to_string()
+            .contains("must be a public HTTPS address")
+    );
+    assert_eq!(crate::egress::fake_dns::lookups("paws.example.test"), 1);
     Ok(())
 }
 
@@ -2117,7 +1852,7 @@ async fn generic_destination_installs_queue_with_its_reviewed_origin(db: PgPool)
         .await?;
     assert_eq!(bound["candidate"]["access"]["origins"], json!([target]));
     assert!(bound["destinationField"].is_null());
-    assert!(load(&p.app, None).await?.installed.get("queue").is_none());
+    assert!(!load(&p.app, None).await?.installed.contains_key("queue"));
     p.post("/api/apps/installs", json!({"action":"approve","id":bound["id"],"digest":bound["digest"],"approve_capabilities":true})).await?;
     let snapshot = load(&p.app, None).await?;
     let access = snapshot.installed["queue"].access.get("queue")?;
@@ -2145,7 +1880,7 @@ async fn generic_destination_installs_queue_with_its_reviewed_origin(db: PgPool)
         json!({"action":"remove","plugin":"queue","revision":first_revision}),
     )
     .await?;
-    assert!(load(&p.app, None).await?.installed.get("queue").is_none());
+    assert!(!load(&p.app, None).await?.installed.contains_key("queue"));
 
     // A different source can normalize to the exact same effective bytes.
     // It must not inherit the existing approval just because its digest is known.
@@ -2170,7 +1905,7 @@ async fn generic_destination_installs_queue_with_its_reviewed_origin(db: PgPool)
             .contains("different archive or publisher"),
         "{conflict}"
     );
-    assert!(load(&p.app, None).await?.installed.get("queue").is_none());
+    assert!(!load(&p.app, None).await?.installed.contains_key("queue"));
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM plugin_credentials WHERE plugin_id='queue' AND team_id='T1'"
@@ -2254,7 +1989,7 @@ async fn generic_destination_installs_cannot_race_two_release_sources(db: PgPool
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn installed_paws_notifications_only_has_no_actions_and_keeps_linear(
+async fn installed_paws_notifications_only_has_no_actions_and_keeps_other_setups(
     db: PgPool,
 ) -> Result<()> {
     use base64::{Engine, engine::general_purpose::STANDARD};
@@ -2302,7 +2037,7 @@ async fn installed_paws_notifications_only_has_no_actions_and_keeps_linear(
             .as_ref()
             .is_some_and(|n| n.origin_operation.is_none())
     );
-    assert!(view.setup.entry("linear").is_some());
+    assert!(view.setup.entry("github").is_some());
     let status = dashboard(
         &p.app,
         &p.headers,
@@ -2312,5 +2047,62 @@ async fn installed_paws_notifications_only_has_no_actions_and_keeps_linear(
     )
     .await?;
     assert_eq!(status, json!({"state":"available"}));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn retired_embedded_bundle_is_skipped_and_its_rows_kept(db: PgPool) -> Result<()> {
+    // An installation upgraded from a build that still bundled Linear keeps
+    // its enabled embedded row. This build no longer embeds that payload.
+    let p = Pilot::new(db.clone()).await?;
+    let payload = br#"{"manifest.json":{"id":"linear","version":"1.0.0"}}"#.as_slice();
+    let old = digest(payload);
+    sqlx::query("INSERT INTO plugin_versions VALUES ('T1','linear',$1,$2,'embedded',$1,'embedded',true,'null')").bind(&old).bind(payload).execute(&db).await?;
+    sqlx::query("INSERT INTO plugin_installations VALUES ('T1','linear',$1,1,1,'enabled')")
+        .bind(&old)
+        .execute(&db)
+        .await?;
+    initialize(&p.app).await?;
+    let view = load(&p.app, None).await?;
+    assert!(view.setup.entry("linear").is_none());
+    assert!(!view.skills.contains_key("linear"));
+    assert!(view.setup.entry("sentry").is_some());
+    // The question still runs with the remaining bundles.
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Checked."));
+    p.ask(1, "U1", "Any errors?").await?;
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
+    // The Apps screens load and show no card for it.
+    for path in ["/api/apps/installs", "/api/apps", "/api/settings"] {
+        let body = dashboard(&p.app, &p.headers, path, None, StatusCode::OK).await?;
+        if path == "/api/apps/installs" {
+            assert!(
+                body["discovery"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|card| card["plugin"] != "linear")
+            );
+            // It is listed with its native replacement instead.
+            assert!(
+                body["retired"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["plugin"] == "linear" && r["state"] == "disabled")
+            );
+        }
+    }
+    // Startup disables it and deletes nothing: its release stays, and an
+    // admin uninstalls it from the retired list (`registry::retired`).
+    let kept: (String, String) =
+        sqlx::query_as("SELECT digest,state FROM plugin_installations WHERE plugin_id='linear'")
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(kept, (old, "disabled".into()));
     Ok(())
 }

@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use std::sync::Mutex;
 use uuid::Uuid;
 
+mod confirm;
+
 pub(crate) async fn admin(db: &mut sqlx::PgConnection, j: &Job) -> Result<bool> {
     Ok(sqlx::query_scalar("SELECT EXISTS(SELECT FROM dashboard_owner WHERE team_id=$1 AND actor=$2 UNION ALL SELECT FROM dashboard_admin WHERE team_id=$1 AND actor=$2)").bind(&j.team_id).bind(&j.actor).fetch_one(db).await?)
 }
@@ -105,7 +107,14 @@ pub(crate) async fn local(
                     ops.push(json!(g.operation));
                 }
             }
-            json!({"model":w.model,"reply_mode":w.reply_mode,"apps":apps})
+            // Retired bundles keep no tools; name where each one moved.
+            let replaced = crate::registry::retired::names(app, None)
+                .await
+                .map_err(|_| Failure::Revoked)?
+                .into_iter()
+                .map(|name| json!({"app":name,"status":crate::registry::retired::moved(name)}))
+                .collect::<Vec<_>>();
+            json!({"model":w.model,"reply_mode":w.reply_mode,"apps":apps,"replaced":replaced})
         }
         Behavior(m) if matches!(m.mode.as_str(), "quiet" | "resume") => {
             json!({"preview_text": thread_behavior_text(m.mode == "quiet", false)})
@@ -251,6 +260,7 @@ pub(crate) async fn stage_run(
             return configure(app, j, &a, &target).await;
         }
     }
+    let mut bound = Value::Null;
     let detail = match &a {
         Action::Manage(m) => format!(
             "Disconnect {}, delete the stored credentials and pause Hoot. Reactivate in the dashboard. This stops Slack replies immediately.",
@@ -263,22 +273,34 @@ pub(crate) async fn stage_run(
             .as_str()
             .unwrap_or("Update channel behavior.")
             .to_owned(),
-        Action::Plugin(call) if app.tools.workflow(call).is_some() => {
-            presentation(call, &target, None).await?.text
+        // The host writes a plugin write's card from the call and binds the
+        // approval to it. The plugin's own text is at most a labelled note.
+        Action::Plugin(call) => {
+            let (text, confirm) = confirm::prepare(app, call, &target).await?;
+            bound = confirm;
+            text
         }
         Action::Native(_) => target["summary"]
             .as_str()
             .context("native write summary")?
             .to_owned(),
-        Action::Plugin(_) | Action::Schedule(_) | Action::Project(_) => target["summary"]
+        Action::Handoff(_) => target["summary"]
             .as_str()
-            .context("plugin proposal summary")?
+            .context("handoff summary")?
             .to_owned(),
+        Action::Schedule(_) | Action::Project(_) => target["summary"]
+            .as_str()
+            .context("proposal summary")?
+            .to_owned(),
+        // The exact lines the approval would change, opened from the sealed draft.
+        Action::Memory(_) => crate::notes::draft::card_text(app, j, &target)
+            .map_err(|_| anyhow::anyhow!("invalid memory draft"))?,
         _ => anyhow::bail!("invalid proposal"),
     };
     let always = match &a {
         Action::Plugin(call) => settings::approvals::button(app, j, call, &target).await,
         Action::Native(_) => settings::approvals::native_button(app, j, &target).await,
+        // Delegated work asks every time, so it never offers an exception.
         _ => None,
     };
     // Keep instruction text out of the plaintext proposal row. The target
@@ -311,7 +333,7 @@ pub(crate) async fn stage_run(
         _ => a.clone(),
     };
     let result=sqlx::query("UPDATE queue_runs SET proposal=$3,proposal_until=now()+interval '10 minutes' WHERE id=$1 AND token=$2 AND stage='read' AND lease_until>now()")
- .bind(j.id).bind(j.token).bind(json!({"action":stored_action,"target":target,"always":always,"rig_run":checkpoint,"ephemeral":true})).execute(&app.db).await?;
+ .bind(j.id).bind(j.token).bind(json!({"action":stored_action,"target":target,"always":always,"rig_run":checkpoint,"ephemeral":true,"confirm":bound})).execute(&app.db).await?;
     ensure!(result.rows_affected() == 1, "expired");
     let _ = crate::plan::waiting(app, j).await;
     crate::worker::session_status(app, j, "suspended").await;
@@ -440,7 +462,7 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
                 "I’m already following this channel in Smart mode.".into(),
             ));
         }
-        if !is_admin(app, j).await? {
+        if !crate::channels::requester_may_change_mode(app, j).await? {
             return Ok(Some(
                 "A Hoot admin can ask me to follow this channel and confirm Smart mode.".into(),
             ));
@@ -463,8 +485,8 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
         return stage(app, j, action, target).await.map(Some);
     }
     if !j.tools && stop_reading(text) {
-        if !is_admin(app, j).await? {
-            return Ok(Some(ADMIN_ONLY.into()));
+        if !crate::channels::requester_may_change_mode(app, j).await? {
+            return Ok(Some(crate::channels::MODE_ADMIN_ONLY.into()));
         }
         worker::authorized(app, j, &[Operation::Configure]).await?;
         return crate::channels::slack_stop_reading(app, j)
@@ -532,12 +554,16 @@ pub(crate) enum Outcome {
     Expired,
     Cancelled,
     Changed,
+    /// The call about to run is not the one the card was posted for.
+    Mismatch,
     Failed,
     Unknown,
     Scheduled {
         at: chrono::DateTime<chrono::Utc>,
     },
     Configured,
+    /// An approved change to the channel's MEMORY.md was saved.
+    Remembered,
     BehaviorConfigured {
         summary: String,
     },
@@ -709,8 +735,20 @@ async fn apply_inner(
             },
         );
     }
+    // Saved only for the requester's own confirmation and only while the
+    // document is still at the revision the card was made from.
+    if let Action::Memory(_) = &a {
+        return Ok(match crate::notes::draft::confirm(app, j, target).await {
+            Ok(_) => Outcome::Remembered,
+            Err(crate::notes::Error::Storage) => Outcome::Failed,
+            Err(_) => Outcome::Changed,
+        });
+    }
     if let Action::Native(call) = &a {
         return Ok(native_apply(app, j, id, p, call, target).await);
+    }
+    if let Action::Handoff(call) = &a {
+        return Ok(handoff_apply(app, j, id, call, target).await);
     }
     let Action::Plugin(call) = &a else {
         let summary = configure(app, j, &a, target).await?;
@@ -719,6 +757,15 @@ async fn apply_inner(
         } else {
             Outcome::Configured
         });
+    };
+    // Before anything reaches the provider, the call must be the one the
+    // requester saw. A plugin decoder or planner cannot substitute another.
+    let request = match confirm::verify(app, call, p) {
+        Ok(request) => request,
+        Err(reason) => {
+            tracing::warn!(event="run.confirm",outcome="refused",reason,plugin=%call.plugin,tool=%call.tool,run_id=%id,"call differs from the confirmed proposal");
+            return Ok(Outcome::Mismatch);
+        }
     };
     let fresh = match worker::query(app, j, &a, None).await {
         Ok(row) => row,
@@ -741,7 +788,15 @@ async fn apply_inner(
     {
         return Ok(Outcome::Changed);
     }
-    let Ok(row) = worker::plugin(app, j, call, Some((target, id))).await else {
+    let committed = worker::confirmed_plugin(app, j, call, (target, id), request.as_deref()).await;
+    // The host refused the mutation before sending it. Nothing changed.
+    if matches!(
+        committed,
+        Err(Failure::App(crate::broker::graphql::CHANGED))
+    ) {
+        return Ok(Outcome::Mismatch);
+    }
+    let Ok(row) = committed else {
         // Only a durable, definitive rejection can disambiguate a write error.
         let rejected = sqlx::query_scalar::<_, bool>(
             "SELECT status='failed' FROM plugin_write_receipts WHERE team_id=$1 AND receipt_id=$2 AND plugin_id=$3",
@@ -825,6 +880,36 @@ async fn native_apply(
         Written::Changed => Outcome::Changed,
         Written::Failed => Outcome::Failed,
         Written::Uncertain => Outcome::Unknown,
+    }
+}
+
+/// A confirmed personal Linear handoff. The destination, linked account and
+/// Paws pairing are verified again and must match the preview exactly, then
+/// the issue is created once under the proposal's receipt as the requester.
+/// Nothing that changed since the preview runs, and an unconfirmed outcome is
+/// never reported as success or retried.
+async fn handoff_apply(
+    app: &App,
+    j: &Job,
+    id: Uuid,
+    call: &crate::tools::Handoff,
+    target: &Value,
+) -> Outcome {
+    use crate::settings::personal_oauth::handoff;
+    match handoff::preview(app, j, call).await {
+        Ok(handoff::Preview::Ready(fresh)) if fresh == *target => {}
+        _ => return Outcome::Changed,
+    }
+    let Ok(row) = handoff::commit(app, j, call, target, id).await else {
+        return Outcome::Unknown;
+    };
+    let identifier = row.data["identifier"].as_str().map(str::to_owned);
+    Outcome::Succeeded {
+        // Linear recorded the delegate; that is not proof a runner started.
+        label: Some("Delegated to Paws".into()),
+        title: Some(call.title.clone()),
+        identifier,
+        link: Some(row.link).filter(|link| !link.is_empty()),
     }
 }
 

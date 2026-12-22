@@ -17,8 +17,21 @@ import sample, { key } from "./fixtures/setup/setup";
 import github from "./fixtures/setup/github";
 import plugin from "./fixtures/setup/index";
 import options from "./fixtures/setup/options.json";
-import linear from "../../plugins/linear/auth";
-import { installation, user } from "./fixtures/setup/github-auth";
+
+// A legacy-style OAuth app registration: comma-separated scopes, an extra
+// authorize parameter and no PKCE.
+const legacy = auth.oauth2({
+  id: "legacy_app",
+  provider: "legacy",
+  label: "Legacy OAuth",
+  authorizationUrl: "https://legacy.example.org/oauth/authorize",
+  tokenUrl: "https://api.legacy.example.org/oauth/token",
+  scopes: ["read"],
+  writeScopes: ["write"],
+  separator: ",",
+  params: { actor: "app" },
+  pkce: false,
+});
 
 const dir = import.meta.dir;
 const root = resolve(dir, "../..");
@@ -106,8 +119,8 @@ test("existing OAuth, GitHub App and file declarations carry over unchanged", ()
   expect(p.auth[0].fields).toEqual(installation.fields);
   expect(p.auth[1].fields).toEqual(user.fields);
   // auth.json is unchanged for the host: same forms, same order, no API keys yet.
-  expect(JSON.parse(authManifest([linear, user, installation])).map((f: any) => f.id)).toEqual([
-    "linear",
+  expect(JSON.parse(authManifest([legacy, user, installation])).map((f: any) => f.id)).toEqual([
+    "legacy_app",
     "github_oauth",
     "github_app",
   ]);
@@ -281,7 +294,7 @@ test.each([
     },
   ],
   ["duplicate auth choices", { ...base, auth: [apiKey, apiKey] }],
-  ["an auth choice for another provider", { ...base, auth: [linear] }],
+  ["an auth choice for another provider", { ...base, auth: [legacy] }],
   ["an unsupported field kind", fields({ kind: "color", id: "c", label: "C" })],
   ["an unsupported field property", fields(t("a", { component: "Picker" }))],
   ["an unsupported top-level property", { ...base, html: "<b>x</b>" }],
@@ -510,11 +523,7 @@ test("option sources and tests reference planner operations like tool calls do",
 
 test("credential forms are discovered from reviewed plugins/<id>/auth.ts files", async () => {
   const forms = await authForms();
-  expect(forms.map((f) => f.id)).toEqual(["linear"]);
-  expect(forms).toContain(linear);
-  // Fixture forms outside plugins/ are never discovered.
-  expect(forms).not.toContain(user);
-  expect(forms).not.toContain(installation);
+  expect(forms).toEqual([]);
   // The build script writes exactly what discovery finds.
   const out = `${Bun.env.TMPDIR ?? "/tmp"}/hoot-auth-${process.pid}.json`;
   const run = Bun.spawnSync(["bun", "packages/sdk/auth-build.ts", out], { cwd: root });

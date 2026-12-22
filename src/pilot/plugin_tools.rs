@@ -1,6 +1,5 @@
 //! SDK-declared tools through the real worker, policy, proposal and Slack path.
 use super::*;
-use crate::agent::{Catalog, fixture_manifest};
 
 fn offered(prompt: &Value) -> Vec<String> {
     prompt["tools"]
@@ -13,102 +12,32 @@ fn offered(prompt: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// A second app process on the same database with its own manifest load.
-fn instance(p: &Pilot, text: &str) -> Result<App> {
-    let mut app = App::new(p.app.db.clone(), fixtures::config())?;
-    app.slack = p.slack.clone();
-    app.providers = p.providers.clone();
-    app.tools = Arc::new(Catalog::parse(text)?);
-    Ok(app)
-}
-
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn sdk_tools_keep_host_policy_confirmation_and_revocation_across_instances(
-    db: PgPool,
-) -> Result<()> {
-    let text = fixture_manifest().to_string();
-    let mut p = Pilot::new(db).await?;
-    p.app.tools = Arc::new(Catalog::parse(&text)?);
-    p.connected().await?;
+async fn sdk_tools_keep_host_policy_and_revocation_across_instances(db: PgPool) -> Result<()> {
+    let (mut p, replica, requests) = super::http::fixture(db).await?;
+    super::http::choose(&p, "http_fixture_items", json!({"project":"p1"}));
+    p.ask(1, "U1", "List checkout items").await?;
+    let before = requests.lock().unwrap().len();
+    assert!(before > 0);
 
-    // Reads run through worker::query with the stored credentials and policy.
-    p.providers.choices.lock().unwrap().push_back(batch(&[
-        (
-            "datadog_recent_errors",
-            json!({"query":"timeout","minutes":30}),
-        ),
-        ("linear_find_issues", json!({"query":"timeout"})),
-    ]));
-    p.ask(1, "U1", "Investigate timeouts").await?;
-    {
-        let prompts = p.providers.prompts.lock().unwrap();
-        let names = offered(&prompts[0]);
-        assert!(!names.contains(&"discover_tools".to_owned()));
-        for name in ["datadog_recent_errors", "linear_find_issues"] {
-            assert!(names.iter().any(|n| n == name), "{name}");
-        }
-        for legacy in ["linear_search_issue_titles", "linear_get_issue"] {
-            assert!(!names.iter().any(|n| n == legacy), "{legacy}");
-        }
-        assert!(names.iter().any(|n| n == "linear_draft_comment"));
-        assert_eq!(
-            names
-                .iter()
-                .filter(|n| *n == "datadog_list_alerting_monitors")
-                .count(),
-            1
-        );
-        let system = prompts[0]["messages"][0].to_string();
-        assert_eq!(system.matches("- Linear: ").count(), 1);
-        assert!(system.contains("Draft a comment only"));
-        assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
-    }
-    let calls = |p: &Pilot| p.providers.calls.lock().unwrap().clone();
-    assert_eq!(
-        calls(&p).iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
-        ["datadog", "linear"]
-    );
+    p.app = replica;
+    super::http::choose(&p, "http_fixture_items", json!({"project":"p1"}));
+    p.ask(2, "U1", "Check again").await?;
+    assert!(requests.lock().unwrap().len() > before);
 
-    // A declared write is still a draft until the requester confirms it.
-    p.providers.choices.lock().unwrap().push_back(batch(&[(
-        "linear_draft_comment",
-        json!({"identifier":"ENG-42","body":"Please review"}),
-    )]));
-    let id = p.ask(2, "U1", "Comment on ENG-42").await?;
-    assert!(
-        p.slack
-            .sent
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .3
-            .contains("Please review")
-    );
-    assert_eq!(calls(&p).iter().filter(|c| c.1).count(), 0);
-    p.ask(3, "U1", &format!("confirm {id}")).await?;
-    assert_eq!(calls(&p).iter().filter(|c| c.1).count(), 1);
-
-    let b = instance(&p, &text)?;
-    assert_eq!(b.tools.revision(), p.app.tools.revision());
-    p.app = b;
-    p.ask(4, "U1", &format!("confirm {id}")).await?;
-    assert_eq!(calls(&p).iter().filter(|c| c.1).count(), 1);
-
-    // A job pinned to the old writer grant must stop before prompting.
-    let mut event = question(5, "U1", "Comment again");
+    let mut event = question(5, "U1", "Check once more");
     event.mention = true;
     assert!(queue::admit(&p.app, &event).await?);
     let job = p.take(Stage::Read).await?;
-    sqlx::query("UPDATE workspace SET linear_writes=false")
-        .execute(&p.app.db)
-        .await?;
-    let before = p.providers.prompts.lock().unwrap().len();
-    let count = calls(&p).len();
-    let _ = worker::process(&p.app, &job).await;
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), before);
-    assert_eq!(calls(&p).len(), count);
+    sqlx::query(
+        "UPDATE channel_grants SET approved=false WHERE channel='C1' AND plugin_id='http_fixture'",
+    )
+    .execute(&p.app.db)
+    .await?;
+    let before = requests.lock().unwrap().len();
+    worker::process(&p.app, &job).await?;
+    assert_eq!(requests.lock().unwrap().len(), before);
     Ok(())
 }
 
@@ -118,13 +47,13 @@ async fn bundled_guides_load_without_provider_reads(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     p.connected().await?;
     p.providers.choices.lock().unwrap().extend([
-        batch(&[("load_skill", json!({"id":"linear/linear"}))]),
+        batch(&[("load_skill", json!({"id":"github/github"}))]),
         smart_reply("Done."),
     ]);
     p.ask(1, "U1", "Check the incident").await?;
     let prompts = p.providers.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 2);
-    let guide = json!(include_str!("../../plugins/linear/SKILL.md")).to_string();
+    let guide = json!(include_str!("../../plugins/github/SKILL.md")).to_string();
     assert!(!prompts[0].to_string().contains(&guide));
     assert!(prompts[1].to_string().contains(&guide));
     assert!(p.providers.reads.lock().unwrap().is_empty());
@@ -151,7 +80,7 @@ async fn bundled_catalog_follows_the_channel_across_replicas(db: PgPool) -> Resu
     p.ask(2, "U1", "What changed?").await?;
 
     sqlx::query("UPDATE channel_grants SET approved=false WHERE channel='C1' AND plugin_id=$1")
-        .bind("linear")
+        .bind("github")
         .execute(&p.app.db)
         .await?;
     p.ask(3, "U1", "Check again").await?;
@@ -176,38 +105,35 @@ async fn bundled_catalog_follows_the_channel_across_replicas(db: PgPool) -> Resu
     // The host inserts the current minute before the instructions.
     let instructions = |i| system(i).split_once("Only call tools").unwrap().1;
     assert_eq!(instructions(0), instructions(1));
-    assert!(instructions(1).contains("- linear/linear: "));
-    // Linear operations wait for their guide; the loader stays available.
+    assert!(instructions(1).contains("- github/github: "));
+    // GitHub operations wait for their guide; the loader stays available.
     let second = offered(&prompts[1]);
     assert!(second.iter().any(|n| n == "load_skill"));
-    assert!(!second.iter().any(|n| n == "linear_add_comment"));
-    assert!(!instructions(2).contains("- linear/linear: "));
+    assert!(!second.iter().any(|n| n == "github_list_repositories"));
+    assert!(!instructions(2).contains("- github/github: "));
     assert!(
         !offered(&prompts[2])
             .iter()
-            .any(|n| n.starts_with("linear_"))
+            .any(|n| n.starts_with("github_"))
     );
-    assert!(instructions(2).contains("- datadog/datadog: "));
+    assert!(instructions(2).contains("- github/github: "));
     Ok(())
 }
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn malformed_batch_cannot_stage_a_write_or_replay_a_read(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
-    let read = (
-        "datadog_search_logs",
-        json!({"query":"timeout","minutes":30}),
-    );
+    let (p, _, log) = super::http::fixture(db).await?;
+    let read = ("http_fixture_items", json!({"project":"p1"}));
     let draft = (
-        "linear_add_comment",
-        json!({"identifier":"ENG-42","body":"Please review"}),
+        "http_fixture_create",
+        json!({"project":"p1","title":"Please review"}),
     );
+    // The third call is missing its required item id.
     let mut invalid = batch(&[
         read.clone(),
         draft.clone(),
-        ("sentry_list_issues", json!({"minutes":0})),
+        ("http_fixture_detail", json!({"project":"p1"})),
     ]);
     for (i, call) in invalid["message"]["tool_calls"]
         .as_array_mut()
@@ -222,19 +148,21 @@ async fn malformed_batch_cannot_stage_a_write_or_replay_a_read(db: PgPool) -> Re
         .lock()
         .unwrap()
         .extend([invalid, batch(&[read, draft])]);
-    p.ask(1, "U1", "Check and comment").await?;
-    assert!(p.providers.reads.lock().unwrap().is_empty());
+    p.ask(1, "U1", "Check and add an item").await?;
     let prompts = p.providers.prompts.lock().unwrap();
-    // The first request loads the three guides the batch needs.
-    let replay = prompts[2]["messages"].to_string();
+    let replay = prompts[1]["messages"].to_string();
     assert!(replay.contains("batch_skipped"));
     assert!(!replay.contains("Please review"));
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
-    let calls = p.providers.calls.lock().unwrap();
-    assert_eq!(
-        *calls,
-        [("datadog".into(), false), ("linear".into(), false)]
+    // Only the valid batch's read reached the service; the write waits as a draft.
+    let requests = log.lock().unwrap().clone();
+    assert!(!requests.is_empty());
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.starts_with("/v1/projects/p1/items?"))
     );
+    assert_eq!(super::http::writes(&log), 0);
     Ok(())
 }
 
@@ -248,14 +176,14 @@ async fn fifty_calls_and_a_refused_extra_call_produce_one_slack_answer(db: PgPoo
         // Classification now uses one request. Batch two reads so all
         // 50 still fit alongside classification and the reserved answer.
         let mut first = batch(&[
-            ("sentry_list_issues", json!({"minutes":1})),
-            ("sentry_list_issues", json!({"minutes":2})),
+            ("linear_list_open_issues", json!({"team":"T1"})),
+            ("linear_list_open_issues", json!({"team":"T2"})),
         ]);
         first["message"]["tool_calls"][1]["id"] = json!("lookup-2");
         choices.push_back(first);
-        // The Sentry guide load spends one of the 50 calls.
+        // The Linear guide load spends one of the 50 calls.
         for n in 3..=49 {
-            let mut read = batch(&[("sentry_list_issues", json!({"minutes":n}))]);
+            let mut read = batch(&[("linear_list_open_issues", json!({"team":format!("T{n}")}))]);
             read["message"]["tool_calls"][0]["id"] = json!(format!("lookup-{n}"));
             choices.push_back(read);
         }
@@ -263,7 +191,11 @@ async fn fifty_calls_and_a_refused_extra_call_produce_one_slack_answer(db: PgPoo
     }
     p.ask(1, "U1", "Deep dive into timeouts").await?;
     assert_eq!(p.providers.reads.lock().unwrap().len(), 49);
-    assert!(p.providers.calls.lock().unwrap().is_empty());
+    // Every call was a Linear read; the refused extra call reached no provider.
+    assert!(
+        (p.providers.calls.lock().unwrap().iter())
+            .all(|(provider, write)| provider == "linear" && !write)
+    );
     let prompts = p.providers.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 50);
     assert!(offered(&prompts[49]).is_empty());
@@ -271,8 +203,7 @@ async fn fifty_calls_and_a_refused_extra_call_produce_one_slack_answer(db: PgPoo
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 1);
     let answer = &posts[0].3;
-    assert!(answer.contains("Partial answer") && answer.contains("sentry_list_issues"));
-    assert!(!answer.contains("Sentry #17"));
+    assert!(answer.contains("Partial answer") && answer.contains("linear_list_open_issues"));
     assert!(!answer.contains("OpenRouter") && !answer.contains("admin"));
     Ok(())
 }
@@ -280,11 +211,10 @@ async fn fifty_calls_and_a_refused_extra_call_produce_one_slack_answer(db: PgPoo
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn repeated_draft_is_previewed_once_and_never_committed(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
+    let (p, _, log) = super::http::fixture(db).await?;
     let draft = batch(&[(
-        "linear_add_comment",
-        json!({"identifier":"ENG-42","body":"Please review"}),
+        "http_fixture_create",
+        json!({"project":"p1","title":"Please review"}),
     )]);
     let mut repeat = draft.clone();
     repeat["message"]["tool_calls"][0]["id"] = json!("second");
@@ -293,17 +223,14 @@ async fn repeated_draft_is_previewed_once_and_never_committed(db: PgPool) -> Res
         .lock()
         .unwrap()
         .extend([draft, repeat.clone(), repeat]);
-    p.ask(1, "U1", "Comment on ENG-42").await?;
-    assert_eq!(
-        *p.providers.calls.lock().unwrap(),
-        [("linear".into(), false)]
-    );
+    p.ask(1, "U1", "Create an item").await?;
+    assert!(log.lock().unwrap().is_empty());
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 1);
     assert!(posts[0].3.contains("Please review"));
     let prompts = p.providers.prompts.lock().unwrap();
-    // The guide, then the draft. No synthesis or duplicate before approval.
-    assert_eq!(prompts.len(), 2);
+    // Only the draft. No synthesis or duplicate before approval.
+    assert_eq!(prompts.len(), 1);
     assert!(
         prompts
             .iter()

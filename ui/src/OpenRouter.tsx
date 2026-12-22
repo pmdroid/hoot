@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { ImageModelSettings } from "./ImageModel";
 import { ModelPicker, mode, useModelPicker } from "./ModelPicker";
 import { RequestLimits } from "./RequestLimits";
 import { Guide, Notice, names, useDashboard } from "./shared";
@@ -232,6 +233,7 @@ export function OpenRouter({ inSettings = false }: { inSettings?: boolean }) {
       {inSettings ? (
         <>
           <IndependentReviewSettings />
+          <ImageModelSettings />
           <RequestLimits />
         </>
       ) : (
@@ -333,7 +335,7 @@ function Details() {
     ["Tool calls", "Hoot can read from the apps approved for this channel."],
     [
       "Text only",
-      "Use @Hoot sentry 30m, @Hoot linear ENG-42 or @Hoot datadog. The model only sees the approved fields.",
+      "The model answers from the Slack thread and cannot request lookups from connected apps.",
     ],
     [
       "Primary model",

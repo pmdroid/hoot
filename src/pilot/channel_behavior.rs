@@ -226,9 +226,11 @@ async fn slack_unlocked_member_guidance_requires_same_person(db: PgPool) -> Resu
     assert_eq!(seeded.rows_affected(), 1);
     assert_eq!(channel_mode().await?, "threads");
 
-    sqlx::query("INSERT INTO dashboard_admin(team_id, actor, name) VALUES ('T1','U2','Test admin')")
-        .execute(&p.app.db)
-        .await?;
+    sqlx::query(
+        "INSERT INTO dashboard_admin(team_id, actor, name) VALUES ('T1','U2','Test admin')",
+    )
+    .execute(&p.app.db)
+    .await?;
     p.providers
         .choices
         .lock()
@@ -282,6 +284,186 @@ async fn slack_unlocked_member_guidance_requires_same_person(db: PgPool) -> Resu
     let raw: String = sqlx::query_scalar("SELECT coalesce(encode(channel_instructions,'escape'),'') FROM channel_settings WHERE channel='C1'")
         .fetch_one(&p.app.db).await?;
     assert!(!raw.contains("calm concise"));
+    Ok(())
+}
+
+/// One rule decides who may change a channel's mode. A member who is not a
+/// Hoot admin gets the same refusal in the dashboard and in Slack for the same
+/// change, and an admin succeeds in both.
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn channel_mode_changes_need_an_admin_in_dashboard_and_slack(db: PgPool) -> Result<()> {
+    const DENIED: &str = crate::channels::MODE_ADMIN_ONLY;
+    let p = Pilot::new(db).await?;
+    let admin = auth::test_headers(&p.app, "U1").await;
+    let member = auth::test_headers(&p.app, "U2").await;
+    for (actor, is_admin) in [("U1", true), ("U2", false)] {
+        let mut db = p.app.db.acquire().await?;
+        assert_eq!(
+            crate::channels::may_change_mode(&mut db, "T1", actor).await?,
+            is_admin,
+            "incorrect role fixture for {actor}"
+        );
+    }
+    // A text-only route makes Slack use its fixed commands, with no model call.
+    p.configure(json!({"provider":"openrouter","model":"other/chat"}))
+        .await?;
+    let mode = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT reply_mode FROM channel_settings
+             WHERE team_id='T1' AND generation=1 AND channel='C1'",
+        )
+        .fetch_one(&p.app.db)
+    };
+    let seed = async |next: &str| -> Result<()> {
+        let seeded = sqlx::query(
+            "UPDATE channel_settings SET reply_mode=$1
+             WHERE team_id='T1' AND generation=1 AND channel='C1'",
+        )
+        .bind(next)
+        .execute(&p.app.db)
+        .await?;
+        assert_eq!(seeded.rows_affected(), 1);
+        Ok(())
+    };
+    let save = async |headers: &HeaderMap, change: Value| {
+        let detail = call(&p.app, headers, Method::GET, "/api/channels/C1", None)
+            .await
+            .1;
+        let mut body = change;
+        body["revision"] = detail["behavior_revision"].clone();
+        let (status, saved, _) = call(
+            &p.app,
+            headers,
+            Method::POST,
+            "/api/channels/C1/behavior",
+            Some(body),
+        )
+        .await;
+        (status, saved)
+    };
+    let slack_answer = async |id: uuid::Uuid| -> Result<String> {
+        Ok(
+            sqlx::query_scalar("SELECT coalesce(answer,'') FROM queue_runs WHERE id=$1")
+                .bind(id)
+                .fetch_one(&p.app.db)
+                .await?,
+        )
+    };
+
+    // The dashboard tells each viewer the truth before they try. The channel
+    // has no stored mode lock, and the member still cannot change the mode.
+    let (status, seen, _) = call(&p.app, &member, Method::GET, "/api/channels/C1", None).await;
+    assert_eq!(status, StatusCode::OK, "{seen}");
+    assert_eq!(seen["locks"]["mode"], false);
+    assert_eq!(seen["is_admin"], false);
+    assert_eq!(seen["can_edit_mode"], false);
+    assert_eq!(seen["capabilities"]["edit_mode"], false);
+    assert_eq!(seen["capabilities"]["stop_reading"], false);
+    assert_eq!(seen["can_edit_instructions"], true);
+    let (status, seen, _) = call(&p.app, &admin, Method::GET, "/api/channels/C1", None).await;
+    assert_eq!(status, StatusCode::OK, "{seen}");
+    assert_eq!(seen["can_edit_mode"], true);
+    assert_eq!(seen["capabilities"]["edit_mode"], true);
+    assert_eq!(seen["capabilities"]["stop_reading"], true);
+    let (status, list, _) = call(&p.app, &member, Method::GET, "/api/channels", None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["channels"][0]["can_edit_mode"], false);
+
+    // Switch to Mentions (stop reading): refused for the member in both places.
+    seed("smart").await?;
+    let (status, refused) = save(&member, json!({"mode": "mentions"})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"], DENIED);
+    assert_eq!(mode().await?, "smart");
+    let asked = p.ask(1, "U2", "stop reading this channel").await?;
+    assert_eq!(slack_answer(asked).await?, DENIED);
+    assert_eq!(mode().await?, "smart");
+
+    // Switch to Smart: refused for the member in both places.
+    seed("mentions").await?;
+    let (status, refused) = save(&member, json!({"mode": "smart"})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"], DENIED);
+    let asked = p.ask(2, "U2", "follow this channel").await?;
+    let answer = slack_answer(asked).await?;
+    assert!(answer.contains("A Hoot admin"), "{answer}");
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT proposal IS NOT NULL FROM queue_runs WHERE id=$1")
+            .bind(asked)
+            .fetch_one(&p.app.db)
+            .await?
+    );
+    p.ask(3, "U2", &format!("confirm {asked}")).await?;
+    assert_eq!(mode().await?, "mentions");
+
+    // The sleep window is saved with the mode and follows the same rule. The
+    // member can still edit unlocked channel instructions.
+    let (status, refused) = save(&member, json!({"sleep_after_seconds": 3600})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"], DENIED);
+    let (status, refused) = save(
+        &member,
+        json!({"mode": "smart", "instructions": "member note"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let (status, saved) = save(&member, json!({"instructions": "member note"})).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["instructions"], "member note");
+    assert_eq!(saved["mode"], "mentions");
+    assert_eq!(saved["sleep_after_seconds"], seen["sleep_after_seconds"]);
+    let audited: Vec<String> = sqlx::query_scalar(
+        "SELECT array_to_string(changed_fields,',') FROM channel_behavior_audit
+         WHERE channel='C1' ORDER BY revision",
+    )
+    .fetch_all(&p.app.db)
+    .await?;
+    assert_eq!(audited, ["instructions"]);
+
+    // An admin makes the same two changes in both places.
+    seed("smart").await?;
+    let (status, saved) = save(&admin, json!({"mode": "mentions"})).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(mode().await?, "mentions");
+    seed("smart").await?;
+    p.ask(4, "U1", "stop reading this channel").await?;
+    assert_eq!(mode().await?, "mentions");
+
+    let (status, saved) = save(
+        &admin,
+        json!({"mode": "smart", "sleep_after_seconds": 3600}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["sleep_after_seconds"], 3600);
+    assert_eq!(mode().await?, "smart");
+    seed("mentions").await?;
+    let offered = p.ask(5, "U1", "follow this channel").await?;
+    assert_eq!(mode().await?, "mentions");
+    p.ask(6, "U1", &format!("confirm {offered}")).await?;
+    assert_eq!(mode().await?, "smart");
+
+    // Slack checks again when the change is confirmed: someone who stopped
+    // being an admin after the offer cannot commit it.
+    sqlx::query(
+        "INSERT INTO dashboard_admin(team_id, actor, name) VALUES ('T1','U2','Test admin')",
+    )
+    .execute(&p.app.db)
+    .await?;
+    seed("mentions").await?;
+    let offered = p.ask(7, "U2", "follow this channel").await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT proposal IS NOT NULL FROM queue_runs WHERE id=$1")
+            .bind(offered)
+            .fetch_one(&p.app.db)
+            .await?
+    );
+    sqlx::query("DELETE FROM dashboard_admin WHERE team_id='T1' AND actor='U2'")
+        .execute(&p.app.db)
+        .await?;
+    p.ask(8, "U2", &format!("confirm {offered}")).await?;
+    assert_eq!(mode().await?, "mentions");
     Ok(())
 }
 
@@ -424,7 +606,7 @@ async fn effective_access_separates_links_and_hides_canaries(db: PgPool) -> Resu
     }
     // An unapproved grant is invisible to a member and visible only to admin.
     sqlx::query(
-        "UPDATE channel_grants SET approved=false WHERE channel='C1' AND plugin_id='linear'",
+        "UPDATE channel_grants SET approved=false WHERE channel='C1' AND plugin_id='github'",
     )
     .execute(&p.app.db)
     .await?;
@@ -436,7 +618,7 @@ async fn effective_access_separates_links_and_hides_canaries(db: PgPool) -> Resu
             .as_array()
             .unwrap()
             .iter()
-            .all(|e| e["plugin"] != "linear")
+            .all(|e| e["plugin"] != "github")
     );
     let u1 = auth::test_headers(&p.app, "U1").await;
     let (status, admin_view, _) =
@@ -446,7 +628,7 @@ async fn effective_access_separates_links_and_hides_canaries(db: PgPool) -> Resu
         .as_array()
         .unwrap()
         .iter()
-        .find(|e| e["plugin"] == "linear")
+        .find(|e| e["plugin"] == "github")
         .expect("admin sees excluded");
     assert_eq!(excluded["status"], "excluded");
     Ok(())
@@ -537,7 +719,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
     let u1 = auth::test_headers(&p.app, "U1").await;
     let u2 = auth::test_headers(&p.app, "U2").await;
     let workspace_allows_api =
-        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.linear.app").await?;
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://sentry.io").await?;
     assert!(
         workspace_allows_api,
         "no restrictions preserves approved behavior"
@@ -561,7 +743,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
         &u1,
         Method::POST,
         "/api/workspace/network",
-        Some(json!({"revision": 1, "origins": ["https://api.linear.app:8443"]})),
+        Some(json!({"revision": 1, "origins": ["https://sentry.io:8443"]})),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_port}");
@@ -571,7 +753,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
         &u1,
         Method::POST,
         "/api/workspace/network/preview",
-        Some(json!({"revision": 1, "origins": ["https://mcp.linear.app"]})),
+        Some(json!({"revision": 1, "origins": ["https://mcp.sentry.dev"]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{preview}");
@@ -582,7 +764,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
             .as_array()
             .unwrap()
             .iter()
-            .any(|p| p["plugin"] == "linear")
+            .any(|p| p["plugin"] == "sentry")
     );
     assert!(
         preview["affected_channels"]
@@ -592,7 +774,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
             .any(|c| c["id"] == "C1")
     );
     assert!(
-        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://sentry.io").await?,
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.github.com").await?,
         "preview must not persist"
     );
     // Commit workspace restriction; unrelated approved origins become denied.
@@ -601,21 +783,17 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
         &u1,
         Method::POST,
         "/api/workspace/network",
-        Some(
-            json!({"revision": 1, "origins": ["https://api.linear.app", "https://mcp.linear.app"]}),
-        ),
+        Some(json!({"revision": 1, "origins": ["https://sentry.io", "https://mcp.sentry.dev"]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{workspace}");
     assert_eq!(workspace["revision"], 2);
     assert_eq!(workspace["restricted"], true);
     assert!(
-        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.linear.app").await?
+        !crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.github.com").await?
     );
-    assert!(!crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://sentry.io").await?);
     assert!(
-        !crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.linear.app:8443")
-            .await?
+        !crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://sentry.io:8443").await?
     );
     // Channel restriction intersects workspace; channel deny wins.
     let (status, channel, _) = call(
@@ -623,16 +801,14 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
         &u1,
         Method::POST,
         "/api/channels/C1/network",
-        Some(json!({"revision": 1, "origins": ["https://mcp.linear.app"]})),
+        Some(json!({"revision": 1, "origins": ["https://mcp.sentry.dev"]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{channel}");
     assert_eq!(channel["revision"], 2);
+    assert!(!crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://sentry.io").await?);
     assert!(
-        !crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.linear.app").await?
-    );
-    assert!(
-        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://mcp.linear.app").await?
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://mcp.sentry.dev").await?
     );
     // Stale policy preview cannot commit.
     let (status, stale, _) = call(
@@ -650,8 +826,8 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
         call(&p.app, &u2, Method::GET, "/api/channels/C1/access", None).await;
     assert_eq!(status, StatusCode::OK, "{member_view}");
     let member_dest = member_view["destinations"].as_array().unwrap();
-    assert!(member_dest.iter().any(|d| d["host"] == "mcp.linear.app"));
-    assert!(member_dest.iter().all(|d| d["host"] != "api.linear.app"));
+    assert!(member_dest.iter().any(|d| d["host"] == "mcp.sentry.dev"));
+    assert!(member_dest.iter().all(|d| d["host"] != "sentry.io"));
     assert_eq!(member_view["policy"]["channel"]["restricted"], true);
     assert_eq!(member_view["policy"]["workspace"]["restricted"], true);
     let (status, admin_view, _) =
@@ -661,7 +837,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
         .as_array()
         .unwrap()
         .iter()
-        .find(|d| d["host"] == "api.linear.app")
+        .find(|d| d["host"] == "sentry.io")
         .expect("admin sees denied destination");
     assert_eq!(denied["policy"]["allowed"], false);
     assert!(
@@ -681,9 +857,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{cleared_channel}");
-    assert!(
-        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.linear.app").await?
-    );
+    assert!(crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://sentry.io").await?);
     let (status, cleared_workspace, _) = call(
         &p.app,
         &u1,
@@ -693,7 +867,9 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{cleared_workspace}");
-    assert!(crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://sentry.io").await?);
+    assert!(
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.github.com").await?
+    );
     let audits: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM network_policy_audit WHERE team_id='T1' AND outcome='updated'",
     )
@@ -734,17 +910,15 @@ async fn network_restrictions_channel_modes_preview_save_and_restart(db: PgPool)
             .as_array()
             .unwrap()
             .iter()
-            .any(|origin| origin == "https://api.linear.app")
+            .any(|origin| origin == "https://sentry.io")
     );
-    assert!(
-        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.linear.app").await?
-    );
+    assert!(crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://sentry.io").await?);
     let (status, data, _) = call(
         &p.app,
         &admin,
         Method::POST,
         workspace,
-        Some(json!({"revision":1,"origins":["https://api.linear.app"]})),
+        Some(json!({"revision":1,"origins":["https://sentry.io"]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{data}");
@@ -752,9 +926,9 @@ async fn network_restrictions_channel_modes_preview_save_and_restart(db: PgPool)
     assert_eq!(status, StatusCode::CONFLICT, "{data}");
     for invalid in [
         json!({"revision":1,"mode":"allowlist","origins":[]}),
-        json!({"revision":1,"mode":"block_all","origins":["https://api.linear.app"]}),
-        json!({"revision":1,"mode":"allowlist","origins":["https://mcp.linear.app"]}),
-        json!({"revision":1,"mode":"allowlist","origins":["https://api.linear.app/issues"]}),
+        json!({"revision":1,"mode":"block_all","origins":["https://sentry.io"]}),
+        json!({"revision":1,"mode":"allowlist","origins":["https://mcp.sentry.dev"]}),
+        json!({"revision":1,"mode":"allowlist","origins":["https://sentry.io/issues"]}),
     ] {
         let (status, data, _) = call(&p.app, &admin, Method::POST, channel, Some(invalid)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{data}");
@@ -770,14 +944,10 @@ async fn network_restrictions_channel_modes_preview_save_and_restart(db: PgPool)
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(saved["revision"], 2);
     assert_eq!(saved["effective_origins"], json!([]));
-    assert_eq!(
-        saved["available_origins"],
-        json!(["https://api.linear.app"])
-    );
+    assert_eq!(saved["available_origins"], json!(["https://sentry.io"]));
     let restarted = App::new(p.app.db.clone(), fixtures::config())?;
     assert!(
-        !crate::channels::network_allowed(&restarted, "T1", 1, "C1", "https://api.linear.app")
-            .await?
+        !crate::channels::network_allowed(&restarted, "T1", 1, "C1", "https://sentry.io").await?
     );
     let (status, view, _) = call(
         &p.app,
@@ -810,11 +980,10 @@ async fn network_restrictions_channel_modes_preview_save_and_restart(db: PgPool)
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(saved["mode"], "inherit");
     assert!(
-        crate::channels::network_allowed(&restarted, "T1", 1, "C1", "https://api.linear.app")
-            .await?
+        crate::channels::network_allowed(&restarted, "T1", 1, "C1", "https://sentry.io").await?
     );
     assert!(
-        !crate::channels::network_allowed(&restarted, "T1", 1, "C1", "https://mcp.linear.app")
+        !crate::channels::network_allowed(&restarted, "T1", 1, "C1", "https://mcp.sentry.dev")
             .await?
     );
     Ok(())

@@ -26,9 +26,12 @@ fn memo_tool<'a>(m: &'a mut Value, name: &str) -> &'a mut Value {
         .unwrap()
 }
 
-/// Whether the generic host accepts `raw` for a memo fixture tool, for the
-/// argument cases shared with the SDK in `packages/sdk/fixtures/tool-cases.json`.
+/// Whether the generic host accepts `raw` for a memo or GraphQL fixture tool,
+/// for the argument cases shared with the SDK in
+/// `packages/sdk/fixtures/tool-cases.json`.
 pub(crate) fn accepts(name: &str, raw: &str) -> bool {
+    // `with_tally` starts from the base workspace, which already holds the
+    // GraphQL fixture read and write grants (see `super::granted`).
     catalog(&memo()).offer(&with_tally()).valid(name, raw)
 }
 

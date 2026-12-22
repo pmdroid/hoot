@@ -205,7 +205,7 @@ export function ModelPicker({ picker, reload, showPrimaryGuidance = true }: Prop
           <p>
             {selected.tools
               ? "This model can request lookups from connected apps."
-              : "Use explicit commands such as @Hoot sentry 30m. This model cannot initiate reads."}
+              : "This model cannot request lookups. Choose a tool-capable model to read connected apps."}
           </p>
         </div>
       )}

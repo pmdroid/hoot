@@ -49,7 +49,7 @@ test("two clean builds pair the host tool revision and the three selectable guid
       bundle,
     );
     expect(bundle).toEqual(JSON.parse(readFileSync(join(source, "manifest.json"), "utf8")));
-    expect(bundle.skills.filter((s) => s.default).map((s) => s.id)).toEqual(["datadog/datadog"]);
+    expect(bundle.skills.filter((s) => s.default).map((s) => s.id)).toEqual(["signals/signals"]);
     expect(new Set(bundle.skills.map((s) => s.description)).size).toBe(3);
     expect(new Set(bundle.skills.map((s) => JSON.stringify(s.tools))).size).toBe(3);
     const offer = new Set(fixture.skills.flatMap((s) => s.tools));
@@ -136,9 +136,9 @@ test("build checks declarations even when TypeScript is bypassed", () => {
       { name: "Bad-name" },
       { description: " " },
       { tools: [] },
-      { tools: ["datadog_monitors"] },
+      { tools: ["signals_monitors"] },
       { tools: ["github_search"] },
-      { tools: ["datadog_unknown"] },
+      { tools: ["signals_unknown"] },
       ...[
         "../file.md",
         "./skills/../../file.md",
@@ -198,10 +198,10 @@ test("recheck the host offer and reviewed content on each selection", () => {
   const bundle = buildSkills(fixture, source);
   const offer = new Set(fixture.skills.flatMap((s) => s.tools));
   expect(eligibleSkills(bundle, offer)).toHaveLength(3);
-  offer.delete("datadog_search_traces");
+  offer.delete("signals_search_traces");
   expect(eligibleSkills(bundle, offer).map((s) => s.name)).toEqual(["investigate_alert"]);
-  const load = (name: string) => loadSkill(bundle, bundle.revision, "datadog/" + name, offer);
+  const load = (name: string) => loadSkill(bundle, bundle.revision, "signals/" + name, offer);
   expect(() => load("analyze_latency")).toThrow();
-  bundle.bodies["datadog/investigate_alert"] = "changed";
+  bundle.bodies["signals/investigate_alert"] = "changed";
   expect(() => load("investigate_alert")).toThrow();
 });

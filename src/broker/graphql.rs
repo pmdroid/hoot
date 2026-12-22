@@ -76,6 +76,7 @@ async fn send(
     guard: Option<&dyn super::Guard>,
     #[cfg(test)] endpoint: Option<&str>,
 ) -> Result<Value> {
+    crate::egress::admit(&plan.url)?;
     let url = plan.url.as_str();
     #[cfg(test)]
     let url = endpoint.unwrap_or(url);
@@ -161,7 +162,7 @@ impl Broker {
             json!({"call":{"operation":operation,"params":{},"query":{},"body":variables}}),
         )?;
         #[cfg(test)]
-        let url = self.wire(&request.url);
+        let url = self.wire(&request.url)?;
         send(
             &self.http,
             key,
@@ -176,7 +177,29 @@ impl Broker {
     }
 }
 
-#[cfg_attr(test, allow(clippy::too_many_arguments))]
+/// Reason label of a commit refused because its mutation is not the one
+/// the requester confirmed. Nothing was sent.
+pub(crate) const CHANGED: &str = "confirmed request changed";
+
+/// The one mutation a confirmed workflow call sends, planned without any
+/// request. Its digest binds the confirmation card to that exact request.
+pub(crate) async fn draft(plugin: &str, operation: &str, args: Value) -> Result<Planned> {
+    let registry = Registry::bundled();
+    let d = registry.get(plugin)?;
+    let source = super::bundled_source(plugin).context("missing plugin")?;
+    let input = json!({"operation":operation,"args":args,"results":[]});
+    let start = Instant::now();
+    let step = plugins::run(&source, input).await?;
+    providers::rest::contract(
+        &source,
+        start,
+        plan(d, source, operation, Access::Write, 0, step),
+    )
+}
+
+/// `confirmed` is the digest of the mutation shown on the confirmation card.
+/// A write whose planned mutation has another digest is refused unsent.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn invoke(
     http: &reqwest::Client,
     plugin: &str,
@@ -184,6 +207,7 @@ pub(crate) async fn invoke(
     operation: &str,
     args: Value,
     access: Access,
+    confirmed: Option<&str>,
     guard: Option<&dyn super::Guard>,
     #[cfg(test)] endpoint: Option<&str>,
 ) -> Result<Summary> {
@@ -214,6 +238,17 @@ pub(crate) async fn invoke(
             start,
             plan(d, source, operation, access, results.len(), step),
         )?;
+        if access == Access::Write && confirmed.is_some_and(|digest| digest != request.digest()) {
+            tracing::warn!(
+                event = "run.confirm",
+                outcome = "refused",
+                reason = "request_changed",
+                plugin = source.id,
+                operation,
+                "planned mutation differs from the confirmed request"
+            );
+            return Err(crate::agent::Failure::App(CHANGED).into());
+        }
         let success_field = d.operations[&request.operation].success_field.as_deref();
         results.push(
             send(
@@ -243,6 +278,64 @@ mod tests {
         }
         assert!(workflow_bearer("Bearer ").is_err());
         assert!(workflow_bearer("Bearer Bearer token").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_write_sends_only_the_mutation_its_card_was_bound_to() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let plugin = crate::providers::connection::id();
+        let args = |body: &str| {
+            json!({"input":{"identifier":"ENG-42","body":body},
+                "target":{"identifier":"ENG-42","issue_id":"11111111-2222-4333-8444-555555555555","project":null}})
+        };
+        let shown = draft(plugin, "Comment", args("Looks good")).await?;
+        assert!(shown.preview()["body"].to_string().contains("Looks good"));
+        let same = draft(plugin, "Comment", args("Looks good")).await?;
+        assert_eq!(shown.digest(), same.digest());
+        let other = draft(plugin, "Comment", args("Something else")).await?;
+        assert_ne!(shown.digest(), other.digest());
+
+        let sent = Arc::new(AtomicUsize::new(0));
+        let seen = sent.clone();
+        let router = axum::Router::new().route(
+            "/",
+            axum::routing::post(move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+                async { axum::Json(json!({"errors":[{"message":"stop"}]})) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let http = reqwest::Client::builder().no_proxy().build()?;
+        let run = |body: &'static str| {
+            invoke(
+                &http,
+                plugin,
+                "writer",
+                "Comment",
+                args(body),
+                Access::Write,
+                Some(shown.digest()),
+                None,
+                Some(&endpoint),
+            )
+        };
+        let refused = run("Something else").await.err().context("refused")?;
+        assert_eq!(
+            refused.downcast_ref::<crate::agent::Failure>(),
+            Some(&crate::agent::Failure::App(CHANGED))
+        );
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+        // The bound mutation is sent. The fixture rejects it afterwards.
+        let failed = run("Looks good").await.err().context("rejected")?;
+        assert!(failed.downcast_ref::<crate::agent::Failure>().is_none());
+        assert!(sent.load(Ordering::SeqCst) > 0);
+        server.abort();
         Ok(())
     }
 

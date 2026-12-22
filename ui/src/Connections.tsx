@@ -6,10 +6,11 @@ import {
   useMcpConnections,
 } from "./McpConnections";
 import { McpOAuthApps, useNativeMcpOAuth } from "./McpOAuthApps";
+import { RetiredPlugins, type RetiredPlugin } from "./RetiredPlugins";
 import { useBrowserTraversal } from "./navigation";
 import { useNavigate } from "react-router";
 import { useEffect, useRef, useState } from "react";
-import { AppCards, AppSetup, useApps } from "./AppSetup";
+import { AppSetup, useApps } from "./AppSetup";
 import { GrantEditor, type GrantEditorProps } from "./Channels";
 import { SearchField, StatusPill } from "./controls";
 import { appName } from "./appPresentation";
@@ -43,6 +44,7 @@ type Installs = {
   installed: Installed[];
   pending: { id: string; plugin: string; source: string }[];
   discovery?: { plugin: string; name: string; icon?: PluginEntry["icon"]; state: string }[];
+  retired?: RetiredPlugin[];
 };
 
 export type Health = { label: string; tone: "neutral" | "good" | "warn" | "accent" };
@@ -212,7 +214,7 @@ function useInstalls() {
   return { ...state, retry: () => setAttempt((value) => value + 1) };
 }
 
-const guides = new Set(["slack", "openrouter", "sentry", "linear", "datadog"]);
+const guides = new Set(["slack", "openrouter", "linear", "sentry", "github", "datadog"]);
 
 /**
  * The Connections destination. PAS-4151 replaces the Manage navigation with a
@@ -298,6 +300,7 @@ export function Connections() {
   );
   const [adding, setAdding] = useState(false);
   const [addingMcp, setAddingMcp] = useState(false);
+  const [mcpStarter, setMcpStarter] = useState<string>();
   const [managingMcpOAuth, setManagingMcpOAuth] = useState(false);
   const [mcpMessage, setMcpMessage] = useState("");
   const canManageMcp = session.role === "owner" || session.role === "admin";
@@ -400,6 +403,7 @@ export function Connections() {
   function closeAdd() {
     setAdding(false);
     setAddingMcp(false);
+    setMcpStarter(undefined);
     setManagingMcpOAuth(false);
     addButton.current?.focus();
     requestAnimationFrame(() => addButton.current?.focus());
@@ -538,7 +542,7 @@ export function Connections() {
                     </button>
                   )}
                   {guides.has(row.plugin) && (
-                    <Guide provider={row.plugin as "slack" | "sentry" | "linear" | "datadog"} />
+                    <Guide provider={row.plugin as "slack" | "sentry" | "github" | "datadog"} />
                   )}
                 </div>
               </section>
@@ -546,6 +550,17 @@ export function Connections() {
           </div>
         )}
       </div>
+      <RetiredPlugins
+        items={installs.data?.retired}
+        canManage={canManageMcp}
+        onAdd={(starter) => {
+          setMcpMessage("");
+          setMcpStarter(starter);
+          setAdding(true);
+          setAddingMcp(true);
+        }}
+        onChanged={installs.retry}
+      />
       {mcpMessage && <p role="status">{mcpMessage}</p>}
       {mcp.state === "error" && (
         <div className="between panel pad">
@@ -710,6 +725,7 @@ export function Connections() {
               <McpOAuthApps model={mcpOAuth} onBack={() => setManagingMcpOAuth(false)} />
             ) : addingMcp ? (
               <McpDirectory
+                initialStarter={mcpStarter}
                 available={mcp.state === "ready"}
                 oauth={mcpOAuth}
                 onManageOAuth={() => setManagingMcpOAuth(true)}
@@ -775,6 +791,3 @@ export function Connections() {
     </div>
   );
 }
-
-/** Kept for callers that only need the legacy manifest cards. */
-export { AppCards };

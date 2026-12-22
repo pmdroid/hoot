@@ -10,7 +10,7 @@ use std::{
     time::Instant,
 };
 
-use rig::agent::{AgentHook, DispatchAction, DispatchEvent, HookContext};
+use rig_agent::agent::{AgentHook, DispatchAction, DispatchEvent, HookContext};
 
 use super::*;
 use crate::diag::{Shape, ms};
@@ -133,6 +133,7 @@ impl Failure {
             Self::Revoked => ("access_revoked", None),
             Self::Unavailable => ("unavailable", None),
             Self::Missing(p) => ("missing_connection", Some(p)),
+            Self::Retired(p) => ("integration_retired", Some(p)),
             Self::Connection { app, reconnect } => (
                 if reconnect {
                     "reconnect_required"
@@ -153,7 +154,7 @@ impl Failure {
 pub(super) struct Trace {
     pub stats: Arc<Stats>,
     pub failure: Arc<OnceLock<Failure>>,
-    pub started: Mutex<HashMap<rig::effect::EffectId, Instant>>,
+    pub started: Mutex<HashMap<rig_core::effect::EffectId, Instant>>,
 }
 
 /// What a successful tool output says, from counts and fixed markers only.
@@ -167,6 +168,9 @@ fn result(text: Option<&str>) -> (&'static str, Option<&'static str>, Shape) {
             Shape::default(),
         );
     };
+    if value["status"] == "draft" {
+        return ("drafted", None, Shape::default());
+    }
     if value["saved"] == false {
         return ("rejected", Some("memory_rejected"), Shape::default());
     }
@@ -255,9 +259,9 @@ impl AgentHook for Trace {
     async fn on_invalid_tool_call(
         &self,
         _: &HookContext,
-        event: &rig::run::InvalidToolCallContext,
-    ) -> Option<rig::run::InvalidToolCallAction> {
-        use rig::run::InvalidToolCallReason as R;
+        event: &rig_agent::run::InvalidToolCallContext,
+    ) -> Option<rig_agent::run::InvalidToolCallAction> {
+        use rig_agent::run::InvalidToolCallReason as R;
         let reason = match event.reason {
             R::UnknownTool => "unknown_tool",
             R::DisallowedByToolChoice => "disallowed_tool",

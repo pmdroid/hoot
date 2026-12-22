@@ -439,10 +439,7 @@ pub(crate) fn graphql_access(document: &str) -> Result<Access> {
 }
 
 fn header_value_safe(prefix: &str) -> bool {
-    matches!(
-        prefix,
-        "" | "Bearer " | "Token " | "Basic " | "Sentry-Bearer "
-    )
+    matches!(prefix, "" | "Bearer " | "Token " | "Basic ")
 }
 
 impl Field {

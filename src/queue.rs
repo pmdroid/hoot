@@ -1,6 +1,8 @@
 //! The PostgreSQL inbox, worker leases and Slack outbox share one timeline.
 //! None of these functions holds a database lock across a provider call.
+mod budget;
 pub(crate) mod edits;
+pub mod events;
 pub mod history;
 mod lease;
 pub(crate) mod wakes;
@@ -22,6 +24,10 @@ pub struct Admission {
     pub run: Option<Uuid>,
     pub reason: &'static str,
     pub reply_mode: Option<String>,
+    /// An admission budget was full. `reason` names which one.
+    pub refused: bool,
+    /// The requester may be told once, after the acknowledgement.
+    pub notify: bool,
 }
 
 impl Admission {
@@ -30,6 +36,16 @@ impl Admission {
             run: None,
             reason,
             reply_mode: reply_mode.map(Into::into),
+            refused: false,
+            notify: false,
+        })
+    }
+
+    fn refused(reason: &'static str, reply_mode: Option<&str>, notify: bool) -> Result<Self> {
+        Ok(Self {
+            refused: true,
+            notify,
+            ..Self::ignored(reason, reply_mode)?
         })
     }
 }
@@ -56,6 +72,18 @@ pub async fn admit(app: &App, event: &Event) -> Result<bool> {
             ts,
             elapsed_ms,
             "Slack message queued"
+        ),
+        Ok(a) if a.refused => tracing::info!(
+            event = "slack.admission",
+            outcome = "refused",
+            reason = a.reason,
+            reply_mode = a.reply_mode.as_deref(),
+            mention = event.mention,
+            event_ref,
+            channel,
+            ts,
+            elapsed_ms,
+            "Slack message refused, an admission budget is full"
         ),
         Ok(a) => tracing::info!(
             event = "slack.admission",
@@ -86,7 +114,11 @@ pub async fn admit(app: &App, event: &Event) -> Result<bool> {
             )
         }
     }
-    Ok(result?.run.is_some())
+    let admission = result?;
+    if admission.notify {
+        tokio::spawn(budget::notice(app.clone(), event.clone(), admission.reason));
+    }
+    Ok(admission.run.is_some())
 }
 
 async fn admission(app: &App, event: &Event) -> Result<Admission> {
@@ -227,6 +259,22 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
         }
     }
 
+    // Budgets come after Stop and before the thread position, so every
+    // admission takes its locks in one order. A refusal keeps only the retry
+    // identifiers, like other ignored events.
+    let charged = !budget::exempt(event);
+    let over = if charged {
+        budget::exceeded(&mut tx, app, event, ws.generation).await?
+    } else {
+        None
+    };
+    if opens_thread && let Some(reason) = over {
+        let addressed = event.mention || project_reply;
+        let notify = budget::refuse(&mut tx, event, ws.generation, reason, addressed).await?;
+        tx.commit().await?;
+        return Admission::refused(reason, mode, notify);
+    }
+
     // Reserve a position for overlapping turns. Only a verified speaker may
     // extend the session. Pending predecessors are resolved in cutoff order.
     let allocate = if opens_thread {
@@ -258,11 +306,17 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
         tx.commit().await?;
         return Admission::ignored("thread_inactive", mode);
     };
+    if let Some(reason) = over {
+        // A follow-up in a live thread. Its reserved position stays unused.
+        let notify = budget::refuse(&mut tx, event, ws.generation, reason, true).await?;
+        tx.commit().await?;
+        return Admission::refused(reason, mode, notify);
+    }
 
     sqlx::query(
         "INSERT INTO queue_runs (id, team_id, generation, channel, root, scope_revision,
-          actor, ts, text, cutoff, model_revision, model, tools, org, project, project_id, environment, mention, grants, project_reply)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)",
+          actor, ts, text, cutoff, model_revision, model, tools, org, project, project_id, environment, mention, grants, project_reply, budgeted)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)",
     )
     .bind(id)
     .bind(&event.team_id)
@@ -283,6 +337,7 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
     .bind(ws.environment)
     .bind(event.mention)
     .bind(sqlx::types::Json(&snapshot)).bind(project_reply)
+    .bind(charged)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -300,6 +355,8 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
         run: Some(id),
         reason,
         reply_mode: Some(ws.reply_mode),
+        refused: false,
+        notify: false,
     })
 }
 
@@ -433,9 +490,25 @@ pub(crate) async fn native_stop(
 
 /// One atomic claim, including recovery of expired leases. A run keeps the
 /// model chosen at admission even if the workspace switches models mid-turn.
+///
+/// Deliveries go first: they are short and finish work already paid for.
+/// Reads are shared out. The channel with the fewest reads in progress goes
+/// first, then the channel served least recently, then the same two rules
+/// for the member, then the oldest run. A deep backlog in one channel or
+/// from one member therefore waits behind everyone else's next run instead
+/// of in front of it. Both inputs are read once per claim from this
+/// statement's snapshot, so workers that claim at the same instant can still
+/// pick neighbours from one channel; the next claim sees them.
 pub async fn claim(app: &App) -> Result<Option<Job>> {
     let job: Option<Job> = sqlx::query_as(
-        "WITH candidate AS (
+        "WITH busy AS MATERIALIZED (
+            SELECT channel, actor FROM queue_runs
+            WHERE team_id=$1 AND generation=$2 AND stage='read' AND lease_until > now()
+         ), served AS MATERIALIZED (
+            SELECT channel, actor, max(claimed_at) AS at FROM queue_runs
+            WHERE team_id=$1 AND generation=$2 AND claimed_at > now() - interval '15 minutes'
+            GROUP BY channel, actor
+         ), candidate AS (
             SELECT r.id FROM queue_runs r
             JOIN channel_workspace w USING (team_id, generation, channel, scope_revision)
             WHERE w.active AND r.team_id=$1 AND r.generation=$2
@@ -450,9 +523,15 @@ pub async fn claim(app: &App) -> Result<Option<Job>> {
                    AND prev.cutoff < r.cutoff AND NOT prev.admitted AND prev.stage='read'
                    AND prev.expires_at > now() AND (prev.attempts < 5 OR prev.lease_until > now())
               ))
-            ORDER BY r.ready_at, r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED
+            ORDER BY r.stage='read',
+              CASE WHEN r.stage='read' THEN (SELECT count(*) FROM busy b WHERE b.channel=r.channel) END NULLS FIRST,
+              CASE WHEN r.stage='read' THEN (SELECT max(s.at) FROM served s WHERE s.channel=r.channel) END NULLS FIRST,
+              CASE WHEN r.stage='read' THEN (SELECT count(*) FROM busy b WHERE b.actor=r.actor) END NULLS FIRST,
+              CASE WHEN r.stage='read' THEN (SELECT max(s.at) FROM served s WHERE s.actor=r.actor) END NULLS FIRST,
+              r.ready_at, r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED
          )
          UPDATE queue_runs r SET token=$3, lease_until=least(r.expires_at,clock_timestamp() + interval '30 seconds'),
+             claimed_at=CASE WHEN r.stage='read' THEN clock_timestamp() ELSE r.claimed_at END,
              proposal=CASE WHEN r.stage='read' THEN NULL ELSE r.proposal END,
              proposal_until=CASE WHEN r.stage='read' THEN NULL ELSE r.proposal_until END,
              attempts=r.attempts+1
@@ -1010,6 +1089,93 @@ async fn release(app: &App, job: &Job, next: &str) -> Result<()> {
     Ok(())
 }
 
+/// Release a read for another attempt after `delay`, keeping its text, its
+/// receipt reaction and its place in the thread. Like every delayed row it
+/// becomes claimable once `ready_at` has passed. Returns false when no claim
+/// is left or the run would expire first, so the caller reports the failure
+/// instead. Approval edits and parked runs are never released this way.
+pub(crate) async fn retry_read(app: &App, job: &Job, delay: std::time::Duration) -> Result<bool> {
+    let delay = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
+    let updated = sqlx::query(
+        "UPDATE queue_runs SET token=NULL, lease_until=NULL,
+            ready_at=greatest(ready_at,clock_timestamp() + $3::bigint * interval '1 millisecond')
+         WHERE id=$1 AND token=$2 AND stage='read' AND attempts < $4
+            AND edit_version IS NULL AND mcp_ticket IS NULL
+            AND lease_until > clock_timestamp()
+            AND expires_at > clock_timestamp() + $3::bigint * interval '1 millisecond'",
+    )
+    .bind(job.id)
+    .bind(job.token)
+    .bind(delay)
+    .bind(MAX_ATTEMPTS)
+    .execute(&app.db)
+    .await?;
+    Ok(updated.rows_affected() == 1)
+}
+
+/// A read whose attempts ran out while no worker held it, for example after
+/// repeated restarts, is never claimed again and would expire without a word.
+/// Take one such admitted run with a fresh lease so the worker can tell its
+/// requester. The extra attempt makes this a single try: `claim` skips the
+/// run already and this query never matches it again. The same audience and
+/// thread checks as a normal claim apply, and a failed check cancels quietly.
+pub(crate) async fn claim_exhausted(app: &App) -> Result<Option<Job>> {
+    loop {
+        let job: Option<Job> = sqlx::query_as(
+            "WITH candidate AS (
+                SELECT r.id FROM queue_runs r
+                JOIN channel_workspace w USING (team_id, generation, channel, scope_revision)
+                WHERE w.active AND r.team_id=$1 AND r.generation=$2
+                  AND r.stage='read' AND r.attempts=$4 AND r.admitted
+                  AND r.edit_version IS NULL AND r.mcp_ticket IS NULL
+                  AND r.watch_parent IS NULL AND r.ts NOT LIKE 'button:%'
+                  AND r.ready_at <= now() AND r.expires_at > now()
+                  AND (r.lease_until IS NULL OR r.lease_until <= now())
+                ORDER BY r.ready_at, r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED
+             )
+             UPDATE queue_runs r SET token=$3,
+                 lease_until=least(r.expires_at,clock_timestamp() + interval '30 seconds'),
+                 proposal=NULL, proposal_until=NULL, attempts=r.attempts+1
+             FROM candidate WHERE r.id=candidate.id RETURNING r.*,
+                 (1000 * extract(epoch FROM clock_timestamp()-r.received_at))::bigint AS claim_ms,
+                 greatest(0,1000 * extract(epoch FROM r.ready_at-r.received_at))::bigint AS delay_ms,
+                 least(r.expires_at,clock_timestamp() + interval '8 minutes') AS deadline",
+        )
+        .bind(&app.config.team_id)
+        .bind(app.config.generation)
+        .bind(Uuid::new_v4())
+        .bind(MAX_ATTEMPTS)
+        .fetch_optional(&app.db)
+        .await?;
+        let Some(mut job) = job else { return Ok(None) };
+        job.claimed = Some(std::time::Instant::now());
+        let reason = if guard(app, &job, policy::verify_audience(app, &job))
+            .await?
+            .is_err()
+        {
+            if job.audience.limited() {
+                audience_limited(app, &job).await?;
+                continue;
+            }
+            "audience_unverified"
+        } else if !admit_speaker(app, &job).await? {
+            "thread_closed"
+        } else {
+            return Ok(Some(job));
+        };
+        cancel(app, &job).await?;
+        tracing::info!(
+            event = "run.finish",
+            outcome = "cancelled",
+            reason,
+            run_id = %job.id,
+            stage = job.stage.as_str(),
+            attempt = job.attempts,
+            "exhausted run cancelled at claim"
+        );
+    }
+}
+
 /// Conversation content has a shorter lifetime than delivery deduplication.
 pub async fn cleanup(app: &App) -> Result<()> {
     sqlx::query("UPDATE queue_runs SET mcp_sealed=NULL WHERE team_id=$1 AND generation=$2 AND mcp_until<=now() AND mcp_sealed IS NOT NULL")
@@ -1057,6 +1223,9 @@ pub async fn cleanup(app: &App) -> Result<()> {
     for stmt in [
         "DELETE FROM mcp_context c USING queue_runs r WHERE r.id=c.run_id AND r.team_id=$1 AND c.expires_at<=now()",
         "DELETE FROM visual_artifacts WHERE team_id=$1 AND expires_at <= now()",
+        // The daily cap looks back 24 hours. Older rows hold no prompt and
+        // are kept a month for spend questions, then go.
+        "DELETE FROM image_generations WHERE team_id=$1 AND created_at < now() - interval '30 days'",
         "DELETE FROM thread_wakes WHERE team_id=$1 AND due_at<now()-interval '24 hours'",
         "DELETE FROM queue_threads t WHERE team_id=$1 AND project_state IS NULL AND forgotten_through=0 AND active_until < now() - interval '24 hours'
          AND NOT EXISTS (SELECT FROM thread_wakes s WHERE (s.team_id,s.generation,s.channel,s.root,s.scope_revision)=(t.team_id,t.generation,t.channel,t.root,t.scope_revision))
@@ -1071,7 +1240,10 @@ pub async fn cleanup(app: &App) -> Result<()> {
         sqlx::query(stmt).bind(&app.config.team_id).execute(&app.db).await?;
     }
     crate::plan::cleanup(app).await?;
-    crate::notes::cleanup(app).await
+    crate::notes::cleanup(app).await?;
+    crate::auth::cleanup(app).await?;
+    // Last, so a database without the function's grant still gets the rest.
+    crate::expire_audit(app).await
 }
 
 // A queued question must enter through retained(), even when Slack still
@@ -1124,13 +1296,13 @@ mod tests {
     async fn active(pool: PgPool) -> Result<App> {
         let app = crate::fixtures::app(pool).await;
         sqlx::query(
-            "UPDATE workspace SET active=true, reply_mode='threads', channel='C1', org='northstar',
-                project='checkout', project_id='42', environment='production',sentry_key_revision=1,
+            "UPDATE workspace SET active=true, reply_mode='threads', channel='C1',
+                linear_scope='workspace', linear_key_revision=1,
                 model='google/flash', tools=true WHERE team_id='T1'",
         )
         .execute(&app.db)
         .await?;
-        crate::settings::fixture_connection(&app, "sentry").await?;
+        crate::settings::fixture_connection(&app, "linear").await?;
         crate::fixtures::activate_channel(&app).await;
         Ok(app)
     }

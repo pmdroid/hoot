@@ -17,8 +17,9 @@ use crate::{ApiError, App, auth};
 mod host;
 pub(crate) mod manifest;
 mod mcp_skills;
+pub(crate) use mcp_skills::{review_current, reviewed_reads};
 mod reader;
-mod registration;
+pub(super) mod registration;
 mod shared;
 pub(crate) mod store;
 #[cfg(test)]
@@ -255,7 +256,7 @@ async fn verify_issuer(
     if !store::Pg(app.clone()).allow_read(&who(&session)).await? {
         return Err(Error::Limited.into());
     }
-    let endpoint = review.registration.verified_endpoint(&app.http).await.map_err(|_| {
+    let endpoint = review.registration.verified_endpoint(&app.egress).await.map_err(|_| {
         ApiError::bad("Could not verify the issuer and registration endpoint. Review the plugin before registering a client.")
     })?;
     Ok(Json(serde_json::json!({"registration_endpoint":endpoint})))
@@ -349,14 +350,14 @@ struct HttpReads {
 
 #[async_trait::async_trait]
 impl Reads for HttpReads {
-    fn uses_http(&self, plugin: &str) -> bool {
-        self.plugins.contains_key(plugin)
+    fn plans(&self, plugin: &str, operation: &str) -> bool {
+        self.plugins.contains_key(plugin) || store::Pg(self.app.clone()).plans(plugin, operation)
     }
     fn serves(&self, plugin: &str) -> bool {
         self.plugins.contains_key(plugin) || store::Pg(self.app.clone()).serves(plugin)
     }
     async fn connected_test(&self, plugin: &str, account: &str) -> anyhow::Result<Option<Value>> {
-        if self.uses_http(plugin) {
+        if self.plugins.contains_key(plugin) {
             return Ok(None);
         }
         store::Pg(self.app.clone())
@@ -370,7 +371,7 @@ impl Reads for HttpReads {
         options: &serde_json::Map<String, Value>,
         credentials: Option<&values::Fields>,
     ) -> anyhow::Result<Value> {
-        if !self.uses_http(plugin) {
+        if !self.plugins.contains_key(plugin) {
             return store::Pg(self.app.clone())
                 .read(plugin, operation, options, credentials)
                 .await;

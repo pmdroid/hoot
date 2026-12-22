@@ -6,13 +6,55 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+use rquickjs::{Context, Function, Runtime};
+
 const VERSION: u8 = 1;
 const RUN: u8 = 1;
 const REGISTER: u8 = 2;
+const STATUS: u8 = 3;
 const WALL: Duration = Duration::from_secs(3);
+const HEAP: usize = 32 * 1024 * 1024;
+const MAX_OUTPUT: usize = 256 * 1024;
+const LIMIT: Duration = Duration::from_secs(1);
+
+// The JavaScript engine. `serve` is the only caller and jails the process
+// first, so the engine never runs in the service process itself.
+fn with_planner<T>(
+    source: &str,
+    f: impl for<'js> FnOnce(rquickjs::Ctx<'js>, Function<'js>) -> rquickjs::Result<T>,
+) -> rquickjs::Result<T> {
+    let deadline = Instant::now() + LIMIT;
+    let runtime = Runtime::new()?;
+    runtime.set_memory_limit(HEAP);
+    runtime.set_max_stack_size(512 * 1024);
+    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+    let context = Context::full(&runtime)?;
+    context.with(|ctx| {
+        ctx.eval::<(), _>(source)?;
+        let run: Function = ctx.globals().get("hootRun")?;
+        f(ctx, run)
+    })
+}
+
+// No JavaScript exception, input or source text may enter host diagnostics.
+fn execute(source: &str, input: Vec<u8>) -> rquickjs::Result<Option<String>> {
+    with_planner(source, |ctx, run| {
+        let result: rquickjs::Value = run.call((ctx.json_parse(input)?,))?;
+        let json = ctx.json_stringify(result)?;
+        json.map(|s| s.to_string()).transpose()
+    })
+}
 
 fn serve(parent: u32) -> Option<()> {
-    sandbox::restrict(parent).ok()?;
+    #[cfg(not(test))]
+    let layers = sandbox::restrict(parent).ok()?;
+    #[cfg(test)]
+    let layers = if std::env::var_os("TEST_UNFILTERED").is_some() {
+        sandbox::restrict_without_filter(parent)
+    } else {
+        sandbox::restrict(parent)
+    }
+    .ok()?;
     let mut pipe = io::stdin().lock();
     let mut header = [0; 10];
     pipe.read_exact(&mut header).ok()?;
@@ -31,16 +73,26 @@ fn serve(parent: u32) -> Option<()> {
     let source = std::str::from_utf8(&source).ok()?;
     #[cfg(test)]
     match source {
-        "probe" => {
-            if !probe() {
-                return None;
-            }
-            io::stdout().write_all(b"\x01\x00{}").ok()?;
-            return io::stdout().flush().ok();
+        "probe" | "layers" => {
+            // An empty object when every check held, or the ones that did not.
+            let report = match source {
+                "probe" => match tests::probe().as_slice() {
+                    [] => serde_json::json!({}),
+                    broken => serde_json::json!({ "broken": broken }),
+                },
+                _ => tests::layers(&layers),
+            };
+            let mut out = io::stdout().lock();
+            out.write_all(&[VERSION, 0]).ok()?;
+            out.write_all(report.to_string().as_bytes()).ok()?;
+            return out.flush().ok();
         }
         "crash" => std::process::abort(),
         "hang" => loop {
             std::hint::spin_loop()
+        },
+        "park" => loop {
+            std::thread::park()
         },
         _ => {}
     }
@@ -48,6 +100,8 @@ fn serve(parent: u32) -> Option<()> {
     let result = match header[1] {
         RUN => execute(source, input),
         REGISTER if input.is_empty() => with_planner(source, |_, _| Ok(Some("true".into()))),
+        // Runs no plugin code: the reply is the layers this worker applied.
+        STATUS if source.is_empty() && input.is_empty() => Ok(serde_json::to_string(&layers).ok()),
         _ => return None,
     };
     let (status, json) = match result {
@@ -66,15 +120,45 @@ pub fn worker(parent: u32) -> ! {
     std::process::exit(if serve(parent).is_some() { 0 } else { 1 })
 }
 
+// In the test binary the worker is the binary itself, and it has to start
+// before the test harness: the harness runs every test on a second thread,
+// and the jail refuses a process that is not single-threaded. The loader
+// calls this before `main`, as it does in the service binary's own `main`.
+#[cfg(test)]
+#[used]
+// SAFETY: an `.init_array` entry is a plain function pointer that the loader
+// calls once with the process fully mapped. `start` is one.
+#[unsafe(link_section = ".init_array")]
+static START: extern "C" fn() = {
+    extern "C" fn start() {
+        if let Some(pid) = std::env::var("TEST_PARENT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            worker(pid)
+        }
+        // Plays a host for a test that kills it while its worker waits.
+        if std::env::var_os("TEST_HOST").is_some() {
+            let timer = Deadline {
+                end: Instant::now() + WALL,
+                cancelled: &AtomicBool::new(false),
+            };
+            let _ = timer.exchange(RUN, "park", b"null");
+            std::process::exit(0)
+        }
+    }
+    start
+};
+
+/// The test a worker run names in its arguments. The worker never gets
+/// here. If it did, it would run this one test and fail.
 #[cfg(test)]
 #[test]
 fn child() {
-    if let Some(pid) = std::env::var("TEST_PARENT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-    {
-        worker(pid)
-    }
+    assert!(
+        std::env::var_os("TEST_PARENT").is_none(),
+        "the worker did not start before the test harness"
+    );
 }
 
 struct Reap(Child);
@@ -114,7 +198,7 @@ impl Deadline<'_> {
         }
     }
 
-    fn exchange(&self, source: &str, input: Option<&[u8]>) -> io::Result<Vec<u8>> {
+    fn exchange(&self, op: u8, source: &str, input: &[u8]) -> io::Result<Vec<u8>> {
         let mut cmd = Command::new("/proc/self/exe");
         cmd.env_clear()
             .current_dir("/")
@@ -132,12 +216,15 @@ impl Deadline<'_> {
             "--test-threads=1",
         ])
         .env("TEST_PARENT", std::process::id().to_string());
+        // Only the layer probe runs without the syscall filter.
+        #[cfg(test)]
+        if source == "layers" {
+            cmd.env("TEST_UNFILTERED", "1");
+        }
         self.check()?;
         let mut child = Reap(cmd.spawn()?);
         let mut tx = child.0.stdin.take().unwrap();
         let mut rx = child.0.stdout.take().unwrap();
-        let op = if input.is_some() { RUN } else { REGISTER };
-        let input = input.unwrap_or_default();
         let mut header = vec![VERSION, op];
         header.extend((source.len() as u32).to_be_bytes());
         header.extend((input.len() as u32).to_be_bytes());
@@ -176,10 +263,6 @@ impl Deadline<'_> {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        #[cfg(test)]
-        if let Some(i) = reply.iter().position(|&b| b == VERSION) {
-            reply.drain(..i);
-        }
         Ok(reply)
     }
 }
@@ -194,13 +277,16 @@ pub(super) fn invoke(source: &str, input: Option<&[u8]>, cancelled: &AtomicBool)
         cancelled,
     };
     let failed = |class| Fault::new(class, "plugin execution failed");
-    let reply = timer.exchange(source, input).map_err(|e| {
-        failed(if e.kind() == io::ErrorKind::TimedOut {
-            Class::PluginTimeout
-        } else {
-            Class::PluginException
-        })
-    })?;
+    let op = if input.is_some() { RUN } else { REGISTER };
+    let reply = timer
+        .exchange(op, source, input.unwrap_or_default())
+        .map_err(|e| {
+            failed(if e.kind() == io::ErrorKind::TimedOut {
+                Class::PluginTimeout
+            } else {
+                Class::PluginException
+            })
+        })?;
     match reply.as_slice() {
         [VERSION, 0, body @ ..] if body.len() <= MAX_OUTPUT => {
             String::from_utf8(body.to_vec()).map_err(|_| failed(Class::PluginOutput).into())
@@ -211,21 +297,22 @@ pub(super) fn invoke(source: &str, input: Option<&[u8]>, cancelled: &AtomicBool)
     }
 }
 
-#[cfg(test)]
-fn probe() -> bool {
-    let denied =
-        |result| result == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-    // Exercise kernel restrictions independently of the JavaScript globals.
-    unsafe {
-        denied(libc::open(c"/etc/passwd".as_ptr(), libc::O_RDONLY))
-            && denied(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0))
-            && denied(libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0))
-            && denied(libc::fork())
-            && libc::read(3, std::ptr::null_mut(), 0) == -1
-            && io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
-            && std::env::vars_os().all(|(k, _)| k == "TEST_PARENT")
+/// Start one jailed worker that runs no plugin code and ask which layers it
+/// applied.
+pub(super) fn status() -> Result<Isolation> {
+    let timer = Deadline {
+        end: Instant::now() + WALL,
+        cancelled: &AtomicBool::new(false),
+    };
+    let reply = timer.exchange(STATUS, "", &[])?;
+    match reply.as_slice() {
+        [VERSION, 0, body @ ..] => Ok(serde_json::from_slice(body)?),
+        _ => anyhow::bail!("plugin isolation unavailable"),
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 #[tokio::test]
 async fn kernel_denials_and_worker_failure_leave_host_available() {
@@ -255,8 +342,8 @@ async fn kernel_denials_and_worker_failure_leave_host_available() {
         );
         log.assert_safe(&["private-input", "private-source"]);
     }
-    assert!(check_registration("while(true){}").is_err());
-    assert!(check_registration("globalThis.hootRun=x=>x").is_ok());
+    assert!(check_registration("while(true){}").await.is_err());
+    assert!(check_registration("globalThis.hootRun=x=>x").await.is_ok());
     assert_eq!(
         Planner::new("fixture", "probe")
             .run(Value::Null)
@@ -266,15 +353,15 @@ async fn kernel_denials_and_worker_failure_leave_host_available() {
     );
 }
 
-#[test]
-fn wall_deadline_kills_and_reaps_even_without_a_js_interrupt() {
+#[tokio::test]
+async fn wall_deadline_kills_and_reaps_even_without_a_js_interrupt() {
     let timer = Deadline {
         end: Instant::now() + Duration::from_millis(150),
         cancelled: &AtomicBool::new(false),
     };
     assert_eq!(
-        timer.exchange("hang", Some(b"null")).unwrap_err().kind(),
+        timer.exchange(RUN, "hang", b"null").unwrap_err().kind(),
         io::ErrorKind::TimedOut
     );
-    assert!(check_registration("globalThis.hootRun=x=>x").is_ok());
+    assert!(check_registration("globalThis.hootRun=x=>x").await.is_ok());
 }

@@ -5,12 +5,12 @@ const ROOT: &str = "1731234710.123456";
 const TS: &str = "1731234720.654321";
 
 fn source() -> Vec<crate::Grant> {
-    crate::fixtures::citation_grants("northstar", "checkout", "42", "production")
+    Vec::new()
 }
 
 fn human() -> Value {
     json!({"type":"event_callback","team_id":"T1","api_app_id":"A1","event_id":"Ev01",
-        "event":{"type":"app_mention","channel":"C1","user":"U2","team":"T1","text":"<@UHOOT> sentry 30m","ts":ROOT}})
+        "event":{"type":"app_mention","channel":"C1","user":"U2","team":"T1","text":"<@UHOOT> checkout status","ts":ROOT}})
 }
 
 fn incoming(payload: &Value) -> Option<Incoming> {
@@ -51,7 +51,7 @@ fn mention_and_message_topics_use_the_same_message_identity() {
             panic!()
         };
         assert!(e.mention);
-        assert_eq!(e.text, "sentry 30m");
+        assert_eq!(e.text, "checkout status");
         assert_eq!(e.ts, ROOT);
         assert_eq!(e.root, ROOT);
         assert_eq!(e.actor, "U2");
@@ -224,35 +224,6 @@ fn setup_and_confirmed_action_links_remain_clickable() {
 }
 
 #[test]
-fn only_canonical_scoped_sentry_citations_become_links() {
-    let url = "https://northstar.sentry.io/issues/17/?project=42&environment=production";
-    let answer = format!("Timeouts in <{url}>.");
-    let body = reply(
-        Uuid::new_v4(),
-        "U2",
-        "C1",
-        ROOT,
-        &answer,
-        &source(),
-        "https://hoot.example",
-    )
-    .unwrap();
-    assert_eq!(body["blocks"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        body["blocks"][0]["text"]["text"],
-        "Timeouts in <https://northstar.sentry.io/issues/17/?project=42&amp;environment=production|Sentry #17>."
-    );
-    for bad in [
-        url.replace("42", "84"),
-        url.replace("production", "staging"),
-        url.replace("northstar", "somewhere"),
-        format!("{url}|fake>"),
-    ] {
-        assert!(citation(&bad, &source()).is_none());
-    }
-}
-
-#[test]
 fn ambiguous_responses_never_permit_a_second_post() {
     let ok = json!({"ok":true,"channel":"C1","ts":TS});
     assert!(matches!(delivery(StatusCode::OK,&ok,"C1"),Delivery::Sent(ts) if ts==TS));
@@ -394,8 +365,9 @@ async fn socket_ack_follows_commit_and_replayed_edit_creates_no_work(
         tungstenite::{Message, protocol::Role},
     };
     let app = fixtures::app(db).await;
-    sqlx::query("UPDATE workspace SET active=true,channel='C1',org='tester',project='api',project_id='42',environment='prod',model='test/model'")
+    sqlx::query("UPDATE workspace SET active=true,channel='C1',linear_scope='workspace',linear_key_revision=1,model='test/model'")
         .execute(&app.db).await?;
+    crate::settings::fixture_connection(&app, "linear").await?;
     fixtures::activate_channel(&app).await;
     let (client, server) = tokio::io::duplex(16384);
     let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
@@ -425,7 +397,7 @@ async fn socket_ack_follows_commit_and_replayed_edit_creates_no_work(
     }
     emit(&mut server, human()).await?;
     let read = queue::claim(&app).await?.unwrap();
-    assert_eq!(read.text, "sentry 30m");
+    assert_eq!(read.text, "checkout status");
     emit(&mut server, human()).await?;
     let mut overlap = human();
     overlap["event_id"] = json!("Ev03");
@@ -614,14 +586,15 @@ fn markdown_investigation_and_verified_inline_link() {
     assert_eq!(body["unfurl_links"], false);
     assert_eq!(body["unfurl_media"], false);
     assert!(markdown::citation("https://github.com/org/repo|fake>").is_none());
+    let registry = crate::broker::tests::registry(crate::broker::tests::FIXTURE_APPROVAL);
     assert!(
-        crate::broker::Registry::bundled()
-            .citation("https://app.datadoghq.com/logs")
+        registry
+            .citation("https://api.fixture.example/v1/projects/p1/items")
             .is_some()
     );
     assert!(
-        crate::broker::Registry::bundled()
-            .citation("https://app.datadoghq.com.example.org/logs")
+        registry
+            .citation("https://api.fixture.example.example.org/v1/projects/p1/items")
             .is_none()
     );
     assert!(markdown::citation("https://linear.app/acme/issue/PAS-2535").is_some());
@@ -744,7 +717,43 @@ fn visual(file: &str, handle: &str) -> VisualPost {
             "Rulecheck pipeline. 4 sections: Load rules, Scan repository, Cross-file checks, Report."
                 .into(),
         version: 1,
+        generated: false,
     }
+}
+
+#[test]
+fn a_generated_image_posts_with_regenerate_alone() {
+    let handle = "q8U3Sd7Yb0xk1lZ2aV9mHcR4tW6pNe5J";
+    let post = VisualPost {
+        title: "Generated image".into(),
+        caption: "Here is the owl.".into(),
+        alt_text: "An owl carrying a letter".into(),
+        version: 2,
+        generated: true,
+        ..visual("F0IMAGE", handle)
+    };
+    let body = visual_message(Uuid::nil(), "U2", "C1", ROOT, &post).unwrap();
+    assert_eq!(body["text"], "Generated image (version 2)");
+    assert_eq!(
+        body["blocks"][1],
+        json!({"type":"image","slack_file":{"id":"F0IMAGE"},"alt_text":"An owl carrying a letter",
+            "title":{"type":"plain_text","text":"Generated image"}})
+    );
+    // No HTML exists to download, and the cost of a new picture is stated.
+    assert_eq!(
+        body["blocks"][2]["elements"][0]["text"],
+        "Version 2 · Generated image · Regenerate makes a new paid request"
+    );
+    assert_eq!(
+        body["blocks"][3]["elements"],
+        json!([{"type":"button","action_id":"hoot_visual_regenerate","value":handle,
+            "text":{"type":"plain_text","text":"Regenerate"}}])
+    );
+    // A post stored before images existed is a mockup.
+    let old: VisualPost = serde_json::from_value(json!({"file_id":"F1","handle":handle,
+        "title":"t","caption":"c","alt_text":"a","version":1}))
+    .unwrap();
+    assert!(!old.generated);
 }
 
 #[test]
@@ -1501,8 +1510,9 @@ async fn signed_events_commit_once_before_ack(db: sqlx::PgPool) -> Result<()> {
         .slow_chat
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let app = http_app(&fixtures::app_with_providers(db, providers.clone()).await);
-    sqlx::query("UPDATE workspace SET active=true,channel='C1',org='tester',project='api',project_id='42',environment='prod',model='test/model'")
+    sqlx::query("UPDATE workspace SET active=true,channel='C1',linear_scope='workspace',linear_key_revision=1,model='test/model'")
         .execute(&app.db).await?;
+    crate::settings::fixture_connection(&app, "linear").await?;
     fixtures::activate_channel(&app).await;
     let event = human();
     for offset in [-301, 600] {
@@ -1651,6 +1661,67 @@ async fn progress_plan_falls_back_to_plain_blocks_only_after_known_rejection() -
         payloads[2]["blocks"][0]["text"]["text"],
         "Work progress\n✓ Review the request\n✓ Check available sources"
     );
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_only_lookups_reuse_an_eligible_member_and_live_lookups_always_ask() -> Result<()> {
+    use axum::{Json, Router, extract::Query, routing::get};
+    use std::{collections::HashMap, sync::atomic::AtomicUsize};
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    // 0: an eligible member, 1: a deactivated member, 2: Slack refuses the lookup.
+    static ANSWER: AtomicUsize = AtomicUsize::new(0);
+    async fn info(Query(query): Query<HashMap<String, String>>) -> Json<Value> {
+        ASKED.fetch_add(1, Ordering::Relaxed);
+        let answer = ANSWER.load(Ordering::Relaxed);
+        if answer == 2 {
+            return Json(json!({"ok":false,"error":"fatal_error"}));
+        }
+        Json(json!({"ok":true,"user":{
+            "id":query["user"],"team_id":"T1","name":"member","deleted":answer==1,
+            "is_bot":false,"is_restricted":false,"is_ultra_restricted":false,"profile":{}}}))
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut client = new(
+        reqwest::Client::builder().no_proxy().build()?,
+        Arc::new(crate::fixtures::config()),
+    );
+    client.test_api = Some(format!("http://{}", listener.local_addr()?));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, Router::new().route("/users.info", get(info))).await
+    });
+    let asked = || ASKED.load(Ordering::Relaxed);
+
+    // The first read asks Slack; later reads for the same member do not.
+    assert!(client.recent_member("U2").await?.eligible);
+    assert!(client.recent_member("U2").await?.eligible);
+    assert_eq!(asked(), 1);
+    // Another member is another question.
+    assert!(client.recent_member("U3").await?.eligible);
+    assert_eq!(asked(), 2);
+    // A live lookup always asks, whatever was just answered.
+    assert!(client.member("U2").await?.eligible);
+    assert!(client.member("U2").await?.eligible);
+    assert_eq!(asked(), 4);
+
+    // A live lookup that finds the member deactivated ends the reuse, and an
+    // ineligible answer is never kept: each read asks again.
+    ANSWER.store(1, Ordering::Relaxed);
+    assert!(client.recent_member("U2").await?.eligible);
+    assert!(!client.member("U2").await?.eligible);
+    assert!(!client.recent_member("U2").await?.eligible);
+    assert!(!client.recent_member("U2").await?.eligible);
+    assert_eq!(asked(), 7);
+
+    // A failed lookup is not kept either, and it removes a kept answer.
+    assert!(client.recent_member("U3").await?.eligible);
+    ANSWER.store(2, Ordering::Relaxed);
+    assert!(client.member("U3").await.is_err());
+    assert!(client.recent_member("U3").await.is_err());
+    assert!(client.recent_member("U2").await.is_err());
+    ANSWER.store(0, Ordering::Relaxed);
+    assert!(client.recent_member("U3").await?.eligible);
     server.abort();
     Ok(())
 }

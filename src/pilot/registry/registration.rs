@@ -107,10 +107,22 @@ async fn concurrent_registration_login_and_refresh(db: PgPool) -> Result<()> {
                 }
             }
         }))
-        .route("/mcp/support",post(|headers:HeaderMap| async move {
+        .route("/mcp/support",post(|headers:HeaderMap,Json(req):Json<Value>| async move {
             assert_eq!(headers["authorization"],"Bearer renewed");
-            Json(json!({"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"lookup"}]}}))
+            Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{"tools":[{"name":"lookup"}]}}))
         }));
+    // Without a mock the approved issuer must resolve to a public address.
+    let issuer = "auth.example.example";
+    crate::egress::fake_dns::answer(issuer, &["10.0.0.7"]);
+    let view = load(&p.app, None).await?;
+    let direct = view.installed["example"].broker(&p.app, "example", None);
+    let error = oauth::registration::Request::new(&direct, "example", &p.app.config.public_url)?
+        .send()
+        .await
+        .unwrap_err();
+    assert!(error.is::<crate::egress::Refused>());
+    assert_eq!(crate::egress::fake_dns::lookups(issuer), 1);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
     let server = serve(&mut p, mock).await?;
     let mut replica = p.app.clone();
     replica.db = PgPool::connect_with((*db.connect_options()).clone()).await?;

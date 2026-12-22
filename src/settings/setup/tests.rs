@@ -146,7 +146,7 @@ fn base_values() -> Value {
 fn loads_reviewed_manifests_and_fails_closed() {
     let bundled = Registry::bundled().unwrap();
     // Bundled planners are registered even before any plugin declares setup.
-    assert!(bundled.planner("linear").is_some());
+    assert!(bundled.planner("github").is_some());
     let fixtures = include_str!(concat!(env!("OUT_DIR"), "/setup-fixtures.json"));
     let registry = Registry::load(fixtures, &[]).unwrap();
     assert_eq!(registry.entries().len(), 2);
@@ -232,7 +232,7 @@ async fn replays_the_sdk_option_exchanges() {
         input["results"] = json!([ex["result"]]);
         let done = planner.run(input).await.unwrap();
         let data = done["done"]["data"].as_object().unwrap().clone();
-        let (options, cursor) = host::options(source, data).unwrap();
+        let (options, cursor) = host::options(source, data).await.unwrap();
         assert_eq!(Value::Array(options), ex["options"], "{}", ex["about"]);
         assert_eq!(cursor.as_deref(), ex["result"]["cursor"].as_str());
     }
@@ -663,8 +663,8 @@ async fn refuses_unknown_inactive_and_unavailable_reads() {
     );
 }
 
-#[test]
-fn private_values_follow_keep_clear_replace() {
+#[tokio::test]
+async fn private_values_follow_keep_clear_replace() {
     let setup = Setup::fixtures(Arc::new(Unavailable));
     let entry = setup.registry.entry("sample_agent").unwrap();
     let mut saved = values::Saved::default();
@@ -683,23 +683,34 @@ fn private_values_follow_keep_clear_replace() {
             serde_json::from_value(private).unwrap(),
         )
     };
-    let kept = run(json!({})).unwrap();
+    let kept = run(json!({})).await.unwrap();
     assert_eq!(kept.private["webhookSecret"].as_slice(), b"old");
-    let kept = run(json!({"webhookSecret": {"action": "keep"}})).unwrap();
+    let kept = run(json!({"webhookSecret": {"action": "keep"}}))
+        .await
+        .unwrap();
     assert_eq!(kept.private["webhookSecret"].as_slice(), b"old");
     assert!(
         run(json!({"webhookSecret": {"action": "clear"}}))
+            .await
             .unwrap()
             .private
             .is_empty()
     );
-    let new = run(json!({"webhookSecret": {"action": "replace", "value": "new"}})).unwrap();
+    let new = run(json!({"webhookSecret": {"action": "replace", "value": "new"}}))
+        .await
+        .unwrap();
     assert_eq!(new.private["webhookSecret"].as_slice(), b"new");
     // Over the 256-byte limit, control characters, or an unknown action.
     assert!(
-        run(json!({"webhookSecret": {"action": "replace", "value": "x".repeat(257)}})).is_err()
+        run(json!({"webhookSecret": {"action": "replace", "value": "x".repeat(257)}}))
+            .await
+            .is_err()
     );
-    assert!(run(json!({"webhookSecret": {"action": "replace", "value": "a\u{7}"}})).is_err());
+    assert!(
+        run(json!({"webhookSecret": {"action": "replace", "value": "a\u{7}"}}))
+            .await
+            .is_err()
+    );
     assert!(serde_json::from_value::<values::Private>(json!({"action": "reveal"})).is_err());
     // The renderer only ever sees presence.
     let shown = values::redacted(entry, &saved);
@@ -1108,236 +1119,5 @@ mod pg {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
-    }
-
-    async fn service(uri: axum::http::Uri, h: HeaderMap, body: String) -> axum::response::Response {
-        use axum::response::IntoResponse;
-        if h.values().any(|v| v.as_bytes().ends_with(b"denied")) {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-        let value = match uri.path() {
-            "/graphql" => {
-                assert!(
-                    h["authorization"]
-                        .as_bytes()
-                        .starts_with(b"fixture-secret-")
-                );
-                let request: Value = serde_json::from_str(&body).unwrap();
-                assert!(
-                    request["query"]
-                        .as_str()
-                        .unwrap()
-                        .starts_with("query SetupTeams")
-                );
-                assert!(request["variables"]["limit"].is_number());
-                json!({"data":{"teams":{"nodes":[{"id":"3f2b8a1e-5c6d-4e7f-8a9b-0c1d2e3f4a5b","name":"Platform","key":"PLT"}],"pageInfo":{"hasNextPage":false}}}})
-            }
-            "/api/v2/validate_keys" => {
-                assert_eq!(h["dd-application-key"], "app");
-                assert!(
-                    h["dd-api-key"]
-                        .to_str()
-                        .unwrap()
-                        .starts_with("fixture-secret")
-                );
-                json!({"status":"ok"})
-            }
-            "/api/0/organizations/" => {
-                if !uri.query().unwrap_or_default().contains("cursor=next") {
-                    return ([("link",r#"<https://ignored.invalid>; rel="next"; results="true"; cursor="next""#)],Json(json!([{"slug":"other","name":"Other"}]))).into_response();
-                }
-                json!([{"slug":"northstar","name":"Northstar"}])
-            }
-            "/api/0/organizations/northstar/projects/" => {
-                json!([{"slug":"checkout","name":"Checkout"}])
-            }
-            "/api/0/projects/northstar/checkout/environments/" => json!([{"name":"production"}]),
-            _ => return StatusCode::NOT_FOUND.into_response(),
-        };
-        Json(value).into_response()
-    }
-
-    async fn bundled(db: PgPool, endpoint: &str) -> App {
-        let mut app = fixtures::app(db).await;
-        app.http = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-        let setup = Arc::get_mut(&mut app.setup).unwrap();
-        assert!(setup.reads.is_none());
-        setup.endpoint = Some(endpoint.into());
-        // Saving retests the shared credential through the worker broker.
-        app.broker_endpoint = Some(endpoint.into());
-        app
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    #[ignore = "requires disposable PostgreSQL"]
-    async fn bundled_setup_across_replicas(db: PgPool) -> anyhow::Result<()> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let endpoint = format!("http://{}", listener.local_addr()?);
-        let server = tokio::spawn(async move {
-            axum::serve(listener, Router::new().fallback(service))
-                .await
-                .unwrap()
-        });
-        let a = bundled(db.clone(), &endpoint).await;
-        let b = bundled(db.clone(), &endpoint).await;
-        let admin = auth::admin_headers(&a).await;
-        sqlx::query("UPDATE workspace SET active=true,channel='C1'")
-            .execute(&db)
-            .await?;
-        fixtures::activate_channel(&a).await;
-        for (plugin, choice, values, private) in [
-            (
-                "datadog",
-                "datadog_api_key",
-                json!({"site":"datadoghq.eu"}),
-                json!({"applicationKey":{"action":"replace","value":"app"}}),
-            ),
-            ("linear", "linear_api_key", json!({}), json!({})),
-            (
-                "sentry",
-                "sentry_token",
-                json!({"scope":"one","organization":"northstar","project":"checkout","environment":"production"}),
-                json!({}),
-            ),
-        ] {
-            let path = format!("/api/apps/setup/{plugin}");
-            let schema = &a.setup.registry.entry(plugin).unwrap().revision;
-            let mut test = json!({"auth":choice,"schema_revision":schema});
-            assert_ne!(
-                call(
-                    &a,
-                    &HeaderMap::new(),
-                    "POST",
-                    &format!("{path}/test"),
-                    Some(test.clone())
-                )
-                .await
-                .0,
-                StatusCode::OK
-            );
-            for round in 0..3 {
-                let rev = crate::workspace(&a).await?.revision;
-                let key = format!("fixture-secret-{round}");
-                test["values"] = values.clone();
-                test["private"] = private.clone();
-                let mut input = test.clone();
-                input["fields"] = json!({"api_key":"denied"});
-                assert_eq!(
-                    call(
-                        &a,
-                        &admin,
-                        "POST",
-                        &format!("{path}/test"),
-                        Some(input.clone())
-                    )
-                    .await
-                    .0,
-                    StatusCode::BAD_GATEWAY
-                );
-                input["fields"] = json!({"api_key":key});
-                let (status, data) =
-                    call(&a, &admin, "POST", &format!("{path}/test"), Some(input)).await;
-                assert_eq!(status, StatusCode::OK, "{plugin} {data}");
-                let save = json!({"auth":choice,"schema_revision":schema,"revision":rev,"candidate":data["candidate"],"values":values,"private":private});
-                let (status, data) =
-                    call(&b, &admin, "POST", &format!("{path}/save"), Some(save)).await;
-                assert_eq!(status, StatusCode::OK, "{plugin} {data}");
-                assert!(crate::settings::secret(&a, plugin).await?.starts_with(&key));
-                let (_, state) = call(&a, &admin, "GET", &path, None).await;
-                assert_eq!(state["connected"], true, "{plugin}");
-                assert!(!state.to_string().contains("fixture-secret"));
-                assert_eq!(state["channels"][0]["approved"], round == 1, "{plugin}");
-                let (status, res) = call(
-                    &b,
-                    &admin,
-                    "POST",
-                    &format!("{path}/test"),
-                    Some(test.clone()),
-                )
-                .await;
-                assert_eq!(status, StatusCode::OK, "{plugin} {res}");
-                if round == 0 {
-                    sqlx::query("UPDATE channel_settings SET pending_sources=array_remove(pending_sources,$1) WHERE channel='C1'").bind(plugin).execute(&db).await?;
-                } else if round == 1 {
-                    let (status, _) = call(
-                        &b,
-                        &admin,
-                        "POST",
-                        &format!("{path}/disconnect"),
-                        Some(json!({"revision":state["settings"]["revision"]})),
-                    )
-                    .await;
-                    assert_eq!(status, StatusCode::OK);
-                    assert!(crate::settings::secret(&a, plugin).await.is_err());
-                }
-            }
-        }
-        server.abort();
-        Ok(())
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    #[ignore = "requires disposable PostgreSQL"]
-    async fn shared_oauth_return_survives_restart_and_denial(db: PgPool) -> anyhow::Result<()> {
-        let app = fixtures::app(db.clone()).await;
-        let headers = auth::admin_headers(&app).await;
-        for (plugin, choice, values) in [
-            ("linear", "linear", json!({"writes":true})),
-        ] {
-            for granted in [false, true] {
-                let rev = crate::workspace(&app).await?.revision;
-                let input = json!({"revision":rev,"schema_revision":app.setup.registry.entry(plugin).unwrap().revision,"auth":choice,"values":values});
-                let (status, reply) = call(
-                    &app,
-                    &headers,
-                    "POST",
-                    &format!("/api/apps/setup/{plugin}/connect"),
-                    Some(input),
-                )
-                .await;
-                assert_eq!(status, StatusCode::OK, "{reply}");
-                let path = reply["location"].as_str().unwrap();
-                let restarted = fixtures::app(db.clone()).await;
-                let get = |path: &str| {
-                    crate::web::router(restarted.clone()).oneshot(
-                        Request::get(path)
-                            .header(header::COOKIE, &headers[header::COOKIE])
-                            .body(Body::empty())
-                            .unwrap(),
-                    )
-                };
-                let result = get(path).await?;
-                let redirect = url::Url::parse(result.headers()[header::LOCATION].to_str()?)?;
-                let state = redirect
-                    .query_pairs()
-                    .find(|(key, _)| key == "state")
-                    .unwrap()
-                    .1;
-                let code = if granted {
-                    "code=good"
-                } else {
-                    "error=access_denied"
-                };
-                let callback = format!("/auth/{plugin}/callback?state={state}&{code}");
-                let target = if granted { "connected" } else { "failed" };
-                assert_eq!(
-                    get(&callback).await?.headers()[header::LOCATION],
-                    format!("/?{plugin}={target}")
-                );
-                assert_eq!(
-                    get(&callback).await?.headers()[header::LOCATION],
-                    format!("/?{plugin}=failed")
-                );
-                assert_eq!(
-                    crate::workspace(&app).await?.revision,
-                    rev + i64::from(granted)
-                );
-            }
-        }
-        Ok(())
     }
 }

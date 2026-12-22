@@ -10,6 +10,7 @@ use tower::ServiceExt;
 fn config() -> Config {
     Config {
         threads: Default::default(),
+        audit_days: crate::config::AUDIT_DAYS,
         limits: Default::default(),
         review_model: None,
         team_id: "T1".into(),
@@ -23,10 +24,13 @@ fn config() -> Config {
         personal_oauth: None,
         mcp_reads: Default::default(),
         mcp_status: None,
+        plugin_signatures: Default::default(),
+        github_client: None,
         client_secret: String::new(),
         public_url: "https://example.org".into(),
         key_id: "demo".into(),
-        key: [3; 32],
+        key: [3; 32].into(),
+        older_keys: Default::default(),
         database_url: String::new(),
         bind: "127.0.0.1:3000".parse().unwrap(),
     }
@@ -35,29 +39,29 @@ fn config() -> Config {
 #[test]
 fn credentials_are_bound_to_connection_and_key_version() {
     let mut cfg = config();
-    let seal = || Bundle::seal(&cfg, "sentry", 5, "active", "private-fixture").unwrap();
+    let seal = || Bundle::seal(&cfg, "linear", 5, "active", "private-fixture").unwrap();
     let mut b = seal();
     assert_ne!(b.nonce, seal().nonce);
-    assert_eq!(b.open(&cfg, "sentry", "active").unwrap(), "private-fixture");
+    assert_eq!(b.open(&cfg, "linear", "active").unwrap(), "private-fixture");
     assert!(b.open(&cfg, "openrouter", "active").is_err());
-    assert!(b.open(&cfg, "sentry", "candidate").is_err());
+    assert!(b.open(&cfg, "linear", "candidate").is_err());
     cfg.team_id.push('2');
-    assert!(b.open(&cfg, "sentry", "active").is_err());
+    assert!(b.open(&cfg, "linear", "active").is_err());
     cfg = config();
     cfg.key[0] ^= 1;
-    assert!(b.open(&cfg, "sentry", "active").is_err());
+    assert!(b.open(&cfg, "linear", "active").is_err());
     cfg = config();
     cfg.key_id = "new".into();
-    assert!(b.open(&cfg, "sentry", "active").is_err());
+    assert!(b.open(&cfg, "linear", "active").is_err());
     b.key_id = "new".into();
-    assert!(b.open(&cfg, "sentry", "active").is_err());
+    assert!(b.open(&cfg, "linear", "active").is_err());
     b.key_id = "demo".into();
     cfg = config();
     b.revision += 1;
-    assert!(b.open(&cfg, "sentry", "active").is_err());
+    assert!(b.open(&cfg, "linear", "active").is_err());
     b.revision -= 1;
     b.ciphertext[0] ^= 1;
-    assert!(b.open(&cfg, "sentry", "active").is_err());
+    assert!(b.open(&cfg, "linear", "active").is_err());
 }
 
 #[tokio::test]
@@ -162,7 +166,7 @@ async fn credential_rotation_and_concurrent_edits(db: PgPool) {
     );
 
     let save = start(&app, &h, revision + 1, "private-fixture2").await;
-    let source = json!({"provider":"sentry","revision":revision+1,"org":"northstar","project":"checkout","environment":"production","key":"private-fixture3"});
+    let source = json!({"provider":"linear","revision":revision+1,"key":"fixture-secret-3"});
     let (status, test) = post_json(&app, &h, "test", source).await;
     assert_eq!(status, StatusCode::OK, "{test}");
     let second = json!({"test_id":test["test_id"]});
@@ -184,7 +188,7 @@ async fn credential_rotation_and_concurrent_edits(db: PgPool) {
             "private-fixture1"
         }
     );
-    assert_eq!(secret(&app, "sentry").await.is_ok(), b == StatusCode::OK);
+    assert_eq!(secret(&app, "linear").await.is_ok(), b == StatusCode::OK);
     let next = start(&app, &h, current.revision, "private-fixture4").await;
     assert_eq!(post_json(&app, &h, "save", next).await.0, StatusCode::OK);
     assert_eq!(
@@ -245,8 +249,8 @@ async fn pause_invalidates_old_tests_and_blocks_stale_activation(db: PgPool) {
 async fn changing_channel_defaults_preserves_existing_channels(db: PgPool) {
     let app = fixtures::app(db).await;
     let h = auth::admin_headers(&app).await;
-    sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode)
-        SELECT team_id,generation,'C1','existing',true,scope_revision,'threads' FROM workspace")
+    sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,lock_mode)
+        SELECT team_id,generation,'C1','existing',true,scope_revision,'threads',false FROM workspace")
         .execute(&app.db).await.unwrap();
     let before = workspace(&app).await.unwrap();
     let change = json!({"revision":before.revision,"mode":"smart_sleeping","mode_locked":true});
@@ -279,14 +283,13 @@ async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPoo
     let (status, _) = post_json(&app, &h, "save", first).await;
     assert_eq!(status, StatusCode::OK);
 
-    let source = json!({"provider":"sentry","revision":revision+1,"org":"northstar",
-        "project":"checkout","environment":"production","key":"private-fixture-token"});
+    let source = json!({"provider":"linear","revision":revision+1,"key":"fixture-secret-token"});
     let (status, proof) = post_json(&app, &h, "test", source).await;
     assert_eq!(status, StatusCode::OK);
     let (status, _) = post_json(&app, &h, "save", json!({"test_id":proof["test_id"]})).await;
     assert_eq!(status, StatusCode::OK);
     let w = workspace(&app).await.unwrap();
-    assert!(run_secret(&app, "sentry", w.scope_revision).await.is_err());
+    assert!(run_secret(&app, "linear", w.scope_revision).await.is_err());
 
     let bad_channel = json!({"channel":"C2", "revision": w.revision});
     assert_eq!(
@@ -313,10 +316,10 @@ async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPoo
     let active = workspace(&app).await.unwrap();
     assert!(active.active);
     assert_eq!(
-        *run_secret(&app, "sentry", active.scope_revision)
+        *run_secret(&app, "linear", active.scope_revision)
             .await
             .unwrap(),
-        "private-fixture-token"
+        "fixture-secret-token"
     );
 
     let model = json!({"provider":"openrouter","revision":active.revision,"model":"other/chat"});
@@ -353,7 +356,7 @@ async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPoo
     // A valid ciphertext copied from another row cannot be opened here.
     sqlx::query(
         "UPDATE connection_credentials c SET nonce=s.nonce,ciphertext=s.ciphertext
-        FROM connection_credentials s WHERE c.provider='openrouter' AND s.provider='sentry'",
+        FROM connection_credentials s WHERE c.provider='openrouter' AND s.provider='linear'",
     )
     .execute(&app.db)
     .await
@@ -366,7 +369,7 @@ async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPoo
 #[ignore = "requires disposable PostgreSQL"]
 async fn datadog_upgrade_pauses_only_the_expanded_scope(db: sqlx::PgPool) -> anyhow::Result<()> {
     for migration in crate::MIGRATIONS.iter().filter(|m| m.version < 9) {
-        sqlx::raw_sql(&migration.sql).execute(&db).await?;
+        sqlx::raw_sql(migration.sql.clone()).execute(&db).await?;
     }
     sqlx::query("INSERT INTO workspace(team_id,generation,active,datadog_monitor,datadog_key_revision) VALUES('T1',1,true,'datadoghq.eu/42/api/prod',4),('T2',1,true,'',0)").execute(&db).await?;
     sqlx::raw_sql(include_str!("../../migrations/0009_app_connections.sql"))
@@ -387,7 +390,7 @@ async fn datadog_upgrade_pauses_only_the_expanded_scope(db: sqlx::PgPool) -> any
 #[ignore = "requires disposable PostgreSQL"]
 async fn discovery_upgrade_invalidates_old_linear_scope(db: sqlx::PgPool) -> anyhow::Result<()> {
     for migration in crate::MIGRATIONS.iter().filter(|m| m.version < 10) {
-        sqlx::raw_sql(&migration.sql).execute(&db).await?;
+        sqlx::raw_sql(migration.sql.clone()).execute(&db).await?;
     }
     sqlx::query("INSERT INTO workspace(team_id,generation,active,linear_project,linear_key_revision,linear_oauth) VALUES('T1',1,true,'old',4,true),('T2',1,true,'',0,false)").execute(&db).await?;
     sqlx::raw_sql(include_str!("../../migrations/0010_linear_discovery.sql"))
@@ -408,7 +411,7 @@ async fn discovery_upgrade_invalidates_old_linear_scope(db: sqlx::PgPool) -> any
 #[ignore = "requires disposable PostgreSQL"]
 async fn mentions_default_preserves_installed_channel_modes(db: PgPool) -> anyhow::Result<()> {
     for migration in crate::MIGRATIONS.iter().filter(|m| m.version < 13) {
-        sqlx::raw_sql(&migration.sql).execute(&db).await?;
+        sqlx::raw_sql(migration.sql.clone()).execute(&db).await?;
     }
     sqlx::query(
         "INSERT INTO workspace(team_id,generation,reply_mode) VALUES
@@ -430,57 +433,11 @@ async fn mentions_default_preserves_installed_channel_modes(db: PgPool) -> anyho
     Ok(())
 }
 
-#[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL"]
-async fn sentry_discovery_proves_only_a_verified_target(db: PgPool) {
-    let app = fixtures::app(db).await;
-    let h = auth::admin_headers(&app).await;
-    let revision = workspace(&app).await.unwrap().revision;
-    let mut req = json!({"provider":"sentry","revision":revision,"key":"multiple"});
-    let (status, choices) = post_json(&app, &h, "test", req.clone()).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        choices,
-        json!({"choose":"project","scope":{"org":"northstar"},"options":["billing","checkout"]})
-    );
-    assert!(secret(&app, "sentry").await.is_err());
-    req["org"] = json!("northstar");
-    req["project"] = json!("checkout");
-    let (status, proof) = post_json(&app, &h, "test", req).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        proof["source"],
-        json!({"org":"northstar","project":"checkout","environment":"production"})
-    );
-    for key in ["bad", "empty"] {
-        let (status, data) = post_json(
-            &app,
-            &h,
-            "test",
-            json!({"provider":"sentry","revision":revision,"key":key}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(data.get("test_id").is_none());
-    }
-    let (status, saved) = post_json(&app, &h, "save", json!({"test_id":proof["test_id"]})).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(saved["sentry"], proof["source"]);
-    let (_, again) = post_json(
-        &app,
-        &h,
-        "test",
-        json!({"provider":"sentry","revision":saved["revision"]}),
-    )
-    .await;
-    assert_eq!(again, choices);
-}
-
 #[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL"]
 async fn channel_upgrade_preserves_approvals_and_existing_scope(db: PgPool) -> anyhow::Result<()> {
     for migration in crate::MIGRATIONS.iter().filter(|m| m.version < 14) {
-        sqlx::raw_sql(&migration.sql).execute(&db).await?;
+        sqlx::raw_sql(migration.sql.clone()).execute(&db).await?;
     }
     sqlx::query("INSERT INTO workspace(team_id,generation,channel,active,reply_mode,scope_revision,pending_sources) VALUES
         ('T1',2,'C1',true,'smart',8,'{github}'),('T2',1,'C2',false,'threads',22,'{}'),('T3',1,'',false,'mentions',0,'{}')")

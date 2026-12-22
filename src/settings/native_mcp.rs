@@ -132,13 +132,13 @@ pub(super) fn credential_purpose(
 }
 
 async fn list_starters(State(app): State<App>, headers: HeaderMap) -> Private {
-    auth::require(&app, &headers, false).await?;
+    auth::require_read(&app, &headers).await?;
     let starters: Value = serde_json::from_str(STARTERS).context("invalid bundled MCP starters")?;
     private(json!({ "starters": starters }))
 }
 
 async fn list(State(app): State<App>, headers: HeaderMap) -> Private {
-    let admin = auth::require(&app, &headers, false).await?;
+    let admin = auth::require_read(&app, &headers).await?;
     let rows = sqlx::query_as::<_, Connection>(
         "SELECT c.id,c.revision,c.display_name,c.endpoint,c.auth
          FROM native_mcp_connections c JOIN workspace w USING(team_id,generation)
@@ -708,9 +708,8 @@ fn preview_internal_error(error: &anyhow::Error) -> Option<ApiError> {
 }
 
 fn preview_error(error: anyhow::Error) -> ApiError {
-    preview_internal_error(&error).unwrap_or_else(|| {
-        ApiError::bad("MCP tools could not be listed for this connection.")
-    })
+    preview_internal_error(&error)
+        .unwrap_or_else(|| ApiError::bad("MCP tools could not be listed for this connection."))
 }
 
 async fn current_catalog_binding(
@@ -777,7 +776,10 @@ mod tests {
         .await
         .unwrap_err();
         let (reason, code) = crate::telemetry::database(&failure);
-        assert_eq!((reason, code.as_deref()), ("database_permission", Some("42501")));
+        assert_eq!(
+            (reason, code.as_deref()),
+            ("database_permission", Some("42501"))
+        );
 
         let failure = Err::<(), _>(failure)
             .context("synthetic private context")
@@ -812,7 +814,10 @@ mod tests {
         assert!(!line.contains("synthetic private"));
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 1024).await?)?;
-        assert_eq!(body, json!({"error":"Hoot could not complete that request."}));
+        assert_eq!(
+            body,
+            json!({"error":"Hoot could not complete that request."})
+        );
 
         let rejected = preview_error(anyhow::Error::new(ApiError::forbidden()));
         assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
