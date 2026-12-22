@@ -232,21 +232,30 @@ impl Citations {
 /// reviewed shape, and one of `grants` must be a live scoped read grant for
 /// that plugin that covers the link's resource.
 pub(crate) fn citation(url: &str, grants: &[Grant]) -> Option<String> {
+    let scopes = super::approvals()
+        .plugins
+        .iter()
+        .filter_map(|(id, approval)| approval.scoped.as_ref().map(|scope| (id.as_str(), scope)));
+    citation_with_scopes(url, grants, scopes)
+}
+
+fn citation_with_scopes<'a>(
+    url: &str,
+    grants: &[Grant],
+    scopes: impl Iterator<Item = (&'a str, &'a Scope)>,
+) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
     if parsed.as_str() != url || url.contains(['|', '<', '>']) {
         return None;
     }
     let host = parsed.host_str()?;
-    for (id, approval) in &super::approvals().plugins {
-        let Some(scope) = &approval.scoped else {
-            continue;
-        };
+    for (id, scope) in scopes {
         if !host.ends_with(&format!(".{}", scope.domain)) {
             continue;
         }
         return grants
             .iter()
-            .filter(|g| g.plugin == *id && scope.supports(g))
+            .filter(|g| g.plugin == id && scope.supports(g))
             .find_map(|g| scope.citations.label(scope, g, url));
     }
     None
@@ -282,8 +291,17 @@ mod tests {
             "sentry_all",
         )
     }
+    fn scope() -> &'static Scope {
+        static FIXTURE: std::sync::OnceLock<Scope> = std::sync::OnceLock::new();
+        FIXTURE.get_or_init(|| serde_json::from_str(include_str!("citation-fixture.json")).unwrap())
+    }
+
+    fn label_from_grants(url: &str, grants: &[Grant]) -> Option<String> {
+        citation_with_scopes(url, grants, std::iter::once(("sentry", scope())))
+    }
+
     fn label(url: &str, grant: &Grant) -> Option<String> {
-        citation(url, std::slice::from_ref(grant))
+        label_from_grants(url, std::slice::from_ref(grant))
     }
 
     #[test]
@@ -422,16 +440,21 @@ mod tests {
         }
         // Other grants on the job neither help nor hide the right one.
         cases.push(fixed());
-        assert_eq!(citation(ISSUE, &cases).as_deref(), Some("Sentry #17"));
+        assert_eq!(
+            label_from_grants(ISSUE, &cases).as_deref(),
+            Some("Sentry #17")
+        );
     }
 
     #[test]
     fn every_reviewed_shape_stays_under_its_domain_with_a_safe_label() {
         let mut seen = 0;
-        for approval in super::super::approvals().plugins.values() {
-            let Some(scope) = &approval.scoped else {
-                continue;
-            };
+        for scope in std::iter::once(scope()).chain(
+            super::super::approvals()
+                .plugins
+                .values()
+                .filter_map(|approval| approval.scoped.as_ref()),
+        ) {
             for (link, label) in &scope.citations.links {
                 seen += 1;
                 // The host is one value followed by the reviewed domain.

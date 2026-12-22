@@ -87,6 +87,10 @@ impl Workspace {
     /// them only while the matching grant is approved. Removed with the
     /// provider cutovers.
     pub(crate) fn for_channel(mut self) -> Self {
+        self.org.clear();
+        self.project.clear();
+        self.project_id.clear();
+        self.environment.clear();
         let read = |w: &Self, plugin: &str| w.grant(plugin, Access::Read).is_some();
         if !read(&self, "github") {
             self.github_owner.clear();
