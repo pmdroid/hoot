@@ -50,7 +50,12 @@ async fn reject(p: &Pilot, revision: i64, id: &str, fields: Value) -> Result<Sta
     Ok(status)
 }
 
-async fn connect(p: &Pilot, provider: &str, mut params: Value, auth: &str) -> Result<url::Url> {
+pub(super) async fn connect(
+    p: &Pilot,
+    provider: &str,
+    mut params: Value,
+    auth: &str,
+) -> Result<url::Url> {
     params["revision"] = json!(workspace(&p.app).await?.revision);
     let start = p
         .post(&format!("/api/{provider}/authorize"), params)

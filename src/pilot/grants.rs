@@ -187,14 +187,14 @@ async fn replicas_on_either_build_share_grants_and_revocation(db: PgPool) -> Res
 
     // The previous build removes Datadog through the legacy column while
     // the run is leased elsewhere. Both replicas deny at once.
-    sqlx::query("UPDATE workspace SET datadog_site='', revision=revision+1")
+    sqlx::query("UPDATE workspace SET github_owner='', revision=revision+1")
         .execute(&p.app.db)
         .await?;
     for app in [&p.app, &second] {
         assert!(!allowed(app, &job, "sentry", Access::Read).await?);
     }
     let reason: String = sqlx::query_scalar(
-        "SELECT reason FROM audit_log WHERE run_id=$1 AND plugin_id='datadog' ORDER BY id DESC LIMIT 1",
+        "SELECT reason FROM audit_log WHERE run_id=$1 AND plugin_id='github' ORDER BY id DESC LIMIT 1",
     )
     .bind(job.id)
     .fetch_one(&p.app.db)
@@ -206,11 +206,11 @@ async fn replicas_on_either_build_share_grants_and_revocation(db: PgPool) -> Res
     assert!(queue::admit(&p.app, &question(2, "U2", "And now?")).await?);
     let job = queue::claim(&p.app).await?.expect("second run");
     assert!(allowed(&p.app, &job, "sentry", Access::Read).await?);
-    assert!(!allowed(&p.app, &job, "datadog", Access::Read).await?);
-    sqlx::query("UPDATE workspace SET datadog_site='datadoghq.eu', revision=revision+1")
+    assert!(!allowed(&p.app, &job, "github", Access::Read).await?);
+    sqlx::query("UPDATE workspace SET github_owner='acme', revision=revision+1")
         .execute(&p.app.db)
         .await?;
-    assert!(!allowed(&second, &job, "datadog", Access::Read).await?);
+    assert!(!allowed(&second, &job, "github", Access::Read).await?);
     Ok(())
 }
 

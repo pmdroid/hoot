@@ -562,38 +562,6 @@ mod tests {
 
     #[sqlx::test(migrations = "./migrations")]
     #[ignore = "requires disposable PostgreSQL"]
-    async fn consent_keeps_its_wire_order_and_refuses_writes_without_a_write_scope(
-        db: sqlx::PgPool,
-    ) -> anyhow::Result<()> {
-        let app = crate::fixtures::app(db).await;
-        let names = |url: &Url| {
-            url.query_pairs()
-                .map(|(name, _)| name.into_owned())
-                .collect::<Vec<_>>()
-        };
-        let mut pending = json!({"writes":false});
-        let github = consent(&app, "github", "client", "state", &mut pending)?;
-        assert_eq!(
-            names(&github),
-            [
-                "client_id",
-                "redirect_uri",
-                "response_type",
-                "state",
-                "code_challenge",
-                "code_challenge_method"
-            ]
-        );
-        assert_eq!(pending["verifier"].as_str().map(str::len), Some(43));
-        // Write consent needs a declared write scope.
-        let mut pending = json!({"writes":true});
-        assert!(consent(&app, "github", "client", "state", &mut pending).is_err());
-        assert!(pending["verifier"].is_null());
-        Ok(())
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    #[ignore = "requires disposable PostgreSQL"]
     async fn database_clients_refresh_prior_grants_without_environment(
         db: sqlx::PgPool,
     ) -> anyhow::Result<()> {

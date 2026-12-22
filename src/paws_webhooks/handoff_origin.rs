@@ -61,16 +61,13 @@ impl Notice {
         if channel != self.channel || resource != self.grant_resource {
             return Ok(false);
         }
-        // The requester must still hold a personal link under the connection
-        // settings the hand-off was recorded with.
         let linked: Option<i64> = sqlx::query_scalar(
             "SELECT p.grant_generation FROM channel_workspace w
               JOIN personal_plugin_grants p ON p.team_id=w.team_id AND p.workspace_generation=w.generation
                 AND p.actor=$5 AND p.plugin_id='linear' AND p.connection_id=$6
               WHERE w.team_id=$1 AND w.generation=$2 AND w.channel=$3 AND w.scope_revision=$4
                 AND w.active AND p.connection_revision=$7 AND p.connection_revision=$8
-                AND p.grant_generation>=$9 AND p.ciphertext IS NOT NULL
-              LIMIT 1",
+                AND p.grant_generation>=$9 AND p.ciphertext IS NOT NULL LIMIT 1",
         )
         .bind(&cfg.team_id).bind(cfg.generation).bind(&self.channel).bind(self.scope_revision)
         .bind(&self.actor).bind(&self.connection_id).bind(self.connection_revision)
@@ -438,7 +435,9 @@ mod tests {
                 .fetch_one(&app.db)
                 .await
                 .unwrap();
-        let resource = json!({});
+        let resource = crate::settings::personal_oauth::handoff::current_resource(&app)
+            .unwrap()
+            .1;
         let pinned = require_origin_binding(&app, binding, &s.workspace, project)
             .await
             .unwrap();
@@ -456,9 +455,9 @@ mod tests {
                 channel: "C1",
                 thread_ts: "123.000456",
                 scope_revision,
-                connection_id: "shared",
+                connection_id: "personal",
                 connection_revision: 1,
-                plugin_revision: 1,
+                plugin_revision: 0,
                 grant_resource: &resource,
                 personal_connection_revision: fence.connection_revision,
                 personal_grant_generation: fence.grant_generation,

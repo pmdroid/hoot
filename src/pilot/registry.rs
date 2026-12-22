@@ -2151,13 +2151,22 @@ async fn retired_embedded_bundle_is_skipped_and_its_rows_kept(db: PgPool) -> Res
                     .iter()
                     .all(|card| card["plugin"] != "linear")
             );
+            // It is listed with its native replacement instead.
+            assert!(
+                body["retired"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["plugin"] == "linear" && r["state"] == "disabled")
+            );
         }
     }
-    // Nothing is deleted or rewritten, so an older build can still use it.
+    // Startup disables it and deletes nothing: its release stays, and an
+    // admin uninstalls it from the retired list (`registry::retired`).
     let kept: (String, String) =
         sqlx::query_as("SELECT digest,state FROM plugin_installations WHERE plugin_id='linear'")
             .fetch_one(&db)
             .await?;
-    assert_eq!(kept, (old, "enabled".into()));
+    assert_eq!(kept, (old, "disabled".into()));
     Ok(())
 }

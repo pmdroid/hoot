@@ -71,9 +71,13 @@ async fn list(State(app): State<App>, headers: HeaderMap) -> Response {
             'tools',coalesce(json_array_length(m#>'{tools,providers,0,tools}'),0))
             FROM manifests ORDER BY plugin_id,release")
         .bind(team).bind(app.config.generation).fetch_all(&app.db).await?;
-    // A retired bundle's rows stay for older builds but get no card here.
+    // A bundle this build no longer embeds keeps its rows until an admin
+    // uninstalls it; `retired` below lists it, so it gets no card here.
     discovery.retain(|card| {
-        card["source"] != "embedded" || card["plugin"].as_str().is_some_and(super::ships)
+        card["source"] != "embedded"
+            || card["plugin"]
+                .as_str()
+                .is_some_and(|id| super::embedded(id).is_some())
     });
     let workers:Vec<Option<Value>>=sqlx::query_scalar("SELECT revisions FROM plugin_workers WHERE team_id=$1 AND seen>now()-interval '90 seconds'")
     .bind(team).fetch_all(&app.db).await?;

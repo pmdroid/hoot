@@ -1211,7 +1211,6 @@ async fn hosted_mcp_writes_ask_by_default_unless_listed(db: PgPool) -> Result<()
                 choices.clear();
                 choices.extend([batch(&[(&note, args)]), smart_reply("Done.")]);
             }
-            // Each request opens its own thread, so no earlier turn enters it.
             let mut event = question(n, "U1", &format!("{NOTE_TEXT} titled Synthetic note"));
             event.ts = format!("400.{n:06}");
             event.root = event.ts.clone();

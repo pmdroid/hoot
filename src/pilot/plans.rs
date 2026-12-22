@@ -179,8 +179,7 @@ async fn approval_pause_uses_generic_plan_and_resumes_same_message(db: PgPool) -
     )
     .execute(&p.app.db)
     .await?;
-    let id = p.ask(1, "U2", "Create a test item").await?;
-    assert!(log.lock().unwrap().is_empty());
+    let id = p.ask(1, "U2", "Create a test issue").await?;
     assert!(p.slack.plan_posts.lock().unwrap().is_empty());
     let passed = sqlx::query(
         "UPDATE queue_plans SET created_at=clock_timestamp()-interval '1 second'

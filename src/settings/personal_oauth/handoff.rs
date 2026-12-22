@@ -588,8 +588,6 @@ pub(crate) async fn linked_identity(
     )
 }
 
-/// A configured personal Linear handoff for tests: channel C1, team ENG and
-/// the paired Paws binding.
 #[cfg(test)]
 pub(crate) fn config_fixture(
     binding_id: Uuid,

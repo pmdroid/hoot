@@ -147,7 +147,7 @@ Hoot checks each declaration when it loads the manifest and refuses to start if 
 
 For byte-limited text, wrap the string schema with `utf8(z.string().min(1), 100)` before adding the description. Hoot checks `x-maxUtf8Bytes` on the decoded string. Standard JSON Schema readers count code points for `maxLength` and may ignore the byte extension. State the byte limit in the field description too. Use `decimalPattern(max)` inside an anchored pattern for positive decimal IDs that must fit an integer type.
 
-When adding or renaming a tool, update the regression fixture [fixtures/tool-parity.json](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/tool-parity.json) in the same change. The GitHub [argument cases](https://github.com/pmdroid/hoot/blob/main/plugins/github/tool-cases.json) exercise the SDK schema and host validation. The Rig tests compare the generated declarations with the actual OpenRouter request.
+When adding or renaming a tool, update the [parity matrix and regression fixtures](TOOL_PARITY.md). The GitHub [argument cases](https://github.com/pmdroid/hoot/blob/main/plugins/github/tool-cases.json) exercise the SDK schema and host validation. The Rig tests compare the generated declarations with the actual OpenRouter request.
 
 For regional reads, declare a `regions` map in the operation options. Each site maps to a listed HTTPS `origin` and an approved evidence `link` (empty for no link). Hoot requires a grant containing exactly that site. Use `clock: true` to receive the same host timestamp in `args.now` during planning and projection. One no-argument read can set `defaultRead: true` for text-only conversations. The [HTTP fixture operations](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/http/access.ts) show how to declare read-only POST searches and two API key headers.
 
@@ -351,7 +351,7 @@ A sequence can request up to twelve GETs, including its prerequisites. Each requ
 
 ### Migration notes
 
-- Migration `0021_plugin_broker.sql` only adds tables. Existing `connection_credentials`, `plugin_credentials` and the Linear and GitHub OAuth state columns are unchanged, and existing grants, callbacks (`/auth/linear/callback` and `/auth/github/callback`), GitHub App installations, channel grants and environment fallbacks keep working without reconnecting.
+- Migration `0021_plugin_broker.sql` only adds tables. Existing `connection_credentials`, `plugin_credentials` and the GitHub OAuth state columns are unchanged, and existing grants, the GitHub OAuth callback (`/auth/github/callback`), GitHub App installations, channel grants and environment fallbacks keep working without reconnecting.
 - The GitHub OAuth destinations used to be hardcoded in `settings/credentials.rs`. They now come from the `oauth` entries in `approved.json`. The values are the same. The Linear entries were removed with the Linear bundle.
 - GitHub uses the existing nine tool names, skill and shared read grant. OAuth discovery selects the active installation for the approved account. App credentials keep the saved installation ID. Each repository lookup checks membership again, including public repositories. Unknown scopes fail closed.
 - The migration leaves the Apps forms, environment variables, callback routes, encrypted credential formats and rotation checks in place. No database changes or reconnection are required. The setup test uses the operation declared in `plugins/github/setup.ts`.
