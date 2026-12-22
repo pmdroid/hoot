@@ -10,6 +10,7 @@ use std::sync::{
 pub fn config() -> Config {
     Config {
         threads: Default::default(),
+        audit_days: crate::config::AUDIT_DAYS,
         limits: Default::default(),
         review_model: None,
         team_id: "T1".into(),
@@ -24,11 +25,13 @@ pub fn config() -> Config {
         github_app: None,
         mcp_reads: Default::default(),
         mcp_status: None,
+        plugin_signatures: Default::default(),
         github_client: Some(("test-client".into(), "test-secret".into())),
         client_secret: "secret".into(),
         public_url: "https://hoot.example".into(),
         key_id: "key1".into(),
-        key: [7; 32],
+        key: [7; 32].into(),
+        older_keys: Default::default(),
         database_url: String::new(),
         bind: "127.0.0.1:0".parse().unwrap(),
     }
@@ -95,6 +98,11 @@ pub struct FakeSlack {
     pub external: AtomicBool,
     pub removed: AtomicBool,
     pub offline: AtomicBool,
+    /// Opt in to the real client's reuse of eligible members for read-only
+    /// lookups. Off by default, so every lookup in a scenario asks the fake.
+    pub remember_members: AtomicBool,
+    pub members: slack::members::Members,
+    pub member_lookups: AtomicUsize,
     pub socket_unavailable: AtomicBool,
     pub lost: AtomicBool,
     pub updates: Mutex<Vec<Value>>,
@@ -220,19 +228,36 @@ impl Slack for FakeSlack {
         Ok(())
     }
     async fn member(&self, id: &str) -> Result<Member> {
-        ensure!(!self.offline.load(Ordering::Relaxed), "Slack offline");
-        Ok(Member {
-            id: id.to_owned(),
-            name: self
-                .display_name
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or_else(|| id.to_owned()),
-            team_id: "T1".into(),
-            eligible: matches!(id, "U1" | "U2" | "U3"),
-            admin: matches!(id, "U1" | "U3"),
-        })
+        self.member_lookups.fetch_add(1, Ordering::Relaxed);
+        let member = if self.offline.load(Ordering::Relaxed) {
+            Err(anyhow::anyhow!("Slack offline"))
+        } else {
+            Ok(Member {
+                id: id.to_owned(),
+                name: self
+                    .display_name
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| id.to_owned()),
+                team_id: "T1".into(),
+                eligible: matches!(id, "U1" | "U2" | "U3"),
+                admin: matches!(id, "U1" | "U3"),
+            })
+        };
+        self.members.observe("T1", id, &member);
+        member
+    }
+    async fn recent_member(&self, id: &str) -> Result<Member> {
+        let remembered = self
+            .remember_members
+            .load(Ordering::Relaxed)
+            .then(|| self.members.recent("T1", id))
+            .flatten();
+        match remembered {
+            Some(member) => Ok(member),
+            None => self.member(id).await,
+        }
     }
     async fn channel(&self, id: &str, actor: Option<&str>) -> Result<Channel> {
         self.audience_calls.fetch_add(1, Ordering::Relaxed);
@@ -582,6 +607,15 @@ impl Providers for FakeProviders {
         Ok(7)
     }
     async fn oauth_token(&self, plugin: &str, form: &[(&str, &str)]) -> Result<Value> {
+        // The token request is a wire format: its field order stays put.
+        let order: Vec<_> = form.iter().map(|(name, _)| *name).collect();
+        let prefix = ["client_id", "client_secret", "grant_type"];
+        ensure!(
+            order == [&prefix[..], &["refresh_token"]].concat()
+                || order == [&prefix[..], &["code", "redirect_uri"]].concat()
+                || order == [&prefix[..], &["code", "redirect_uri", "code_verifier"]].concat(),
+            "token request order"
+        );
         if plugin == "github" {
             if form.contains(&("grant_type", "refresh_token")) {
                 ensure!(form.contains(&("refresh_token", "gh-refresh")), "refresh");
@@ -855,6 +889,8 @@ pub fn job(root: &str) -> Job {
         mcp_ticket: None,
         choice_resume: None,
         paused: Default::default(),
+        engaged: Default::default(),
+        acted: Default::default(),
         claim_ms: 0,
         delay_ms: 0,
         claimed: None,

@@ -218,12 +218,14 @@ async function dashboard(
         tool_count: body.selection.mode === "all" ? 2 : body.selection.names.length,
         read_count: body.read_only.length,
       };
-      return route.fulfill({ json: { approval: receipt } });
+      return route.fulfill({
+        json: { approval: receipt, ...(body.policy ? { policy: body.policy } : {}) },
+      });
     }
     if (withOAuth && pathname === path + "/" + id + "/oauth" && request.method() === "POST") {
       writes.push({ path: pathname, body: request.postDataJSON() });
       expect.soft(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
-      if (nativeOAuth) nativeOAuth.revision++;
+      // Like the server, starting sign-in keeps the saved revision.
       return route.fulfill({
         json: {
           url: "https://oauth.example.test/authorize?state=synthetic",
@@ -742,6 +744,59 @@ test("registers a public OAuth app, then authorizes only the matching native con
   expect(log.errors).toEqual([]);
 });
 
+test("Authorize with OAuth opens the provider and keeps the saved revision", async ({ page }) => {
+  const log = await dashboard(page, true, true);
+  const consent = "https://oauth.example.test/authorize?state=synthetic";
+  let receipt = { url: consent, revision: 4 };
+  const starts: unknown[] = [];
+  let opened: string | undefined;
+  await page.route("**" + path, (route) =>
+    route.request().method() === "GET"
+      ? route.fulfill({
+          json: {
+            connections: [
+              {
+                id,
+                revision: 3,
+                display_name: "Example OAuth",
+                endpoint: "https://example.test/mcp",
+                auth: { kind: "oauth_app", app_id: approvalId },
+                status: "needs_authorization",
+              },
+            ],
+          },
+        })
+      : route.fallback(),
+  );
+  await page.route("**" + path + "/" + id + "/oauth", (route) => {
+    starts.push(route.request().postDataJSON());
+    return route.fulfill({ json: receipt });
+  });
+  await page.route("https://oauth.example.test/**", (route) => {
+    opened ??= route.request().url();
+    return route.fulfill({ contentType: "text/html", body: "<title>Provider sign-in</title>" });
+  });
+  await page.goto("/?connections");
+  const row = await manageSaved(page, "Example OAuth");
+  const authorize = row.getByRole("button", { name: "Authorize with OAuth" });
+  const failed = page.getByText("Hoot could not start OAuth sign-in.");
+
+  // A receipt for a different revision is not followed.
+  await authorize.click();
+  await expect(failed).toBeVisible();
+  await expect(row.getByText("Needs authorization")).toBeVisible();
+  expect(opened).toBeUndefined();
+
+  // The server repeats the revision it was sent, and the browser leaves for the provider.
+  receipt = { url: consent, revision: 3 };
+  await authorize.click();
+  await page.waitForURL(consent);
+  await expect(page).toHaveTitle("Provider sign-in");
+  expect(opened).toBe(consent);
+  expect(starts).toEqual([{ revision: 3 }, { revision: 3 }]);
+  expect(log.errors).toEqual([]);
+});
+
 async function saveForReview(page: Page) {
   const dialog = await directory(page);
   await dialog.getByRole("button", { name: "Add a custom MCP server" }).click();
@@ -816,6 +871,42 @@ test("explicitly reviews native tools, classifies one read and revokes without n
   await expect(review.getByText("Catalog approval revoked.")).toBeVisible();
   expect(log.writes[4]).toEqual({ path: approvalPath + "/revoke", body: { id: approvalId } });
   expect(log.writes).toHaveLength(5);
+  expect(log.errors).toEqual([]);
+});
+
+test("sends an optional connection policy only when it parses as a JSON object", async ({
+  page,
+}) => {
+  const log = await dashboard(page, true, false, {});
+  const row = await saveForReview(page);
+  const review = row.getByRole("region", { name: "Tools for this connection" });
+  await review.getByLabel("Mark search_docs read-only").check();
+  const policy = review.getByLabel("Connection policy (JSON, optional)");
+  await policy.fill('{"tools": [');
+  await review.getByRole("button", { name: "Save tool access" }).click();
+  await expect(
+    review.getByText("Enter the connection policy as a JSON object, or leave it empty."),
+  ).toBeVisible();
+  expect(log.writes).toHaveLength(2);
+  const pinned = {
+    tools: { search_docs: { arguments: [{ pointer: "/site", one_of: ["docs.example.test"] }] } },
+  };
+  await policy.fill(JSON.stringify(pinned));
+  await review.getByRole("button", { name: "Save tool access" }).click();
+  await expect(review.getByText("2 approved · 1 marked read-only")).toBeVisible();
+  await expect(
+    review.getByText("Tool access and a connection policy for 1 entry saved.", { exact: false }),
+  ).toBeVisible();
+  expect(log.writes[2]).toEqual({
+    path: approvalPath,
+    body: {
+      revision: 1,
+      fingerprint: previewHash,
+      selection: { mode: "all" },
+      read_only: ["search_docs"],
+      policy: pinned,
+    },
+  });
   expect(log.errors).toEqual([]);
 });
 

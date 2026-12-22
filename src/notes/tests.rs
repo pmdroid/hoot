@@ -45,6 +45,34 @@ fn plain_memory_edit_is_exact_and_keeps_markdown() {
     assert_eq!(validate(&"x".repeat(MAX_BYTES + 1)), Err(Error::Invalid));
 }
 
+// Declared noteLinks are display metadata, not a memory filter: a channel
+// document keeps a matching URL without checking grants or plugin state.
+#[test]
+fn plain_memory_keeps_declared_note_links_without_grants() {
+    let registry = crate::broker::Registry::bundled();
+    let mut checked = 0;
+    for declaration in registry.declarations() {
+        for template in declaration.note_links.keys() {
+            let url: String = template
+                .split('/')
+                .map(|segment| match segment.split_once('{') {
+                    Some((prefix, _)) => format!("{prefix}42"),
+                    None => segment.to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            let note = format!("- Tracker: {url}\n");
+            assert_eq!(
+                changed("", Change::Append(&note)).unwrap(),
+                note,
+                "{template}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "bundled plugins declare note links");
+}
+
 async fn request(
     app: &App,
     headers: &HeaderMap,
@@ -123,6 +151,27 @@ async fn plain_memory_dashboard_lists_empty_documents_without_leaking_channels(
             .await?;
     assert_eq!(row.0, 1);
     assert!(!row.1.windows(4).any(|part| part == b"Plan"));
+    // The one save that won is recorded with the member who made it, and
+    // without any of the document's text.
+    let changes = "/api/channels/C1/memory-changes";
+    let (status, history) = request(&app, &headers, "GET", changes, None).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let at = history["changes"][0]["at"].as_str().unwrap();
+    assert!(chrono::DateTime::parse_from_rfc3339(at).is_ok());
+    assert_eq!(
+        history,
+        json!({"channel":"C1","changes":[{"revision":1,"at":at,"actor":"U2","source":"dashboard",
+            "kind":"replace","bytes_before":0,"bytes_after":input["markdown"].as_str().unwrap().len()}]})
+    );
+    let (status, _) = request(
+        &app,
+        &headers,
+        "GET",
+        "/api/channels/C3/memory-changes",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     headers.remove("x-csrf-token");
     let (status, _) = request(
         &app,
@@ -133,6 +182,8 @@ async fn plain_memory_dashboard_lists_empty_documents_without_leaking_channels(
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, history) = request(&app, &headers, "GET", changes, None).await;
+    assert_eq!(history["changes"].as_array().unwrap().len(), 1);
     let (status, doc) = request(&app, &headers, "GET", path, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(doc["revision"], 1);
@@ -214,6 +265,47 @@ async fn plain_memory_dm_is_verified_private_and_deduplicated(pool: PgPool) -> a
         direct_message(&app, &event(9, "U2", "D1", "Show memory.md")).await?,
         Some(format!("Your private MEMORY.md:\n\n{markdown}"))
     );
+    // A private document keeps no record that names its owner.
+    let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM memory_changes")
+        .fetch_one(&app.db)
+        .await?;
+    assert_eq!(recorded, 0);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn plain_memory_history_keeps_only_recent_changes(pool: PgPool) -> anyhow::Result<()> {
+    let app = crate::fixtures::app(pool).await;
+    sqlx::query("UPDATE workspace SET active=true")
+        .execute(&app.db)
+        .await?;
+    let scope = Scope::channel(&app, "C1").unwrap();
+    for revision in 0..HISTORY + 3 {
+        let mut tx = app.db.begin().await?;
+        let author = Author {
+            actor: "U2",
+            source: Source::Dashboard,
+            kind: "replace",
+        };
+        let text = format!("Note {revision}");
+        scope
+            .change_by(
+                &app,
+                &mut tx,
+                revision,
+                Change::Replace(&text),
+                Some(author),
+            )
+            .await
+            .unwrap();
+        tx.commit().await?;
+    }
+    let kept: (i64, i64, i64) =
+        sqlx::query_as("SELECT count(*),min(revision),max(revision) FROM memory_changes")
+            .fetch_one(&app.db)
+            .await?;
+    assert_eq!(kept, (HISTORY, 4, HISTORY + 3));
     Ok(())
 }
 

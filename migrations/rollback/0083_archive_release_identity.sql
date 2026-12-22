@@ -10,3 +10,8 @@ ALTER TABLE public.plugin_versions
 DROP INDEX public.plugin_versions_release_lookup;
 DROP TABLE public.plugin_release_sources;
 DROP FUNCTION public.hoot_archive_source_digest(text,text,jsonb);
+DO $$ BEGIN
+    IF to_regclass('_sqlx_migrations') IS NOT NULL THEN
+        DELETE FROM _sqlx_migrations WHERE version = 83;
+    END IF;
+END $$;

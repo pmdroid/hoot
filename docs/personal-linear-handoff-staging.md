@@ -34,6 +34,10 @@ after provider-confirmed attribution and never sends the Slack identity to Paws.
 5. Verify a signed Paws question or review-ready update routes by private DM, with a link to the originating Slack thread, to the original
    Hoot requester, not to the channel or another member. The webhook never grants approval,
    answers on behalf of the requester, or merges the change.
+   A requester who reconnects the same Linear account, as an expired grant
+   requires, keeps receiving these updates for issues handed off earlier.
+   After connecting a different Linear account, or with no personal grant,
+   Hoot discards them.
 
 An absent personal grant, unmatched destination, or missing/stale paired
 binding must not fall back to the shared credential. After an uncertain issue

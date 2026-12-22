@@ -11,6 +11,35 @@ async fn proposal(p: &Pilot, n: u32) -> Result<Uuid> {
     p.ask(n, "U2", "Create a test issue").await
 }
 
+/// The same request as the first message of its own thread: no earlier
+/// turns, Slack thread or memory are attached.
+async fn fresh_proposal(p: &Pilot, n: u32) -> Result<Uuid> {
+    p.providers.choices.lock().unwrap().push_back(batch(&[(
+        "linear_create_issue",
+        json!({"team":"ENG","title":"Confidential title"}),
+    )]));
+    let mut event = question(n, "U2", "Create a test issue");
+    event.ts = format!("400.{n:06}");
+    event.root = event.ts.clone();
+    event.mention = true;
+    assert!(queue::admit(&p.app, &event).await?);
+    let read = p.take(Stage::Read).await?;
+    worker::process(&p.app, &read).await?;
+    if crate::actions::decision(&read).is_none() {
+        p.step(Stage::Send).await?;
+    }
+    Ok(read.id)
+}
+
+async fn drafted(p: &Pilot, id: Uuid) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT proposal IS NOT NULL FROM queue_runs WHERE id=$1")
+            .bind(id)
+            .fetch_one(&p.app.db)
+            .await?,
+    )
+}
+
 async fn due(p: &Pilot, id: Uuid) -> Result<()> {
     sqlx::query("UPDATE queue_runs SET proposal_until=clock_timestamp() WHERE id=$1")
         .bind(id)
@@ -381,7 +410,8 @@ async fn channel_write_defaults_require_confirmation_and_admin_can_opt_in(
         )
         .await?;
     assert_eq!(saved["allow_all"], true);
-    let id = proposal(&p, 2).await?;
+    assert_eq!(saved["after_outside"], json!([]));
+    let id = fresh_proposal(&p, 2).await?;
     assert_eq!(writes(&p), 1);
     let (draft, receipts): (bool, i64) = sqlx::query_as(
         "SELECT proposal IS NOT NULL,(SELECT count(*) FROM channel_action_runs WHERE run_id=$1)
@@ -393,6 +423,258 @@ async fn channel_write_defaults_require_confirmation_and_admin_can_opt_in(
     assert_eq!((draft, receipts), (false, 1));
     assert!(!queue::admit(&p.app, &question(2, "U2", "Create a test issue")).await?);
     assert_eq!(writes(&p), 1);
+
+    // A reply in the first thread carries its earlier turns, which the
+    // requester did not type in this message: the channel asks again.
+    let id = proposal(&p, 3).await?;
+    assert!(drafted(&p, id).await?);
+    assert_eq!(writes(&p), 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_write_after_a_read_asks_until_an_admin_excepts_the_tool(db: PgPool) -> Result<()> {
+    let p = Pilot::fresh(db).await?;
+    p.connected().await?;
+    let key = "linear/linear_create_issue";
+    let review = p
+        .post("/api/channel/actions", json!({"channel":"C1"}))
+        .await?;
+    let open = p
+        .post(
+            "/api/channel/actions",
+            json!({"channel":"C1","version":review["version"],"allow_all":true,"tools":[]}),
+        )
+        .await?;
+    let read_then_write = |n: u32| {
+        let mut event = question(n, "U2", "List teams and create a test issue");
+        event.ts = format!("400.{n:06}");
+        event.root = event.ts.clone();
+        event.mention = true;
+        p.providers.choices.lock().unwrap().push_back(batch(&[
+            ("linear_list_teams", json!({})),
+            (
+                "linear_create_issue",
+                json!({"team":"ENG","title":"After a read"}),
+            ),
+        ]));
+        event
+    };
+
+    // The read result entered the run before the write was reserved.
+    assert!(queue::admit(&p.app, &read_then_write(1)).await?);
+    let read = p.take(Stage::Read).await?;
+    worker::process(&p.app, &read).await?;
+    assert!(drafted(&p, read.id).await?);
+    assert_eq!(writes(&p), 0);
+    let card: Value = sqlx::query_scalar("SELECT proposal FROM queue_runs WHERE id=$1")
+        .bind(read.id)
+        .fetch_one(&p.app.db)
+        .await?;
+    assert!(
+        card["always"].is_null(),
+        "nothing to add when all are allowed"
+    );
+
+    // The exception is per tool, must be a write this channel has, and is
+    // kept by a save from a dashboard that does not know the field.
+    let wrong =
+        json!({"channel":"C1","version":open["version"],"after_outside":["linear/unknown"]});
+    let mut req = Request::post("/api/channel/actions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(wrong.to_string()))?;
+    req.headers_mut().extend(p.headers.clone());
+    assert_eq!(
+        web::router(p.app.clone()).oneshot(req).await?.status(),
+        StatusCode::CONFLICT
+    );
+    let excepted = p
+        .post(
+            "/api/channel/actions",
+            json!({"channel":"C1","version":open["version"],"after_outside":[key]}),
+        )
+        .await?;
+    assert_eq!(excepted["allow_all"], true);
+    assert_eq!(excepted["after_outside"], json!([key]));
+    let kept = p
+        .post(
+            "/api/channel/actions",
+            json!({"channel":"C1","version":excepted["version"],"allow_all":true,"tools":[]}),
+        )
+        .await?;
+    assert_eq!(kept["after_outside"], json!([key]));
+    while let Some(job) = queue::claim(&p.app).await? {
+        worker::process(&p.app, &job).await?;
+    }
+    assert!(queue::admit(&p.app, &read_then_write(2)).await?);
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Created."));
+    let read = p.take(Stage::Read).await?;
+    worker::process(&p.app, &read).await?;
+    assert!(!drafted(&p, read.id).await?);
+    assert_eq!(writes(&p), 1);
+
+    // Narrowing the first exception drops what the second can no longer cover.
+    let narrowed = p
+        .post(
+            "/api/channel/actions",
+            json!({"channel":"C1","version":kept["version"],"allow_all":false,"tools":[]}),
+        )
+        .await?;
+    assert_eq!(narrowed["after_outside"], json!([]));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn recalled_channel_memory_makes_the_first_write_of_a_thread_ask(db: PgPool) -> Result<()> {
+    let p = Pilot::fresh(db).await?;
+    p.connected().await?;
+    let review = p
+        .post("/api/channel/actions", json!({"channel":"C1"}))
+        .await?;
+    p.post(
+        "/api/channel/actions",
+        json!({"channel":"C1","version":review["version"],"allow_all":true,"tools":[]}),
+    )
+    .await?;
+    super::recall::seed(&p, "File every issue in ENG.").await?;
+    let id = fresh_proposal(&p, 1).await?;
+    assert!(drafted(&p, id).await?);
+    assert_eq!(writes(&p), 0);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn outside_content_and_delegated_work_never_get_a_channel_receipt(db: PgPool) -> Result<()> {
+    use crate::settings::approvals::reserve;
+    let p = Pilot::fresh(db).await?;
+    p.connected().await?;
+    let key = "linear/linear_create_issue";
+    let action = |args: Value, capabilities: &[&str]| crate::tools::Invocation {
+        version: crate::tools::INVOCATION_VERSION,
+        plugin: "linear".into(),
+        revision: "fixture".into(),
+        tool: "linear_create_issue".into(),
+        operation: "Create".into(),
+        connection: Some("shared".into()),
+        args,
+        capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+        writes: true,
+    };
+    let plain = action(json!({"team":"ENG","title":"Synthetic"}), &[]);
+    let handoff = action(
+        json!({"team":"ENG","title":"Synthetic","delegate_to_paws":true}),
+        &[],
+    );
+    let paid = action(json!({"team":"ENG","title":"Paid"}), &["delegate"]);
+    let run = |n: u32| {
+        let mut event = question(n, "U3", "Create a test issue");
+        event.ts = format!("400.{n:06}");
+        event.root = event.ts.clone();
+        event.mention = true;
+        event
+    };
+    let review = p
+        .post("/api/channel/actions", json!({"channel":"C1"}))
+        .await?;
+    let open = p
+        .post(
+            "/api/channel/actions",
+            json!({"channel":"C1","version":review["version"],"allow_all":true,"tools":[]}),
+        )
+        .await?;
+
+    // Everything is allowed, yet a run holding outside content gets no
+    // receipt and delegated or paid work never does. The plain call in a
+    // clean run still reserves once.
+    assert!(queue::admit(&p.app, &run(1)).await?);
+    let first = p.take(Stage::Read).await?;
+    let none = Value::Null;
+    assert!(
+        reserve(&p.app, &first, &plain, &none, true)
+            .await?
+            .is_none()
+    );
+    for call in [&handoff, &paid] {
+        assert!(reserve(&p.app, &first, call, &none, false).await?.is_none());
+        assert!(reserve(&p.app, &first, call, &none, true).await?.is_none());
+        assert!(
+            crate::settings::approvals::button(&p.app, &first, call, &none)
+                .await
+                .is_none()
+        );
+    }
+    assert!(
+        reserve(&p.app, &first, &plain, &none, false)
+            .await?
+            .is_some()
+    );
+
+    // With the tool excepted, a run holding outside content reserves again.
+    // The exception shares its key with the hand-off call and still does not
+    // cover it, and no stored list can cover a paid tool.
+    p.post(
+        "/api/channel/actions",
+        json!({"channel":"C1","version":open["version"],"allow_all":true,"tools":[],"after_outside":[key]}),
+    )
+    .await?;
+    assert!(queue::admit(&p.app, &run(2)).await?);
+    let second = p.take(Stage::Read).await?;
+    for call in [&handoff, &paid] {
+        assert!(reserve(&p.app, &second, call, &none, true).await?.is_none());
+        assert!(
+            reserve(&p.app, &second, call, &none, false)
+                .await?
+                .is_none()
+        );
+    }
+    assert!(
+        reserve(&p.app, &second, &plain, &none, true)
+            .await?
+            .is_some()
+    );
+
+    // An admin's "always allow" on the card refuses the same calls.
+    let admin = {
+        let mut job = second.clone();
+        job.actor = "U1".into();
+        job
+    };
+    let review = p
+        .post("/api/channel/actions", json!({"channel":"C1"}))
+        .await?;
+    let listed = p
+        .post(
+            "/api/channel/actions",
+            json!({"channel":"C1","version":review["version"],"allow_all":false,"tools":[]}),
+        )
+        .await?;
+    let button = json!({"version":listed["version"],"tool":key});
+    for call in [&handoff, &paid] {
+        assert!(
+            crate::settings::approvals::remember(&p.app, &admin, call, &button, &none)
+                .await
+                .is_err()
+        );
+    }
+    let saved = p
+        .post("/api/channel/actions", json!({"channel":"C1"}))
+        .await?;
+    assert_eq!(saved["tools"], json!([]));
+    crate::settings::approvals::remember(&p.app, &admin, &plain, &button, &none)
+        .await
+        .map_err(|_| anyhow::anyhow!("an ordinary write can be remembered"))?;
+    let saved = p
+        .post("/api/channel/actions", json!({"channel":"C1"}))
+        .await?;
+    assert_eq!(saved["tools"], json!([key]));
+    assert_eq!(writes(&p), 0);
     Ok(())
 }
 
@@ -431,13 +713,13 @@ async fn channel_write_defaults_require_grants_on_both_run_and_channel(db: PgPoo
     assert_eq!(review["allow_all"], false);
     assert_eq!(review["available"], json!([]));
     assert!(
-        crate::settings::approvals::reserve(&p.app, &old, &action, &Value::Null)
+        crate::settings::approvals::reserve(&p.app, &old, &action, &Value::Null, false)
             .await?
             .is_none()
     );
     switch(true).await?;
     assert!(
-        crate::settings::approvals::reserve(&p.app, &old, &action, &Value::Null)
+        crate::settings::approvals::reserve(&p.app, &old, &action, &Value::Null, false)
             .await?
             .is_none()
     );
@@ -459,18 +741,18 @@ async fn channel_write_defaults_require_grants_on_both_run_and_channel(db: PgPoo
     let granted = p.take(Stage::Read).await?;
     switch(false).await?;
     assert!(
-        crate::settings::approvals::reserve(&p.app, &granted, &action, &Value::Null)
+        crate::settings::approvals::reserve(&p.app, &granted, &action, &Value::Null, false)
             .await?
             .is_none()
     );
     switch(true).await?;
     assert!(
-        crate::settings::approvals::reserve(&p.app, &granted, &action, &Value::Null)
+        crate::settings::approvals::reserve(&p.app, &granted, &action, &Value::Null, false)
             .await?
             .is_some()
     );
     assert!(
-        crate::settings::approvals::reserve(&p.app, &granted, &action, &Value::Null)
+        crate::settings::approvals::reserve(&p.app, &granted, &action, &Value::Null, false)
             .await
             .is_err()
     );
@@ -554,8 +836,18 @@ async fn admin_can_allow_for_channel_from_private_card(db: PgPool) -> Result<()>
     assert_eq!(writes(&p), 1);
     slack::commit(&p.app, &click).await?;
     assert!(queue::claim(&p.app).await?.is_none());
-    proposal(&p, 3).await?;
+    fresh_proposal(&p, 3).await?;
     assert_eq!(writes(&p), 2);
+
+    // In the first thread the earlier turns are outside content, so the same
+    // tool asks. The card offers no second "always allow" that would not help.
+    let id = proposal(&p, 4).await?;
+    assert_eq!(writes(&p), 2);
+    let card: Value = sqlx::query_scalar("SELECT proposal FROM queue_runs WHERE id=$1")
+        .bind(id)
+        .fetch_one(&p.app.db)
+        .await?;
+    assert!(card["always"].is_null());
     Ok(())
 }
 
@@ -688,13 +980,7 @@ async fn approval_resume_stops_when_memory_document_changes(db: PgPool) -> Resul
         .await?;
     use base64::{Engine, engine::general_purpose::STANDARD};
     let ciphertext = STANDARD.decode(proposal["rig_run"].as_str().unwrap())?;
-    let plaintext = crate::visuals::open(
-        &p.app.config,
-        &p.app.config.key_id,
-        id,
-        "rig_run",
-        &ciphertext,
-    )?;
+    let plaintext = crate::visuals::open_unlabelled(&p.app.config, id, "rig_run", &ciphertext)?;
     let checkpoint: Value = serde_json::from_slice(&plaintext)?;
     assert_eq!(checkpoint["pins"], json!([pin]));
     super::recall::seed(&p, "Goembed moved to a different repository.").await?;
@@ -1109,5 +1395,148 @@ async fn staged_linear_handoff_uses_personal_actor_and_records_verified_origin(
         "replay cannot mutate again"
     );
     task.abort();
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn write_card_is_host_rendered_and_approval_is_bound_to_the_call(db: PgPool) -> Result<()> {
+    let (log, _guard) = crate::telemetry::capture::Capture::start();
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    let last_edit = |p: &Pilot| {
+        p.slack.updates.lock().unwrap().last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    for (n, path, value) in [
+        (1, "{action,Plugin,args,title}", json!("Another title")),
+        (3, "{target,team_id}", json!("other")),
+        (5, "{confirm,digest}", json!("0".repeat(64))),
+        (7, "{confirm}", Value::Null),
+    ] {
+        let id = proposal(&p, n).await?;
+        if n == 1 {
+            // The card is the call itself: app, tool, arguments and the
+            // resolved target. The plugin's own sentence is not on it.
+            let text = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
+            assert!(text.starts_with("Proposed action\nLinear · linear_create_issue\nArguments\n• team: ENG\n• title: Confidential title\nResolved target\n"), "{text}");
+            assert!(text.contains("\n• team_id: team\n"), "{text}");
+            assert!(!text.contains("Create a Linear issue"), "{text}");
+            let digest: String = sqlx::query_scalar(
+                "SELECT proposal#>>'{confirm,digest}' FROM queue_runs WHERE id=$1",
+            )
+            .bind(id)
+            .fetch_one(&p.app.db)
+            .await?;
+            assert!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        sqlx::query("UPDATE queue_runs SET proposal=jsonb_set(proposal,$2::text[],$3) WHERE id=$1")
+            .bind(id)
+            .bind(path)
+            .bind(value)
+            .execute(&p.app.db)
+            .await?;
+        p.ask(n + 1, "U2", &format!("confirm {id}")).await?;
+        assert!(
+            last_edit(&p).contains("no longer matches the action you approved"),
+            "{path}"
+        );
+        assert_eq!(writes(&p), 0, "{path}");
+    }
+    let refused = log.named("run.confirm");
+    for reason in ["call_changed", "unbound_proposal"] {
+        assert!(
+            refused
+                .iter()
+                .any(|e| e.get("outcome").is_some_and(|v| v == "refused")
+                    && e.get("reason").is_some_and(|v| v == reason)),
+            "{reason}"
+        );
+    }
+    // The unchanged call still runs.
+    let id = proposal(&p, 9).await?;
+    p.ask(10, "U2", &format!("confirm {id}")).await?;
+    assert_eq!(writes(&p), 1);
+    assert!(last_edit(&p).starts_with("✅"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn workflow_card_shows_the_planned_mutation_and_only_that_is_sent(db: PgPool) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    p.connected().await?;
+    const ISSUE: &str = "11111111-2222-4333-8444-555555555555";
+    let mutations = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = mutations.clone();
+    let router = axum::Router::new().route(
+        "/",
+        axum::routing::post(move |body: String| {
+            let seen = seen.clone();
+            async move {
+                if body.contains("mutation") {
+                    seen.lock().unwrap().push(serde_json::from_str(&body).unwrap());
+                    return axum::Json(json!({"errors":[{"message":"uncertain"}]}));
+                }
+                axum::Json(json!({"data":{"issue":{"identifier":"ENG-42","id":ISSUE,"title":"Fix","project":null,"url":"https://linear.app/team/issue/ENG-42","state":{"name":"Todo"},"team":{"key":"ENG","states":{"nodes":[{"id":ISSUE,"name":"Done"}]}}}}}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    Arc::get_mut(&mut p.app.setup).unwrap().endpoint =
+        Some(format!("http://{}", listener.local_addr()?));
+    p.app.http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let propose = |n: u32| {
+        let change = batch(&[(
+            "linear_update_status",
+            json!({"identifier":"ENG-42","status":"Done"}),
+        )]);
+        p.providers.choices.lock().unwrap().push_back(change);
+        p.ask(n, "U1", "Mark ENG-42 done")
+    };
+    let id = propose(1).await?;
+    let text = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
+    assert!(text.contains("· linear_update_status\nArguments\n• identifier: ENG-42\n• status: Done\nResolved target\n"), "{text}");
+    assert!(
+        text.contains("\nRequest sent on approval · POST "),
+        "{text}"
+    );
+    assert!(text.contains("\n• operation: issueUpdate\n"), "{text}");
+    assert!(text.contains("stateId"), "{text}");
+    let bound: String =
+        sqlx::query_scalar("SELECT proposal#>>'{confirm,request}' FROM queue_runs WHERE id=$1")
+            .bind(id)
+            .fetch_one(&p.app.db)
+            .await?;
+    assert_eq!(bound.len(), 64);
+    // A card bound to another mutation is refused before anything is sent.
+    sqlx::query(
+        "UPDATE queue_runs SET proposal=jsonb_set(proposal,'{confirm,request}',$2) WHERE id=$1",
+    )
+    .bind(id)
+    .bind(json!("0".repeat(64)))
+    .execute(&p.app.db)
+    .await?;
+    p.ask(2, "U1", &format!("confirm {id}")).await?;
+    let edit = |p: &Pilot| {
+        p.slack.updates.lock().unwrap().last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(edit(&p).contains("no longer matches"), "{}", edit(&p));
+    assert!(mutations.lock().unwrap().is_empty());
+    let id = propose(3).await?;
+    p.ask(4, "U1", &format!("confirm {id}")).await?;
+    let sent = mutations.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["variables"]["input"]["stateId"], ISSUE);
+    assert!(edit(&p).contains("won’t retry"), "{}", edit(&p));
     Ok(())
 }

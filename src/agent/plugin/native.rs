@@ -1,4 +1,5 @@
-//! Native reviewed reads share the same Rig BM25 index as installed tools.
+//! Native reviewed reads and writes share the same Rig BM25 index as
+//! installed tools. A write is proposed through the host approval path.
 use super::*;
 use crate::{
     App, Job,
@@ -13,6 +14,25 @@ pub(super) struct Native {
     shape: schema::Shape,
     parameters: Value,
     scope: Scope,
+    /// An approved write on a grant whose write switch is on.
+    write: bool,
+}
+
+#[cfg(test)]
+impl Native {
+    pub(super) fn fixture(display: &str, name: &str, recent_priority: Option<usize>) -> Self {
+        let parameters = json!({"type":"object","properties":{},"additionalProperties":false});
+        Self {
+            display: display.into(),
+            name: name.into(),
+            recent_priority,
+            document: remote::rank::Document::new(display, name, "Search the web"),
+            shape: schema::Shape::compile(&parameters).unwrap(),
+            parameters,
+            scope: Default::default(),
+            write: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -69,7 +89,7 @@ impl Offer {
     }
 
     pub(in crate::agent) async fn load_native(&self, run: Arc<(App, Job)>) {
-        let Ok(Ok(Some((scope, display, tools)))) = tokio::time::timeout(
+        let Ok(Ok(Some(offered))) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             native_mcp_channel::offer(&run.0, &run.1),
         )
@@ -77,11 +97,21 @@ impl Offer {
         else {
             return;
         };
+        let native_mcp_channel::Offered {
+            scope,
+            display,
+            reads,
+            writes,
+        } = offered;
+        let tools = reads
+            .into_iter()
+            .map(|tool| (tool, false))
+            .chain(writes.into_iter().map(|tool| (tool, true)));
         let recent = native_mcp_channel::recent_tools(&run.0, &run.1, &scope).await;
         let Ok(mut native) = self.native.lock() else {
             return;
         };
-        for tool in tools {
+        for (tool, write) in tools {
             let Some(parameters) = native_tool_schema(&tool.input_schema) else {
                 continue;
             };
@@ -114,6 +144,7 @@ impl Offer {
                     shape,
                     parameters,
                     scope: scope.clone(),
+                    write,
                 }),
             );
         }
@@ -126,7 +157,12 @@ impl Offer {
     pub(super) fn native_effect(&self, name: &str, raw: &str) -> Option<Effect> {
         let selected = self.native.lock().ok()?.get(name)?.clone();
         let args = serde_json::from_str::<Arguments>(raw).ok()?.0;
-        selected.shape.check(&args).then_some(Effect::Read)
+        let effect = if selected.write {
+            Effect::Draft
+        } else {
+            Effect::Read
+        };
+        selected.shape.check(&args).then_some(effect)
     }
 
     pub(super) fn native_definitions(self: &Arc<Self>, dispatch: &Dispatch) -> rig::tool::ToolSet {
@@ -142,13 +178,43 @@ impl Offer {
                 continue;
             };
             let route = route.clone();
+            let schema = route.parameters.clone();
+            let offer = self.clone();
+            let run = ctx.scope.clone();
+            if route.write {
+                let description = format!(
+                    "Run the administrator-approved write {} / {}. It acts as the connection's shared account and may need the requester's confirmation.",
+                    route.display, route.name
+                );
+                let ctx = ctx.clone();
+                set.add_dynamic_tool(
+                    DynamicTool::new(tool_name, description, schema, move |args| {
+                        let (ctx, route, offer) = (ctx.clone(), route.clone(), offer.clone());
+                        Box::pin(async move {
+                            if !route.shape.check(&args) {
+                                return Err(ToolExecutionError::from_error(Failure::Model));
+                            }
+                            let call = route.scope.write(&route.name, args);
+                            let output = ctx.invoke(Action::Native(call)).await;
+                            // A write's answer is provider data too. Don't
+                            // chain it into another write or approval.
+                            offer
+                                .native_used
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                            output.map_err(ToolExecutionError::from_error)
+                        })
+                    })
+                    .with_annotations(ToolAnnotations {
+                        read_only_hint: Some(false),
+                        ..Default::default()
+                    }),
+                );
+                continue;
+            }
             let description = format!(
                 "Run the administrator-approved read {} / {}.",
                 route.display, route.name
             );
-            let schema = route.parameters.clone();
-            let offer = self.clone();
-            let run = ctx.scope.clone();
             set.add_dynamic_tool(
                 DynamicTool::new(tool_name, description, schema, move |args| {
                     let (run, route, offer) = (run.clone(), route.clone(), offer.clone());

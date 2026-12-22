@@ -19,7 +19,7 @@ pub(super) struct Record {
 // Bundle binds the workspace, plugin, revision and encryption key ID.
 // Include the sorted field set to reject partial records, even if a deleted
 // field was optional. Rust sorts the names independently of database collation.
-fn purpose(connection: &str, field: &str, names: &[&str]) -> Result<String> {
+pub(super) fn purpose(connection: &str, field: &str, names: &[&str]) -> Result<String> {
     Ok(serde_json::to_string(&(
         "plugin-fields/v1",
         connection,

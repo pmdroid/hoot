@@ -235,6 +235,11 @@ impl Mock {
     }
 }
 
+/// The label the host renders for a link the bundle returned.
+fn label(link: &str, g: &Grant) -> Option<String> {
+    scoped::citation(link, std::slice::from_ref(g))
+}
+
 fn named<'a>(log: &'a [String], prefix: &str) -> &'a str {
     log.iter().rev().find(|l| l.starts_with(prefix)).unwrap()
 }
@@ -356,6 +361,8 @@ async fn restricted_connections_see_only_their_project_and_environment() -> Resu
         summary.data["issues"][0],
         json!({"id":ISSUE,"title":"Type error","count":COUNT.to_string(),"citation":format!("https://acme.sentry.io/issues/{ISSUE}/?project={PROJECT}&environment=prod")})
     );
+    let row = summary.data["issues"][0]["citation"].as_str().unwrap();
+    assert_eq!(label(row, &w), Some(format!("Sentry #{ISSUE}")));
     assert_private_free(&summary.data);
     Ok(())
 }
@@ -382,6 +389,7 @@ async fn rig_tools_project_only_shareable_fields() -> Result<()> {
         summary.link,
         format!("https://acme.sentry.io/issues/?project={PROJECT}&environment=prod")
     );
+    assert_eq!(label(&summary.link, &w).as_deref(), Some("Sentry issues"));
     assert_eq!(
         window(named(
             &mock.log.lock().unwrap(),
@@ -412,6 +420,12 @@ async fn rig_tools_project_only_shareable_fields() -> Result<()> {
     assert_eq!(
         summary.link,
         format!("https://acme.sentry.io/issues/{ISSUE}/?project={PROJECT}&environment=prod")
+    );
+    // The host labels the link from reviewed data. The ID stays exact.
+    assert_eq!(label(&summary.link, &w), Some(format!("Sentry #{ISSUE}")));
+    assert_eq!(
+        label(&summary.link, &grant(false)),
+        label(&summary.link, &w)
     );
     assert_private_free(&summary.data);
 
@@ -501,6 +515,7 @@ async fn rig_tools_project_only_shareable_fields() -> Result<()> {
         summary.link,
         format!("https://acme.sentry.io/releases/?project={PROJECT}")
     );
+    assert_eq!(label(&summary.link, &w).as_deref(), Some("Sentry releases"));
     let url = named(
         &mock.log.lock().unwrap(),
         "/projects/acme/checkout/releases/",

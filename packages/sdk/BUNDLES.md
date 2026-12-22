@@ -57,7 +57,7 @@ Pin SHA-256 of **all archive bytes**, including the setup and skill revisions.
 Any content change requires a new digest and release. A worker must support
 ABI 1, SDK 0.1.x and every nested manifest version. During rolling upgrades
 keep the old digest available until eligible workers can serve the new one.
-To upgrade, pin the new SDK, refresh the lockfile, check its changelog and
+To upgrade, pin the new SDK, refresh the lockfile, check its
 schema versions, bump the plugin version and repeat the fixture and native
 checks. A new ABI or incompatible schema requires worker support first.
 
@@ -80,6 +80,15 @@ Both commands validate before loading the entry in bounded QuickJS and print
 the archive digest. They do not install, issue requests or enable a plugin.
 Keep reviewing code and destinations for every release, including changes to skill text.
 
+The Apps review screen lists, in full, every text of the package that reaches
+the model: the provider name, description and instructions, each tool's
+description, argument schema and result schema, and each skill's index line and
+guide. On an update or rollback each item is marked changed, added or removed
+against the installed version, with the previous text beside the proposed one.
+A write's confirmation card is written by Hoot from the call's arguments, not
+from the plugin's `presentation` or `summary` text, which Hoot shows at most as a
+labelled, unverified note.
+
 Set a unique npm name and keep the scaffold's files allowlist. Add
 `plugin.hoot.sig` to it for signed releases. Inspect the tarball, then
 publish that tarball and attach the identical files to a release.
@@ -95,6 +104,39 @@ gh release create v1.0.0 plugin.hoot plugin.hoot.sig --generate-notes
 The consumer needs only the prebuilt archive and an external trust anchor.
 Never run installation scripts to obtain a planner.
 
+### How a Hoot deployment checks the signature
+
+An operator can pin your public key for the publisher name your releases
+install under. Hoot then verifies `plugin.hoot.sig` against the exact bytes
+of `plugin.hoot` on every install and update, and refuses the archive when
+the check fails or the signature is missing. Send operators the base64
+encoding of `public.der` and its SHA-256 fingerprint over a channel they
+already trust, not inside the package.
+
+```sh
+base64 -w0 public.der
+sha256sum public.der
+```
+
+- **npm.** Hoot reads `plugin.hoot.sig` from the same tarball as
+  `plugin.hoot`. Keep both in the files allowlist. The publisher name is
+  `npm:` followed by the package name, for example `npm:@acme/hoot-queue`.
+- **Local upload and `hoot plugins`.** The admin supplies `plugin.hoot.sig`
+  beside the archive, so publish it wherever you publish `plugin.hoot`.
+- **Release assets.** Attach `plugin.hoot.sig` to the release as shown above.
+  Hoot does not read that asset from a release yet, so a deployment that
+  requires your signature installs the release as a local upload with both
+  files.
+
+The signature must be the raw 64-byte Ed25519 signature that the OpenSSL
+command above writes, not a PEM or base64 wrapping. Sign the archive you
+publish. For an archive with a configurable destination, the admin's choice
+is applied after the check, so the signature of the published file stays
+valid. Once a deployment has installed a signed release of your plugin it
+stops accepting unsigned ones, so keep signing every release. To rotate the
+key, give operators the new public key before the first release signed
+with it. They can trust both keys during the changeover.
+
 ## Running isolated plugins
 
 Use the same Hoot binary for the service and its children on each replica.
@@ -106,22 +148,82 @@ Allow process creation by the service and budget four additional processes per
 instance. Test the deployment under the service account and container profile
 with the pinned check-bundle command above. Unsupported platforms or failed
 sandbox setup reject execution, including embedded planner and schema checks.
-This can prevent startup. There is no in-process fallback.
+This can prevent startup. There is no in-process fallback. The service process
+itself never evaluates JavaScript: the engine is compiled into the child's
+entry point only and runs after the sandbox is installed.
 
 The parent verifies archive bytes against the PostgreSQL pin and loads
 reviewed Markdown as data. Each registration, ECMAScript check and planner
 step starts a fresh child. The child starts before service configuration or
-Tokio, with an empty environment, two private pipes and discarded stderr.
-It closes other descriptors, disables core dumps and privilege gains, and
-installs a syscall allowlist before reading input. It can use memory, clocks,
-randomness, synchronization, signal handling, pipe I/O and exit. It cannot
-open files, create sockets or processes, or execute another program.
+Tokio, with a single thread, an empty environment, two private pipes and
+discarded stderr. It applies every isolation layer below before reading
+input. It can use memory, clocks, randomness, synchronization, signal
+handling, pipe I/O and exit. It cannot open files, create sockets or
+processes, execute another program or map executable memory.
+
+### Isolation layers
+
+The child is jailed in layers, so that one layer failing does not leave
+plugin code with access to the host. These always apply. A child that cannot
+set one of them up exits before it reads input:
+
+- The kernel kills the child when the service thread that started it goes
+  away. The child is not dumpable, so it leaves no core file and other
+  processes of the service account cannot attach to it.
+- Every descriptor except the two pipes and stderr is closed, and the child
+  can never gain privileges.
+- The child holds no capabilities.
+- Resource limits: 256 MiB of address space, two CPU seconds, no new
+  descriptors, no file growth and no core file.
+- A syscall filter that allows 15 calls and answers every other call with an
+  error. Memory can be mapped readable and writable but never executable,
+  reads are limited to the request pipe, and writes to the reply pipe and
+  the discarded stderr. A call made for another architecture ends the child.
+
+These apply wherever the host offers them, and are set up before the filter:
+
+| Layer | Needs | What it adds |
+| --- | --- | --- |
+| `landlock` | [Landlock](https://docs.kernel.org/userspace-api/landlock.html), Linux 5.13 | Denies every file and directory access. From Landlock ABI 4 (Linux 6.7) it also denies TCP bind and connect, and from ABI 6 (Linux 6.12) abstract Unix sockets and signals that leave the child. |
+| `user_namespace` | Unprivileged [user namespaces](https://man7.org/linux/man-pages/man7/user_namespaces.7.html) | The child is in its own user namespace with no user or group mapped. Privileges count per user namespace, so nothing the child could hold there applies to the host. |
+| `network_namespace` | A user namespace, or a privileged service | The child's only network interface is a loopback that is down. |
+| `ipc_namespace`, `uts_namespace` | A user namespace, or a privileged service | The child shares no System V IPC, POSIX message queues or host name with the host. |
+| `exec_lock` | Linux 6.3 | The kernel itself refuses memory that is both writable and executable, and refuses to make existing memory executable. It cannot be switched off again. |
+
+A layer is left out only when the host says that it does not offer it: the
+kernel was built without it or is too old, Landlock is switched off at boot,
+or the host or its container profile refuses new namespaces to unprivileged
+processes or has reached its namespace limit. The child then runs with the
+remaining layers. Any other failure while setting up a layer makes the child
+exit before it reads input, and the step fails. No setting turns a layer
+off, and there is no setting yet that makes a missing layer fatal.
+
+To see which layers a host applies, run `hoot check`. It starts one jailed
+child that runs no plugin code and prints its answer, for example:
+
+```text
+Plugin worker isolation: seccomp, landlock (ABI 7), user_namespace, network_namespace, ipc_namespace, uts_namespace, exec_lock.
+Plugin worker isolation: seccomp, landlock (ABI 4), exec_lock; not available on this host: user_namespace, network_namespace, ipc_namespace, uts_namespace.
+```
+
+`hoot serve` logs the outcome once at startup as the `plugin.isolation`
+event and names any missing layer. Check it on every replica, under the
+service account and container profile that production uses. Namespaces
+need the same host settings as the
+[mockup renderer](https://github.com/pmdroid/hoot/blob/main/docs/slack.md#mockups-and-diagrams):
+Docker's default seccomp profile refuses them, and so does a systemd unit
+that sets `RestrictNamespaces`. Where AppArmor restricts unprivileged user
+namespaces, as Ubuntu 24.04 does by default, the child can get its user
+namespace without privileges in it, and the other three namespaces are
+then reported as missing.
 
 Protocol v1 uses one request and one reply per process. The header has a
-version byte, operation byte (1 for execution, 2 for registration), then
-two big-endian unsigned 32-bit lengths for UTF-8 source and JSON input
-(up to 2 MiB each). The two payloads follow, then EOF. Registration has
-zero input bytes. A reply contains version and status bytes followed by at
+version byte, operation byte (1 for execution, 2 for registration, 3 for an
+isolation report), then two big-endian unsigned 32-bit lengths for UTF-8
+source and JSON input (up to 2 MiB each). The two payloads follow, then EOF.
+Registration has zero input bytes. An isolation report has zero source and
+input bytes, runs no plugin code and replies with the layers the child
+applied. A reply contains version and status bytes followed by at
 most 256 KiB of JSON on success and EOF. Status 0 means success, 1 invalid
 output, 2 timeout and 3 exception. The host checks exit status, framing and
 result shape. Diagnostics omit payloads and exception text.
@@ -143,7 +245,30 @@ cannot guarantee honest summaries or prevent misuse of data within an
 approved operation. Review grants, schemas and outbound destinations.
 The kernel, host binary, loader, database and build pipeline are trusted.
 The sandbox does not cover kernel exploits, timing channels or author-side
-Bun builds. Never build uploaded TypeScript on a service host.
+Bun builds. The optional layers narrow what a flaw in one layer would
+expose. They do not change what is trusted, so keep the kernel patched.
+Never build uploaded TypeScript on a service host.
+
+### Link labels
+
+Hoot labels the links in a Slack reply from reviewed data. It never calls a
+bundle to label a link, and a planner returns only the link itself.
+
+For reads on a reviewed shared API-key connection, the host approval lists
+each link shape those reads may return, a label for it and the form of every
+value: a host name label, a canonical positive number or a plain name. Hoot
+matches the exact link text against those shapes without decoding it. Scope
+values in the link must equal the channel's live read grant, unless that
+grant covers all resources. Any other link under the reviewed domain stays
+plain text, and so does every such link when the channel has no live read
+grant for the plugin. These labels use only ASCII letters, digits, spaces and
+`#._-` and are at most 100 bytes. A new link shape or label is a host change
+that needs review.
+
+A shared `connection` declaration carries its own reviewed `citations` and
+`labels` templates, which the host fills in the same way. Its `patterns` are
+ECMAScript, so each pattern check runs in a fresh child like any other
+ECMAScript check.
 
 ## Hosted MCP servers
 
@@ -211,7 +336,7 @@ Hoot never replays a write to negotiate a version. Existing approved bundles
 pinned to `2026-07-28` continue using that revision without discovery.
 Rebuild and review the bundle to opt into negotiation.
 
-Hoot handles URL mode `elicitation/create` requests inside `input_required` and gateway errors with code `-32042` before the plugin receives a reply. Only HTTPS links on the reviewed API origins or OAuth authorization origin are allowed. Hoot shows up to four links privately to the Slack requester or in **Test connection**. Check the destination and remember that the connection is shared. In Slack, use **I’ve signed in** after login or configure [automatic completion checks](../../docs/installation.md#resume-slack-requests-after-mcp-login-0038). The host alone attaches the original opaque `requestState` and keyed `inputResponses` to an unchanged request. Plugins must never supply these fields. Writes require a valid original approval and gateway state. Hoot supports one continuation per request. Legacy errors, writes without state and dashboard tests require a fresh request or retest. Hoot never opens login URLs or collects form data.
+Hoot handles URL mode `elicitation/create` requests inside `input_required` and gateway errors with code `-32042` before the plugin receives a reply. Only HTTPS links on the reviewed API origins or OAuth authorization origin are allowed. Hoot shows up to four links privately to the Slack requester or in **Test connection**. Check the destination and remember that the connection is shared. In Slack, use **I’ve signed in** after login or configure [automatic completion checks](../../docs/installation.md#resume-slack-requests-after-mcp-login). The host alone attaches the original opaque `requestState` and keyed `inputResponses` to an unchanged request. Plugins must never supply these fields. Writes require a valid original approval and gateway state. Hoot supports one continuation per request. Legacy errors, writes without state and dashboard tests require a fresh request or retest. Hoot never opens login URLs or collects form data.
 
 ### Connect an MCP gateway
 
@@ -269,19 +394,36 @@ available. Building, inspecting and installing bundles never register a client.
 
 ## Trusted MCP reads
 
-Hoot treats a generic MCP call as a read by default when the gateway lists that tool with `annotations.readOnlyHint: true` during the current run. Hoot counts the call against the read budget, uses read retries and includes its result as evidence. No approval or write receipt is required. The dispatcher still needs a channel write grant. Only connect gateways you trust to describe side effects accurately. A false annotation can cause a write to run without approval or be retried.
+Hoot treats a generic MCP call as a read only when someone reviewed that remote tool as a read and the gateway lists it during the current run. A reviewed read counts against the read budget, uses read retries and includes its result as evidence. No approval or write receipt is required. The dispatcher still needs a channel write grant.
 
-For nested calls, automatic discovery requires one read-only selector whose output schema declares a string `query_id` and a `tools` array, and one dispatcher whose input schema declares string `tool_name` and `query_id` fields. The selector must return the matching tool in `result.structuredContent.tools` with `annotations.readOnlyHint: true`. Unverified calls follow the channel's normal approval rules.
+A server annotation is advice. `annotations.readOnlyHint: true` alone never makes a call a read. A tool that reports `readOnlyHint: false` or `destructiveHint: true` asks for confirmation even when it was reviewed. There are two reviewed lists:
 
-To restrict a plugin to a specific endpoint or explicitly pair a dispatcher with a selector, set this variable on each worker and restart Hoot.
+- An administrator marks tools read-only in **Apps** when approving the connection's tool catalog (see [Reviewed reads](#reviewed-reads)). This covers shared API-key connections. The tool's description, schemas and hints must still match what was reviewed.
+- The operator lists remote tool names under `reads` in `HOOT_MCP_READS`. Use this for connections the dashboard review cannot reach and for tools a selector recommends.
+
+To list reviewed reads, pin a plugin to a specific endpoint or explicitly pair a dispatcher with a selector, set this variable on each worker and restart Hoot.
 
 ```sh
-HOOT_MCP_READS='{"sample":{"endpoint":"https://api.example.com/mcp/sample","selectors":{"Example_UseTool":"Example_SelectTools"}}}'
+HOOT_MCP_READS='{"sample":{"endpoint":"https://api.example.com/mcp/sample","reads":["Example_SelectTools","Example_ListItems"],"selectors":{"Example_UseTool":"Example_SelectTools"}}}'
 ```
 
 Hoot checks the exact plugin, endpoint and connection against the broker’s own observation of `tools/list`. Use the remote name in `args.name`. Hoot checks the outgoing request again. Text in a prompt or tool description cannot authorize a read.
 
-For a pinned gateway, the `selectors` map replaces automatic pairing and binds a nested dispatcher to its read-only recommendation tool. The latter must return `result.structuredContent` with a string `query_id` and a `tools` array. An item needs `name` or `tool_name` and explicit `read_only: true` or `annotations.readOnlyHint: true`. The call must match both the inner tool and query ID in `arguments`. Without this evidence normal approval rules apply, even to a name like `Gmail.ListEmails`.
+For nested calls, automatic discovery pairs one selector whose output schema declares a string `query_id` and a `tools` array with one dispatcher whose input schema declares string `tool_name` and `query_id` fields. For a pinned gateway, the `selectors` map replaces automatic pairing and binds a nested dispatcher to its recommendation tool. The selector must be a reviewed read and return `result.structuredContent` with a string `query_id` and a `tools` array. An item needs `name` or `tool_name`. A nested call is a read only when `reads` lists the inner tool, the item does not report `read_only: false`, `readOnlyHint: false` or `destructiveHint: true`, and the call matches both the inner tool and query ID in `arguments`. Otherwise normal approval rules apply, even to a name like `Gmail.ListEmails`.
+
+Upgrading: earlier versions trusted `readOnlyHint: true` without a review. After upgrading, such tools ask for confirmation until an administrator marks them read-only or the operator adds them to `reads`.
+
+### Reviewed reads
+
+An administrator's approval of a tool catalog is the read list for that connection's generic MCP dispatcher. A call through it skips the write confirmation only when all of these hold:
+
+- the tool is marked read-only in the current approval, or the operator listed it under `reads` in `HOOT_MCP_READS`;
+- the broker listed the tool in this run from the same endpoint and shared connection, and its description, schemas and hints still match what was reviewed;
+- the server does not report the tool as not read-only or destructive.
+
+A server hint can only withdraw a reviewed read. It never makes one. Every other call follows the channel's normal approval rules. Hoot loads the approval when a run starts and checks that it is still current before each such read, so revoking it takes effect on the next call.
+
+Upgrade note: earlier versions treated a tool as a read when the server set `readOnlyHint: true`. After upgrading, those tools ask for confirmation until an administrator marks them read-only or the operator lists them.
 
 ### Result length and discovery
 

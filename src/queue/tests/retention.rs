@@ -215,3 +215,76 @@ async fn authentication_binds_ciphertext_to_the_logical_turn(db: PgPool) -> Resu
     assert!(history(&app, &ask(&app, "5.0").await?).await.is_err());
     Ok(())
 }
+
+async fn audit_marks(app: &App) -> Result<Vec<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT actor FROM audit_log WHERE action='retention_test' ORDER BY id")
+            .fetch_all(&app.db)
+            .await?,
+    )
+}
+
+async fn audit_rows_aged(app: &App, days: &[i32]) -> Result<()> {
+    for age in days {
+        sqlx::query(
+            "INSERT INTO audit_log(team_id,actor,action,created_at)
+             VALUES('T1',$1,'retention_test',now()-$2*interval '1 day')",
+        )
+        .bind(format!("{age}d"))
+        .bind(age)
+        .execute(&app.db)
+        .await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn audit_rows_expire_after_the_configured_period(db: PgPool) -> Result<()> {
+    let mut app = active(db).await?;
+    sqlx::query("DELETE FROM audit_log")
+        .execute(&app.db)
+        .await?;
+    audit_rows_aged(&app, &[400, 181, 181, 179, 31, 10, 0]).await?;
+    assert_eq!(app.config.audit_days, 180);
+    cleanup(&app).await?;
+    assert_eq!(audit_marks(&app).await?, ["179d", "31d", "10d", "0d"]);
+
+    // An explicit zero keeps every row.
+    Arc::get_mut(&mut app.config).unwrap().audit_days = 0;
+    cleanup(&app).await?;
+    assert_eq!(audit_marks(&app).await?.len(), 4);
+
+    Arc::get_mut(&mut app.config).unwrap().audit_days = 30;
+    cleanup(&app).await?;
+    assert_eq!(audit_marks(&app).await?, ["10d", "0d"]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn audit_expiry_is_batched_and_keeps_recent_rows(db: PgPool) -> Result<()> {
+    let app = active(db).await?;
+    async fn expire(app: &App, days: i32, batch: i32) -> Result<i64> {
+        Ok(sqlx::query_scalar("SELECT hoot_expire_audit_log($1,$2)")
+            .bind(days)
+            .bind(batch)
+            .fetch_one(&app.db)
+            .await?)
+    }
+    sqlx::query("DELETE FROM audit_log")
+        .execute(&app.db)
+        .await?;
+    audit_rows_aged(&app, &[200, 200, 200, 200, 200, 31, 29, 0]).await?;
+    // Each pass removes at most its batch, oldest first.
+    assert_eq!(expire(&app, 180, 2).await?, 2);
+    assert_eq!(expire(&app, 180, 2).await?, 2);
+    assert_eq!(expire(&app, 180, 0).await?, 1);
+    assert_eq!(expire(&app, 180, 2).await?, 0);
+    assert_eq!(audit_marks(&app).await?, ["31d", "29d", "0d"]);
+    // No requested period reaches rows younger than 30 days.
+    assert_eq!(expire(&app, 0, 100).await?, 1);
+    assert_eq!(expire(&app, -5, 100).await?, 0);
+    assert_eq!(audit_marks(&app).await?, ["29d", "0d"]);
+    Ok(())
+}

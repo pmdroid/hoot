@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { ApiError } from "./api";
 import { SearchField, StatusPill } from "./controls";
 import { nativeId } from "./McpOAuthApps";
@@ -49,6 +49,21 @@ function approvalReceipt(input: unknown, revision: number): Receipt | null {
 }
 
 type Load = { receipt: Receipt | null } | { error: "unavailable" | "failed" };
+
+// The server validates the policy; the client only checks it is a JSON object.
+function connectionPolicy(text: string): object | undefined {
+  if (!text.trim()) return undefined;
+  const value: unknown = JSON.parse(text);
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error("Connection policy must be a JSON object");
+  return value;
+}
+
+function policyEntries(value: unknown): number {
+  const tools =
+    value && typeof value === "object" ? (value as { tools?: unknown }).tools : undefined;
+  return tools && typeof tools === "object" ? Object.keys(tools).length : 0;
+}
 
 export function McpCatalogReview({
   path,
@@ -194,14 +209,15 @@ export function McpCatalogReview({
         <Selection
           key={preview.fingerprint}
           preview={preview}
-          onApprove={(selection, read_only) => {
+          onApprove={(selection, read_only, policy) => {
             setNotice("");
             void write(async () => {
-              const response = await request<{ approval: unknown }>(path, {
+              const response = await request<{ approval: unknown; policy?: unknown }>(path, {
                 revision,
                 fingerprint: preview.fingerprint,
                 selection,
                 read_only,
+                ...(policy ? { policy } : {}),
               });
               const saved = approvalReceipt(response.approval, revision);
               const count =
@@ -213,9 +229,21 @@ export function McpCatalogReview({
                 saved.read_count !== read_only.length
               )
                 throw new Error("Unexpected catalog approval receipt");
+              const entries = policyEntries(response.policy);
+              if (policy && entries !== policyEntries(policy))
+                throw new Error("Unexpected connection policy receipt");
               setLoaded({ receipt: saved });
-              setNotice("Tool access saved. No channel access was granted.");
-            }).catch(fail);
+              setNotice(
+                entries
+                  ? `Tool access and a connection policy for ${entries} ${entries === 1 ? "entry" : "entries"} saved. No channel access was granted.`
+                  : "Tool access saved. No channel access was granted.",
+              );
+            }).catch((error: unknown) => {
+              // Keep the reviewed form so the policy can be corrected.
+              if (policy && error instanceof ApiError && error.status === 400)
+                setNotice("Tool access wasn’t saved. " + error.message);
+              else fail(error);
+            });
           }}
         />
       )}
@@ -230,13 +258,16 @@ function Selection({
   onApprove,
 }: {
   preview: ReviewedPreview;
-  onApprove: (selection: CatalogSelection, reads: string[]) => void;
+  onApprove: (selection: CatalogSelection, reads: string[], policy?: object) => void;
 }) {
   const { busy } = useDashboard();
   const [included, setIncluded] = useState<string[]>(() => [...preview.names]);
   const [reads, setReads] = useState<string[]>([]);
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(12);
+  const [policyText, setPolicyText] = useState("");
+  const [policyError, setPolicyError] = useState("");
+  const policyId = useId();
   const count = included.length;
   const needle = query.trim().toLowerCase();
   const matches = preview.names.filter((name) => name.toLowerCase().includes(needle));
@@ -249,11 +280,20 @@ function Selection({
       className="stack"
       onSubmit={(event) => {
         event.preventDefault();
-        if (!busy && count)
-          onApprove(
-            count === preview.names.length ? { mode: "all" } : { mode: "subset", names: included },
-            reads,
-          );
+        if (busy || !count) return;
+        let policy: object | undefined;
+        try {
+          policy = connectionPolicy(policyText);
+        } catch {
+          setPolicyError("Enter the connection policy as a JSON object, or leave it empty.");
+          return;
+        }
+        setPolicyError("");
+        onApprove(
+          count === preview.names.length ? { mode: "all" } : { mode: "subset", names: included },
+          reads,
+          policy,
+        );
       }}
     >
       <fieldset className="stack" disabled={busy}>
@@ -316,6 +356,31 @@ function Selection({
             <button className="button mcp-back" type="button" onClick={() => setLimit(limit + 12)}>
               Show more tools
             </button>
+          )}
+        </div>
+        <div className="stack">
+          <label htmlFor={policyId}>Connection policy (JSON, optional)</label>
+          <small id={policyId + "-help"}>
+            Pin arguments and shape results for read-only tools. Keys are "*" or a tool marked
+            read-only. Changing the policy later needs a new approval.
+          </small>
+          <textarea
+            id={policyId}
+            aria-invalid={policyError ? true : undefined}
+            aria-describedby={policyId + "-help" + (policyError ? " " + policyId + "-error" : "")}
+            value={policyText}
+            placeholder='{"tools": {"*": {"result": {"reject_binary": true}}}}'
+            rows={6}
+            spellCheck={false}
+            onChange={(event) => {
+              setPolicyText(event.currentTarget.value);
+              setPolicyError("");
+            }}
+          />
+          {policyError && (
+            <small className="field-error" id={policyId + "-error"} role="alert">
+              {policyError}
+            </small>
           )}
         </div>
         <button className="button primary mcp-back" disabled={!count}>

@@ -12,7 +12,9 @@ pub(crate) mod broker;
 mod channels;
 pub mod config;
 pub(crate) mod diag;
+mod egress;
 mod images;
+pub mod keyring;
 mod limits;
 mod mcp_skill_store;
 mod notes;
@@ -20,12 +22,14 @@ mod plan;
 mod plugins;
 #[doc(hidden)]
 pub use plugins::plugin_worker;
+pub use plugins::{Isolation, isolation as plugin_isolation};
 mod recall;
 pub mod registry;
+pub mod rekey;
 mod review;
 pub use agent::plugin::archive;
 mod notification_setup;
-mod paws_links;
+mod oauth_flow;
 pub mod paws_webhooks;
 pub mod policy;
 pub mod providers;
@@ -54,11 +58,12 @@ pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!();
 #[derive(Clone)]
 pub struct App {
     pub(crate) registry: Arc<registry::Cache>,
-    pub(crate) paws_notifications: Option<Arc<paws_webhooks::Settings>>,
-    pub(crate) work_ready: Arc<tokio::sync::Notify>,
+    pub(crate) work_ready: Arc<queue::events::Wake>,
     pub db: PgPool,
     pub config: Arc<Config>,
     pub http: reqwest::Client,
+    /// For destinations chosen by a plugin or an admin. Reaches only public addresses.
+    pub(crate) egress: egress::Client,
     #[cfg(test)]
     pub(crate) broker_endpoint: Option<String>,
     pub slack: Arc<dyn Slack>,
@@ -71,6 +76,8 @@ pub struct App {
     pub setup: Arc<settings::setup::Setup>,
     /// The reviewed tool manifest compiled into this binary.
     pub(crate) tools: Arc<agent::Catalog>,
+    /// Limits sign-in requests before they reach the database.
+    pub(crate) sign_in: Arc<auth::SignIn>,
 }
 
 impl App {
@@ -94,7 +101,6 @@ impl App {
         Ok(Self {
             registry: Arc::default(),
             work_ready: Arc::default(),
-            paws_notifications: paws_webhooks::Settings::load()?.map(Arc::new),
             db,
             slack: Arc::new(slack::new(http.clone(), config.clone())),
             providers: Arc::new({
@@ -104,6 +110,7 @@ impl App {
             }),
             config,
             http,
+            egress: egress::Client::new()?,
             #[cfg(test)]
             broker_endpoint: None,
             policy: Arc::new(TeamPolicy),
@@ -111,6 +118,7 @@ impl App {
             renderer: Arc::new(artifacts::Chromium::default()),
             setup: Arc::new(settings::setup::Setup::bundled()?),
             tools,
+            sign_in: Arc::default(),
         })
     }
 }
@@ -122,6 +130,13 @@ pub fn check_renderer(app: &App) {
     tokio::spawn(async move {
         let _ = renderer.check().await;
     });
+}
+
+/// Log in the background which kernel layers isolate plugin workers on this
+/// host. A host that offers fewer layers keeps running plugins and says so.
+pub fn check_plugin_isolation() {
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || span.in_scope(plugins::report_isolation));
 }
 
 /// Installation changes invalidate outstanding work without reopening the owner claim.
@@ -176,5 +191,32 @@ pub async fn audit(
         .bind(action)
         .execute(&mut **tx)
         .await?;
+    Ok(())
+}
+
+/// Rows removed per cleanup pass, so one pass never holds a long delete.
+const AUDIT_EXPIRY_BATCH: i32 = 2000;
+
+/// Removes one bounded batch of audit rows older than the configured period.
+/// The runtime role can only append to the audit trail, so a database
+/// function deletes on its behalf and keeps its own minimum age.
+pub(crate) async fn expire_audit(app: &App) -> Result<()> {
+    let days = app.config.audit_days;
+    if days == 0 {
+        return Ok(());
+    }
+    let count: i64 = sqlx::query_scalar("SELECT hoot_expire_audit_log($1,$2)")
+        .bind(days)
+        .bind(AUDIT_EXPIRY_BATCH)
+        .fetch_one(&app.db)
+        .await?;
+    if count > 0 {
+        tracing::info!(
+            event = "audit.retention",
+            outcome = "expired",
+            count,
+            "audit rows past the retention period were removed"
+        );
+    }
     Ok(())
 }

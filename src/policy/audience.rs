@@ -1,4 +1,7 @@
 //! Slack membership only. Grants, leases and connection revisions stay live.
+//! A successful check is reused for 30 seconds within one lease, so a member
+//! removed mid-request keeps that request's reads for up to that long. This is
+//! deliberate; docs/slack.md tells admins under Removing someone from a channel.
 use super::{App, Job};
 use crate::{
     diag::{Class, Fault},

@@ -239,6 +239,11 @@ args!(Wait {
 fn wait_seconds(_: &mut rig::schemars::SchemaGenerator) -> rig::schemars::Schema {
     rig::schemars::json_schema!({"type":"integer","minimum":1,"maximum":60})
 }
+args!(Memory {
+    /// The MEMORY.md revision the drafted change was made from. The change
+    /// itself stays encrypted in the proposal target.
+    revision: i64
+});
 /// Version of [`Invocation`]. `packages/sdk/index.ts` exports the same value.
 pub const INVOCATION_VERSION: u32 = 1;
 
@@ -291,6 +296,62 @@ impl Invocation {
     }
 }
 
+/// The reviewed capability a write tool declares when it starts work in
+/// another agent or spends money.
+pub const DELEGATE: &str = "delegate";
+
+/// Whether a reviewed tool declaration starts paid or delegated work.
+pub(crate) fn delegated(capabilities: &[String]) -> bool {
+    capabilities.iter().any(|c| c == DELEGATE)
+}
+
+impl Invocation {
+    /// Starts paid work or hands work to another agent: the declaration says
+    /// so, or the call asks for the Paws hand-off. The requester confirms
+    /// such a call every time, whatever the channel lets run without asking.
+    pub fn delegates(&self) -> bool {
+        delegated(&self.capabilities)
+            || !matches!(
+                self.args.get("delegate_to_paws"),
+                None | Some(serde_json::Value::Null | serde_json::Value::Bool(false))
+            )
+    }
+}
+
+/// Version of [`NativeWrite`].
+pub const NATIVE_WRITE_VERSION: u32 = 1;
+
+/// One call to a write tool of an approved native MCP catalog. It runs as
+/// the connection's shared account and is bound to the exact channel grant,
+/// catalog approval, connection revision, catalog fingerprint, tool and
+/// arguments. The host checks every field again against the live grant
+/// before it previews, confirms or runs the write.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeWrite {
+    pub version: u32,
+    pub grant: uuid::Uuid,
+    pub approval: uuid::Uuid,
+    pub connection: uuid::Uuid,
+    pub revision: i64,
+    pub fingerprint: String,
+    pub tool: String,
+    pub args: serde_json::Value,
+}
+
+impl NativeWrite {
+    /// Shape only. The live grant and sealed approval decide the rest.
+    pub fn valid(&self) -> bool {
+        self.version == NATIVE_WRITE_VERSION
+            && self.revision > 0
+            && crate::broker::mcp::tool_name(&self.tool)
+            && self.fingerprint.len() == 64
+            && self.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+            && self.args.is_object()
+            && serde_json::to_vec(&self.args).is_ok_and(|bytes| bytes.len() <= 16 * 1024)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Action {
     SlackSearch(Search),
@@ -311,10 +372,15 @@ pub enum Action {
     Check(Check),
     /// A bounded pause inside the current turn.
     Wait(Wait),
+    /// A change the model drafted for this channel's MEMORY.md. Always a
+    /// proposal: only the requester's approval saves it.
+    Memory(Memory),
     /// One picture from the workspace's image model. Never a proposal.
     Image(Picture),
     /// A manifest tool dispatched without a provider binding.
     Plugin(Invocation),
+    /// An approved native MCP write. Never offered to scheduled runs.
+    Native(NativeWrite),
 }
 impl Action {
     pub fn provider(&self) -> &'static str {
@@ -334,15 +400,18 @@ impl Action {
             | Self::Review(_)
             | Self::Check(_)
             | Self::Wait(_)
+            | Self::Memory(_)
             | Self::Image(_) => "local",
             Self::Plugin(_) => "plugin",
+            Self::Native(_) => "native_mcp",
         }
     }
     pub fn preview(&self) -> bool {
         matches!(self, Self::Plugin(i) if i.writes)
+            || matches!(self, Self::Native(_))
             || matches!(self,Self::Manage(m) if m.operation=="disconnect")
             || matches!(self, Self::Project(p) if p.change!=Change::Inspect)
-            || matches!(self, Self::Schedule(_))
+            || matches!(self, Self::Schedule(_) | Self::Memory(_))
             || matches!(self, Self::Behavior(m) if m.mode != "inspect")
     }
     pub fn valid(&self) -> bool {
@@ -361,6 +430,7 @@ impl Action {
             Self::Review(request) => request.valid(),
             Self::Check(check) => check.valid(),
             Self::Wait(wait) => (1..=crate::agent::wait::MAX_SECONDS).contains(&wait.seconds),
+            Self::Memory(m) => (0..9_007_199_254_740_991).contains(&m.revision),
             Self::Image(picture) => picture.valid(),
             Self::Schedule(s) => text(&s.prompt, 500) && s.at.as_ref().is_none_or(|v| text(v, 48)),
             Self::Mockup(h) => h.problem().is_none(),
@@ -379,6 +449,61 @@ impl Action {
             }
             Self::SlackSearch(a) => text(&a.query, 100),
             Self::Plugin(i) => i.valid(),
+            Self::Native(w) => w.valid(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn call(capabilities: &[&str], args: Value) -> Invocation {
+        Invocation {
+            version: INVOCATION_VERSION,
+            plugin: "sample".into(),
+            revision: "0".repeat(64),
+            tool: "sample_write".into(),
+            operation: "write".into(),
+            connection: None,
+            args,
+            capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+            writes: true,
+        }
+    }
+
+    #[test]
+    fn paid_and_delegated_calls_are_recognized_from_reviewed_fields() {
+        assert!(!call(&["writer"], json!({"title":"Plain"})).delegates());
+        assert!(!call(&["writer"], json!({"delegate_to_paws":false})).delegates());
+        assert!(!call(&["writer"], json!({"delegate_to_paws":null})).delegates());
+        assert!(call(&["writer"], json!({"delegate_to_paws":true})).delegates());
+        // Anything but an explicit no counts, whatever a schema lets through.
+        assert!(call(&["writer"], json!({"delegate_to_paws":"yes"})).delegates());
+        assert!(call(&["sample", DELEGATE], json!({})).delegates());
+        // Text a plugin wrote for the model never decides this.
+        assert!(!call(&["writer"], json!({"title":"delegate a billable agent"})).delegates());
+    }
+
+    /// The shipped coding-agent extension must keep declaring its billable
+    /// launches, or they would fall back to the channel's ordinary policy.
+    #[test]
+    fn the_shipped_agent_extension_declares_its_launches() {
+        let archive: Value =
+            serde_json::from_str(include_str!("../extensions/cursor/plugin.hoot")).unwrap();
+        let tools: Vec<&Value> = archive["manifest.json"]["tools"]["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|p| p["tools"].as_array().unwrap())
+            .collect();
+        for operation in ["launch", "followup"] {
+            let tool = tools.iter().find(|t| t["operation"] == operation).unwrap();
+            let capabilities: Vec<String> =
+                serde_json::from_value(tool["capabilities"].clone()).unwrap();
+            assert_eq!(tool["access"], "write", "{operation}");
+            assert!(delegated(&capabilities), "{operation}");
         }
     }
 }

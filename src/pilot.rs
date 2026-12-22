@@ -17,8 +17,12 @@ mod channel_behavior;
 mod checkpoints;
 mod hosted_mcp;
 mod idle;
+mod mcp_reads;
 mod plans;
+mod privileges;
 mod projects;
+mod queue_budgets;
+mod rekey;
 mod reviews;
 mod scenario;
 mod signals;
@@ -588,6 +592,10 @@ async fn embedded_dashboard_starts_at_slack_sign_in(db: PgPool) -> Result<()> {
                 .contains("frame-ancestors 'none'")
         );
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            response.headers()[header::STRICT_TRANSPORT_SECURITY],
+            "max-age=31536000"
+        );
         let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024).await?;
         assert!(!bytes.is_empty());
         if path == "/" {
@@ -607,6 +615,20 @@ async fn embedded_dashboard_starts_at_slack_sign_in(db: PgPool) -> Result<()> {
         .oneshot(Request::post("/api/settings/pause").body(Body::empty())?)
         .await?;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    // Refusals and unknown paths carry the same headers as pages.
+    assert_eq!(
+        res.headers()[header::STRICT_TRANSPORT_SECURITY],
+        "max-age=31536000"
+    );
+    let res = router
+        .clone()
+        .oneshot(Request::get("/no-such-page").body(Body::empty())?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        res.headers()[header::STRICT_TRANSPORT_SECURITY],
+        "max-age=31536000"
+    );
     let res = router
         .oneshot(Request::get("/auth/slack").body(Body::empty())?)
         .await?;
@@ -649,12 +671,10 @@ fn registered_routes() -> Vec<String> {
                     continue;
                 }
                 let first = registration.split(',').next().unwrap_or_default().trim();
-                let route = match (first.split('"').nth(1), first) {
-                    (Some(literal), _) => literal,
-                    (None, "CONNECT") => "/auth/paws/connect",
-                    (None, "ACCOUNT") => "/auth/paws/account",
-                    (None, other) => panic!(
-                        "{}: write the route path {other:?} as a string literal so the login sweep can read it",
+                let route = match first.split('"').nth(1) {
+                    Some(literal) => literal,
+                    None => panic!(
+                        "{}: write the route path {first:?} as a string literal so the login sweep can read it",
                         path.display()
                     ),
                 };
@@ -733,15 +753,13 @@ async fn nothing_but_the_sign_in_surface_answers_without_a_login(db: PgPool) -> 
         }
     }
     // The sweep really reached the dashboard, including routes whose own
-    // handler parses a body or names its path through a constant.
+    // handler parses a body.
     for route in [
         "/api/settings",
         "/api/admins",
         "/api/channels/{id}",
         "/api/channels/{channel}/memory-document",
         "/api/apps/installs",
-        "/auth/paws/account",
-        "/auth/paws/unlink",
     ] {
         assert!(refused.contains(route), "{route} was not swept");
     }
@@ -756,10 +774,9 @@ async fn nothing_but_the_sign_in_surface_answers_without_a_login(db: PgPool) -> 
     let session: Value = serde_json::from_slice(&to_bytes(response.into_body(), 2048).await?)?;
     assert_eq!(session, json!({"role":"anonymous","team_id":"T1"}));
     // Sign-in and OAuth return pages only send such a caller back or refuse.
-    for route in routes
-        .iter()
-        .filter(|route| route.starts_with("/auth/") && route.ends_with("/callback"))
-    {
+    let paired = format!("/auth/{}/callback", crate::providers::connection::id());
+    assert!(auth::public_route(&paired), "{paired}");
+    for route in auth::CALLBACKS.iter().copied().chain([paired.as_str()]) {
         let path = concrete(route);
         let response = router
             .clone()
@@ -776,6 +793,75 @@ async fn nothing_but_the_sign_in_surface_answers_without_a_login(db: PgPool) -> 
             assert!(!cookie.to_str()?.contains("hoot-session"), "{path}");
         }
     }
+    Ok(())
+}
+
+/// The return pages that answer without a login are the listed ones. Naming a
+/// route like a return page does not open it.
+#[test]
+fn only_listed_return_pages_are_public() {
+    let routes = registered_routes();
+    for listed in auth::CALLBACKS {
+        assert!(
+            routes.iter().any(|route| route == listed),
+            "{listed} is listed as public but no longer registered"
+        );
+        assert!(auth::public_route(listed), "{listed}");
+    }
+    let named_like_one =
+        |route: &&String| route.starts_with("/auth/") && route.ends_with("/callback");
+    assert!(routes.iter().filter(named_like_one).count() > auth::CALLBACKS.len());
+    for route in routes.iter().filter(named_like_one) {
+        assert_eq!(
+            auth::public_route(route),
+            auth::CALLBACKS.contains(&route.as_str()),
+            "{route}"
+        );
+    }
+    let paired = crate::providers::connection::id();
+    assert!(!paired.is_empty());
+    assert!(auth::public_route(&format!("/auth/{paired}/callback")));
+    for route in [
+        "/auth/unlisted/callback",
+        "/auth/callback",
+        "/auth//callback",
+        "/auth/{id}/callback",
+        "/auth/slack/callback/extra",
+        "/auth/plugins/{plugin}/extra/callback",
+        "/api/settings/callback",
+    ] {
+        assert!(!auth::public_route(route), "{route}");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_return_page_that_is_not_listed_needs_a_login(db: PgPool) -> Result<()> {
+    use axum::{Router, middleware, routing::get};
+    let app = fixtures::app(db).await;
+    let (cookie, _) = auth::fixture_session(&app, "U1").await?;
+    let router = Router::new()
+        .route("/auth/unlisted/callback", get(|| async { "reached" }))
+        .route("/auth/slack/callback", get(|| async { "reached" }))
+        .layer(middleware::from_fn_with_state(app.clone(), auth::gate))
+        .with_state(app);
+    let status = |path: &'static str, cookie: Option<&str>| {
+        let mut request = Request::get(path);
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        let router = router.clone();
+        async move { anyhow::Ok(router.oneshot(request.body(Body::empty())?).await?.status()) }
+    };
+    assert_eq!(
+        status("/auth/unlisted/callback", None).await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status("/auth/unlisted/callback", Some(&cookie)).await?,
+        StatusCode::OK
+    );
+    assert_eq!(status("/auth/slack/callback", None).await?, StatusCode::OK);
     Ok(())
 }
 
@@ -954,8 +1040,10 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
             q.mention = true;
             q.root = q.ts.clone();
             p.app.policy = if denied {
+                // The first request loads the app's guide; the second selects
+                // the read. Revoke once that selection has come back.
                 Arc::new(RevokeAfterSelection {
-                    after: p.providers.prompts.lock().unwrap().len() + 1,
+                    after: p.providers.prompts.lock().unwrap().len() + 2,
                     providers: p.providers.clone(),
                     operation: op,
                 })
@@ -966,6 +1054,14 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
             p.step(Stage::Read).await?;
             if denied {
                 assert!(queue::claim(&p.app).await?.is_none());
+                // The selected read was refused by policy, once per app.
+                let refused: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM audit_log WHERE action='access.deny' AND operation=$1",
+                )
+                .bind(format!("{op:?}"))
+                .fetch_one(&p.app.db)
+                .await?;
+                assert_eq!(refused, i as i64 + 1);
             } else {
                 p.step(Stage::Send).await?;
                 assert!(!p.slack.sent.lock().unwrap()[i].3.contains("https://"));
@@ -975,14 +1071,17 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
             if i == 0 {
                 assert_eq!(calls[i], target);
             } else {
-                assert!(calls[i].starts_with("/api/v1/monitor/search?"));
+                // The fake answers only a request carrying both Datadog keys.
+                assert!(calls[i].starts_with(signals::MONITORS_MCP));
+                assert!(calls[i].contains("status:alert"));
             }
         }
     }
     assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
     let prompts = p.providers.prompts.lock().unwrap();
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
-    assert_eq!(prompts.len(), 6);
+    // Per app: guide load, read and answer, then guide load and the refused read.
+    assert_eq!(prompts.len(), 10);
     Ok(())
 }
 
@@ -1065,27 +1164,37 @@ async fn standalone_sources_support_native_and_text_only_followups(db: PgPool) -
             p.step(Stage::Send).await?;
         }
         let prompts = p.providers.prompts.lock().unwrap();
-        assert_eq!(prompts.len(), 4);
-        let offered = prompts[0]["tools"].as_array().unwrap();
-        assert!(offered.iter().any(|t| t["function"]["name"] == tool));
+        // The native root takes a guide load, the read and the answer. Each
+        // text-only follow-up that reaches the model takes one request.
+        assert_eq!(prompts.len(), 5);
+        let offers = |i: usize, name: &str| {
+            (prompts[i]["tools"].as_array().unwrap().iter()).any(|t| t["function"]["name"] == name)
+        };
+        // The read is offered from the request after its guide loads.
+        assert!(!offers(0, tool) && offers(1, tool));
+        for i in 0..3 {
+            assert!(!offers(i, "sentry_list_issues"));
+        }
+        assert!(prompts[3].get("tools").is_none());
         assert!(
-            !offered
-                .iter()
-                .any(|t| t["function"]["name"] == "sentry_list_issues")
-        );
-        assert!(prompts[2].get("tools").is_none());
-        assert!(
-            prompts[2]["messages"]
+            prompts[3]["messages"]
                 .to_string()
                 .contains("Approved evidence")
         );
-        assert!(prompts[3]["messages"].to_string().contains(command));
+        assert!(prompts[4].get("tools").is_none());
+        assert!(prompts[4]["messages"].to_string().contains(command));
         let external = p.providers.external.lock().unwrap();
         if i == 0 {
             assert_eq!(external.as_slice(), [target, target]);
         } else {
+            // The native read and the explicit command both ask for
+            // alerting monitors only.
             assert_eq!(external.len(), 2);
-            assert!(external.iter().all(|s| s.contains("status%3Aalert")));
+            assert!(
+                external
+                    .iter()
+                    .all(|s| s.starts_with(signals::MONITORS_MCP) && s.contains("status:alert"))
+            );
         }
         assert!(p.providers.reads.lock().unwrap().is_empty());
         let posts = p.slack.sent.lock().unwrap();
@@ -1301,8 +1410,9 @@ async fn a_failed_logs_read_preserves_the_monitor_finding_and_relevant_gap(
     .await?;
     assert_eq!(p.providers.calls.lock().unwrap().len(), 2);
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 3);
-    let final_input = prompts[2]["messages"].to_string();
+    // Guide load, the monitor read, the failed logs read, then the answer.
+    assert_eq!(prompts.len(), 4);
+    let final_input = prompts[3]["messages"].to_string();
     assert!(final_input.contains("Checkout") && final_input.contains("denied"));
     assert!(!final_input.contains("synthetic read failure"));
     Ok(())
@@ -1518,13 +1628,31 @@ async fn linear_discovery_is_live_and_rechecks_creation_destination(db: PgPool) 
             json!({"title":"Fix","description":"Timeout"}),
         ),
     ]));
-    let ambiguous = p.ask(3, "U2", "Create a ticket for the timeout").await?;
-    assert!(p.slack.sent.lock().unwrap()[2].3.contains("Which team key"));
+    // Without a destination nothing is staged. The question goes to the
+    // requester alone and the thread sees no third reply.
+    let mut event = question(3, "U2", "Create a ticket for the timeout");
+    event.ts = "300.000003".into();
+    event.mention = true;
+    assert!(queue::admit(&p.app, &event).await?);
+    let ambiguous = p.take(Stage::Read).await?;
+    worker::process(&p.app, &ambiguous).await?;
+    assert!(queue::claim(&p.app).await?.is_none());
+    assert_eq!(
+        *p.slack.ephemerals.lock().unwrap(),
+        [(
+            "C1".to_owned(),
+            "U2".to_owned(),
+            "Which team key should own the issue? A project is optional.".to_owned()
+        )]
+    );
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
     assert!(
-        sqlx::query_scalar::<_, bool>("SELECT proposal IS NULL FROM queue_runs WHERE id=$1")
-            .bind(ambiguous)
-            .fetch_one(&p.app.db)
-            .await?
+        sqlx::query_scalar::<_, bool>(
+            "SELECT proposal IS NULL AND stage='cancelled' FROM queue_runs WHERE id=$1"
+        )
+        .bind(ambiguous.id)
+        .fetch_one(&p.app.db)
+        .await?
     );
     p.providers.choices.lock().unwrap().push_back(batch(&[
         ("linear_get_project", json!({"project":"Checkout"})),
@@ -1535,7 +1663,7 @@ async fn linear_discovery_is_live_and_rechecks_creation_destination(db: PgPool) 
     ]));
     let id = p.ask(4, "U2", "In Checkout for ENG").await?;
     assert!(
-        p.slack.sent.lock().unwrap()[3]
+        p.slack.sent.lock().unwrap()[2]
             .3
             .contains("Checkout (original) for team ENG")
     );
@@ -1633,11 +1761,14 @@ async fn linear_team_issue_listing_and_draft_without_a_project(db: PgPool) -> Re
             .to_string()
             .contains("Engineering (ENG)")
     );
-    assert!(
-        p.slack.sent.lock().unwrap()[1]
-            .3
-            .contains("team ENG without a project")
-    );
+    {
+        let sent = p.slack.sent.lock().unwrap();
+        assert!(
+            sent[1]
+                .3
+                .contains("Resolved target\n• project: (empty)\n• team: ENG\n")
+        );
+    }
     assert!(
         !p.providers
             .calls
@@ -2517,6 +2648,7 @@ mod failures;
 mod http;
 mod incident;
 mod plugin_tools;
+mod retries;
 
 // An operator can follow each request from admission to its terminal state
 // by run_id. Success, denial, retry and Smart silence log no content.
@@ -2748,13 +2880,25 @@ async fn thread_reader_isolates_shared_issue_and_rechecks_access(db: PgPool) -> 
         .await?;
     let expired = read().await.unwrap().data.to_string();
     assert!(!expired.contains("public update") && !expired.contains("live duplicate"));
+    // Slack membership is verified once per lease and reused for up to 30
+    // seconds within it. The next lease, modelled by a job without a verified
+    // audience, asks Slack again and loses the read while the bot is removed.
+    let renewed = Job {
+        audience: Default::default(),
+        ..job.clone()
+    };
+    let reread = || actions::local(&p.app, &renewed, &action, &notes);
     p.slack.removed.store(true, Ordering::Relaxed);
-    assert!(read().await.is_err());
+    assert!(reread().await.is_err());
     p.slack.removed.store(false, Ordering::Relaxed);
+    assert!(reread().await.is_ok());
+    // A mute and a revoked grant are never cached: both leases, with their
+    // audience already verified, lose the read at once.
     sqlx::query("UPDATE queue_threads SET muted=true")
         .execute(&p.app.db)
         .await?;
     assert!(read().await.is_err());
+    assert!(reread().await.is_err());
     sqlx::query("UPDATE queue_threads SET muted=false")
         .execute(&p.app.db)
         .await?;
@@ -2762,7 +2906,9 @@ async fn thread_reader_isolates_shared_issue_and_rechecks_access(db: PgPool) -> 
         .execute(&p.app.db)
         .await?;
     assert!(read().await.is_err());
-    assert_eq!(p.slack.thread_reads.load(Ordering::Relaxed), 2);
+    assert!(reread().await.is_err());
+    // Only the three permitted reads reached Slack.
+    assert_eq!(p.slack.thread_reads.load(Ordering::Relaxed), 3);
     Ok(())
 }
 

@@ -9,9 +9,9 @@ type Rule = {
   origins?: string[];
 };
 type Policy = { workspace?: Rule; channel?: Rule };
-type Grant = { id: string; approval: string; connection: string };
+type Grant = { id: string; approval: string; connection: string; writes: boolean };
 type Connection = { id: string; revision: number; name: string; origin: string };
-type Candidate = Connection & { approval: string; reads: number };
+type Candidate = Connection & { approval: string; reads: number; writes: number };
 type Loaded = {
   scopeRevision: number | null;
   grant: Grant | null;
@@ -40,10 +40,17 @@ function grantRecord(value: unknown): Grant | null {
     typeof row.approval !== "string" ||
     !nativeId.test(row.approval) ||
     typeof row.connection !== "string" ||
-    !nativeId.test(row.connection)
+    !nativeId.test(row.connection) ||
+    (row.writes !== undefined && typeof row.writes !== "boolean")
   )
     throw new Error("Invalid native channel grant");
-  return { id: row.id, approval: row.approval, connection: row.connection };
+  // Older servers don't report the write switch; they never run writes.
+  return {
+    id: row.id,
+    approval: row.approval,
+    connection: row.connection,
+    writes: row.writes === true,
+  };
 }
 
 function sharedConnection(value: unknown): Connection | undefined {
@@ -88,7 +95,12 @@ function sharedConnection(value: unknown): Connection | undefined {
 
 function readApproval(value: unknown, connection: Connection): Candidate | undefined {
   if (!value || typeof value !== "object") return undefined;
-  const row = value as Partial<{ id: string; revision: number; read_count: number }>;
+  const row = value as Partial<{
+    id: string;
+    revision: number;
+    read_count: number;
+    tool_count: number;
+  }>;
   if (
     typeof row.id !== "string" ||
     !nativeId.test(row.id) ||
@@ -99,7 +111,14 @@ function readApproval(value: unknown, connection: Connection): Candidate | undef
     row.read_count > 512
   )
     return undefined;
-  return { ...connection, approval: row.id, reads: row.read_count };
+  const writes =
+    typeof row.tool_count === "number" &&
+    Number.isSafeInteger(row.tool_count) &&
+    row.tool_count >= row.read_count &&
+    row.tool_count <= 512
+      ? row.tool_count - row.read_count
+      : 0;
+  return { ...connection, approval: row.id, reads: row.read_count, writes };
 }
 
 // Only describe the origin restrictions returned by the access resolver.
@@ -154,6 +173,7 @@ export function NativeMcpChannelAccess({
   const [loading, setLoading] = useState(true);
   const [attempt, setAttempt] = useState(0);
   const [selected, setSelected] = useState<string>();
+  const [allowWrites, setAllowWrites] = useState(false);
   const [busy, setBusy] = useState(false);
   const [stale, setStale] = useState(false);
   const [notice, setNotice] = useState("");
@@ -240,6 +260,7 @@ export function NativeMcpChannelAccess({
     setLoading(true);
     setStale(false);
     setSelected(undefined);
+    setAllowWrites(false);
     setError("");
     setNotice("");
     setAttempt((n) => n + 1);
@@ -248,6 +269,7 @@ export function NativeMcpChannelAccess({
   const current = data?.grant;
   const connection = data?.connections.find((row) => row.id === current?.connection);
   const choice = data?.candidates.find((row) => row.approval === selected);
+  const granted = data?.candidates.find((row) => row.approval === current?.approval);
   const canEnable =
     data?.scopeRevision != null &&
     !current &&
@@ -257,16 +279,24 @@ export function NativeMcpChannelAccess({
     !!choice &&
     networkFor(choice.origin, policy) === "permitted";
 
-  async function change(approval: string | null) {
+  // `writes` toggles the switch on the current grant; otherwise this enables
+  // the chosen approval or disables the grant.
+  async function change(approval: string | null, writes?: boolean) {
+    const toggle = writes !== undefined;
     if (
       mutation.current ||
       busy ||
       stale ||
       !data ||
       data.scopeRevision === null ||
-      (approval === null ? !current : !canEnable || approval !== choice?.approval)
+      (toggle
+        ? !current || approval !== current.approval || (writes && !granted?.writes)
+        : approval === null
+          ? !current
+          : !canEnable || approval !== choice?.approval)
     )
       return;
+    const write = toggle ? writes : approval !== null && allowWrites && !!choice?.writes;
     setBusy(true);
     setNotice("");
     setError("");
@@ -280,6 +310,7 @@ export function NativeMcpChannelAccess({
         expected_scope_revision: data.scopeRevision,
         expected_grant: current?.id ?? null,
         approval,
+        ...(write ? { writes: true } : {}),
       });
       if (scopeRevision(scope_revision) !== data.scopeRevision)
         throw new Error("Native channel access result changed channel scope");
@@ -287,16 +318,24 @@ export function NativeMcpChannelAccess({
       if (
         approval === null
           ? next !== null
-          : !next || next.approval !== approval || next.connection !== choice?.id
+          : !next ||
+            next.approval !== approval ||
+            next.connection !== (toggle ? current?.connection : choice?.id) ||
+            next.writes !== write
       )
         throw new Error("Native channel access result did not match the request");
       if (!controller.signal.aborted) {
         setData((previous) => (previous ? { ...previous, grant: next } : previous));
         setSelected(undefined);
+        setAllowWrites(false);
         setNotice(
-          next
-            ? "Hosted MCP reads configured for this channel."
-            : "Hosted MCP reads disabled for this channel.",
+          toggle
+            ? write
+              ? "Approved writes allowed. Each one follows this channel’s write policy."
+              : "Approved writes turned off for this channel."
+            : next
+              ? "Hosted MCP reads configured for this channel."
+              : "Hosted MCP reads disabled for this channel.",
         );
       }
     } catch (err) {
@@ -359,6 +398,26 @@ export function NativeMcpChannelAccess({
           </button>
         </div>
       )}
+      {current && (current.writes || !!granted?.writes) && (
+        <div className="between actions divider">
+          <div className="tight">
+            <strong>
+              {current.writes ? "Approved writes allowed" : "Approved writes not allowed"}
+            </strong>
+            <small className="muted">
+              Writes run as the connection’s shared account. This channel’s write policy decides
+              which ones need the requester’s confirmation.
+            </small>
+          </div>
+          <button
+            className="button"
+            disabled={busy || stale}
+            onClick={() => void change(current.approval, !current.writes)}
+          >
+            {current.writes ? "Turn off approved writes" : "Allow approved writes"}
+          </button>
+        </div>
+      )}
       {!current && loading && <p role="status">Checking reviewed MCP servers…</p>}
       {!current && !loading && failed && <p role="alert">MCP access could not be loaded.</p>}
       {!loading && data?.scopeRevision === null && (
@@ -389,13 +448,18 @@ export function NativeMcpChannelAccess({
                         value={candidate.approval}
                         checked={selected === candidate.approval}
                         disabled={network !== "permitted"}
-                        onChange={() => setSelected(candidate.approval)}
+                        onChange={() => {
+                          setSelected(candidate.approval);
+                          setAllowWrites(false);
+                        }}
                       />
                       <span className="tight">
                         <strong>{candidate.name}</strong>
                         <small>
                           {candidate.origin} · {candidate.reads}{" "}
                           {candidate.reads === 1 ? "read-only tool" : "read-only tools"}
+                          {candidate.writes > 0 &&
+                            ` · ${candidate.writes} approved ${candidate.writes === 1 ? "write" : "writes"}`}
                         </small>
                         {network !== "permitted" && <small>{status(network)}</small>}
                       </span>
@@ -403,6 +467,20 @@ export function NativeMcpChannelAccess({
                   );
                 })}
               </fieldset>
+              {!!choice?.writes && (
+                <label className="row">
+                  <input
+                    type="checkbox"
+                    checked={allowWrites}
+                    disabled={busy}
+                    onChange={(event) => setAllowWrites(event.target.checked)}
+                  />
+                  <span>
+                    Also allow approved writes. They run as the connection’s shared account and
+                    follow this channel’s write policy.
+                  </span>
+                </label>
+              )}
               <button
                 className="button primary mcp-back"
                 disabled={busy || !canEnable}

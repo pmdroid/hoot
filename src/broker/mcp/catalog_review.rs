@@ -22,6 +22,89 @@ pub(crate) struct Tool {
     untrusted_annotations: Option<Value>,
 }
 
+/// What the server claims about a tool. A claim is never an authorization:
+/// it can only keep a tool from running as a read.
+pub(crate) fn hint(annotations: &Value) -> &'static str {
+    if annotations
+        .get("destructiveHint")
+        .is_some_and(|v| v != false)
+    {
+        return "destructive";
+    }
+    match annotations.get("readOnlyHint") {
+        Some(Value::Bool(true)) => "read_only",
+        Some(_) => "not_read_only",
+        None => "none",
+    }
+}
+
+pub(crate) fn refuted(annotations: &Value) -> bool {
+    matches!(hint(annotations), "destructive" | "not_read_only")
+}
+
+const HINTS: [&str; 4] = [
+    "readOnlyHint",
+    "destructiveHint",
+    "idempotentHint",
+    "openWorldHint",
+];
+
+/// Digest of what a review showed for one tool. It covers only the fields
+/// that both the review client and the run's MCP client preserve.
+pub(crate) fn pin(
+    description: &str,
+    input: &Value,
+    output: Option<&Value>,
+    annotations: &Value,
+) -> String {
+    let hints: serde_json::Map<_, _> = HINTS
+        .iter()
+        .filter_map(|key| Some(((*key).to_owned(), annotations.get(key)?.clone())))
+        .collect();
+    let mut reviewed = json!({"description": description, "input": input,
+        "output": output.filter(|v| !v.is_null()), "hints": hints});
+    reviewed.sort_all_objects();
+    format!("{:x}", Sha256::digest(reviewed.to_string()))
+}
+
+/// One row of the read list shown at review: the server's unverified hint
+/// and whether calls to the tool run as reads or ask for confirmation first.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct ReadStatus<'a> {
+    name: &'a str,
+    hint: &'static str,
+    read: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'static str>,
+}
+
+impl Tool {
+    fn annotations(&self) -> &Value {
+        self.untrusted_annotations.as_ref().unwrap_or(&Value::Null)
+    }
+    pub(crate) fn pin(&self) -> String {
+        pin(
+            &self.description,
+            &self.input_schema,
+            self.output_schema.as_ref(),
+            self.annotations(),
+        )
+    }
+    /// `marked` is the administrator's read mark, `operator` the operator
+    /// policy's. Either makes a read unless the server's hint refutes it.
+    pub(crate) fn read_status(&self, marked: bool, operator: bool) -> ReadStatus<'_> {
+        let hint = hint(self.annotations());
+        let read = (marked || operator) && !refuted(self.annotations());
+        let source = read.then_some(if marked { "approval" } else { "operator" });
+        ReadStatus {
+            name: &self.name,
+            hint,
+            read,
+            source,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Selection {
@@ -33,6 +116,28 @@ pub(crate) enum Selection {
 pub(crate) struct Reviewed<'a> {
     tool: &'a Tool,
     access: &'static str,
+}
+
+impl<'a> Reviewed<'a> {
+    /// An explicitly reviewed read's name, for policy validation.
+    pub(crate) fn read_name(&self) -> Option<&str> {
+        (self.access == "read").then_some(self.tool.name.as_str())
+    }
+    pub(crate) fn tool(&self) -> &'a Tool {
+        self.tool
+    }
+    pub(crate) fn read(&self) -> bool {
+        self.access == "read"
+    }
+    /// Marked as a read although the server reports it can change data.
+    pub(crate) fn refuted_read(&self) -> bool {
+        self.read() && refuted(self.tool.annotations())
+    }
+
+    /// A selected tool not marked read-only, for policy validation.
+    pub(crate) fn write_name(&self) -> Option<&str> {
+        (self.access == "write").then_some(self.tool.name.as_str())
+    }
 }
 
 pub(crate) fn select<'a>(
@@ -272,6 +377,93 @@ mod tests {
             .is_err()
         );
     }
+    #[tokio::test]
+    async fn read_list_shows_the_hint_and_what_a_call_will_do() {
+        let mut items = vec![tool("plain".into())];
+        for (name, annotations) in [
+            ("hinted", json!({"readOnlyHint":true})),
+            ("writes", json!({"readOnlyHint":false})),
+            (
+                "purges",
+                json!({"readOnlyHint":true,"destructiveHint":true}),
+            ),
+        ] {
+            let mut item = tool(name.into());
+            item["annotations"] = annotations;
+            items.push(item);
+        }
+        let catalog = list(mock(vec![(None, json!({"tools":items}))]))
+            .await
+            .unwrap();
+        let status = |name: &str, marked, operator| {
+            let tool = catalog.iter().find(|t| t.name == name).unwrap();
+            serde_json::to_value(tool.read_status(marked, operator)).unwrap()
+        };
+        // A hint alone asks first. A mark makes a read unless the hint refutes it.
+        assert_eq!(
+            status("hinted", false, false),
+            json!({"name":"hinted","hint":"read_only","read":false})
+        );
+        assert_eq!(
+            status("hinted", true, false),
+            json!({"name":"hinted","hint":"read_only","read":true,"source":"approval"})
+        );
+        assert_eq!(
+            status("plain", false, true),
+            json!({"name":"plain","hint":"none","read":true,"source":"operator"})
+        );
+        assert_eq!(
+            status("writes", true, true),
+            json!({"name":"writes","hint":"not_read_only","read":false})
+        );
+        assert_eq!(status("purges", true, false)["hint"], "destructive");
+        let (marked, _) = select(
+            &catalog,
+            Selection::All,
+            vec!["plain".into(), "writes".into()],
+        )
+        .unwrap();
+        let refuted: Vec<_> = marked.iter().filter(|r| r.refuted_read()).collect();
+        assert_eq!(refuted.len(), 1);
+        assert_eq!(refuted[0].tool().name, "writes");
+    }
+
+    #[tokio::test]
+    async fn pin_matches_the_run_clients_listing_and_changes_with_the_tool() {
+        let mut raw = tool("search".into());
+        raw["description"] = json!("Search documents");
+        raw["outputSchema"] = json!({"type":"object"});
+        raw["annotations"] = json!({"readOnlyHint":true,"vendor":"dropped by the run client"});
+        raw["title"] = json!("Search");
+        let reviewed = list(mock(vec![(None, json!({"tools":[raw.clone()]}))]))
+            .await
+            .unwrap();
+        let listed = |raw: &Value| {
+            let typed: rmcp::model::Tool = serde_json::from_value(raw.clone()).unwrap();
+            let item = serde_json::to_value(typed).unwrap();
+            pin(
+                item["description"].as_str().unwrap_or_default(),
+                &item["inputSchema"],
+                item.get("outputSchema"),
+                &item["annotations"],
+            )
+        };
+        assert_eq!(reviewed[0].pin(), listed(&raw));
+        for (key, value) in [
+            ("description", json!("Search and delete documents")),
+            ("inputSchema", json!({"type":"object"})),
+            ("outputSchema", json!({"type":"object","properties":{}})),
+            (
+                "annotations",
+                json!({"readOnlyHint":true,"openWorldHint":true}),
+            ),
+        ] {
+            let mut changed = raw.clone();
+            changed[key] = value;
+            assert_ne!(reviewed[0].pin(), listed(&changed), "{key}");
+        }
+    }
+
     #[tokio::test]
     async fn approval_selects_exact_tools_and_requires_explicit_reads() {
         let mut first = tool("alpha".into());

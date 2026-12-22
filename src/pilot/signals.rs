@@ -6,6 +6,9 @@ use axum::{
     routing::any,
 };
 
+/// Path of Datadog's hosted MCP endpoint on the fake.
+pub(super) const MONITORS_MCP: &str = "/api/unstable/mcp-server/mcp";
+
 pub(super) async fn serve(app: &mut App, providers: Arc<FakeProviders>) -> Result<()> {
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     app.broker_endpoint = Some(format!("http://{}", socket.local_addr()?));
@@ -36,17 +39,32 @@ async fn handle(
     }
     let data = match (method, uri.path()) {
         (Method::GET, "/api/v2/validate_keys") => return Ok(Json(json!({"status":"ok"}))),
-        (Method::GET, "/api/v1/monitor/search") => {
-            if uri.query().unwrap_or_default().contains("status%3Aalert") {
-                p.external.lock().unwrap().push(uri.to_string());
-                return Ok(Json(
-                    serde_json::from_str(include_str!(
-                        "../../plugins/datadog/fixtures/monitors.json"
-                    ))
-                    .unwrap(),
-                ));
+        // Monitors and alerts are read through Datadog's hosted MCP endpoint,
+        // with the same key pair as the REST reads below.
+        (Method::POST, MONITORS_MCP) => {
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            if request["method"] == "server/discover" {
+                return Ok(Json(json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                    "resultType":"complete","capabilities":{"tools":{}},"ttlMs":60000,
+                    "cacheScope":"public","acceptedVersion":"2026-07-28",
+                    "supportedVersions":["2026-07-28","2025-11-25"]}})));
             }
-            include_str!("../../plugins/datadog/fixtures/monitors.json")
+            assert_eq!(request["method"], "tools/call");
+            assert_eq!(request["params"]["name"], "search_datadog_monitors");
+            let arguments = &request["params"]["arguments"];
+            if arguments["query"] == "status:alert" {
+                // The default connection summary: record the exact search.
+                p.external
+                    .lock()
+                    .unwrap()
+                    .push(format!("{MONITORS_MCP} {arguments}"));
+            } else {
+                p.calls.lock().unwrap().push(("datadog".into(), false));
+            }
+            return Ok(Json(json!({"jsonrpc":"2.0","id":request["id"],"result":{
+            "content":[{"type":"text","text":include_str!(
+                "../../plugins/datadog/fixtures/monitors.json"
+            )}]}})));
         }
         (Method::POST, "/api/v2/events/search") => {
             let request: Value = serde_json::from_slice(&body).unwrap();

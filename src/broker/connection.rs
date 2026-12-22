@@ -7,7 +7,7 @@ use manifest::{Connection, Credential};
 impl Connection {
     pub(super) fn matches(&self, key: &str, value: &str) -> bool {
         self.patterns.get(key).is_some_and(|pattern| {
-            crate::plugins::whole_matches(pattern, &[value]).is_some_and(|v| v == [true])
+            crate::plugins::whole_matches_blocking(pattern, &[value]).is_some_and(|v| v == [true])
         })
     }
     pub(super) fn citation(&self, url: &str) -> Option<String> {
@@ -141,7 +141,7 @@ impl Broker {
         auth.set_sensitive(true);
         let mut req = self
             .http
-            .post(self.wire(&url))
+            .post(self.wire(&url)?)
             .header("Authorization", auth)
             .header("Accept", "application/json")
             .json(body);
@@ -151,7 +151,7 @@ impl Broker {
         self.check().await?;
         let data = receive(req, MAX_TOKEN_RESPONSE, Duration::from_secs(15))
             .await
-            .map_err(|_| anyhow::Error::from(super::ReadFailure::Denied))?;
+            .map_err(super::denied)?;
         let token = data[&x.token_field]
             .as_str()
             .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))

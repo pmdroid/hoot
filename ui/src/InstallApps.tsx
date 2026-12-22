@@ -13,8 +13,12 @@ type Evidence = {
   notes?: string;
   templateDigest?: string;
 };
+// What the host says about the archive's detached signature. `key` is the
+// fingerprint of the trusted key that verified it.
+type Signature = { state: "verified" | "unsigned"; key?: string };
 type Installed = {
   update?: { failed: boolean; version?: string; digest?: string; notes?: string };
+  signature?: string | null;
   plugin: string;
   name?: string | null;
   icon?: import("./setup").PluginIcon | null;
@@ -43,6 +47,7 @@ type Inventory = {
     tools: number;
     digest: string;
     evidence?: Evidence;
+    signature?: string | null;
   }[];
 
   pending: Pending[];
@@ -99,14 +104,27 @@ type Release = {
   sections: unknown;
   bodies?: Record<string, string>;
 };
+/** One piece of package text the model can read, as the server lists it. */
+type ModelText = {
+  id: string;
+  kind: "provider" | "tool" | "skill";
+  group: string;
+  label: string;
+  text: string | null;
+  bytes: number;
+  status?: "same" | "changed" | "added" | "removed";
+  previous?: string;
+};
 type Review = Pending & {
   callback?: string;
   action: string;
   digest: string;
   candidate: Release;
   prior: Release | null;
+  model?: ModelText[];
   priorSource: string | null;
   evidence?: Evidence | null;
+  signature?: Signature | null;
   saved: boolean;
   destinationField?: { label: string } | null;
 };
@@ -160,6 +178,82 @@ function permissions(r: Release) {
     permission("Credential requirements", r.access.credential),
     permission("Sign-in requirements", r.auth),
   ];
+}
+
+function textSize(bytes: number) {
+  return bytes < 1024 ? bytes + " B" : (bytes / 1024).toFixed(1) + " kB";
+}
+
+const MODEL_TEXT_KIND = { provider: "Provider", tool: "Tool", skill: "Guide" };
+const MODEL_TEXT_STATUS = { changed: "Changed", added: "Added", removed: "Removed" };
+
+/** The full model-facing text of a package and, on an update, what changed. */
+function ModelTextReview({ items }: { items: ModelText[] }) {
+  const groups = new Map<string, ModelText[]>();
+  for (const item of items) {
+    const key = item.kind + ":" + item.group;
+    groups.set(key, [...(groups.get(key) ?? []), item]);
+  }
+  const count = (status: ModelText["status"]) =>
+    items.filter((item) => item.status === status).length;
+  const total = items.reduce((sum, item) => sum + item.bytes, 0);
+  return (
+    <section className="panel pad stack" aria-label="Text the model will see">
+      <div className="tight">
+        <h2>Text the model will see</h2>
+        <p>
+          Everything this package adds to the model’s instructions and tool definitions, in full.{" "}
+          {items.length} {items.length === 1 ? "item" : "items"} · {textSize(total)}
+        </p>
+        {items.some((item) => item.status) && (
+          <p>
+            <strong>
+              {count("changed")} changed · {count("added")} added · {count("removed")} removed
+            </strong>{" "}
+            since the installed version
+          </p>
+        )}
+      </div>
+      {[...groups].map(([key, rows]) => (
+        <div key={key} className="tight divider" role="group" aria-label={rows[0]!.group}>
+          <h3>
+            {MODEL_TEXT_KIND[rows[0]!.kind]} · {rows[0]!.group}
+          </h3>
+          {rows.map((item) => (
+            <div key={item.id} className="tight" data-model-text={item.id}>
+              <div className="row">
+                <strong>{item.label}</strong>
+                <small>{textSize(item.bytes)}</small>
+                {item.status && item.status !== "same" && (
+                  <span className="badge install-review-write">
+                    {MODEL_TEXT_STATUS[item.status]}
+                  </span>
+                )}
+              </div>
+              {item.previous !== undefined && (
+                <>
+                  <small>
+                    Previous · {textSize(new TextEncoder().encode(item.previous).length)}
+                  </small>
+                  <pre className="install-review-text" tabIndex={0}>
+                    {item.previous}
+                  </pre>
+                </>
+              )}
+              {item.text !== null && (
+                <>
+                  {item.previous !== undefined && <small>Proposed</small>}
+                  <pre className="install-review-text" tabIndex={0}>
+                    {item.text}
+                  </pre>
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+      ))}
+    </section>
+  );
 }
 
 function ReviewDetails({
@@ -286,14 +380,22 @@ function ReviewDetails({
           {review.source !== "Local archive" && <p>{review.source}</p>}
         </div>
       </div>
-      <div className="notice error">
-        <strong>Publisher identity unverified.</strong>{" "}
-        {review.evidence?.integrity
-          ? "npm integrity and bundle hashes checked."
-          : "Bundle hashes checked."}{" "}
-        Compare the {review.evidence?.templateDigest ? "original archive " : ""}SHA-256 with a
-        trusted copy before approving.
-      </div>
+      {review.signature?.state === "verified" ? (
+        <div className="notice good">
+          <strong>Signature verified.</strong> This archive is signed with a key this deployment
+          trusts for {review.source}. Key fingerprint <code>{review.signature.key}</code>. Review
+          the capabilities and destinations before approving.
+        </div>
+      ) : (
+        <div className="notice error">
+          <strong>Unsigned archive. Publisher identity unverified.</strong>{" "}
+          {review.evidence?.integrity
+            ? "npm integrity and bundle hashes checked."
+            : "Bundle hashes checked."}{" "}
+          Compare the {review.evidence?.templateDigest ? "original archive " : ""}SHA-256 with a
+          trusted copy before approving.
+        </div>
+      )}
       {incompatible && (
         <p className="notice error" role="alert">
           Saved settings conflict with this release. Disconnect the app before changing its setup
@@ -471,6 +573,7 @@ function ReviewDetails({
           </AppDetailsDialog>
         </section>
       </div>
+      {!!review.model?.length && <ModelTextReview items={review.model} />}
       <section className="panel pad stack" aria-label="Package fingerprint and approval">
         <div className="tight">
           <h2>Verify the package</h2>
@@ -598,10 +701,16 @@ export function InstallApps() {
     setInventory(await request<Inventory>("apps/installs"));
     await inspect(id);
   }
-  function commit(input: object, destination: "apps" | "plugins" = "plugins") {
+  function commit(input: object, destination: "apps" | "plugins" = "plugins", archive = false) {
     void run(async () => {
-      await request("apps/installs", input);
-      reload("Plugin change committed.", destination);
+      const done = await request<{ signature?: Signature } | undefined>("apps/installs", input);
+      // An approved archive without a signature must not look like a signed one.
+      reload(
+        archive && done?.signature?.state === "unsigned"
+          ? "Plugin change committed. The archive is unsigned."
+          : "Plugin change committed.",
+        destination,
+      );
     });
   }
   if (review)
@@ -634,6 +743,7 @@ export function InstallApps() {
                   approve_capabilities: true,
                 },
                 review.action === "install" ? "apps" : "plugins",
+                true,
               )
             }
           />
@@ -683,7 +793,14 @@ export function InstallApps() {
                 </span>
                 <span>{item.tools === 1 ? "1 tool" : item.tools + " tools"}</span>
                 <AppDetailsDialog title="Trust evidence">
-                  {item.source !== "embedded" && <p>Publisher identity unverified</p>}
+                  {item.source !== "embedded" &&
+                    (item.signature ? (
+                      <p>
+                        Signature verified · Key <code>{item.signature}</code>
+                      </p>
+                    ) : (
+                      <p>Unsigned archive · Publisher identity unverified</p>
+                    ))}
                   <p>{item.evidence?.reference ?? item.evidence?.integrity}</p>
                   {item.runtime && <p>Runtime · {item.runtime}</p>}
                   <code>SHA-256 {item.digest}</code>
@@ -727,7 +844,18 @@ export function InstallApps() {
               const file = form.get("file");
               if (!(file instanceof File) || !file.name.endsWith(".hoot") || file.size > 2097152)
                 throw new Error("Choose a .hoot archive up to 2 MiB.");
-              await stage({ kind: "local", bytes: await encode(file) });
+              // The detached signature is optional here. The host decides
+              // whether this deployment requires one.
+              const signature = form.get("signature");
+              if (!(signature instanceof File) || !signature.name)
+                return stage({ kind: "local", bytes: await encode(file) });
+              if (signature.size > 1024)
+                throw new Error("Choose the plugin.hoot.sig file that belongs to this archive.");
+              await stage({
+                kind: "local",
+                bytes: await encode(file),
+                signature: await encode(signature),
+              });
             });
           }}
         >
@@ -768,10 +896,16 @@ export function InstallApps() {
               </label>
             </>
           ) : (
-            <label>
-              Local .hoot file
-              <input required name="file" type="file" accept=".hoot" />
-            </label>
+            <>
+              <label>
+                Local .hoot file
+                <input required name="file" type="file" accept=".hoot" />
+              </label>
+              <label>
+                Signature file (plugin.hoot.sig), if the publisher signs releases
+                <input name="signature" type="file" accept=".sig" />
+              </label>
+            </>
           )}
           <button className="button primary">Review package</button>
         </form>
@@ -985,6 +1119,13 @@ export function InstallApps() {
                   <p>
                     Package fingerprint · <code>{item.digest}</code>
                   </p>
+                )}
+                {item.signature ? (
+                  <p>
+                    Signature · Verified with key <code>{item.signature}</code>
+                  </p>
+                ) : (
+                  item.source !== "embedded" && <p>Signature · None. This archive is unsigned.</p>
                 )}
               </AppDetailsDialog>
             </article>

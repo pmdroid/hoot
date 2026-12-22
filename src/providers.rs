@@ -131,7 +131,9 @@ impl Providers for Client {
 
 impl Client {
     fn broker(&self) -> crate::broker::Broker {
-        let broker = crate::broker::Broker::stateless(self.http.clone());
+        // Reaches only the fixed provider hosts of the bundled catalog.
+        let broker =
+            crate::broker::Broker::stateless(crate::egress::Client::first_party(self.http.clone()));
         #[cfg(test)]
         if let Some(base) = &self.plugin_endpoint {
             return broker.with_rewrite(base);
@@ -192,7 +194,10 @@ pub(crate) async fn receive_page(
 ) -> Result<(Value, Option<reqwest::header::HeaderValue>)> {
     tokio::time::timeout(deadline, async {
         let response = pending.await.map_err(|e| {
-            if e.is_timeout() {
+            if crate::egress::refused(&e) {
+                // Stopped before sending, so there is nothing to retry.
+                crate::egress::Refused.into()
+            } else if e.is_timeout() {
                 retry::temporary().context(Fault::new(Class::Timeout, "provider timeout"))
             } else if e.is_connect() || e.is_request() {
                 retry::temporary().context(Fault::new(Class::Connect, "provider unreachable"))
