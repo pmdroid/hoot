@@ -774,9 +774,8 @@ async fn nothing_but_the_sign_in_surface_answers_without_a_login(db: PgPool) -> 
     let session: Value = serde_json::from_slice(&to_bytes(response.into_body(), 2048).await?)?;
     assert_eq!(session, json!({"role":"anonymous","team_id":"T1"}));
     // Sign-in and OAuth return pages only send such a caller back or refuse.
-    let paired = format!("/auth/{}/callback", crate::providers::connection::id());
-    assert!(auth::public_route(&paired), "{paired}");
-    for route in auth::CALLBACKS.iter().copied().chain([paired.as_str()]) {
+    assert!(!auth::public_route("/auth/linear/callback"));
+    for route in auth::CALLBACKS.iter().copied() {
         let path = concrete(route);
         let response = router
             .clone()
@@ -1020,7 +1019,7 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
     }
     settings::check(&p.app).await?;
     p.providers.external.lock().unwrap().clear();
-    for (i, (_provider, target, text, op)) in apps.into_iter().enumerate() {
+    for (i, (_provider, _target, text, op)) in apps.into_iter().enumerate() {
         for denied in [false, true] {
             let mut q = question(10 + i as u32 * 2 + u32::from(denied), "U2", text);
             q.mention = true;
@@ -1054,20 +1053,15 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
             }
             let calls = p.providers.external.lock().unwrap();
             assert_eq!(calls.len(), i + 1);
-            if i == 0 {
-                assert_eq!(calls[i], target);
-            } else {
-                // The fake answers only a request carrying both Datadog keys.
-                assert!(calls[i].starts_with(signals::MONITORS_MCP));
-                assert!(calls[i].contains("status:alert"));
-            }
+            assert!(calls[i].starts_with(signals::MONITORS_MCP));
+            assert!(calls[i].contains("status:alert"));
         }
     }
-    assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
     let prompts = p.providers.prompts.lock().unwrap();
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
     // Per app: guide load, read and answer, then guide load and the refused read.
-    assert_eq!(prompts.len(), 10);
+    assert_eq!(prompts.len(), 5);
     Ok(())
 }
 
@@ -1161,18 +1155,13 @@ async fn standalone_sources_support_native_and_text_only_followups(db: PgPool) -
         assert!(prompts[4].get("tools").is_none());
         assert!(prompts[4]["messages"].to_string().contains(command));
         let external = p.providers.external.lock().unwrap();
-        if i == 0 {
-            assert_eq!(external.as_slice(), [target, target]);
-        } else {
-            // The native read and the explicit command both ask for
-            // alerting monitors only.
-            assert_eq!(external.len(), 2);
-            assert!(
-                external
-                    .iter()
-                    .all(|s| s.starts_with(signals::MONITORS_MCP) && s.contains("status:alert"))
-            );
-        }
+        // The native read and the explicit command both ask for alerting monitors only.
+        assert_eq!(external.len(), 2);
+        assert!(
+            external
+                .iter()
+                .all(|s| s.starts_with(signals::MONITORS_MCP) && s.contains("status:alert"))
+        );
         assert!(p.providers.reads.lock().unwrap().is_empty());
         let posts = p.slack.sent.lock().unwrap();
         assert!(

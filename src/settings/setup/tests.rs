@@ -1246,7 +1246,6 @@ mod pg {
                 json!({"site":"datadoghq.eu"}),
                 json!({"applicationKey":{"action":"replace","value":"app"}}),
             ),
-            ("linear", "linear_api_key", json!({}), json!({})),
             (
                 "sentry",
                 "sentry_token",

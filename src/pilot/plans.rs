@@ -13,6 +13,14 @@ fn plan(title: &str) -> Value {
 #[ignore = "requires disposable PostgreSQL"]
 async fn fast_and_slow_plan_publication_and_privacy(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
+    sqlx::raw_sql(
+        "CREATE FUNCTION plan_age() RETURNS trigger LANGUAGE plpgsql AS
+         $$BEGIN NEW.created_at := clock_timestamp()+interval '10 minutes'; RETURN NEW; END$$;
+         CREATE TRIGGER plan_age BEFORE INSERT ON queue_plans
+           FOR EACH ROW EXECUTE FUNCTION plan_age();",
+    )
+    .execute(&p.app.db)
+    .await?;
     p.providers.choices.lock().unwrap().extend([
         batch(&[("update_plan", plan("Investigate the build"))]),
         smart_reply("Fast answer"),
@@ -21,7 +29,12 @@ async fn fast_and_slow_plan_publication_and_privacy(db: PgPool) -> Result<()> {
     assert!(p.slack.plan_posts.lock().unwrap().is_empty());
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
 
-    p.providers.slow_chat.store(true, Ordering::Relaxed);
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION plan_age() RETURNS trigger LANGUAGE plpgsql AS
+         $$BEGIN NEW.created_at := clock_timestamp()-interval '1 second'; RETURN NEW; END$$;",
+    )
+    .execute(&p.app.db)
+    .await?;
     p.providers.choices.lock().unwrap().extend([
         batch(&[("update_plan", plan("Investigate the slow build"))]),
         batch(&[("update_plan", plan("Investigate the slow build"))]),
