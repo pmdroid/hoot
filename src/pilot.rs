@@ -115,31 +115,6 @@ impl Pilot {
             .await?;
         Ok(())
     }
-    async fn share(&self, provider: &str) -> Result<()> {
-        let w = workspace(&self.app).await?;
-        assert!(w.active && w.pending_sources.iter().any(|p| p == provider));
-        let result = self
-            .post(
-                "/api/settings/activate",
-                json!({"channel":w.channel,"revision":w.revision,"add_source":provider}),
-            )
-            .await?;
-        assert_eq!(result["active"], true);
-        assert_eq!(result["channel"], "C1");
-        Ok(())
-    }
-    /// Approves a staged source. Widening a connection the channel already
-    /// shares pauses the channel, so that case needs the full review again.
-    async fn approve(&self, provider: &str) -> Result<()> {
-        let w = workspace(&self.app).await?;
-        if w.active {
-            return self.share(provider).await;
-        }
-        assert!(w.pending_sources.iter().any(|p| p == provider));
-        self.activate().await?;
-        assert!(workspace(&self.app).await?.active);
-        Ok(())
-    }
     async fn activate(&self) -> Result<()> {
         let rev = workspace(&self.app).await?.revision;
         self.post(
