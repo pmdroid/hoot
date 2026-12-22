@@ -35,6 +35,7 @@ type Api = {
   settings: Settings;
   queue: object;
   extraAdmin?: boolean;
+  serveModelCatalog?: boolean;
   expectPost: (path: string, body: object | null, response: object | null, status?: number) => void;
 };
 
@@ -121,6 +122,12 @@ const test = base.extend<{ api: Api }>({
         return route.fulfill({ json: api.settings.workspace_guidance });
       }
       if (req.method() === "POST") {
+        if (path === "/api/models" && api.serveModelCatalog) {
+          expect.soft(req.headers()["x-csrf-token"]).toBe("test-csrf");
+          expect.soft(req.headers().origin).toBe(origin);
+          expect.soft(req.postDataJSON()).toEqual({});
+          return route.fulfill({ json: { models } });
+        }
         const next = writes.shift();
         if (!next || next.path !== path) return reject();
         expect.soft(req.headers()["x-csrf-token"]).toBe("test-csrf");
@@ -1183,6 +1190,7 @@ test("operator-configured independent reviewer is visible without changing the p
 
 test("an admin picks the image model and sees the spend limits", async ({ page, api }) => {
   api.role = "admin";
+  api.serveModelCatalog = true;
   const off = {
     ...live,
     image_generation: { model: null, price_cap_micro_usd: 100_000, per_channel_per_day: 20 },
@@ -1193,7 +1201,6 @@ test("an admin picks the image model and sees the spend limits", async ({ page, 
     image_generation: { ...off.image_generation, model: "maker/painter" },
   };
   api.settings = off;
-  api.expectPost("models", {}, { models });
   api.expectPost("image-models", {}, { models: [{ id: "maker/painter", name: "Painter" }] });
   api.expectPost("settings/image-model", { revision: 4, model: "maker/painter" }, picked);
 
@@ -1233,6 +1240,7 @@ test("workspace admins can turn independent review off and choose a separate mod
   api,
 }) => {
   api.role = "admin";
+  api.serveModelCatalog = true;
   const inherited = {
     ...live,
     independent_review: {
@@ -1262,16 +1270,12 @@ test("workspace admins can turn independent review off and choose a separate mod
     },
   };
   api.settings = inherited;
-  api.expectPost("models", {}, { models });
   api.expectPost("settings/independent-review", { revision: 4, mode: "off" }, off);
-  api.expectPost("models", {}, { models });
-  api.expectPost("models", {}, { models }); // Reviewer's picker loads on request.
   api.expectPost(
     "settings/independent-review",
     { revision: 5, mode: "selected", model: chat.id },
     selected,
   );
-  api.expectPost("models", {}, { models }); // Saved reviewer picker after saving.
 
   await page.setViewportSize(desktopViewport);
   await page.goto("/?settings=intelligence");

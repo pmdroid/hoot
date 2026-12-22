@@ -80,59 +80,6 @@ pub(super) async fn check(
     Ok(())
 }
 
-/// A plugin's own question goes to the requester alone: nothing reaches the
-/// shared thread or the model, and the run ends waiting for a new request
-/// instead of being reported as a failed investigation.
-async fn check_private_question(
-    p: &Pilot,
-    n: u32,
-    question_text: &str,
-    expected: &str,
-) -> Result<()> {
-    let mut event = question(n, "U1", question_text);
-    event.mention = true;
-    event.root = event.ts.clone();
-    assert!(queue::admit(&p.app, &event).await?);
-    let job = p.take(Stage::Read).await?;
-    let posts = p.slack.sent.lock().unwrap().len();
-    let notices = p.slack.ephemerals.lock().unwrap().len();
-    let prompts = p.providers.prompts.lock().unwrap().len();
-    let (log, _guard) = telemetry::capture::Capture::start();
-    worker::process(&p.app, &job)
-        .instrument(telemetry::run_span(&job))
-        .await?;
-    assert!(queue::claim(&p.app).await?.is_none());
-    let ended: bool = sqlx::query_scalar(
-        "SELECT stage='cancelled' AND answer IS NULL AND mcp_ticket IS NULL AND NOT handoff_evidence
-         FROM queue_runs WHERE id=$1",
-    )
-    .bind(job.id)
-    .fetch_one(&p.app.db)
-    .await?;
-    assert!(ended);
-    assert_eq!(p.slack.sent.lock().unwrap().len(), posts);
-    {
-        let sent = p.slack.ephemerals.lock().unwrap();
-        assert_eq!(sent.len(), notices + 1);
-        let (channel, actor, text) = &sent[notices];
-        assert_eq!((channel, actor), (&job.channel, &job.actor));
-        assert!(text.contains(expected), "{text}");
-        assert!(!text.contains("PLANTED"));
-    }
-    // The question was not sent back to the model: only the guide load and
-    // the request that proposed the write reached it.
-    let wire = p.providers.prompts.lock().unwrap();
-    assert_eq!(wire.len(), prompts + 2);
-    assert!(
-        !wire[prompts..]
-            .iter()
-            .any(|r| r.to_string().contains(expected))
-    );
-    assert!(log.named("run.investigate").is_empty());
-    log.assert_safe(&["PLANTED", "fixture-secret", "synthetic read failure"]);
-    Ok(())
-}
-
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn classified_investigations(db: PgPool) -> Result<()> {
