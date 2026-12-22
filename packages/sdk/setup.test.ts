@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { resolve } from "node:path";
 import { auth, authManifest } from "./auth";
+import { installation, user } from "./fixtures/setup/github-auth";
 import {
   defineSetup,
   field,

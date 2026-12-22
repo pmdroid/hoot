@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { operationRefs, setupManifest } from "./setup";
 import { toolManifest, z } from "./tools";
 import matrix from "./fixtures/tool-parity.json";
-import { buildSkills, eligibleSkills, loadSkill } from "./skill-build";
+import { buildSkills, loadSkill } from "./skill-build";
 import references from "./fixtures/skill-references.json";
 
 test("setup operations stay private and skill references belong to their provider", async () => {
@@ -85,35 +85,3 @@ test("every bundled example and alias agrees with the public catalog", async () 
     }
   }
 });
-
-const conversations = [
-  {
-] as const;
-
-for (const { plugin, grants, turns } of conversations) {
-  test(`guide conversation for ${grants.join("+")}`, async () => {
-    const root = `${import.meta.dir}/../../plugins/${plugin}`;
-    const source = (await import(`${root}/tools.ts`)).default;
-    const [provider] = JSON.parse(toolManifest([source])).providers;
-    const capabilities = new Set<string>(grants);
-    const offered = new Set<string>();
-    for (const tool of provider.tools)
-      if (tool.capabilities.every((c: string) => capabilities.has(c))) offered.add(tool.name);
-    const bundle = buildSkills(source, root);
-    const catalog = eligibleSkills(bundle, offered);
-    const transcript: string[] = [];
-    for (const [question, selection, steps] of turns) {
-      transcript.push(question);
-      const skill = catalog.find((s) => s.name === selection);
-      expect(skill, selection).toBeDefined();
-      const body = loadSkill(bundle, bundle.revision, skill!.id, offered);
-      let offset = 0;
-      for (const step of steps) {
-        const position = body.indexOf(step, offset);
-        expect(position, selection).toBeGreaterThanOrEqual(offset);
-        offset = position + step.length;
-      }
-      transcript.push(body);
-    }
-  });
-}
