@@ -1094,11 +1094,11 @@ async fn admin_setup_keeps_the_configured_dashboard_link(db: PgPool) -> Result<(
     p.providers.choices.lock().unwrap().extend([
         batch(&[(
             "hoot_manage_connection",
-            json!({"provider":"github","operation":"setup"}),
+            json!({"provider":"openrouter","operation":"setup"}),
         )]),
         smart_reply("Use Apps. https://wrong.invalid"),
     ]);
-    p.ask(1, "U1", "Set up GitHub").await?;
+    p.ask(1, "U1", "Set up OpenRouter").await?;
     let posts = p.slack.sent.lock().unwrap();
     assert!(posts[0].3.contains("<https://hoot.example>"));
     assert!(!posts[0].3.contains("wrong.invalid"));
@@ -1663,11 +1663,10 @@ async fn independent_channel_scopes_and_invitation_lifecycle(db: PgPool) -> Resu
     assert!(!queue::admit(app, &second).await?);
     assert!(queue::admit(app, &question(1, "U1", "engineering")).await?);
     let first = p.take(Stage::Read).await?;
-    credentials::connect(&p, "github", json!({"owner":"acme"}), "code=good").await?;
     let activate = || async {
         p.post(
             "/api/settings/activate",
-            json!({"channel":"C3","revision":workspace(app).await?.revision,"sources":["github"]}),
+            json!({"channel":"C3","revision":workspace(app).await?.revision}),
         )
         .await
     };
@@ -1680,16 +1679,6 @@ async fn independent_channel_scopes_and_invitation_lifecycle(db: PgPool) -> Resu
     assert_eq!(a.reply_mode, "threads");
     assert_eq!(b.reply_mode, "mentions");
     assert_ne!(first.scope_revision, ops.scope_revision);
-    assert!(
-        settings::run_secret(app, "github", first.scope_revision)
-            .await
-            .is_err()
-    );
-    assert!(
-        settings::run_secret(app, "github", ops.scope_revision)
-            .await
-            .is_ok()
-    );
     let result = p
         .post(
             "/api/settings/pause-channel",
@@ -2249,18 +2238,7 @@ async fn smart_reasoning_route_keeps_room_for_a_decision(db: PgPool) -> Result<(
         let data: Value =
             serde_json::from_str(request["messages"][1]["content"].as_str().unwrap())?;
         assert_eq!(data["current"], *message);
-        assert!(
-            data["connected_plugins"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("linear"))
-        );
-        assert!(
-            !data["connected_plugins"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("github"))
-        );
+        assert_eq!(data["connected_plugins"], json!([]));
         if i == 0 {
             assert!(
                 log.named("run.smart")

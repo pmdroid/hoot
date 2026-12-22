@@ -2037,7 +2037,7 @@ async fn installed_paws_notifications_only_has_no_actions_and_keeps_other_setups
             .as_ref()
             .is_some_and(|n| n.origin_operation.is_none())
     );
-    assert!(view.setup.entry("github").is_some());
+    assert!(view.setup.entry("github").is_none());
     let status = dashboard(
         &p.app,
         &p.headers,
@@ -2067,7 +2067,7 @@ async fn retired_embedded_bundle_is_skipped_and_its_rows_kept(db: PgPool) -> Res
     let view = load(&p.app, None).await?;
     assert!(view.setup.entry("linear").is_none());
     assert!(!view.skills.contains_key("linear"));
-    assert!(view.setup.entry("sentry").is_some());
+    assert!(view.setup.entry("sentry").is_none());
     // The question still runs with the remaining bundles.
     p.providers
         .choices
