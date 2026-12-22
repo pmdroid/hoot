@@ -452,7 +452,7 @@ test("pause preempts a slow activation", async ({ page, api }) => {
 test("activate a model before sharing a native MCP connection", async ({ page, api }) => {
   api.settings = configured;
   api.expectPost("channel", { channel: channel.id }, channel);
-  api.expectPost("settings/activate", { revision: 3, channel: channel.id, sources: [] }, live);
+  api.expectPost("settings/activate", { revision: 3, channel: channel.id }, live);
   await page.goto("/?setup_channel=C123");
   await expect(page.getByText("#engineering · C123")).toBeVisible();
   await button(page, /Activate Hoot →/).click();
