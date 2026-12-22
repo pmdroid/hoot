@@ -368,6 +368,7 @@ pub(crate) fn proposal_update(
         ),
         Some(BehaviorConfigured { summary }) if authorized => format!("✅ {summary}"),
         Some(Configured | BehaviorConfigured { .. }) => "✅ Settings updated".into(),
+        Some(Remembered) => "✅ MEMORY.md updated".into(),
         Some(Started) => "✅ Started".into(),
         Some(Succeeded { .. }) if !authorized => "✅ Change applied".into(),
         Some(Succeeded {
@@ -440,6 +441,7 @@ fn add_controls(body: &mut Value, id: Uuid, proposal: &Value) {
         a if a.get("Status").is_some() => "Update status",
         a if a.get("Follow").is_some() => "Follow issue",
         a if a.get("Manage").is_some() => "Disconnect",
+        a if a.get("Memory").is_some() => "Save to memory",
         _ => "Approve",
     };
     body["blocks"].as_array_mut().expect("reply blocks").push(json!({

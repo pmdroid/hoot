@@ -46,7 +46,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     plugin_credentials, plugin_settings, plugin_setup_candidates, plugin_setup_reads,
     visual_artifacts, image_generations, plugin_oauth_state, plugin_oauth_clients, plugin_grants,
     plugin_write_receipts, plugin_workers, memory_documents, memory_dm_receipts,
-    mcp_context, mcp_skill_snapshots TO hoot_app;
+    memory_changes, mcp_context, mcp_skill_snapshots TO hoot_app;
 
 GRANT SELECT, INSERT ON plugin_provenance, plugin_notices, plugin_versions,
     plugin_history, plugin_pins TO hoot_app;
@@ -278,6 +278,8 @@ Hoot stores one encrypted `MEMORY.md` body per active channel and one private bo
 Drain queued work and stop the older replicas before applying migration 0052 with `hoot migrate`. Repeat the runtime grants for `memory_documents` and `memory_dm_receipts`, and keep the same encryption key and key ID on every replica. Start the new replicas together. The new documents start empty intentionally. The new runtime does not import or read legacy entries, and the upgrade does not delete their historical ciphertext. Keep database snapshots and installation keys protected; don't restore an older binary against the upgraded schema without first verifying a compatible backup and rollback procedure on an isolated database. `migrations/rollback/0052_memory_documents.sql` drops both tables and every stored document.
 
 From **Memory**, choose a channel to view the Markdown. A channel you can access appears even when its document is empty. Authorized edits replace the body at its current revision. If a concurrent edit wins, reload and reconcile before saving. Keep requester-only results and secrets out of shared Markdown. DMs are never shown on the shared dashboard. A memory document is context, not permission to use a tool or take an action.
+
+Migration 0093 adds `memory_changes`, which records who changed a channel document and how: a save in the dashboard, or a change Hoot drafted and the requester approved in Slack. Repeat the runtime grant for it. Each row holds the Slack user, the kind of change, the size before and after and the time, never document text. Hoot keeps the 50 newest per document and shows them under **Recent changes** in **Memory**. DM documents are not recorded.
 
 ### Upgrading app credentials
 

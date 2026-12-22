@@ -262,7 +262,8 @@ impl AgentHook for StopOnToolFailure {
                     let mut notes = self.1.lock().unwrap();
                     if v["saved"] == true || v["deleted"] == true {
                         notes.memory_saved = true;
-                    } else {
+                    } else if v["status"] != "draft" {
+                        // A draft is neither: Hoot shows it for approval.
                         notes.memory_failed = true;
                     }
                 }
@@ -586,7 +587,7 @@ where
     let mut remote_dispatch = None;
     if tools {
         if let Some(scope) = scope {
-            builder = memory::register(builder, scope.clone(), memory_only);
+            builder = memory::register(builder, scope.clone(), notes.clone(), memory_only);
             if !memory_only {
                 let review = (!resuming
                     && crate::review::model_for(&scope.0, &scope.1.model)

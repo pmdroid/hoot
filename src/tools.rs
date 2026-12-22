@@ -239,6 +239,11 @@ args!(Wait {
 fn wait_seconds(_: &mut rig::schemars::SchemaGenerator) -> rig::schemars::Schema {
     rig::schemars::json_schema!({"type":"integer","minimum":1,"maximum":60})
 }
+args!(Memory {
+    /// The MEMORY.md revision the drafted change was made from. The change
+    /// itself stays encrypted in the proposal target.
+    revision: i64
+});
 /// Version of [`Invocation`]. `packages/sdk/index.ts` exports the same value.
 pub const INVOCATION_VERSION: u32 = 1;
 
@@ -333,6 +338,9 @@ pub enum Action {
     Check(Check),
     /// A bounded pause inside the current turn.
     Wait(Wait),
+    /// A change the model drafted for this channel's MEMORY.md. Always a
+    /// proposal: only the requester's approval saves it.
+    Memory(Memory),
     /// One picture from the workspace's image model. Never a proposal.
     Image(Picture),
     /// A manifest tool dispatched without a provider binding.
@@ -356,6 +364,7 @@ impl Action {
             | Self::Review(_)
             | Self::Check(_)
             | Self::Wait(_)
+            | Self::Memory(_)
             | Self::Image(_) => "local",
             Self::Plugin(_) => "plugin",
         }
@@ -364,7 +373,7 @@ impl Action {
         matches!(self, Self::Plugin(i) if i.writes)
             || matches!(self,Self::Manage(m) if m.operation=="disconnect")
             || matches!(self, Self::Project(p) if p.change!=Change::Inspect)
-            || matches!(self, Self::Schedule(_))
+            || matches!(self, Self::Schedule(_) | Self::Memory(_))
             || matches!(self, Self::Behavior(m) if m.mode != "inspect")
     }
     pub fn valid(&self) -> bool {
@@ -383,6 +392,7 @@ impl Action {
             Self::Review(request) => request.valid(),
             Self::Check(check) => check.valid(),
             Self::Wait(wait) => (1..=crate::agent::wait::MAX_SECONDS).contains(&wait.seconds),
+            Self::Memory(m) => (0..9_007_199_254_740_991).contains(&m.revision),
             Self::Image(picture) => picture.valid(),
             Self::Schedule(s) => text(&s.prompt, 500) && s.at.as_ref().is_none_or(|v| text(v, 48)),
             Self::Mockup(h) => h.problem().is_none(),
