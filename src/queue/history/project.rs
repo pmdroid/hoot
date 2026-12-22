@@ -35,8 +35,10 @@ impl Record {
         let Some(data) = &self.project_data else {
             return Ok(Board::default());
         };
-        let aad = self.scope.aad(app, ("project", self.project_version))?;
-        Ok(serde_json::from_slice(&open(app, &aad, data)?)?)
+        let opened = self
+            .scope
+            .open(app, ("project", self.project_version), data)?;
+        Ok(serde_json::from_slice(&opened)?)
     }
 
     fn view(&self, app: &App) -> Result<Value> {

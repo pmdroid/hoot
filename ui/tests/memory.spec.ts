@@ -19,9 +19,19 @@ type Document = {
   revision: number;
   can_edit: boolean;
 };
+type Change = {
+  revision: number;
+  at: string;
+  actor: string;
+  source: string;
+  kind: string;
+  bytes_before: number;
+  bytes_after: number;
+};
 type Api = {
   role: string;
   reads: string[];
+  changes: Change[];
   writes: { markdown: string; revision: number }[];
   status: number;
   note: Document;
@@ -32,6 +42,17 @@ const test = base.extend<{ api: Api }>({
     const api: Api = {
       role: "admin",
       reads: [],
+      changes: [
+        {
+          revision: 1,
+          at: "2026-03-04T09:30:00Z",
+          actor: "U7",
+          source: "approved_draft",
+          kind: "append",
+          bytes_before: 0,
+          bytes_after: 246,
+        },
+      ],
       writes: [],
       status: 200,
       note: {
@@ -92,6 +113,14 @@ const test = base.extend<{ api: Api }>({
             { id: "D1", name: "private" },
           ],
         });
+      const changesPath = /^\/api\/channels\/(C[12])\/memory-changes$/.exec(path);
+      if (changesPath && req.method() === "GET") {
+        if (api.status !== 200) return json({ error: "Memory unavailable." }, api.status);
+        return json({
+          channel: changesPath[1],
+          changes: changesPath[1] === "C1" ? api.changes : [],
+        });
+      }
       const documentPath = /^\/api\/channels\/(C[12])\/memory-document$/.exec(path);
       if (!documentPath) return reject();
       if (req.method() === "PUT" && documentPath[1] === "C1") {
@@ -100,6 +129,18 @@ const test = base.extend<{ api: Api }>({
         api.writes.push(edit);
         if (api.status !== 200) return json({ error: "Memory unavailable." }, api.status);
         if (edit.revision !== api.note.revision) return json({ error: "Revision changed." }, 409);
+        api.changes = [
+          {
+            revision: edit.revision + 1,
+            at: "2026-03-05T10:00:00Z",
+            actor: "U1",
+            source: "dashboard",
+            kind: "replace",
+            bytes_before: api.note.markdown.length,
+            bytes_after: edit.markdown.length,
+          },
+          ...api.changes,
+        ];
         api.note = { ...api.note, markdown: edit.markdown, revision: edit.revision + 1 };
         return json(api.note);
       }
@@ -184,6 +225,30 @@ test("editor saves plain Markdown with the read revision and retains the new bod
   expect(api.writes).toEqual([{ markdown, revision: 1 }]);
   await page.reload();
   await expect(document).toContainText("Use the new rota.");
+});
+
+test("recent changes name who saved each one and how, without document text", async ({
+  page,
+  api,
+}) => {
+  await page.goto("/?memory");
+  const changes = page.getByRole("region", { name: "Recent changes" });
+  await expect(changes.getByRole("listitem")).toHaveText([
+    /Drafted by Hoot, approved in Slack by U7.*Added to · 0 → 246 bytes/,
+  ]);
+  await expect(changes).not.toContainText("Checkout");
+  const document = documentOf(page);
+  await document.getByRole("button", { name: "Edit" }).click();
+  await page.getByRole("textbox", { name: "Markdown" }).fill("Use the new rota.");
+  await document.getByRole("button", { name: "Save" }).click();
+  await expect(changes.getByRole("listitem")).toHaveText([
+    /Saved in the dashboard by U1.*Replaced · 246 → 17 bytes/,
+    /approved in Slack by U7/,
+  ]);
+  expect(api.writes).toEqual([{ markdown: "Use the new rota.", revision: 1 }]);
+  await page.getByRole("combobox", { name: "Channel" }).selectOption("C2");
+  await expect(documentOf(page)).toContainText("This document is empty.");
+  await expect(changes).toHaveCount(0);
 });
 
 test("stale save never overwrites newer Markdown and keeps the draft", async ({ page, api }) => {

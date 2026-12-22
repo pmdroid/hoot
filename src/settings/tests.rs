@@ -10,6 +10,7 @@ use tower::ServiceExt;
 fn config() -> Config {
     Config {
         threads: Default::default(),
+        audit_days: crate::config::AUDIT_DAYS,
         limits: Default::default(),
         review_model: None,
         team_id: "T1".into(),
@@ -24,11 +25,13 @@ fn config() -> Config {
         github_app: None,
         mcp_reads: Default::default(),
         mcp_status: None,
+        plugin_signatures: Default::default(),
         github_client: None,
         client_secret: String::new(),
         public_url: "https://example.org".into(),
         key_id: "demo".into(),
-        key: [3; 32],
+        key: [3; 32].into(),
+        older_keys: Default::default(),
         database_url: String::new(),
         bind: "127.0.0.1:3000".parse().unwrap(),
     }
@@ -247,8 +250,8 @@ async fn pause_invalidates_old_tests_and_blocks_stale_activation(db: PgPool) {
 async fn changing_channel_defaults_preserves_existing_channels(db: PgPool) {
     let app = fixtures::app(db).await;
     let h = auth::admin_headers(&app).await;
-    sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode)
-        SELECT team_id,generation,'C1','existing',true,scope_revision,'threads' FROM workspace")
+    sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,lock_mode)
+        SELECT team_id,generation,'C1','existing',true,scope_revision,'threads',false FROM workspace")
         .execute(&app.db).await.unwrap();
     let before = workspace(&app).await.unwrap();
     let change = json!({"revision":before.revision,"mode":"smart_sleeping","mode_locked":true});
@@ -367,7 +370,7 @@ async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPoo
 #[ignore = "requires disposable PostgreSQL"]
 async fn datadog_upgrade_pauses_only_the_expanded_scope(db: sqlx::PgPool) -> anyhow::Result<()> {
     for migration in crate::MIGRATIONS.iter().filter(|m| m.version < 9) {
-        sqlx::raw_sql(&migration.sql).execute(&db).await?;
+        sqlx::raw_sql(migration.sql.clone()).execute(&db).await?;
     }
     sqlx::query("INSERT INTO workspace(team_id,generation,active,datadog_monitor,datadog_key_revision) VALUES('T1',1,true,'datadoghq.eu/42/api/prod',4),('T2',1,true,'',0)").execute(&db).await?;
     sqlx::raw_sql(include_str!("../../migrations/0009_app_connections.sql"))
@@ -388,7 +391,7 @@ async fn datadog_upgrade_pauses_only_the_expanded_scope(db: sqlx::PgPool) -> any
 #[ignore = "requires disposable PostgreSQL"]
 async fn discovery_upgrade_invalidates_old_linear_scope(db: sqlx::PgPool) -> anyhow::Result<()> {
     for migration in crate::MIGRATIONS.iter().filter(|m| m.version < 10) {
-        sqlx::raw_sql(&migration.sql).execute(&db).await?;
+        sqlx::raw_sql(migration.sql.clone()).execute(&db).await?;
     }
     sqlx::query("INSERT INTO workspace(team_id,generation,active,linear_project,linear_key_revision,linear_oauth) VALUES('T1',1,true,'old',4,true),('T2',1,true,'',0,false)").execute(&db).await?;
     sqlx::raw_sql(include_str!("../../migrations/0010_linear_discovery.sql"))
@@ -409,7 +412,7 @@ async fn discovery_upgrade_invalidates_old_linear_scope(db: sqlx::PgPool) -> any
 #[ignore = "requires disposable PostgreSQL"]
 async fn mentions_default_preserves_installed_channel_modes(db: PgPool) -> anyhow::Result<()> {
     for migration in crate::MIGRATIONS.iter().filter(|m| m.version < 13) {
-        sqlx::raw_sql(&migration.sql).execute(&db).await?;
+        sqlx::raw_sql(migration.sql.clone()).execute(&db).await?;
     }
     sqlx::query(
         "INSERT INTO workspace(team_id,generation,reply_mode) VALUES
@@ -435,7 +438,7 @@ async fn mentions_default_preserves_installed_channel_modes(db: PgPool) -> anyho
 #[ignore = "requires disposable PostgreSQL"]
 async fn channel_upgrade_preserves_approvals_and_existing_scope(db: PgPool) -> anyhow::Result<()> {
     for migration in crate::MIGRATIONS.iter().filter(|m| m.version < 14) {
-        sqlx::raw_sql(&migration.sql).execute(&db).await?;
+        sqlx::raw_sql(migration.sql.clone()).execute(&db).await?;
     }
     sqlx::query("INSERT INTO workspace(team_id,generation,channel,active,reply_mode,scope_revision,pending_sources) VALUES
         ('T1',2,'C1',true,'smart',8,'{github}'),('T2',1,'C2',false,'threads',22,'{}'),('T3',1,'',false,'mentions',0,'{}')")

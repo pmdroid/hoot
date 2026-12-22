@@ -23,7 +23,6 @@ pub struct Workspace {
     #[sqlx(default)]
     pub new_channel_mode_locked: bool,
     pub github_owner: String,
-    pub datadog_site: String,
     pub pending_sources: Vec<String>,
     /// Every grant of this channel scope, approved or not. Read from the
     /// `channel_workspace` view. Empty when loaded from `workspace` alone.
@@ -100,9 +99,6 @@ impl Workspace {
         if self.grant(paired, Access::Write).is_none() {
             self.linear_writes = false;
         }
-        if !read(&self, crate::settings::regional_id()) {
-            self.datadog_site.clear();
-        }
         self
     }
 }
@@ -143,6 +139,9 @@ pub struct VisualPost {
     pub caption: String,
     pub alt_text: String,
     pub version: i32,
+    /// A picture from the image model, which has no HTML to download.
+    #[serde(default)]
+    pub generated: bool,
 }
 /// Why a Slack file call failed, without any Slack response body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +219,15 @@ pub struct Job {
     pub(crate) choice_resume: Option<std::sync::Arc<crate::worker::resume::ResumeState>>,
     #[sqlx(skip)]
     pub paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Smart mode decided this thread follow-up is addressed to Hoot. Set by
+    /// the worker after triage, never from tool or model data.
+    #[sqlx(skip)]
+    pub(crate) engaged: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Set once this attempt has dispatched a tool or plugin call. The queue
+    /// never repeats such an attempt on its own, because a second run could
+    /// repeat a write, a prompt or a saved note.
+    #[sqlx(skip)]
+    pub(crate) acted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub part_id: Option<uuid::Uuid>,
     pub slack_parts: Option<sqlx::types::Json<Vec<Vec<String>>>>,
     #[sqlx(json)]
@@ -339,7 +347,14 @@ pub trait Slack: Send + Sync {
     ) -> anyhow::Result<()>;
     async fn verify(&self) -> anyhow::Result<()>;
     async fn verify_socket(&self) -> anyhow::Result<()>;
+    /// Ask Slack about a member now. Every check that lets someone change,
+    /// approve, sign in or run a request uses this.
     async fn member(&self, id: &str) -> anyhow::Result<Member>;
+    /// A member Slack reported as eligible at most 30 seconds ago, or else a
+    /// live lookup. Only for dashboard requests that read and change nothing.
+    async fn recent_member(&self, id: &str) -> anyhow::Result<Member> {
+        self.member(id).await
+    }
     async fn channel(&self, id: &str, actor: Option<&str>) -> anyhow::Result<Channel>; // verify actor channel membership too if Some
     async fn channels(&self) -> anyhow::Result<Vec<Channel>>;
     /// True if Slack added the reaction, false if it was already present.
@@ -395,6 +410,40 @@ pub struct ModelBudget {
     pub price_nanos: Option<[u64; 2]>,
 }
 
+/// An image model an admin may pick: it declares PNG output and a square
+/// picture, so one fixed request fits it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageModel {
+    pub id: String,
+    pub name: String,
+}
+
+/// The one provider route an image request is pinned to, with the listed
+/// price of one picture on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageRoute {
+    /// The provider's slug, as the model's endpoint list names it.
+    pub provider: String,
+    /// Listed price of one request in micro-USD, rounded up.
+    pub micro_usd: u64,
+    /// Whether the route takes the fixed 1K resolution tier.
+    pub resolution: bool,
+}
+
+/// One image request. Everything but the prompt is fixed by the host.
+pub struct ImageRequest<'a> {
+    pub model: &'a str,
+    pub route: &'a ImageRoute,
+    pub prompt: &'a str,
+    pub timeout: std::time::Duration,
+}
+
+/// The provider's answer: the decoded picture and what it says it charged.
+pub struct ImageMade {
+    pub png: Vec<u8>,
+    pub cost_micro_usd: Option<u64>,
+}
+
 #[async_trait::async_trait]
 pub trait Providers: Send + Sync {
     async fn query(
@@ -414,7 +463,11 @@ pub trait Providers: Send + Sync {
     /// The optional pair is the exact model's prompt/output ceilings in nano-USD per token.
     async fn model_budget(&self, key: &str, model: &str) -> anyhow::Result<ModelBudget> {
         let (context, output) = self.model_limits(key, model).await?;
-        Ok(ModelBudget { context, output, price_nanos: None })
+        Ok(ModelBudget {
+            context,
+            output,
+            price_nanos: None,
+        })
     }
     async fn models(&self, key: &str) -> anyhow::Result<Vec<Model>>;
     async fn test_smart(&self, key: &str, model: &Model) -> anyhow::Result<()>;
@@ -441,4 +494,22 @@ pub trait Providers: Send + Sync {
         key: &str,
         request: &serde_json::Value,
     ) -> anyhow::Result<serde_json::Value>;
+    /// Image models this key can pick. Reads the catalog and costs nothing.
+    async fn image_models(&self, _key: &str) -> anyhow::Result<Vec<ImageModel>> {
+        anyhow::bail!("image generation unsupported")
+    }
+    /// The cheapest route of `model` whose listed price can be worked out
+    /// before a request, for a prompt of at most `prompt_bytes`. Costs nothing.
+    async fn image_route(
+        &self,
+        _key: &str,
+        _model: &str,
+        _prompt_bytes: usize,
+    ) -> anyhow::Result<ImageRoute> {
+        anyhow::bail!("image generation unsupported")
+    }
+    /// One paid image request. Never retried.
+    async fn image(&self, _key: &str, _request: &ImageRequest<'_>) -> anyhow::Result<ImageMade> {
+        anyhow::bail!("image generation unsupported")
+    }
 }

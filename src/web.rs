@@ -1,8 +1,8 @@
 use crate::{App, auth, settings};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, Request},
-    http::{HeaderValue, StatusCode, header},
+    extract::{DefaultBodyLimit, Path, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
     routing::get,
@@ -91,9 +91,16 @@ impl IntoResponse for ApiError {
     }
 }
 
-async fn secure(request: Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
-    let headers = response.headers_mut();
+/// Browsers that reached the dashboard over HTTPS keep using HTTPS for this
+/// host for a year. `includeSubDomains` and `preload` are left out on purpose:
+/// they bind the operator's other hosts, which is the operator's decision to
+/// make at their proxy.
+const HSTS: &str = "max-age=31536000";
+
+/// The response headers every dashboard answer carries. `https` says whether
+/// browsers reach Hoot over HTTPS, which the configured public URL decides:
+/// Hoot either terminates TLS itself or sits on loopback behind an HTTPS proxy.
+fn harden(headers: &mut HeaderMap, https: bool) {
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -105,7 +112,37 @@ async fn secure(request: Request, next: Next) -> Response {
     );
     headers.insert(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static(
         "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"));
+    if https {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static(HSTS),
+        );
+    }
+}
+
+async fn secure(State(app): State<App>, request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    harden(
+        response.headers_mut(),
+        app.config.public_url.starts_with("https://"),
+    );
     response
+}
+
+#[test]
+fn https_origins_ask_browsers_to_stay_on_https() {
+    let mut headers = HeaderMap::new();
+    harden(&mut headers, true);
+    // One year for this host only: no includeSubDomains, no preload.
+    assert_eq!(
+        headers[header::STRICT_TRANSPORT_SECURITY],
+        "max-age=31536000"
+    );
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    let mut headers = HeaderMap::new();
+    harden(&mut headers, false);
+    assert!(!headers.contains_key(header::STRICT_TRANSPORT_SECURITY));
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
 }
 
 async fn asset(Path(name): Path<String>) -> Response {
@@ -141,6 +178,11 @@ async fn guide(Path(name): Path<String>) -> Response {
         "installation" => include_str!(concat!(env!("OUT_DIR"), "/installation.html")),
         "slack" => include_str!(concat!(env!("OUT_DIR"), "/slack.html")),
         "openrouter" => include_str!(concat!(env!("OUT_DIR"), "/openrouter.html")),
+        // Linear is a native MCP connection now, with no bundled plugin to
+        // register its guide.
+        "linear" => include_str!(concat!(env!("OUT_DIR"), "/linear.html")),
+        // Datadog connects as a native MCP server, not a bundled plugin.
+        "datadog" => include_str!(concat!(env!("OUT_DIR"), "/datadog.html")),
         _ => {
             const GUIDES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/guides.rs"));
             let Some((_, page)) = GUIDES.iter().find(|(id, _)| *id == name) else {
@@ -173,7 +215,6 @@ pub fn router(app: App) -> Router {
         )
         .route("/docs/{name}", get(guide))
         .merge(auth::routes())
-        .merge(crate::paws_links::routes())
         .merge(crate::notification_setup::routes())
         .merge(crate::paws_webhooks::routes())
         .merge(crate::notes::dashboard::routes())
@@ -184,6 +225,6 @@ pub fn router(app: App) -> Router {
         .merge(crate::registry::dashboard::routes())
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn_with_state(app.clone(), auth::gate))
-        .layer(middleware::from_fn(secure))
+        .layer(middleware::from_fn_with_state(app.clone(), secure))
         .with_state(app)
 }

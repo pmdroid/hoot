@@ -34,8 +34,6 @@ pub(crate) struct Approval {
     #[serde(default, rename = "noteLinks")]
     pub note_links: BTreeMap<String, String>,
     pub link_origins: Vec<String>,
-    /// Ordered fields in an encrypted legacy colon-separated connection.
-    pub legacy_fields: Vec<String>,
     /// Pin reviewed HTTP methods and paths for sensitive read operations.
     pub routes: BTreeMap<String, String>,
     pub argument_paths: Vec<String>,

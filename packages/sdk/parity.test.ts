@@ -36,7 +36,7 @@ test("setup operations stay private and skill references belong to their provide
       const offered = new Set(skill.tools);
       const key = id + "/" + skill.name;
       const body = loadSkill(bundle, bundle.revision, key, offered);
-      const mentions = body.match(/\b(?:datadog|sentry|github|linear)_[a-z_]+\b/g);
+      const mentions = body.match(/\b(?:datadog|sentry|github)_[a-z_]+\b/g);
       expect(new Set(mentions)).toEqual(offered);
       offered.delete(skill.tools[0]);
       expect(() => loadSkill(bundle, bundle.revision, key, offered)).toThrow("Skill unavailable");
@@ -88,23 +88,6 @@ test("every bundled example and alias agrees with the public catalog", async () 
 
 const conversations = [
   {
-    plugin: "datadog",
-    grants: ["datadog"],
-    turns: [
-      ["Which checkout monitors exist?", "datadog", ["datadog_list_monitors", "any state"]],
-      [
-        "Which are firing now?",
-        "investigate_alert",
-        ["datadog_list_alerting_monitors", "recovered", "datadog_search_logs"],
-      ],
-      [
-        "Was checkout slower than usual?",
-        "analyze_latency",
-        ["datadog_query_metrics", "baseline", "datadog_search_traces"],
-      ],
-    ],
-  },
-  {
     plugin: "github",
     grants: ["github"],
     turns: [
@@ -122,33 +105,6 @@ const conversations = [
       ],
     ],
   },
-  {
-    plugin: "linear",
-    grants: ["linear"],
-    turns: [
-      [
-        "What's open without a project?",
-        "linear",
-        ["linear_list_teams", "linear_list_open_issues", "null"],
-      ],
-      [
-        "Follow ENG-42",
-        "follow",
-        ["linear_get_issue", "linear_follow_issue", "requester confirmation"],
-      ],
-    ],
-  },
-  {
-    plugin: "linear",
-    grants: ["linear", "writer"],
-    turns: [
-      [
-        "File a timeout if new",
-        "draft_change",
-        ["linear_search_issue_titles", "linear_create_issue", "requester confirms"],
-      ],
-    ],
-  },
 ] as const;
 
 for (const { plugin, grants, turns } of conversations) {
@@ -162,8 +118,6 @@ for (const { plugin, grants, turns } of conversations) {
       if (tool.capabilities.every((c: string) => capabilities.has(c))) offered.add(tool.name);
     const bundle = buildSkills(source, root);
     const catalog = eligibleSkills(bundle, offered);
-    if (plugin === "linear")
-      expect(catalog.some((s) => s.name === "draft_change")).toBe(capabilities.has("writer"));
     const transcript: string[] = [];
     for (const [question, selection, steps] of turns) {
       transcript.push(question);
@@ -177,11 +131,6 @@ for (const { plugin, grants, turns } of conversations) {
         offset = position + step.length;
       }
       transcript.push(body);
-    }
-    if (plugin === "datadog") {
-      const rootBody = bundle.bodies["datadog/datadog"];
-      expect(transcript.join("\n").split(rootBody)).toHaveLength(2);
-      expect(transcript.slice(2).join("\n")).not.toContain(rootBody.split("\n")[0]);
     }
   });
 }

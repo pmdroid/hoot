@@ -10,6 +10,7 @@ use std::sync::{
 pub fn config() -> Config {
     Config {
         threads: Default::default(),
+        audit_days: crate::config::AUDIT_DAYS,
         limits: Default::default(),
         review_model: None,
         team_id: "T1".into(),
@@ -24,11 +25,13 @@ pub fn config() -> Config {
         github_app: None,
         mcp_reads: Default::default(),
         mcp_status: None,
+        plugin_signatures: Default::default(),
         github_client: Some(("test-client".into(), "test-secret".into())),
         client_secret: "secret".into(),
         public_url: "https://hoot.example".into(),
         key_id: "key1".into(),
-        key: [7; 32],
+        key: [7; 32].into(),
+        older_keys: Default::default(),
         database_url: String::new(),
         bind: "127.0.0.1:0".parse().unwrap(),
     }
@@ -95,6 +98,11 @@ pub struct FakeSlack {
     pub external: AtomicBool,
     pub removed: AtomicBool,
     pub offline: AtomicBool,
+    /// Opt in to the real client's reuse of eligible members for read-only
+    /// lookups. Off by default, so every lookup in a scenario asks the fake.
+    pub remember_members: AtomicBool,
+    pub members: slack::members::Members,
+    pub member_lookups: AtomicUsize,
     pub socket_unavailable: AtomicBool,
     pub lost: AtomicBool,
     pub updates: Mutex<Vec<Value>>,
@@ -220,19 +228,36 @@ impl Slack for FakeSlack {
         Ok(())
     }
     async fn member(&self, id: &str) -> Result<Member> {
-        ensure!(!self.offline.load(Ordering::Relaxed), "Slack offline");
-        Ok(Member {
-            id: id.to_owned(),
-            name: self
-                .display_name
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or_else(|| id.to_owned()),
-            team_id: "T1".into(),
-            eligible: matches!(id, "U1" | "U2" | "U3"),
-            admin: matches!(id, "U1" | "U3"),
-        })
+        self.member_lookups.fetch_add(1, Ordering::Relaxed);
+        let member = if self.offline.load(Ordering::Relaxed) {
+            Err(anyhow::anyhow!("Slack offline"))
+        } else {
+            Ok(Member {
+                id: id.to_owned(),
+                name: self
+                    .display_name
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| id.to_owned()),
+                team_id: "T1".into(),
+                eligible: matches!(id, "U1" | "U2" | "U3"),
+                admin: matches!(id, "U1" | "U3"),
+            })
+        };
+        self.members.observe("T1", id, &member);
+        member
+    }
+    async fn recent_member(&self, id: &str) -> Result<Member> {
+        let remembered = self
+            .remember_members
+            .load(Ordering::Relaxed)
+            .then(|| self.members.recent("T1", id))
+            .flatten();
+        match remembered {
+            Some(member) => Ok(member),
+            None => self.member(id).await,
+        }
     }
     async fn channel(&self, id: &str, actor: Option<&str>) -> Result<Channel> {
         self.audience_calls.fetch_add(1, Ordering::Relaxed);
@@ -450,6 +475,21 @@ pub struct FakeProviders {
     pub fail_unexpected: AtomicBool,
     pub fail_logs: AtomicBool,
     pub external: Mutex<Vec<String>>,
+    pub images: Mutex<FakeImages>,
+}
+
+/// The image provider as a test sets it up. Nothing is requested for real.
+#[derive(Default)]
+pub struct FakeImages {
+    /// The listed price of one picture. `None` means no price can be read.
+    pub listed_micro_usd: Option<u64>,
+    /// What each request answers, in order: the cost the provider reports
+    /// with a valid PNG, or a failure. An empty queue fails the test.
+    pub(crate) answers: std::collections::VecDeque<Result<Option<u64>, crate::diag::Fault>>,
+    /// Model, pinned provider, prompt and timeout of every request made.
+    pub requests: Vec<(String, String, String, std::time::Duration)>,
+    /// Price lookups, as model and prompt bytes.
+    pub lookups: Vec<(String, usize)>,
 }
 #[async_trait]
 impl Providers for FakeProviders {
@@ -582,6 +622,15 @@ impl Providers for FakeProviders {
         Ok(7)
     }
     async fn oauth_token(&self, plugin: &str, form: &[(&str, &str)]) -> Result<Value> {
+        // The token request is a wire format: its field order stays put.
+        let order: Vec<_> = form.iter().map(|(name, _)| *name).collect();
+        let prefix = ["client_id", "client_secret", "grant_type"];
+        ensure!(
+            order == [&prefix[..], &["refresh_token"]].concat()
+                || order == [&prefix[..], &["code", "redirect_uri"]].concat()
+                || order == [&prefix[..], &["code", "redirect_uri", "code_verifier"]].concat(),
+            "token request order"
+        );
         if plugin == "github" {
             if form.contains(&("grant_type", "refresh_token")) {
                 ensure!(form.contains(&("refresh_token", "gh-refresh")), "refresh");
@@ -655,6 +704,61 @@ impl Providers for FakeProviders {
             link: format!("https://example.org/{}", target.provider()),
         })
     }
+    async fn image_models(&self, key: &str) -> Result<Vec<crate::ImageModel>> {
+        ensure!(key != "bad", "invalid key");
+        Ok(["maker/painter", "maker/dear"]
+            .into_iter()
+            .map(|id| crate::ImageModel {
+                id: id.into(),
+                name: id.into(),
+            })
+            .collect())
+    }
+    async fn image_route(
+        &self,
+        _key: &str,
+        model: &str,
+        prompt_bytes: usize,
+    ) -> Result<crate::ImageRoute> {
+        let mut images = self.images.lock().unwrap();
+        images.lookups.push((model.into(), prompt_bytes));
+        let micro_usd = images.listed_micro_usd.ok_or_else(|| {
+            crate::diag::Fault::new(crate::diag::Class::Rejected, "no priced PNG route")
+        })?;
+        Ok(crate::ImageRoute {
+            provider: "studio".into(),
+            // The test model "maker/dear" always lists above the default cap.
+            micro_usd: if model == "maker/dear" {
+                900_000
+            } else {
+                micro_usd
+            },
+            resolution: true,
+        })
+    }
+    async fn image(
+        &self,
+        _key: &str,
+        request: &crate::ImageRequest<'_>,
+    ) -> Result<crate::ImageMade> {
+        let mut images = self.images.lock().unwrap();
+        images.requests.push((
+            request.model.into(),
+            request.route.provider.clone(),
+            request.prompt.into(),
+            request.timeout,
+        ));
+        let answer = images
+            .answers
+            .pop_front()
+            .expect("unexpected paid image request");
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(b"generated picture bytes");
+        Ok(crate::ImageMade {
+            png,
+            cost_micro_usd: answer?,
+        })
+    }
     async fn chat(&self, _key: &str, request: &Value) -> Result<Value> {
         if request["messages"][0]["content"]
             .as_str()
@@ -701,9 +805,7 @@ impl Providers for FakeProviders {
             && prior == 0
         {
             let (name, args) = match envelope["current"].as_str().unwrap_or(content) {
-                "Linear status" => ("linear_get_issue", r#"{"identifier":"ENG-42"}"#),
-                "Datadog status" => ("datadog_list_alerting_monitors", "{}"),
-                _ => ("linear_list_open_issues", "{}"),
+                _ => ("github_list_repositories", r#"{}"#),
             };
             json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{
                 "id":"call","type":"function","function":{"name":name,"arguments":args}
@@ -800,6 +902,8 @@ pub fn job(root: &str) -> Job {
         mcp_ticket: None,
         choice_resume: None,
         paused: Default::default(),
+        engaged: Default::default(),
+        acted: Default::default(),
         claim_ms: 0,
         delay_ms: 0,
         claimed: None,
@@ -832,7 +936,9 @@ pub fn job(root: &str) -> Job {
 /// The grants the `legacy_v1` migration mapping derives from a workspace's
 /// provider columns and pending sources, for offline tests that describe a
 /// channel with those columns. `src/pilot/grants.rs` checks this against
-/// the SQL mapping.
+/// the SQL mapping. The mapping still derives a `datadog` row from the
+/// retired `datadog_site` column of old installations; Hoot no longer reads
+/// that column or bundles the plugin, so this fixture leaves it out.
 pub fn granted(mut w: Workspace) -> Workspace {
     let grant = |plugin: &str, operation, resource: Value, caps: &[&str], revision| Grant {
         plugin: plugin.into(),
@@ -874,10 +980,6 @@ pub fn granted(mut w: Workspace) -> Workspace {
     if !w.github_owner.is_empty() {
         let owner = json!({ "owner": w.github_owner });
         grants.push(grant("github", Access::Read, owner, &["github"], 1));
-    }
-    if !w.datadog_site.is_empty() {
-        let site = json!({ "site": w.datadog_site });
-        grants.push(grant("datadog", Access::Read, site, &["datadog"], 1));
     }
     w.grants = sqlx::types::Json(grants);
     w

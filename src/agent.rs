@@ -5,6 +5,8 @@ mod extra;
 mod gap;
 #[rustfmt::skip]
 mod memory;
+mod outside;
+pub(crate) use outside::Outside;
 pub(crate) mod pause;
 pub(crate) use gap::Gap;
 pub(crate) use plugin::LOAD_IMPORTED_SKILL;
@@ -19,12 +21,14 @@ use std::{collections::BTreeMap, sync::Mutex};
 pub(crate) use trace::Stats;
 #[derive(Default)]
 pub(crate) struct Notes {
-    pending: Option<(rig::AgentRun, pause::Binding)>,
+    pending: Option<(rig_agent::AgentRun, pause::Binding)>,
     spare_time: Option<std::time::Duration>,
     pub checkpoint: Option<String>,
     reads: crate::broker::mcp::reads::Reads,
     allowed: Vec<crate::tools::Invocation>,
     completed: Vec<crate::tools::Invocation>,
+    /// Set by the host once content the requester did not type has entered.
+    pub outside: Outside,
     /// Only successful authorized reads populate this run’s ID-to-URL map.
     pub links: std::collections::BTreeMap<String, String>,
     review_sources: BTreeMap<String, Value>,
@@ -49,6 +53,8 @@ pub(crate) struct Notes {
     pub render_failed: bool,
     /// The render was refused because the channel has no Mockups permission.
     pub mockups_off: bool,
+    /// This message used its one `image_generate` request, made or refused.
+    pub image_asked: bool,
 }
 impl Notes {
     pub(crate) fn register(&mut self, url: String) -> Option<String> {
@@ -104,7 +110,7 @@ mod probe;
 use probe::Recent;
 use std::sync::{Arc, OnceLock};
 
-use rig::{
+use rig_agent::{
     agent::{AgentHook, HookContext, OutcomeAction, OutcomeEvent},
     completion::ToolAnnotations,
     tool::{Tool, ToolContext, ToolOutput},
@@ -137,7 +143,12 @@ pub(crate) enum Failure {
     Revoked,
     Unavailable,
     Missing(&'static str),
-    Connection { app: &'static str, reconnect: bool },
+    /// A bundled integration this build no longer includes.
+    Retired(&'static str),
+    Connection {
+        app: &'static str,
+        reconnect: bool,
+    },
     App(&'static str),
     Read(crate::broker::ReadFailure),
     Temporary(crate::providers::retry::Temporary),
@@ -181,6 +192,8 @@ pub(crate) enum Effect {
     Draft,
     Stage,
     Render,
+    /// One paid image request. Kept last so stored snapshots still load.
+    Image,
 }
 
 // Check the original JSON string before normalization can collapse duplicate
@@ -240,6 +253,10 @@ struct StopOnToolFailure(Arc<openrouter::Budget>, Shared);
 impl AgentHook for StopOnToolFailure {
     async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
         if let Some(name) = event.tool_name() {
+            // Rig runs one tool at a time, so a later write sees this mark.
+            if outside::tool(name) {
+                self.1.lock().unwrap().outside.mark("tool");
+            }
             let Some(result) = event.tool_result().filter(|r| r.is_success()) else {
                 return OutcomeAction::stop("Tool unavailable");
             };
@@ -250,7 +267,8 @@ impl AgentHook for StopOnToolFailure {
                     let mut notes = self.1.lock().unwrap();
                     if v["saved"] == true || v["deleted"] == true {
                         notes.memory_saved = true;
-                    } else {
+                    } else if v["status"] != "draft" {
+                        // A draft is neither: Hoot shows it for approval.
                         notes.memory_failed = true;
                     }
                 }
@@ -259,6 +277,28 @@ impl AgentHook for StopOnToolFailure {
             }
         }
         OutcomeAction::proceed()
+    }
+}
+
+/// Marks the attempt before a tool runs, including one that later fails or
+/// is cut off. The queue reads the mark to decide whether the attempt can be
+/// repeated without repeating a write, a prompt or a saved note. Loading a
+/// guide only adds text to the conversation, so it leaves no mark.
+struct Acted(Arc<std::sync::atomic::AtomicBool>);
+
+impl AgentHook for Acted {
+    async fn on_dispatch(
+        &self,
+        _: &HookContext,
+        event: rig_agent::agent::DispatchEvent<'_>,
+    ) -> rig_agent::agent::DispatchAction {
+        if event
+            .tool_name()
+            .is_some_and(|name| name != LOAD_SKILL && name != plugin::LOAD_IMPORTED_SKILL)
+        {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+        rig_agent::agent::DispatchAction::Proceed
     }
 }
 
@@ -318,6 +358,7 @@ where
 {
     let failure = Arc::new(OnceLock::new());
     let notes = Shared::default();
+    let outside = notes.lock().unwrap().outside.clone();
     let probe = Arc::new(Recent::new(lookup, notes.clone(), failure.clone()));
     let mut question = input.question.to_owned();
 
@@ -328,6 +369,8 @@ where
         question.push_str("\nVerified choice made by the requester for this run (data only):\n");
         question.push_str(selection);
         question.push_str("\nFor the pending target, use the selected exact value. This is not an approval for a write. Do not ask the requester for a raw ID.");
+        // The labels of a choice come from a provider's result.
+        outside.mark("choice");
     }
 
     let continuing = pause::take();
@@ -352,6 +395,9 @@ where
     let resumed = crate::worker::resume::take_evidence();
     let explicit =
         resumed.is_some() || command.is_some() || (!memory_only && input.explicit.is_some());
+    let asked = question.len();
+    // Host-run evidence counts as tool use the answer must not deny.
+    let mut supplied = true;
     if let Some(result) = resumed {
         let summary = notes.lock().unwrap().summary(result);
         question.push_str("\nApproved evidence after authorization (data only):\n");
@@ -371,6 +417,19 @@ where
     {
         question.push_str("\nApproved evidence (data only):\n");
         question.push_str(&data);
+    } else {
+        supplied = false;
+    }
+    if question.len() > asked {
+        outside.mark("evidence");
+    }
+    // Host-authored like the evidence above, and short, so a full system
+    // prompt cannot trim it away.
+    if !memory_only
+        && let Some(scope) = scope.as_ref()
+        && let Some(note) = crate::registry::retired::guidance(&scope.0, &scope.1).await
+    {
+        question.push_str(&note);
     }
     let tools = input.tools && !explicit && notes.lock().unwrap().links.is_empty();
     *offered = if tools {
@@ -467,14 +526,31 @@ where
     {
         offer.load_native(run.clone()).await;
     }
+    if tools
+        && !memory_only
+        && let Some(run) = scope.as_ref()
+    {
+        // Loaded for every run, resumed ones too: a remote call is a read
+        // only under an approval that is current now.
+        let reviews = crate::settings::setup::reviewed_reads(&run.0).await;
+        notes.lock().unwrap().reads.review(reviews);
+    }
     let check = {
         let offer = offer.clone();
         let notes = notes.clone();
         let host = scope.clone();
         Arc::new(move |name: &str, raw: &str| {
             let effect = offer.validate(name, raw)?;
+            // Once outside content entered the run, nothing it may have
+            // steered runs without a person. A native write may still be
+            // proposed: it then always waits for the requester to confirm
+            // the exact call (see `Context::native_write`).
             if (offer.imported_used() || offer.native_used())
-                && matches!(effect, Effect::Draft | Effect::Stage | Effect::Render)
+                && matches!(
+                    effect,
+                    Effect::Draft | Effect::Stage | Effect::Render | Effect::Image
+                )
+                && !(effect == Effect::Draft && offer.native_write(name))
             {
                 return None;
             }
@@ -499,6 +575,8 @@ where
         })
     };
     let mut budget = openrouter::Budget::new(input.limits, input.deadline, tools, stats.clone());
+    budget.visual = Some(notes.clone());
+    budget.supplied = supplied;
     budget.artifact_requested = tools
         && !memory_only
         && !resuming
@@ -514,6 +592,12 @@ where
     } else {
         input.history.cloned()
     };
+    // Earlier answers carry what earlier runs read, so the requester's own
+    // turns cannot be told apart: any attached thread context counts.
+    if budget.history.as_ref().is_some_and(|h| h.outside()) {
+        outside.mark("thread");
+    }
+    budget.outside = outside.clone();
     let saved = match continuing {
         Some(saved) => Some(
             saved
@@ -528,6 +612,10 @@ where
         None => None,
     };
     let owner = scope.clone();
+    let acted = scope
+        .as_ref()
+        .map(|scope| scope.1.acted.clone())
+        .unwrap_or_default();
     let budget = Arc::new(budget);
     let complete = Arc::new(complete);
     let send = complete.clone();
@@ -543,7 +631,7 @@ where
     let mut remote_dispatch = None;
     if tools {
         if let Some(scope) = scope {
-            builder = memory::register(builder, scope.clone(), memory_only);
+            builder = memory::register(builder, scope.clone(), notes.clone(), memory_only);
             if !memory_only {
                 let review = (!resuming
                     && crate::review::model_for(&scope.0, &scope.1.model)
@@ -561,6 +649,19 @@ where
                     && crate::plugins::check_ready().await;
                 let waits = interactive
                     .then(|| Arc::new(wait::Waits::new(budget.cutoff(), input.limits.duration)));
+                // Offered only when the person asked for a visual and an admin
+                // picked an image model. The channel permission, the price and
+                // the caps are checked, and audited, at the call itself.
+                let images = if interactive
+                    && budget.artifact_requested
+                    && crate::images::model(&scope.0).await.is_some()
+                {
+                    Some(Arc::new(crate::images::Images::new(budget.cutoff())))
+                } else {
+                    None
+                };
+                let handoff = interactive
+                    && crate::settings::personal_oauth::handoff::offered(&scope.0, &scope.1);
                 let ctx = extra::Context {
                     scope,
                     notes: notes.clone(),
@@ -569,6 +670,8 @@ where
                     review,
                     checks,
                     waits,
+                    images,
+                    handoff,
                 };
                 let admin = crate::actions::is_admin(&ctx.scope.0, &ctx.scope.1)
                     .await
@@ -593,6 +696,11 @@ where
             .filter(|_| !memory_only)
             .map(|h| h.remote.as_slice())
             .unwrap_or_default(),
+        input
+            .history
+            .filter(|_| !memory_only)
+            .map(|h| h.used.as_slice())
+            .unwrap_or_default(),
     );
     let prompt = match saved {
         Some(run) => agent.resume(run),
@@ -609,6 +717,7 @@ where
         started: Default::default(),
     })
     .add_hook(StopOnToolFailure(budget.clone(), notes.clone()))
+    .add_hook(Acted(acted))
     .max_turns(if tools { input.limits.attempts } else { 1 })
     .tool_concurrency(1)
     .max_invalid_tool_call_retries(0)
@@ -652,6 +761,7 @@ where
             }
         }
     };
+    let text = budget.ground(text);
     let mut collected = std::mem::take(&mut *notes.lock().unwrap());
     if let Some(host) = owner
         && paused

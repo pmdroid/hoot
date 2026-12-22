@@ -1,7 +1,5 @@
 import { expect, test } from "@playwright/test";
-import datadog from "../../plugins/datadog/access";
 import github from "../../plugins/github/access";
-import linear from "../../plugins/linear/access";
 import starters from "../../src/settings/mcp-starters.json" with { type: "json" };
 
 type Declaration = {
@@ -19,13 +17,14 @@ const transports = (declaration: Declaration) =>
   new Set(Object.values(declaration.operations).map((op) => (op.mcp ? "mcp" : "http")));
 
 test("MCP presets are separate from the scoped bundled integrations", () => {
-  for (const declaration of [datadog, linear])
     expect(transports(declaration)).toEqual(new Set(["mcp", "http"]));
 
   expect(starter("linear").endpoints[0]?.url).toBe("https://mcp.linear.app/mcp");
-  expect(linear.credential.kind).toBe("host_authorization");
-  expect(linear.operations.issue).toMatchObject({ route: "/mcp/readonly", mcp_tool: "get_issue" });
-  expect(linear.operations.issueCreate).toMatchObject({ route: "/graphql", access: "write" });
+  // A Linear API key goes in the Authorization header as a bearer token.
+  expect(starter("linear").auth[0]).toMatchObject({
+    kind: "headers",
+    fields: [{ name: "Authorization", prefix: "Bearer " }],
+  });
 
   expect(starter("github").endpoints[0]?.url).toBe("https://api.githubcopilot.com/mcp/");
   expect(transports(github)).toEqual(new Set(["http"]));
@@ -48,21 +47,5 @@ test("MCP presets are separate from the scoped bundled integrations", () => {
   expect(starter("datadog").endpoints.find(({ label }) => label === "EU1")?.url).toBe(
     "https://mcp.datadoghq.eu/v1/mcp",
   );
-  expect(datadog.credential).toMatchObject({
-    kind: "api_key",
-    headers: [
-      { name: "DD-API-KEY", field: "api_key" },
-      { name: "DD-APPLICATION-KEY", field: "application_key" },
-    ],
-  });
-  expect(datadog.operations.monitors).toMatchObject({
-    route: "/api/unstable/mcp-server/mcp",
-    mcp_tool: "search_datadog_monitors",
-  });
-  expect(datadog.operations.logs).toMatchObject({
-    route: "/api/v2/logs/events/search",
-    access: "read",
-  });
-
   expect(starter("exa").endpoints).toEqual([{ label: "Exa", url: "https://mcp.exa.ai/mcp" }]);
 });

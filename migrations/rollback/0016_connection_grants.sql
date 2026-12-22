@@ -31,5 +31,8 @@ ALTER TABLE workspace ADD CONSTRAINT workspace_pending_sources_check
     CHECK (pending_sources <@ ARRAY['linear','datadog','sentry','github']::text[]);
 ALTER TABLE channel_settings ADD CONSTRAINT channel_settings_pending_sources_check
     CHECK (pending_sources <@ ARRAY['linear','datadog','sentry','github']);
-
-DELETE FROM _sqlx_migrations WHERE version = 16;
+DO $$ BEGIN
+    IF to_regclass('_sqlx_migrations') IS NOT NULL THEN
+        DELETE FROM _sqlx_migrations WHERE version = 16;
+    END IF;
+END $$;

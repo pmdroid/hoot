@@ -1,7 +1,7 @@
 use super::*;
 
 const BUNDLES: &str = include_str!(concat!(env!("OUT_DIR"), "/skill-fixtures.json"));
-const ALERT: &str = "datadog/investigate_alert";
+const ALERT: &str = "signals/investigate_alert";
 const MEMO: &str = "memo_fixture/investigate_alert";
 
 fn fixtures() -> (String, Value) {
@@ -51,7 +51,7 @@ fn rejects_stale_metadata_and_corrupt_markdown() {
         "/plugins/0/tool_revision",
         "/plugins/0/revision",
         "/plugins/0/skills/0/tools/0/name",
-        "/plugins/0/bodies/datadog~1datadog",
+        "/plugins/0/bodies/signals~1signals",
     ] {
         let mut bad = skills.clone();
         *bad.pointer_mut(path).unwrap() = json!("untrusted");
@@ -80,7 +80,7 @@ async fn replicas_pin_grants_and_recheck_even_cached_selections() {
     for raw in [
         r#"{"id":"investigate_alert"}"#,
         r#"{"id":"memo_fixture/unknown"}"#,
-        r#"{"id":"datadog/datadog","connection":"other"}"#,
+        r#"{"id":"signals/signals","connection":"other"}"#,
     ] {
         assert!(!a.valid("load_skill", raw));
     }
@@ -129,7 +129,7 @@ async fn rig_loads_only_selected_guides_before_model_failure() {
                 Ok(batch(&[
                     ("load_skill", json!({"id":ALERT})),
                     ("load_skill", json!({"id":MEMO})),
-                    ("load_skill", json!({"id":"datadog/datadog"})),
+                    ("load_skill", json!({"id":"signals/signals"})),
                     ("load_skill", json!({"id":ALERT})),
                 ]))
             } else {
@@ -220,17 +220,17 @@ async fn read_only_guidance_omits_protected_references_and_bounds_total_input() 
 }
 
 /// Another hook's per-request patch, composed with the production pause hook.
-struct Patch(Option<rig::agent::RequestPatch>);
+struct Patch(Option<rig_agent::agent::RequestPatch>);
 
-impl rig::agent::AgentHook for Patch {
+impl rig_agent::agent::AgentHook for Patch {
     async fn on_completion_call(
         &self,
-        _: &rig::agent::HookContext,
-        _: rig::agent::CompletionCallEvent<'_>,
-    ) -> rig::agent::CompletionCallAction {
+        _: &rig_agent::agent::HookContext,
+        _: rig_agent::agent::CompletionCallEvent<'_>,
+    ) -> rig_agent::agent::CompletionCallAction {
         match &self.0 {
-            Some(patch) => rig::agent::CompletionCallAction::patch(patch.clone()),
-            None => rig::agent::CompletionCallAction::Continue,
+            Some(patch) => rig_agent::agent::CompletionCallAction::patch(patch.clone()),
+            None => rig_agent::agent::CompletionCallAction::Continue,
         }
     }
 }
@@ -251,7 +251,7 @@ async fn scripted(
     offer: &Arc<Offer>,
     host: &Arc<Host>,
     replies: Vec<Value>,
-    patch: Option<rig::agent::RequestPatch>,
+    patch: Option<rig_agent::agent::RequestPatch>,
     resume: bool,
 ) -> (Vec<Value>, Vec<String>, bool) {
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -291,7 +291,7 @@ async fn scripted(
     let select = Some((rig.tool_server_handle().clone(), offer.clone()));
     let pause = crate::agent::pause::Pause::new(Default::default(), 5, select);
     let ok = if resume {
-        let run = rig::AgentRun::new(rig::completion::Message::user("Investigate"));
+        let run = rig_agent::AgentRun::new(rig_agent::completion::Message::user("Investigate"));
         rig.resume(run.max_turns(5))
             .add_hook(pause)
             .add_hook(Patch(patch))
@@ -313,9 +313,9 @@ async fn scripted(
 }
 
 const ALERT_TOOLS: [&str; 3] = [
-    "datadog_get_monitor",
-    "datadog_list_alerting_monitors",
-    "datadog_search_logs",
+    "signals_get_monitor",
+    "signals_list_alerting_monitors",
+    "signals_search_logs",
 ];
 
 #[tokio::test]
@@ -343,10 +343,10 @@ async fn rig_activates_guide_operations_from_the_next_request() {
                 .iter()
                 .all(|n| n != "discover_tools" && n != "memo_fixture_save")
         );
-        assert!(names.iter().any(|n| n == "datadog_list_monitors"));
+        assert!(names.iter().any(|n| n == "signals_list_monitors"));
         assert!(names.iter().any(|n| n == LOAD_SKILL));
         // Operations only the unloaded latency guide names stay hidden.
-        assert!(names.iter().all(|n| n != "datadog_query_metrics"));
+        assert!(names.iter().all(|n| n != "signals_query_metrics"));
     }
     let has = |round: usize, name: &str| rounds[round].iter().any(|n| n == name);
     assert_eq!(rounds[0].len(), 2, "{:?}", rounds[0]);
@@ -364,19 +364,19 @@ async fn rig_activates_guide_operations_from_the_next_request() {
     assert_eq!(host.calls.lock().unwrap().len(), 1);
     // The selection belongs to this run only.
     let fresh = catalog.offer(&w);
-    assert!(fresh.active("datadog_list_monitors"));
+    assert!(fresh.active("signals_list_monitors"));
     assert!(ALERT_TOOLS.iter().all(|name| !fresh.active(name)));
 }
 
 #[tokio::test]
 async fn hidden_or_guessed_operations_never_execute() {
     let w = generic::read_only();
-    let logs = ("datadog_search_logs", example("datadog_search_logs"));
+    let logs = ("signals_search_logs", example("signals_search_logs"));
     for reply in [
         // A guide selected in the same batch only applies from the next request.
         batch(&[(LOAD_SKILL, json!({"id":ALERT})), logs.clone()]),
         batch(std::slice::from_ref(&logs)),
-        batch(&[("datadog_delete_monitor", json!({"id":1}))]),
+        batch(&[("signals_delete_monitor", json!({"id":1}))]),
     ] {
         let offer = Arc::new(paired().offer(&w));
         let host = Host::new(w.clone());
@@ -392,10 +392,10 @@ async fn hidden_or_guessed_operations_never_execute() {
 
 #[tokio::test]
 async fn hook_allow_lists_intersect_for_advertising_and_dispatch() {
-    use rig::agent::RequestPatch;
+    use rig_agent::agent::RequestPatch;
     let w = generic::read_only();
-    let monitors = ("datadog_list_monitors", example("datadog_list_monitors"));
-    let hidden = ("datadog_get_monitor", example("datadog_get_monitor"));
+    let monitors = ("signals_list_monitors", example("signals_list_monitors"));
+    let hidden = ("signals_get_monitor", example("signals_get_monitor"));
     let cases = [
         // Overlap: the other hook allows one hidden and one active tool.
         (
@@ -422,7 +422,7 @@ async fn hook_allow_lists_intersect_for_advertising_and_dispatch() {
 
 #[tokio::test]
 async fn a_forced_choice_must_be_in_the_effective_selection() {
-    use rig::{agent::RequestPatch, completion::message::ToolChoice};
+    use rig_agent::{agent::RequestPatch, completion::message::ToolChoice};
     let w = generic::read_only();
     let force = |name: &str| {
         let function_names = vec![ToolName::new(name).unwrap()];
@@ -431,12 +431,12 @@ async fn a_forced_choice_must_be_in_the_effective_selection() {
     let offer = Arc::new(paired().offer(&w));
     let host = Host::new(w.clone());
     let (requests, _, ok) =
-        scripted(&offer, &host, vec![], force("datadog_get_monitor"), false).await;
+        scripted(&offer, &host, vec![], force("signals_get_monitor"), false).await;
     assert!(!ok);
     assert!(requests.is_empty());
     assert!(host.calls.lock().unwrap().is_empty());
 
-    let monitors = ("datadog_list_monitors", example("datadog_list_monitors"));
+    let monitors = ("signals_list_monitors", example("signals_list_monitors"));
     for resume in [false, true] {
         let offer = Arc::new(paired().offer(&w));
         let host = Host::new(w.clone());
@@ -538,7 +538,7 @@ async fn cached_schemas_require_the_same_connection_and_dispatcher_grant() -> Re
             live.grants.0.retain(|g| g.operation != Write);
         }
         let offer = Arc::new(catalog.offer(&live));
-        let server = rig::tool::server::ToolServer::new()
+        let server = rig_agent::tool::server::ToolServer::new()
             .retrieved_tools(
                 remote::ACTIVE_LIMIT,
                 remote::Index(offer.clone()),
@@ -546,15 +546,36 @@ async fn cached_schemas_require_the_same_connection_and_dispatcher_grant() -> Re
             )
             .run();
         let host = Host::new(live);
+        // A route that ran earlier in the thread, as the host recorded it.
+        let used = [
+            (
+                "other".to_owned(),
+                "example_call → Gmail.SendEmail".to_owned(),
+            ),
+            (
+                "example".to_owned(),
+                "example_call → Gmail.SendEmail".to_owned(),
+            ),
+        ];
         let _refresh = remote::Refresh::new(
             server.clone(),
             offer.clone(),
             Some(Dispatch::Fake(host.clone())),
             Default::default(),
             &cached,
+            &used,
         );
         assert!(server.tool_defs(None).await.unwrap().is_empty());
+        // The follow-up shares no words with the tool, yet keeps it offered.
+        let followup = server
+            .tool_defs(Some("and the other thread?".into()))
+            .await
+            .unwrap();
         let defs = server.tool_defs(Some("send email".into())).await.unwrap();
+        assert_eq!(
+            followup.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>()
+        );
         if mode == "approved" {
             assert_eq!(defs.len(), 1);
             let alias = defs[0].name.as_str();
@@ -679,7 +700,14 @@ async fn rig_retrieves_bounded_matches_from_all_pages() -> Result<()> {
     )?;
     let rig = offer.register(builder, dispatch.clone()).build();
     let server = rig.tool_server_handle().clone();
-    let _refresh = remote::Refresh::new(server.clone(), offer.clone(), Some(dispatch), reads, &[]);
+    let _refresh = remote::Refresh::new(
+        server.clone(),
+        offer.clone(),
+        Some(dispatch),
+        reads,
+        &[],
+        &[],
+    );
     let count = server
         .toolset()
         .names()

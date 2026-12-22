@@ -14,6 +14,8 @@ pub(crate) enum Gap {
     Calls,
     Size,
     Incomplete,
+    Unfinished,
+    VisualUnfinished,
     Denied,
     Operation,
     Empty,
@@ -37,6 +39,8 @@ impl Gap {
             | "tools_not_offered" => Self::Arguments,
             "truncated_reply" | "incomplete_reply" | "missing_reply" | "invalid_text"
             | "filtered_reply" | "missing_usage" | "invalid_cost" => Self::Incomplete,
+            "answer_unfinished" => Self::Unfinished,
+            "visual_unfinished" => Self::VisualUnfinished,
             "provider_failed" => Self::Operation,
             "access_denied" => Self::Denied,
             "model_temporary" => Self::Upstream,
@@ -85,6 +89,14 @@ impl Gap {
             Self::Incomplete => (
                 "incomplete_reply",
                 "I received an incomplete answer. Please try a shorter question.",
+            ),
+            Self::Unfinished => (
+                "answer_unfinished",
+                "The answer was too long to finish. Try a smaller request.",
+            ),
+            Self::VisualUnfinished => (
+                "visual_unfinished",
+                "The mock was too large to finish. Try a smaller change.",
             ),
             Self::Denied => (
                 "access_denied",

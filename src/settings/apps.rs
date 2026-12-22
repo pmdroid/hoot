@@ -32,7 +32,7 @@ pub(super) static MANIFEST: LazyLock<Value> = LazyLock::new(|| {
 /// Admins and owners only. The manifest holds no secrets, but plugin
 /// availability and connection state are workspace configuration.
 pub(super) async fn list(State(app): State<App>, headers: HeaderMap) -> Response {
-    auth::require(&app, &headers, false).await?;
+    auth::require_read(&app, &headers).await?;
     Ok(Json(json!({
         "manifest": &*MANIFEST,
         "connections": {},

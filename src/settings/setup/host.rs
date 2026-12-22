@@ -53,7 +53,9 @@ pub trait Reads: Send + Sync {
         credentials: Option<&Fields>,
     ) -> Result<Value>;
 
-    fn uses_http(&self, _plugin: &str) -> bool {
+    /// Whether this reader runs the planner itself and validates the call it
+    /// asks for. Every other plan has to pass `planned`.
+    fn plans(&self, _plugin: &str, _operation: &str) -> bool {
         false
     }
 
@@ -250,7 +252,7 @@ fn text(value: Option<&Value>, max: usize) -> Option<String> {
 }
 
 /// Map a source result to options per the manifest contract.
-pub(crate) fn options(
+pub(crate) async fn options(
     source: &Source,
     mut data: Map<String, Value>,
 ) -> Result<(Vec<Value>, Option<String>)> {
@@ -286,7 +288,9 @@ pub(crate) fn options(
     }
     if let Some(p) = &source.value_pattern {
         let values: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
-        let keep = crate::plugins::whole_matches(p, &values).context("pattern")?;
+        let keep = crate::plugins::whole_matches(p, &values)
+            .await
+            .context("pattern")?;
         let mut keep = keep.into_iter();
         rows.retain(|_| keep.next().unwrap_or(false));
     }
@@ -333,7 +337,7 @@ impl Host<'_> {
         credentials: Option<&Fields>,
     ) -> Outcome<Map<String, Value>> {
         let work = async {
-            if self.reads.uses_http(&entry.id) {
+            if self.reads.plans(&entry.id, operation) {
                 let result = self
                     .reads
                     .read(&entry.id, operation, &args, credentials)
@@ -395,7 +399,9 @@ impl Host<'_> {
             .and_then(Value::as_array)
             .ok_or(Error::Unavailable)?
             .len();
-        let (rows, cursor) = options(source, data).map_err(|_| Error::Unavailable)?;
+        let (rows, cursor) = options(source, data)
+            .await
+            .map_err(|_| Error::Unavailable)?;
         let complete = complete && count == rows.len() && cursor.is_none();
         Ok((rows, cursor, complete))
     }
@@ -619,9 +625,10 @@ impl Host<'_> {
                 },
                 req.private,
             )
+            .await
             .map_err(|_| Error::Bad("Check the connection fields."))?;
             if let Some(keys) = credentials.as_mut() {
-                super::reader::supplement(entry, keys, &checked);
+                super::reader::supplement(keys, &checked);
             }
         }
         if choice.kind == AuthKind::ApiKey && credentials.is_none() {
@@ -662,7 +669,7 @@ impl Host<'_> {
             return Err(Error::Bad("No accessible resources were found."));
         }
         let Some(fields) = unsaved else {
-            if let Some(inventory) = super::shared::inventory(entry, &operation, &result)
+            if let Some(inventory) = super::shared::inventory(entry, operation, &result)
                 .map_err(|_| Error::Unavailable)?
             {
                 return Ok(inventory);
@@ -799,6 +806,7 @@ impl Host<'_> {
         }
         let validated =
             values::validate(entry, &saved, req.auth.as_deref(), req.values, req.private)
+                .await
                 .map_err(|_| Error::Bad("Check the highlighted settings and try again."))?;
         let choice = validated.choice.as_deref().and_then(|c| entry.choice(c));
         let api_key = choice.filter(|c| c.kind == AuthKind::ApiKey);
@@ -852,7 +860,7 @@ impl Host<'_> {
             let mut keys = credentials
                 .clone()
                 .ok_or(Error::Bad("Enter the keys or use the connect action."))?;
-            super::reader::supplement(entry, &mut keys, &validated);
+            super::reader::supplement(&mut keys, &validated);
             if !self.store.allow_read(who).await? {
                 return Err(Error::Limited);
             }
@@ -919,4 +927,7 @@ fn http_setup_probe_cannot_redirect_or_supply_request_data() {
         modified["call"][key] = json!({"override":"value"});
         assert!(planned(modified, "setup_validate", None).is_err());
     }
+    let tool = json!({"call":{"operation":"setup_validate","params":{},"query":{},"body":{
+        "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"find_organizations","arguments":{}}}}});
+    assert!(planned(tool, "setup_validate", None).is_err());
 }

@@ -18,7 +18,7 @@ The SDK supports trusted, bundled GraphQL integrations and single-read REST inte
 
 A synchronous run receives the operation, JSON arguments and previously fetched results. Return one request or a final summary. The host validates each request, adds credentials and performs network I/O outside QuickJS. It reruns the planner with the result appended. Derive every step from input. Avoid clocks, random values, mutable state, promises and browser or Node APIs.
 
-From the Hoot repository root, use Bun 1.3 to run `bun test packages/sdk` and build with `bun packages/sdk/build.ts <id> <output.js> [entry.ts]`. The entry defaults to `plugins/<id>/index.ts` and must be inside the repository. The output is a single script defining `globalThis.hootRun`. Only build reviewed source. Bundling does not type-check TypeScript or guarantee QuickJS compatibility. Exercise the final bundle in the Rust tests.
+From the Hoot repository root, use Bun 1.3.14 to run `bun test packages/sdk` and build with `bun packages/sdk/build.ts <id> <output.js> [entry.ts]`. The entry defaults to `plugins/<id>/index.ts` and must be inside the repository. The output is a single script defining `globalThis.hootRun`. Only build reviewed source. Bundling does not type-check TypeScript or guarantee QuickJS compatibility. Exercise the final bundle in the Rust tests.
 
 A new service needs an explicit host operation policy. Hoot registers manifest tools with Rig for each run. Each tool must bind to an operation the host already approves, so a new tool for an approved operation needs no Rust tool code. A provider without a `tools.ts` keeps its built-in tool list until it migrates. This contract does not allow arbitrary uploads, network destinations, self-declared write approval or access to OAuth tokens.
 
@@ -40,13 +40,13 @@ export default defineRestPlugin("sample", {
 
 With no results, the plugin returns `{ read: { operation, options } }`. `plan` is optional and may return only named strings (up to 256 characters), booleans and safe integers. After the host performs the read, it reruns the plugin with one result. `project` must return a plain object with only the fields that may be shared. The plugin returns `{ done: { data, link: "" } }`. Unknown operations, a second result and non-object summaries throw. See the [fixture](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/rest/index.ts) and its [tests](https://github.com/pmdroid/hoot/blob/main/packages/sdk/rest.test.ts).
 
-The Rust host in [rest.rs](https://github.com/pmdroid/hoot/blob/main/src/providers/rest.rs) enforces the same contract. Each provider lists its approved operations, option names and largest `limit`. The host rejects other operations before running the plugin. It also rejects mismatched or extra steps, unapproved options, nested values, out-of-range limits and malformed summaries. The provider module chooses the endpoint from the validated options and adds credentials. It sends a GET with the shared retry policy and a response ceiling of at most 1 MiB. The host builds the evidence link. [GitHub](https://github.com/pmdroid/hoot/blob/main/plugins/github/index.ts) keeps its own 2 MiB fetch ceiling. Its host removes patches and API links, then refuses anything still above 1 MiB before running the plugin. GraphQL plugins such as Linear keep using `request` steps.
+The Rust host in [rest.rs](https://github.com/pmdroid/hoot/blob/main/src/providers/rest.rs) enforces the same contract. Each provider lists its approved operations, option names and largest `limit`. The host rejects other operations before running the plugin. It also rejects mismatched or extra steps, unapproved options, nested values, out-of-range limits and malformed summaries. The provider module chooses the endpoint from the validated options and adds credentials. It sends a GET with the shared retry policy and a response ceiling of at most 1 MiB. The host builds the evidence link. [GitHub](https://github.com/pmdroid/hoot/blob/main/plugins/github/index.ts) keeps its own 2 MiB fetch ceiling. Its host removes patches and API links, then refuses anything still above 1 MiB before running the plugin. GraphQL plugins keep using `request` steps.
 
 ## Adding a bundled plugin
 
 `build.rs` bundles every directory with a `plugins/<id>/index.ts` as `$OUT_DIR/<id>.js` and registers it in the generated `$OUT_DIR/bundles.rs`. The directory name is the plugin id. No list in Rust needs editing. Test-only bundles are discovered the same way from `packages/sdk/fixtures/<dir>/index.ts`, registered as `<dir>_fixture` in test builds only.
 
-A plugin whose tools use `defineToolPlugin` (see [Tools without provider Rust](#tools-without-provider-rust)) needs nothing else. Providers that predate the generic path still load their bundle in their Rust module and declare a `rest::Spec` list until their migrations remove it. Add Bun tests beside the plugin and Rust tests that run the built bundle.
+A plugin whose tools use `defineToolPlugin` (see [Tools without provider Rust](#tools-without-provider-rust)) needs nothing else. The [broker](https://github.com/pmdroid/hoot/blob/main/src/broker.rs) loads each bundled plugin and performs the calls its [access manifest](#declaring-network-access-and-credentials-access-manifest-v1) declares. The [Sentry plugin](https://github.com/pmdroid/hoot/blob/main/plugins/sentry/index.ts) is the reference for REST reads. Add Bun tests beside the plugin and Rust tests that run the built bundle.
 
 ## Declaring tools and skills
 
@@ -105,7 +105,7 @@ Write plain UTF-8 Markdown beside `tools.ts`. Only the declared files are read, 
 
 ### Migration and revision handling
 
-Keep short `instructions` and `writeInstructions` while supporting older hosts. Move general procedures to the default guide and separate write procedures into a specialist referencing the relevant write tool. Remove inline guidance when all hosts support on-demand loading. Every bundled tool provider now needs a default. Eligibility requires authorization for **every** tool declared by the skill. Keep mutually exclusive reads, such as two lists that need different grants, in separate skills and isolate writes from common reads (Linear). Each Datadog specialist can load directly by ID without fetching the default. Recheck the offer on each selection.
+Keep short `instructions` and `writeInstructions` while supporting older hosts. Move general procedures to the default guide and separate write procedures into a specialist referencing the relevant write tool. Remove inline guidance when all hosts support on-demand loading. Every bundled tool provider now needs a default. Eligibility requires authorization for **every** tool declared by the skill. Keep mutually exclusive reads in separate skills (Sentry fixed and all-project lists) and isolate writes from common reads. Each Datadog specialist can load directly by ID without fetching the default. Recheck the offer on each selection.
 
 Cargo watches the plugin and SDK directories and generates `skills.json` alongside `tools.json`. For standalone builds call `buildSkills(provider, pluginDirectory)` from `@pmdroid/hoot/skill-build`. Keep that Node/Bun module out of QuickJS. Version 1 separates metadata from bodies keyed by `plugin/name`. The outer `tools_sha256` matches the host catalog. Each plugin revision hashes the version, plugin ID, single-provider tool manifest digest and sorted skill metadata including SHA-256 body digests. Pin this revision in the reviewed bundle and install, replace or roll back both manifests and the planner together. Never take the expected revision from an unverified download.
 
@@ -115,7 +115,7 @@ Use `eligibleSkills(bundle, offered)` for descriptions and `loadSkill(bundle, pi
 
 Hoot registers each authorized plugin operation as a Rig `DynamicTool` before the first model request. The model can call it immediately and on later turns. A fresh Slack message rebuilds the registry from current grants. Text-only requests have no tools.
 
-`load_skill` supplies optional Markdown guidance, for example `{"id":"datadog/investigate_alert"}`. It never changes tool availability. Each load counts against local and total call limits. The 4 KiB guide index counts toward the combined 32 KiB guide budget. Each body is delivered once per run.
+`load_skill` supplies optional Markdown guidance, for example `{"id":"acme/investigate_alert"}`. It never changes tool availability. Each load counts against local and total call limits. The 4 KiB guide index counts toward the combined 32 KiB guide budget. Each body is delivered once per run.
 
 ### MCP tools
 
@@ -132,12 +132,12 @@ For a gateway that lists remote tools, declare one dynamic MCP call operation wi
 - `input` must be a `z.strictObject`. Every field needs `.describe()` and the constraints the host enforces: ranges, patterns, choices and which fields are optional. Transforms, defaults, dates and other values JSON Schema cannot express are rejected.
 - `example` is checked against the schema. The manifest appends `Example arguments: {...}` to the description Rig sends, because models often ignore JSON Schema `examples`.
 - `access` is `read` or `write`. A write still needs the host's confirmation and receipt. Declaring it does not grant it.
-- `capabilities` names the host connections or permissions that enable the tool, such as `datadog` or `writer`.
+- `capabilities` names the host connections or permissions that enable the tool, such as `datadog` or `writer`. Declare `delegate` on every write that starts work in another agent or spends money. Hoot then asks the requester every time, and no channel setting can skip that preview.
 - `operation` binds the tool to a planner operation. It stays stable when the advertised name changes. `defineRestPlugin` lists its operations automatically. A GraphQL plugin passes `operations` to `definePlugin`.
 - `legacy` maps former advertised names to a current local name. The host accepts them from stored proposals and replays but never advertises them.
 - `instructions` are optional, at most 1,500 characters. Older hosts append them when a provider tool is available.
 - `writeInstructions` are optional guidance for older hosts that offer a write tool. Rig ignores both inline fields for plugins with skills.
-- A standalone lookup name such as `linear_get_issue` belongs to its host lookup. A provider may declare it only bound to that lookup (`linear/issue`), so the name never changes meaning.
+- A standalone lookup name belongs to its host lookup. A provider may declare it only bound to that lookup (`<provider>/<operation>`), so the name never changes meaning.
 
 Hoot checks each declaration when it loads the manifest and refuses to start if any check fails: each tool's operation must be listed by its planner and either have a reviewed `<provider>/<operation>` host binding or run generically from the plugin's bundle with an `output` schema, names must be unique and not host-owned, capabilities must be well-formed names other than `always`, `access` must match whether a bound operation needs confirmation, the example must pass both the schema and the host's own validation, and schemas may use only `type`, `description`, `properties`, `required`, `additionalProperties: false`, string `minLength`, `maxLength`, `x-maxUtf8Bytes`, `pattern` and `enum`, and numeric `minimum` and `maximum`. At each call the host checks the arguments against the schema and its own rules, then checks the channel's current connections and policy.
 
@@ -147,11 +147,11 @@ Hoot checks each declaration when it loads the manifest and refuses to start if 
 
 For byte-limited text, wrap the string schema with `utf8(z.string().min(1), 100)` before adding the description. Hoot checks `x-maxUtf8Bytes` on the decoded string. Standard JSON Schema readers count code points for `maxLength` and may ignore the byte extension. State the byte limit in the field description too. Use `decimalPattern(max)` inside an anchored pattern for positive decimal IDs that must fit an integer type.
 
-When adding or renaming a tool, update the [parity matrix and regression fixtures](TOOL_PARITY.md). The Linear [argument cases](https://github.com/pmdroid/hoot/blob/main/plugins/linear/tool-cases.json) exercise the SDK schema and host validation. The Rig tests compare the generated declarations with the actual OpenRouter request.
+When adding or renaming a tool, update the [parity matrix and regression fixtures](TOOL_PARITY.md). The GitHub [argument cases](https://github.com/pmdroid/hoot/blob/main/plugins/github/tool-cases.json) exercise the SDK schema and host validation. The Rig tests compare the generated declarations with the actual OpenRouter request.
 
-For regional reads, declare a `regions` map in the operation options. Each site maps to a listed HTTPS `origin` and an approved evidence `link` (empty for no link). Hoot requires a grant containing exactly that site. Use `clock: true` to receive the same host timestamp in `args.now` during planning and projection. One no-argument read can set `defaultRead: true` for text-only conversations. The [Datadog operations](https://github.com/pmdroid/hoot/blob/main/plugins/datadog/access.ts) show how to declare read-only POST searches and two API key headers.
+For regional reads, declare a `regions` map in the operation options. Each site maps to a listed HTTPS `origin` and an approved evidence `link` (empty for no link). Hoot requires a grant containing exactly that site. Use `clock: true` to receive the same host timestamp in `args.now` during planning and projection. One no-argument read can set `defaultRead: true` for text-only conversations. The [HTTP fixture operations](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/http/access.ts) show how to declare read-only POST searches and two API key headers.
 
-The bundled [Datadog](https://github.com/pmdroid/hoot/blob/main/plugins/datadog/tools.ts) HTTP declarations and the [GraphQL](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/graphql/tools.ts) fixture show complete declarations. [tool-cases.json](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/tool-cases.json) lists arguments that the Bun tests check against the generated schemas and the Rust tests check against host validation. Add cases there when you change a constraint.
+The [HTTP](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/http/tools.ts) and [GraphQL](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/graphql/tools.ts) fixture show complete declarations. [tool-cases.json](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/tool-cases.json) lists arguments that the Bun tests check against the generated schemas and the Rust tests check against host validation. Add cases there when you change a constraint.
 
 ## Tools without provider Rust
 
@@ -206,7 +206,7 @@ export default auth.oauth2({
 
 Each form ID must be unique and stable across upgrades. A provider can offer multiple forms, as [GitHub](https://github.com/pmdroid/hoot/blob/main/plugins/github/auth.ts) does for installation authentication and user OAuth. The OAuth strategy defines client ID and client secret fields. The GitHub App strategy defines app ID, slug, account owner and a private key file with an 8 KiB limit on decoded PEM bytes.
 
-New OAuth registrations default to PKCE and space-separated scopes. The host adds `writeScopes` to the base scopes only when writes are enabled. [Linear](https://github.com/pmdroid/hoot/blob/main/plugins/linear/auth.ts) retains its existing app actor and comma-separated scopes. Leave client values, callback URLs, state and PKCE challenges to the host.
+New OAuth registrations default to PKCE and space-separated scopes. The host adds `writeScopes` to the base scopes only when writes are enabled. Leave client values, callback URLs, state and PKCE challenges to the host.
 
 Review the provider endpoints and permissions in the Rust host before enabling a service. A declaration alone cannot authorize network requests. Inspect the resulting public metadata with `bun packages/sdk/auth-build.ts /tmp/hoot-auth.json`.
 
@@ -351,8 +351,8 @@ A sequence can request up to twelve GETs, including its prerequisites. Each requ
 
 ### Migration notes
 
-- Migration `0021_plugin_broker.sql` only adds tables. Existing `connection_credentials`, `plugin_credentials` and the Linear and GitHub OAuth state columns are unchanged, and existing grants, callbacks (`/auth/linear/callback` and `/auth/github/callback`), GitHub App installations, channel grants and environment fallbacks keep working without reconnecting.
-- The Linear and GitHub OAuth destinations used to be hardcoded in `settings/credentials.rs`. They now come from the `oauth` entries in `approved.json`. The values are the same.
+- Migration `0021_plugin_broker.sql` only adds tables. Existing `connection_credentials`, `plugin_credentials` and the GitHub OAuth state columns are unchanged, and existing grants, the GitHub OAuth callback (`/auth/github/callback`), GitHub App installations, channel grants and environment fallbacks keep working without reconnecting.
+- The GitHub OAuth destinations used to be hardcoded in `settings/credentials.rs`. They now come from the `oauth` entries in `approved.json`. The values are the same. The Linear entries were removed with the Linear bundle.
 - GitHub uses the existing nine tool names, skill and shared read grant. OAuth discovery selects the active installation for the approved account. App credentials keep the saved installation ID. Each repository lookup checks membership again, including public repositories. Unknown scopes fail closed.
 - The migration leaves the Apps forms, environment variables, callback routes, encrypted credential formats and rotation checks in place. No database changes or reconnection are required. The setup test uses the operation declared in `plugins/github/setup.ts`.
 
@@ -379,6 +379,6 @@ Use this only for identifiers within a connection whose entire resource set is s
 
 ### Saved service links
 
-Use `noteLinks` in `defineAccess` when a service has web URLs distinct from its API. For example, `noteLinks: { "https://web.example/items/{number}": "Work item" }` lets people bookmark one item. The dashboard shows these patterns at install review. They grant no outbound HTTP access. Keep labels plain and declare only stable resource pages, never redirects, signed URLs, login flows or credentials.
+Use `noteLinks` in `defineAccess` when a service has web URLs distinct from its API. For example, `noteLinks: { "https://web.example/items/{number}": "Work item" }` names one item page. The dashboard shows these patterns at install review, and a changed pattern needs a new review. A channel's **Tools & access** tab lists them under **App documentation** for apps shared with that channel. They grant no outbound HTTP access. Keep labels plain and declare only stable resource pages, never redirects, signed URLs, login flows or credentials.
 
-Patterns use exact HTTPS origins and slash-separated paths. A placeholder matches one nonempty path segment, optionally after a literal prefix. Use `{number}` for decimal IDs. A matching named field in a channel grant constrains the placeholder. Existing declared read-only GET routes on API origins are eligible too. The host revalidates links on recall. No DNS or service request is needed to save or recall a link.
+Patterns use exact HTTPS origins and slash-separated paths. A placeholder matches one nonempty path segment, optionally after a literal prefix. Use `{number}` for decimal IDs. Patterns do not decide which links a channel's `MEMORY.md` keeps: memory is plain Markdown, and any URL without credentials stays in the document whether or not the app is installed, enabled or shared.

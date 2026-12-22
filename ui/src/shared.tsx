@@ -13,7 +13,6 @@ export function useDashboard() {
 export const names = {
   slack: "Slack",
   openrouter: "OpenRouter",
-  linear: "Linear",
   github: "GitHub",
   datadog: "Datadog",
 };
@@ -47,20 +46,16 @@ export function Mark({ name, size = 32 }: { name: string; size?: number }) {
         <path d="M18 23h10m-5-5v10" />
       </svg>
     );
-  if (name === "linear" || name === "datadog")
+  if (name === "datadog")
     return (
       <svg aria-hidden="true" width={size} height={size} viewBox="0 0 32 32">
-        <rect width="32" height="32" rx="9" fill={name === "linear" ? "#525bc8" : "#7035a3"} />
+        <rect width="32" height="32" rx="9" fill="#7035a3" />
         <path
           stroke="white"
           strokeWidth="2.2"
           strokeLinecap="round"
           fill="none"
-          d={
-            name === "linear"
-              ? "M9 13l10 10M8 18l6 6M13 9l10 10M18 8l6 6"
-              : "M5 17h5l4-9 4 16 4-10 2 3h3"
-          }
+          d="M5 17h5l4-9 4 16 4-10 2 3h3"
         />
       </svg>
     );
@@ -155,7 +150,7 @@ export function Heading({ children }: { children: string }) {
     </h1>
   );
 }
-export function Guide({ provider }: { provider?: Provider | "slack" }) {
+export function Guide({ provider }: { provider?: Provider | "slack" | "datadog" }) {
   const label = provider ? names[provider] + " setup guide" : "Setup guides";
   return (
     <a
@@ -235,7 +230,7 @@ export function Notice({
 
 export function Preview() {
   const {
-    settings: { linear, datadog, github },
+    settings: { github },
   } = useDashboard();
   const messages =
     github || (!linear && !datadog)
@@ -245,19 +240,7 @@ export function Preview() {
           ["Sam", "What changed?"],
           ["Hoot", "The PR updates checkout validation."],
         ]
-      : linear
-        ? [
-            ["Alex", "@Hoot linear ENG-42"],
-            ["Hoot", "ENG-42 · Checkout timeout is in progress."],
-            ["Sam", "Is it finished?"],
-            ["Hoot", "No. Linear still shows In Progress."],
-          ]
-        : [
-            ["Alex", "@Hoot datadog"],
-            ["Hoot", "The checkout monitor is in Alert."],
-            ["Sam", "Does that cover the last hour?"],
-            ["Hoot", "That is its current state only."],
-          ];
+      : [];
   return (
     <aside className="panel preview stack">
       <div className="row">

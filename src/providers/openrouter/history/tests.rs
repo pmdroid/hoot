@@ -1,7 +1,7 @@
 use super::*;
-use rig::{
-    completion::ToolDefinition, memory::HeuristicTokenCounter, providers::registry::ProviderId,
-};
+use rig_agent::completion::ToolDefinition;
+use rig_core::providers::registry::ProviderId;
+use rig_memory::HeuristicTokenCounter;
 use serde_json::json;
 
 fn budget(count: usize) -> Budget {
@@ -66,7 +66,7 @@ fn check(window: &Window, cap: usize) -> String {
         base().chat_history.last()
     );
     assert_eq!(window.request.tools, base().tools);
-    rig::conversation::pairing::validate(&window.recent).unwrap();
+    rig_core::conversation::pairing::validate(&window.recent).unwrap();
     serde_json::to_string(&window.request).unwrap()
 }
 

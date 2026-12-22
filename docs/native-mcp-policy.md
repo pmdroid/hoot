@@ -1,8 +1,8 @@
 # Native MCP connection policy
 
 A connection policy lets an administrator express, on a native MCP
-connection, the argument and result checks that the bundled GitHub, Linear and
-Datadog plugins enforce in code, and that the retired Sentry plugin enforced. Argument rules apply to every
+connection, the argument and result checks that the GitHub plugin and the
+retired Linear, Datadog and Sentry plugins enforce in code. Argument rules apply to every
 approved tool, reads and writes. Result rules apply to reads; a write's
 result is always released through a fixed text window (see
 [Writes](#writes)). A policy cannot mark a tool read-only, turn on writes or
@@ -103,24 +103,51 @@ When `"*"` and a tool entry both have a result rule, Hoot uses the stricter
 combination: both `drop` lists, `reject_binary` if either sets it, and the
 smaller `max_text_bytes`.
 
+## Several connections in one channel
+
+A channel can share up to 16 approved connections. Each grant has its own
+approval, write switch and policy; a policy applies only to its own
+connection's tools. The model sees each tool as
+`mcp_native_<tool>_<12 hex digits>`, where the digits are a hash of the
+connection id and the server's exact tool name. The name stays the same when
+another connection is shared, two servers with a tool called `search` get two
+different names, and a native tool is never offered under the name of an
+installed or built-in tool. Each read and write uses only its own
+connection's credential, and Hoot logs the connection id with every call.
+
+A run pins every grant that was live when it started. Removing one grant
+stops that connection's next call in a running turn without affecting the
+others. Before an answer is posted, Hoot checks again every grant whose data
+the answer used, and drops the answer if any was removed.
+
 ## Writes
 
 A selected tool that is not marked read-only is an approved write. Writes
 run as the connection's shared account (its header credential, or none for
 a keyless server), never as the person who asked.
 
-- A write is offered only where the channel's native grant has **Allow
-  approved writes** turned on. Existing grants have it off.
-- It runs only for a person's request, not a scheduled or watch run, and not
-  in a turn that has already read native MCP data.
-- The channel's write policy (**Channel actions**) decides whether it needs
-  the requester's confirmation, exactly as for plugin writes. When the policy
-  allows all writes, which is the default for a channel that has never saved
-  one, the write runs without a confirmation card. Otherwise it needs
-  confirmation unless its key, `native-mcp/{approval id}/{tool}`, is listed
-  as an exception. The key names the approval, so a new approval never
-  inherits an exception listed for an earlier one. Before turning on writes,
-  save a write policy for the channel if each write should be confirmed.
+- A write is offered only where the channel's native grant for that
+  connection has **Allow approved writes** turned on. Existing grants have it
+  off. A channel that shares several connections has one grant, and one
+  switch, per connection.
+- It runs only for a person's request, not a scheduled or watch run.
+- In a turn where a native MCP read or write result, or an imported MCP
+  reference, has already entered the run, the write can still be proposed, so
+  a look-up and a create work in one turn. It then always waits for the
+  requester to confirm the exact call on a card, even if the channel's write
+  policy exempts that tool. Plugin writes, visuals and staged changes stay
+  unavailable in such a turn.
+- It needs the requester's confirmation by default. It runs without a
+  confirmation card only where the channel's saved write policy (**Channel
+  actions**) lists its key, `native-mcp/{approval id}/{tool}`, as an
+  exception. A channel that never saved a policy, or one whose policy lets all
+  (plugin) writes run without asking, still asks for every native write. The
+  key names the approval, so a new approval never inherits an exception listed
+  for an earlier one.
+- Once other outside content has entered the run, such as earlier thread
+  messages or a plugin read, the write asks again unless its key is also
+  excepted for that (see
+  [channel write approvals](slack.md#channel-write-approvals)).
 
 Before Hoot shows the confirmation or runs the write, it checks the reviewed
 input schema and the policy's argument rules. A denied write is never shown or sent. The
@@ -221,12 +248,13 @@ environment:
 ```
 
 **Dropping log bodies (Datadog).** Release log metadata without the message
-bodies or attributes:
+bodies or attributes. The pointers depend on the result shape the server
+returns, so check a real result in staging before relying on them:
 
 ```json
 {
   "tools": {
-    "search_logs": {
+    "search_datadog_logs": {
       "result": { "drop": ["/logs/*/message", "/logs/*/attributes"] }
     }
   }
@@ -240,6 +268,19 @@ failing on a large read:
 { "tools": { "*": { "result": { "max_text_bytes": 16000 } } } }
 ```
 
+## Identity: system accounts by default
+
+A native connection acts as its own shared account: the header credential an
+administrator saved, or no credential for a keyless server. Reads and writes
+both run as that account, so create and update operations appear as the
+connection's bot or service user, not as the person who asked. A write never
+uses a personal sign-in and never falls back between a person and the shared
+account. Scope the shared credential to what the channel may change.
+
+The exception is acting as the requester. Today that is the Linear plugin's
+path where a person assigns or delegates an issue to an agent, which must
+happen as that person. Keep that path on the Linear plugin.
+
 ## What a policy does not do
 
 - It does not enable writes. The channel's write switch and write policy
@@ -252,5 +293,5 @@ failing on a large read:
 - It does not change an existing approval. Revoke and approve again to add or
   change a policy.
 - It is not a parser for each provider's query language. Pin structured
-  arguments where the tool has them, and test denials in staging as the
-  [cutover checklist](native-mcp-cutover.md) describes.
+  arguments where the tool has them, and test denials in staging
+  before you switch over.

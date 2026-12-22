@@ -1,0 +1,56 @@
+name: Audit
+# Checks the locked dependencies against the RustSec and npm advisory
+# databases. Runs for every pull request and every push to main, and once a
+# week so that an advisory published between changes is still noticed.
+#
+# Both jobs fail on any known vulnerability, whatever its severity, including
+# development dependencies. cargo audit also prints unmaintained, unsound and
+# yanked crates as warnings, which do not fail the job.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  cargo:
+    name: cargo audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+      - name: Audit Cargo.lock
+        run: cargo audit
+
+  npm:
+    name: npm audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+      - name: Audit the root, dashboard and SDK lockfiles
+        # Audit all three even when one fails, then fail the step.
+        run: |
+          status=0
+          for dir in . ui packages/sdk; do
+            echo "::group::npm audit in $dir"
+            (cd "$dir" && npm audit --package-lock-only --audit-level=low) || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"

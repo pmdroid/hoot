@@ -40,8 +40,6 @@ export function Overview() {
       channel,
       active,
       github,
-      linear,
-      datadog,
       plugins,
       workspace_guidance,
       workspace_network,
@@ -59,11 +57,11 @@ export function Overview() {
       id: "apps",
       label: "Data sources",
       detail:
-        [github && "GitHub", linear && "Linear", datadog && "Datadog", ...connected]
+        [github && "GitHub", ...connected]
           .filter(Boolean)
-          .join(" · ") || "Connect GitHub, Linear, Datadog or a native MCP server.",
+          .join(" · ") || "Connect GitHub or a native MCP server.",
       page: "apps" as const,
-      done: !!(github || linear || datadog || connected.length),
+      done: !!(github || connected.length),
     },
     {
       id: "owl",

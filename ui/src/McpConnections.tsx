@@ -157,15 +157,6 @@ export function useMcpConnections(enabled: boolean) {
     }, []),
     add: (next: Saved) =>
       setOptions(({ connections }) => ({ state: "ready", connections: [...connections, next] })),
-    advance: (id: string, expected: number, revision: number) =>
-      setOptions((current) => ({
-        ...current,
-        connections: current.connections.map((row) =>
-          row.id === id && row.revision === expected
-            ? { ...row, revision, status: "needs_authorization", discovery: undefined }
-            : row,
-        ),
-      })),
     remove: (id: string) =>
       setOptions(({ connections }) => ({
         state: "ready",
@@ -344,14 +335,10 @@ export function McpConnectionDetails({
                           revision: row.revision,
                         });
                         const target = httpsOAuthUrl(url, true);
-                        if (
-                          !target ||
-                          typeof revision !== "number" ||
-                          !Number.isSafeInteger(revision) ||
-                          revision !== row.revision + 1
-                        )
+                        // Starting sign-in leaves the saved connection as it is,
+                        // so the receipt carries the revision that was sent.
+                        if (!target || revision !== row.revision)
                           throw new Error("Invalid OAuth authorization receipt");
-                        model.advance(row.id, row.revision, revision);
                         window.location.assign(target);
                       }).catch(() =>
                         setMessage(
@@ -760,12 +747,15 @@ function ConfigureServer({
 }
 
 export function McpDirectory({
+  initialStarter,
   available,
   oauth,
   onManageOAuth,
   onBack,
   onSave,
 }: {
+  /** Opens this starter's setup once the catalog loads, e.g. for a replaced app. */
+  initialStarter?: string;
   available: boolean;
   oauth: ReturnType<typeof useNativeMcpOAuth>;
   onManageOAuth: () => void;
@@ -785,13 +775,17 @@ export function McpDirectory({
     request<{ starters: unknown }>("apps/mcp-starters", undefined, controller.signal)
       .then((body) => {
         if (!Array.isArray(body?.starters)) throw new Error("Invalid MCP starter catalog");
-        if (!controller.signal.aborted) setDirectory(validateMcpDirectory(body.starters));
+        if (controller.signal.aborted) return;
+        const starters = validateMcpDirectory(body.starters);
+        setDirectory(starters);
+        const initial = initialStarter && starters.find((entry) => entry.id === initialStarter);
+        if (initial) setSelection((current) => current ?? initial);
       })
       .catch(() => {
         if (!controller.signal.aborted) setDirectoryError(true);
       });
     return () => controller.abort();
-  }, [request, directoryAttempt]);
+  }, [request, directoryAttempt, initialStarter]);
   useEffect(() => {
     if (!selection) heading.current?.focus();
   }, [selection]);

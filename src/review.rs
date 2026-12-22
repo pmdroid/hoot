@@ -1,7 +1,7 @@
 //! Independent review runs a bounded, non-agent exchange. It has no tool host,
 //! thread context, or ability to decide what is filed.
 use crate::{App, Job, Operation, agent::Failure, providers::openrouter};
-use rig::schemars::JsonSchema;
+use rig_core::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -55,7 +55,7 @@ pub(crate) async fn model_for(app: &App, primary: &str) -> anyhow::Result<Option
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
-#[schemars(crate = "rig::schemars", inline)]
+#[schemars(crate = "rig_core::schemars", inline)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Kind {
     Plan,
@@ -63,7 +63,7 @@ pub(crate) enum Kind {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-#[schemars(crate = "rig::schemars", inline)]
+#[schemars(crate = "rig_core::schemars", inline)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Claim {
     id: String,
@@ -72,7 +72,7 @@ pub(crate) struct Claim {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-#[schemars(crate = "rig::schemars", inline)]
+#[schemars(crate = "rig_core::schemars", inline)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     kind: Kind,

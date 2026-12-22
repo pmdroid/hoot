@@ -39,6 +39,9 @@ async fn fake(method: Method, uri: Uri, headers: HeaderMap) -> (StatusCode, Json
         "/repos/acme/hoot/contents/src/lib.rs" => {
             json!({"encoding":"base64","type":"file","path":"src/lib.rs","content":STANDARD.encode("one\ntwo\nthree")})
         }
+        "/repos/acme/hoot/commits/main" => {
+            json!({"sha":"abcdef0123456789abcdef0123456789abcdef01"})
+        }
         "/repos/acme/hoot/pulls" | "/repos/acme/hoot/issues" => json!([row]),
         "/repos/acme/hoot/issues/42" | "/repos/acme/hoot/pulls/42" => row,
         "/repos/acme/hoot/pulls/42/files" => {
@@ -187,11 +190,11 @@ async fn github_tools_read_only_installed_repositories() -> Result<()> {
 #[tokio::test]
 async fn app_installation_uses_jwt_and_read_only_tokens() -> Result<()> {
     use rsa::{
-        RsaPrivateKey,
+        PrivateKey,
         pkcs1::{EncodeRsaPrivateKey, LineEnding},
     };
     let _guard = crate::providers::apps::LOG_TEST.lock().await;
-    let pem = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)?.to_pkcs1_pem(LineEnding::LF)?;
+    let pem = PrivateKey::new(&mut rand10::rng(), 2048)?.to_pkcs1_pem(LineEnding::LF)?;
     async fn endpoint(
         method: Method,
         uri: Uri,
@@ -300,6 +303,9 @@ async fn large(seen: Seen, uri: Uri) -> Json<Value> {
             json!({"repositories":[{"owner":{"login":"acme"},"name":"hoot","default_branch":"main"}]})
         }
         "/user/installations/7/repositories" => json!({"repositories":[]}),
+        "/repos/acme/hoot/commits/main" => {
+            json!({"sha":"abcdef0123456789abcdef0123456789abcdef01"})
+        }
         "/repos/acme/hoot/contents/big.txt" => {
             let mut text = format!("{}\n", "é".repeat(600));
             for i in 2..=200 {
@@ -430,7 +436,7 @@ async fn broker_unknown() -> Result<Summary> {
 #[tokio::test]
 async fn access_revoked_between_calls_is_rechecked_in_both_modes() -> Result<()> {
     use rsa::{
-        RsaPrivateKey,
+        PrivateKey,
         pkcs1::{EncodeRsaPrivateKey, LineEnding},
     };
     use std::sync::{
@@ -438,7 +444,7 @@ async fn access_revoked_between_calls_is_rechecked_in_both_modes() -> Result<()>
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     let _guard = crate::providers::apps::LOG_TEST.lock().await;
-    let pem = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)?.to_pkcs1_pem(LineEnding::LF)?;
+    let pem = PrivateKey::new(&mut rand10::rng(), 2048)?.to_pkcs1_pem(LineEnding::LF)?;
     let revoked = Arc::new(AtomicBool::new(false));
     let reads = Arc::new(AtomicUsize::new(0));
     let (state, count) = (revoked.clone(), reads.clone());

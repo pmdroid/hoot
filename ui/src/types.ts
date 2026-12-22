@@ -1,4 +1,4 @@
-export type Provider = "openrouter" | "github" | "linear" | "datadog";
+export type Provider = "openrouter" | "github";
 // `app:<id>` is the generated setup screen of a plugin from the Apps manifest.
 export type AppPage = `app:${string}`;
 export type Page =
@@ -69,9 +69,6 @@ export type Settings = {
   slack_working_scope_missing?: boolean;
   github_app_available?: boolean;
   github_oauth_available?: boolean;
-  linear_oauth_available?: boolean;
-  linear_oauth?: boolean;
-  linear_writes?: boolean;
   reply_mode?: "smart" | "mentions" | "threads" | "all" | "smart_sleeping" | "every_conversation";
   runtime_policy?: { thread_retention_days: number; diagnostic_filter: string };
   channel_defaults?: { mode: string; mode_locked: boolean };
@@ -89,13 +86,16 @@ export type Settings = {
     effective_origins?: string[];
   };
   network_policy?: Settings["workspace_network"];
-  linear?: string | null;
-  datadog?: string | null;
   independent_review?: {
     mode: "inherit" | "off" | "selected";
     model: string | null;
     effective_model: string | null;
     default_model: string | null;
+  };
+  image_generation?: {
+    model: string | null;
+    price_cap_micro_usd: number;
+    per_channel_per_day: number;
   };
   openrouter: { model: string; tools: boolean; review_model?: string | null } | null;
 };

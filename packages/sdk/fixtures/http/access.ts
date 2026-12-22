@@ -39,7 +39,7 @@ export const oauth = defineAccess({
   },
 });
 
-/** Two API keys in two headers, as Datadog requires. */
+/** Two API keys sent in two separate headers. */
 export const keys = defineAccess({
   plugin: "key_fixture",
   origins: [API],

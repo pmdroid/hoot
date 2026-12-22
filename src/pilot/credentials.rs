@@ -1,7 +1,7 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rsa::{
-    RsaPrivateKey,
+    PrivateKey,
     pkcs1::{EncodeRsaPrivateKey, LineEnding},
 };
 
@@ -50,7 +50,12 @@ async fn reject(p: &Pilot, revision: i64, id: &str, fields: Value) -> Result<Sta
     Ok(status)
 }
 
-async fn connect(p: &Pilot, provider: &str, mut params: Value, auth: &str) -> Result<url::Url> {
+pub(super) async fn connect(
+    p: &Pilot,
+    provider: &str,
+    mut params: Value,
+    auth: &str,
+) -> Result<url::Url> {
     params["revision"] = json!(workspace(&p.app).await?.revision);
     let start = p
         .post(&format!("/api/{provider}/authorize"), params)
@@ -77,13 +82,9 @@ async fn connect(p: &Pilot, provider: &str, mut params: Value, auth: &str) -> Re
 async fn database_oauth_clients_authorize_without_environment(db: PgPool) -> Result<()> {
     let mut p = Pilot::new(db).await?;
     let config = Arc::get_mut(&mut p.app.config).unwrap();
-    config.linear_client = None;
     config.github_client = None;
     let fields = json!({"client_id":"test-client","client_secret":"test-secret"});
-    for (id, provider, args) in [
-        ("linear", "linear", json!({"writes":true})),
-        ("github_oauth", "github", json!({"owner":"acme"})),
-    ] {
+    for (id, provider, args) in [("github_oauth", "github", json!({"owner":"acme"}))] {
         let saved = save(&p, id, fields.clone()).await?;
         assert_eq!(form(&saved, id), "database");
         assert_eq!(saved[format!("{provider}_oauth_available")], true);
@@ -105,7 +106,6 @@ async fn database_oauth_clients_authorize_without_environment(db: PgPool) -> Res
         );
     }
     settings::check(&p.app).await?;
-    assert!(workspace(&p.app).await?.linear_writes);
     Ok(())
 }
 
@@ -117,19 +117,19 @@ async fn credential_changes_require_csrf_and_current_revision(db: PgPool) -> Res
     let fields = json!({"client_id":"test-client","client_secret":"fixture-secret-replacement"});
     let csrf = p.headers.remove("x-csrf-token").unwrap();
     assert_eq!(
-        reject(&p, revision, "linear", fields.clone()).await?,
+        reject(&p, revision, "github_oauth", fields.clone()).await?,
         StatusCode::FORBIDDEN
     );
     p.headers.insert("x-csrf-token", csrf);
-    let saved = save(&p, "linear", fields).await?;
-    assert_eq!(form(&saved, "linear"), "database");
+    let saved = save(&p, "github_oauth", fields).await?;
+    assert_eq!(form(&saved, "github_oauth"), "database");
     assert_eq!(
-        reject(&p, revision, "linear", json!({})).await?,
+        reject(&p, revision, "github_oauth", json!({})).await?,
         StatusCode::CONFLICT
     );
-    let deleted = save(&p, "linear", json!({})).await?;
-    assert_eq!(form(&deleted, "linear"), "environment");
-    assert_eq!(deleted["linear_oauth_available"], true);
+    let deleted = save(&p, "github_oauth", json!({})).await?;
+    assert_eq!(form(&deleted, "github_oauth"), "environment");
+    assert_eq!(deleted["github_oauth_available"], true);
     Ok(())
 }
 
@@ -150,7 +150,7 @@ async fn encrypted_pem_upload_supports_installation_and_blocks_identity_swap(
     ] {
         reject(&p, revision, "github_app", fields(&invalid)).await?;
     }
-    let pem = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)?.to_pkcs1_pem(LineEnding::LF)?;
+    let pem = PrivateKey::new(&mut rand10::rng(), 2048)?.to_pkcs1_pem(LineEnding::LF)?;
     let encoded = STANDARD.encode(pem.as_bytes());
     let saved = save(&p, "github_app", fields(&encoded)).await?;
     assert_eq!(form(&saved, "github_app"), "database");
@@ -190,24 +190,19 @@ async fn adopting_existing_clients_keeps_encrypted_grants_and_channel_approval(
     db: PgPool,
 ) -> Result<()> {
     let mut p = Pilot::new(db).await?;
-    for (provider, args) in [
-        ("linear", json!({"writes":true})),
-        ("github", json!({"owner":"acme"})),
-    ] {
-        connect(&p, provider, args, "code=good").await?;
-        p.approve(provider).await?;
-    }
+    connect(&p, "github", json!({"owner":"acme"}), "code=good").await?;
+    p.share("github").await?;
     let scope = workspace(&p.app).await?.scope_revision;
     let grants = || {
         sqlx::query_as::<_, (String, i64, Vec<u8>)>(
             "SELECT provider,revision,ciphertext FROM connection_credentials
-         WHERE provider IN ('github','linear') ORDER BY provider",
+         WHERE provider='github' ORDER BY provider",
         )
         .fetch_all(&p.app.db)
     };
     let original = grants().await?;
-    assert_eq!(original.len(), 2);
-    for id in ["linear", "github_oauth"] {
+    assert_eq!(original.len(), 1);
+    for id in ["github_oauth"] {
         let saved = save(
             &p,
             id,
@@ -218,21 +213,15 @@ async fn adopting_existing_clients_keeps_encrypted_grants_and_channel_approval(
     }
     assert_eq!(grants().await?, original);
     let config = Arc::get_mut(&mut p.app.config).unwrap();
-    config.linear_client = None;
     config.github_client = None;
     initialize(&p.app).await?;
     settings::check(&p.app).await?;
-    for provider in ["linear", "github"] {
-        assert_eq!(
-            settings::run_secret(&p.app, provider, scope)
-                .await?
-                .as_str(),
-            "Bearer original"
-        );
-    }
     assert_eq!(
-        *p.providers.grants.lock().unwrap(),
-        ["authorization_code", "github"]
+        settings::run_secret(&p.app, "github", scope)
+            .await?
+            .as_str(),
+        "Bearer original"
     );
+    assert_eq!(*p.providers.grants.lock().unwrap(), ["github"]);
     Ok(())
 }

@@ -26,16 +26,23 @@
     "memory_delete",
     "memory_list",
     "memory_history",
-    "memory_search"
+    "memory_search",
+    "datadog_monitors",
+    "datadog_traces",
+    "datadog_list_monitors",
+    "datadog_list_alerting_monitors",
+    "datadog_get_monitor",
+    "datadog_query_metrics",
+    "datadog_search_logs",
+    "datadog_search_traces",
+    "datadog_search_logs_range",
+    "datadog_query_metrics_range",
+    "datadog_search_traces_range",
+    "datadog_search_events"
   ],
   "renamed": {
-    "linear_issue": "linear_get_issue",
-    "linear_search_issues": "linear_search_issue_titles",
-    "linear_comment": "linear_add_comment",
     "github_checks": "github_list_checks",
     "github_pull_request_files": "github_list_pull_request_files",
-    "datadog_monitors": "datadog_list_alerting_monitors",
-    "datadog_traces": "datadog_search_traces",
     "response_behavior": "slack_set_response_mode",
     "config_connections": "hoot_list_connections",
     "manage_connection": "hoot_manage_connection",
@@ -43,18 +50,6 @@
     "artifact_render": "artifact_render_png"
   },
   "providers": {
-    "datadog": {
-      "datadog_list_monitors": "monitors",
-      "datadog_list_alerting_monitors": "alerts",
-      "datadog_get_monitor": "monitor",
-      "datadog_query_metrics": "metrics",
-      "datadog_search_logs": "logs",
-      "datadog_search_traces": "traces",
-      "datadog_search_logs_range": "logs",
-      "datadog_query_metrics_range": "metrics",
-      "datadog_search_traces_range": "traces",
-      "datadog_search_events": "history"
-    },
     "github": {
       "github_list_checks": "checks",
       "github_get_issue": "issue",
@@ -91,17 +86,6 @@
       "github_list_deployments": "deployments",
       "github_list_deployment_statuses": "deployment_statuses"
     },
-    "linear": {
-      "linear_add_comment": "Comment",
-      "linear_create_issue": "Create",
-      "linear_follow_issue": "Follow",
-      "linear_get_project": "GetProject",
-      "linear_get_issue": "issue",
-      "linear_list_open_issues": "OpenIssues",
-      "linear_list_projects": "Projects",
-      "linear_list_teams": "Teams",
-      "linear_search_issue_titles": "Search",
-      "linear_update_status": "Status"
     }
   }
 }

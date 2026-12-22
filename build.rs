@@ -1,8 +1,13 @@
 use std::{env, fmt::Write as _, fs, path::Path, process::Command};
 
 /// SDK fixtures bundle as `<dir>_fixture` unless listed here. The Apps setup
-/// sample keeps the plugin id its setup entries and settings tests use.
-const FIXTURE_IDS: &[(&str, &str)] = &[("setup", "sample_agent"), ("connected", "app_fixture")];
+/// sample keeps the plugin id its setup entries and settings tests use, and
+/// the skills fixture keeps the `signals` id its tool names carry.
+const FIXTURE_IDS: &[(&str, &str)] = &[
+    ("setup", "sample_agent"),
+    ("connected", "app_fixture"),
+    ("skills", "signals"),
+];
 
 /// Directories under `dir` that contain `index.ts`, sorted. Every reviewed
 /// planner in `plugins/<id>/index.ts` is bundled as `$OUT_DIR/<id>.js`, so a
@@ -25,6 +30,37 @@ fn discover(dir: &str) -> Vec<String> {
         );
     }
     found
+}
+
+/// The Bun release that CI and release builds use, as set in the CI
+/// workflows. The digests in `src/registry/upgrades.json` are those of
+/// bundles built with it; another Bun release can emit other bytes.
+const PINNED_BUN: &str = "1.3.14";
+
+/// Records the Bun release of this build for the embedded upgrade error and
+/// warns when it is not the pinned one. The build itself continues.
+fn note_bun_version() {
+    let version = Command::new("bun")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|text| {
+            !text.is_empty()
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        })
+        .unwrap_or_else(|| "unknown".into());
+    println!("cargo:rustc-env=HOOT_BUILD_BUN={version}");
+    println!("cargo:rustc-env=HOOT_PINNED_BUN={PINNED_BUN}");
+    if version != PINNED_BUN {
+        println!(
+            "cargo:warning=Building plugins with Bun {version}, not the pinned Bun {PINNED_BUN}. The bundled plugin digests can differ from src/registry/upgrades.json, and this binary then refuses to start on an installation whose bundled plugins a release build enabled."
+        );
+    }
 }
 
 fn bundle(id: &str, entry: Option<&str>, output: &Path) {
@@ -53,6 +89,7 @@ fn main() {
         println!("cargo:rerun-if-changed={path}");
     }
 
+    note_bun_version();
     let output = std::path::PathBuf::from(env::var_os("OUT_DIR").unwrap());
     assert!(
         Command::new("bun")

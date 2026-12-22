@@ -1,17 +1,12 @@
 // Parity checks for the bundled providers' Apps declarations (PAS-3918). Each
-// case below is one row of the parity matrix in docs/apps.md: what the legacy
-// setup screen offered, and the SDK declaration that now carries it. The
+// case below pairs what the earlier setup screen offered with the SDK
+// declaration that now carries it. The
 // option sources and connection tests are replayed against each planner with
 // recorded provider responses, the same way the Rust settings host runs them.
 import { expect, test } from "bun:test";
 import { operationRefs, type PluginSetup } from "../packages/sdk/setup";
-import datadog from "./datadog/setup";
 import github from "./github/setup";
-import linear from "./linear/setup";
-import datadogPlanner from "./datadog/index";
 import githubPlanner from "./github/index";
-import linearPlanner from "./linear/index";
-import linearOAuth from "./linear/auth";
 import { installation, user } from "./github/auth";
 
 type Entry = Record<string, any>;
@@ -35,15 +30,13 @@ function read(planner: any, operation: string, args: Entry, response: unknown) {
 }
 
 test("every bundled provider declares its Apps entry from the SDK", () => {
-  expect([datadog, github, linear].map((s) => s.id)).toEqual(["datadog", "github", "linear"]);
-  for (const setup of [datadog, github, linear]) {
+  expect([github].map((s) => s.id)).toEqual(["github"]);
+  for (const setup of [github]) {
     for (const ref of operationRefs(setup.entry))
       expect(
         (
           {
-            datadog: datadogPlanner,
             github: githubPlanner,
-            linear: linearPlanner,
           } as Entry
         )[setup.id].operations,
       ).toContain(ref.operation);
@@ -52,69 +45,6 @@ test("every bundled provider declares its Apps entry from the SDK", () => {
   }
 });
 
-test("Datadog declares its plugin icon", () => {
-  expect(entry(datadog).icon).toEqual({
-    path: expect.stringContaining("M19.57 17.04"),
-    color: "#632CA6",
-  });
-});
-
-test("Linear keeps OAuth, the API key path and write consent", () => {
-  expect(entry(linear).icon).toEqual({
-    path: expect.stringContaining("M2.886 4.18"),
-    color: "#5E6AD2",
-  });
-  expect(auth(linear)).toEqual([
-    ["linear", "oauth2"],
-    ["linear_api_key", "apiKey"],
-  ]);
-  // The OAuth choice is the existing auth.ts form, so grants and the callback carry over.
-  expect(entry(linear).auth[0].label).toBe(linearOAuth.label);
-  expect(field(linear, "writes")).toMatchObject({
-    kind: "boolean",
-    default: false,
-    visible_when: { auth: ["linear"] },
-  });
-  expect(field(linear, "writeKey")).toMatchObject({
-    kind: "secret",
-    required: false,
-    visible_when: { auth: ["linear_api_key"] },
-  });
-  expect(action(linear, "test").operation).toBe("setup_teams");
-});
-
-test("Linear team discovery pages through the saved grant", () => {
-  const team = { id: "3f2b8a1e-5c6d-4e7f-8a9b-0c1d2e3f4a5b", name: "Platform", key: "PLT" };
-  const first = read(
-    linearPlanner,
-    "setup_teams",
-    { limit: 50 },
-    {
-      teams: { nodes: [team], pageInfo: { hasNextPage: true, endCursor: "c2" } },
-    },
-  );
-  expect(first.options).toEqual({ limit: 50 });
-  expect(first.data).toEqual({ items: [team], cursor: "c2" });
-  const last = read(
-    linearPlanner,
-    "setup_teams",
-    { limit: 50, cursor: "c2" },
-    {
-      teams: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
-    },
-  );
-  expect(last.options).toEqual({ limit: 50, after: "c2" });
-  expect(last.data).toEqual({ items: [] });
-  expect(() =>
-    read(
-      linearPlanner,
-      "setup_teams",
-      {},
-      {
-        teams: { nodes: [{ ...team, id: "not-a-uuid" }], pageInfo: { hasNextPage: false } },
-      },
-    ),
-  ).toThrow();
 });
 
 test("GitHub keeps the App with its PEM upload, installation and user OAuth", () => {
@@ -162,31 +92,4 @@ test("GitHub repository access lists what the installation reaches", () => {
     read(githubPlanner, "setup_repositories", { limit: 2, cursor: "2" }, { repositories: [] })
       .options,
   ).toEqual({ limit: 2, page: 2 });
-});
-
-test("Datadog keeps the site and both keys, with no monitor ID", () => {
-  expect(auth(datadog)).toEqual([["datadog_api_key", "apiKey"]]);
-  expect(field(datadog, "site")).toMatchObject({
-    kind: "select",
-    required: true,
-    default: "datadoghq.com",
-  });
-  expect(
-    field(datadog, "site")
-      .choices.map((c: Entry) => c.value)
-      .sort(),
-  ).toEqual([
-    "ap1.datadoghq.com",
-    "ap2.datadoghq.com",
-    "datadoghq.com",
-    "datadoghq.eu",
-    "us3.datadoghq.com",
-    "us5.datadoghq.com",
-  ]);
-  expect(field(datadog, "applicationKey")).toMatchObject({ kind: "secret", required: true });
-  expect(fields(datadog).map((f) => f.id)).toEqual(["site", "applicationKey"]);
-  expect(read(datadogPlanner, "setup_validate", {}, { status: "ok" }).data).toEqual({
-    valid: true,
-  });
-  expect(() => read(datadogPlanner, "setup_validate", {}, { status: "error" })).toThrow();
 });

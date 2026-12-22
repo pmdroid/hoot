@@ -15,6 +15,7 @@ pub(crate) fn routes() -> Router<App> {
     Router::new()
         .route("/api/apps/installs", get(list).post(commit))
         .route("/api/apps/review", post(review))
+        .route("/api/apps/retired", post(super::retired::uninstall))
         .route(
             "/api/apps/stage",
             post(stage).layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
@@ -34,7 +35,7 @@ pub(crate) async fn installed_apps(app: &App) -> Result<Vec<Value>, sqlx::Error>
       FROM plugin_checks c WHERE c.team_id=i.team_id AND c.plugin_id=i.plugin_id AND c.publisher=v.publisher AND c.generation=$2 AND c.revision=i.revision),
     'name',convert_from(v.payload,'UTF8')::json #>> '{manifest.json,setup,plugins,0,display_name}',
     'icon',coalesce(convert_from(v.payload,'UTF8')::json #> '{manifest.json,setup,plugins,0,icon}',convert_from(v.payload,'UTF8')::json->'icon.rgba'),
-    'source',publisher,'version',release,'digest',digest,'connection',(SELECT revision FROM plugin_settings s WHERE s.team_id=i.team_id AND s.plugin_id=i.plugin_id AND s.connection_id='shared'),
+    'source',publisher,'version',release,'digest',digest,'signature',v.approval #>> '{signature,key}','connection',(SELECT revision FROM plugin_settings s WHERE s.team_id=i.team_id AND s.plugin_id=i.plugin_id AND s.connection_id='shared'),
     'oauth',convert_from(v.payload,'UTF8')::jsonb #>> '{manifest.json,access,plugins,0,credential,kind}'='oauth2',
     'writes',convert_from(v.payload,'UTF8')::jsonb #> '{manifest.json,tools,providers,0,tools}' @> '[{\"access\":\"write\"}]'::jsonb,
     'write_channels',ARRAY(SELECT channel FROM channel_grants g JOIN channel_settings c USING(team_id,generation,channel,scope_revision)
@@ -48,32 +49,41 @@ pub(crate) async fn installed_apps(app: &App) -> Result<Vec<Value>, sqlx::Error>
 }
 
 async fn list(State(app): State<App>, headers: HeaderMap) -> Response {
-    auth::require(&app, &headers, false).await?;
+    auth::require_read(&app, &headers).await?;
     let team = &app.config.team_id;
     let pending:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',r.id,'plugin',r.plugin_id,'source',r.source)
     FROM plugin_reviews r LEFT JOIN plugin_installations i USING(team_id,plugin_id)
     WHERE team_id=$1 AND generation=$2 AND expires_at>now() AND expected=coalesce(i.revision,0) ORDER BY expires_at DESC")
     .bind(team).bind(app.config.generation).fetch_all(&app.db).await?;
     let installed = installed_apps(&app).await?;
-    let discovery:Vec<Value>=sqlx::query_scalar(
+    let mut discovery:Vec<Value>=sqlx::query_scalar(
         "WITH cards AS (
-            SELECT plugin_id,publisher,release,digest,state,payload,evidence FROM plugin_installations
+            SELECT plugin_id,publisher,release,digest,state,payload,evidence,approval #>> '{signature,key}' AS signer FROM plugin_installations
             JOIN plugin_versions USING(team_id,plugin_id,digest) LEFT JOIN plugin_provenance USING(team_id,plugin_id,digest)
             WHERE team_id=$1
-            UNION ALL SELECT DISTINCT plugin_id,source,'',digest,'pending',payload,evidence FROM plugin_reviews
+            UNION ALL SELECT DISTINCT plugin_id,source,'',digest,'pending',payload,evidence,evidence #>> '{signature,key}' FROM plugin_reviews
             WHERE team_id=$1 AND generation=$2 AND expires_at>now()
         ), manifests AS MATERIALIZED (
-            SELECT plugin_id,publisher,release,digest,state,evidence,convert_from(payload,'UTF8')::json->'manifest.json' AS m,convert_from(payload,'UTF8')::json->'icon.rgba' AS pixels FROM cards
-        ) SELECT jsonb_build_object('plugin',plugin_id,'source',publisher,'digest',digest,'state',state,
+            SELECT plugin_id,publisher,release,digest,state,evidence,signer,convert_from(payload,'UTF8')::json->'manifest.json' AS m,convert_from(payload,'UTF8')::json->'icon.rgba' AS pixels FROM cards
+        ) SELECT jsonb_build_object('plugin',plugin_id,'source',publisher,'digest',digest,'state',state,'signature',signer,
             'name',m#>>'{setup,plugins,0,display_name}','icon',coalesce(m#>'{setup,plugins,0,icon}',pixels),'runtime',m->>'runtime','evidence',evidence,
             'version',CASE WHEN release=digest THEN 'build '||left(digest,12) ELSE m->>'version' END,
             'tools',coalesce(json_array_length(m#>'{tools,providers,0,tools}'),0))
             FROM manifests ORDER BY plugin_id,release")
         .bind(team).bind(app.config.generation).fetch_all(&app.db).await?;
+    // A bundle this build no longer embeds keeps its rows until an admin
+    // uninstalls it; `retired` below lists it, so it gets no card here.
+    discovery.retain(|card| {
+        card["source"] != "embedded"
+            || card["plugin"]
+                .as_str()
+                .is_some_and(|id| super::embedded(id).is_some())
+    });
     let workers:Vec<Option<Value>>=sqlx::query_scalar("SELECT revisions FROM plugin_workers WHERE team_id=$1 AND seen>now()-interval '90 seconds'")
     .bind(team).fetch_all(&app.db).await?;
+    let retired = super::retired::list(&app).await?;
     Ok(Json(
-        json!({"sources":*release::SOURCES,"discovery":discovery,"pending":pending,"installed":installed,"workers":workers}),
+        json!({"sources":*release::SOURCES,"discovery":discovery,"pending":pending,"installed":installed,"retired":retired,"workers":workers}),
     ))
 }
 
@@ -84,7 +94,47 @@ fn release_conflict() -> ApiError {
     )
 }
 
+fn refused(reason: &signature::Rejected) -> ApiError {
+    ApiError::bad(reason.message())
+}
+
+/// A staged review keeps the signature that staging verified beside the
+/// source evidence. Only the source evidence becomes provenance. An entry
+/// that is not a record this host wrote invalidates the review.
+fn split(mut evidence: Value) -> Option<(Value, Option<signature::Record>)> {
+    let record = match evidence
+        .as_object_mut()
+        .and_then(|fields| fields.remove(signature::KEY))
+    {
+        Some(entry) => Some(signature::Record::from_value(&entry)?),
+        None => None,
+    };
+    if evidence.as_object().is_some_and(|fields| fields.is_empty()) {
+        evidence = Value::Null;
+    }
+    Some((evidence, record))
+}
+
+fn join(mut evidence: Value, record: Option<&signature::Record>) -> Value {
+    if let Some(record) = record {
+        if !evidence.is_object() {
+            evidence = json!({});
+        }
+        evidence[signature::KEY] = record.to_value();
+    }
+    evidence
+}
+
 fn install_error(error: anyhow::Error) -> ApiError {
+    if let Some(reason) = error.downcast_ref::<signature::Rejected>() {
+        return refused(reason);
+    }
+    if error.downcast_ref::<DestinationConnected>().is_some() {
+        return ApiError::new(
+            StatusCode::CONFLICT,
+            "This version changes where the app connects. Disconnect the app first, then approve the update and connect it again.",
+        );
+    }
     if error
         .downcast_ref::<sqlx::Error>()
         .and_then(sqlx::Error::as_database_error)
@@ -102,6 +152,9 @@ fn install_error(error: anyhow::Error) -> ApiError {
 enum Source {
     Local {
         bytes: String,
+        /// The detached `plugin.hoot.sig` in Base64, when the admin has one.
+        #[serde(default)]
+        signature: Option<String>,
     },
     Npm {
         name: String,
@@ -218,13 +271,22 @@ async fn stage(State(app): State<App>, headers: HeaderMap, Json(input): Json<Sou
     let invalid = || {
         ApiError::bad("Check the package name, version, bundle integrity and worker compatibility.")
     };
-    let (source, payload, expected, evidence) = match input {
-        Source::Local { bytes } => (
-            "Local archive".to_string(),
-            STANDARD.decode(bytes).map_err(|_| invalid())?,
-            None,
-            Value::Null,
-        ),
+    // A rollback reactivates an archive this workspace already admitted, so
+    // it shows the recorded signature instead of checking a new one.
+    let mut admitted = None;
+    let mut detached = None;
+    let (source, payload, expected, mut evidence) = match input {
+        Source::Local { bytes, signature } => {
+            // A signature that cannot be decoded is a failed check, not an
+            // unsigned archive.
+            detached = signature.map(|text| STANDARD.decode(text).unwrap_or_default());
+            (
+                "Local archive".to_string(),
+                STANDARD.decode(bytes).map_err(|_| invalid())?,
+                None,
+                Value::Null,
+            )
+        }
         Source::Npm { name, version } => {
             let (data, evidence) = npm::fetch(&app, &name, &version)
                 .await
@@ -261,10 +323,22 @@ async fn stage(State(app): State<App>, headers: HeaderMap, Json(input): Json<Sou
             let v=sqlx::query_as::<_,Version>("SELECT * FROM plugin_versions WHERE team_id=$1 AND plugin_id=$2 AND digest=$3 AND reviewed AND source='archive'")
             .bind(team).bind(plugin).bind(digest).fetch_optional(&app.db).await?.ok_or_else(stale)?;
             let evidence=sqlx::query_scalar("SELECT evidence FROM plugin_provenance WHERE team_id=$1 AND plugin_id=$2 AND digest=$3").bind(team).bind(&v.plugin_id).bind(&v.digest).fetch_optional(&app.db).await?.unwrap_or(Value::Null);
+            admitted = Some(v.signature());
             (v.publisher, v.payload, Some(revision), evidence)
         }
     };
-    let v = candidate(source, payload).map_err(|_| invalid())?;
+    // A package source delivers the detached signature with its evidence.
+    if let Some(found) = fetched_signature(&mut evidence) {
+        detached = Some(found);
+    }
+    // Name the retired Paws release before the generic checks, which refuse
+    // it too but without saying why.
+    if archive::decode(&payload).is_ok()
+        && serde_json::from_slice::<Value>(&payload).is_ok_and(|data| retired_paws(&data))
+    {
+        return Err(ApiError::bad(RETIRED_PAWS));
+    }
+    let v = candidate(source, payload).await.map_err(|_| invalid())?;
     let id = &v.plugin_id;
     let validated = v.validate().map_err(|_| invalid())?;
     if destination::unresolved(&validated) {
@@ -292,6 +366,22 @@ async fn stage(State(app): State<App>, headers: HeaderMap, Json(input): Json<Sou
     if expected.is_some_and(|e| e != rev) {
         return Err(stale());
     }
+    // Refuse a bad or missing signature before the archive reaches review.
+    let record = match admitted {
+        Some(record) => record,
+        None => app
+            .config
+            .plugin_signatures
+            .admit(
+                &v.publisher,
+                &v.payload,
+                detached.as_deref().map(signature::Proof::Detached),
+                signed_before(&mut tx, team, id).await?,
+            )
+            .inspect_err(|reason| reason.log(id))
+            .map_err(|reason| refused(&reason))?,
+    };
+    let evidence = join(evidence, record.as_ref());
     let attempt = Uuid::new_v4();
     sqlx::query("DELETE FROM plugin_reviews WHERE team_id=$1 AND expires_at<=now()")
         .bind(team)
@@ -309,6 +399,7 @@ async fn stage(State(app): State<App>, headers: HeaderMap, Json(input): Json<Sou
     )
     .await?;
     tx.commit().await?;
+    // The review that follows reports the signature state.
     Ok(Json(json!({"id":attempt})))
 }
 
@@ -322,17 +413,23 @@ struct Attempt {
     state: Option<String>,
     prior: Option<Vec<u8>>,
     previous_source: Option<String>,
+    /// Source evidence only. The staged signature is in `signature`.
     evidence: Value,
     known: bool,
+    #[sqlx(skip)]
+    signature: Option<signature::Record>,
 }
 impl Attempt {
     async fn get(tx: &mut Tx<'_>, app: &App, id: Uuid) -> Result<Self, ApiError> {
-        sqlx::query_as("SELECT r.*,i.state,v.payload prior,v.publisher previous_source,
+        let mut attempt: Self = sqlx::query_as("SELECT r.*,i.state,v.payload prior,v.publisher previous_source,
         EXISTS(SELECT FROM plugin_versions x WHERE x.team_id=r.team_id AND x.plugin_id=r.plugin_id AND x.digest=r.digest AND x.publisher=r.source AND x.reviewed) known
         FROM plugin_reviews r LEFT JOIN plugin_installations i USING(team_id,plugin_id)
         LEFT JOIN plugin_versions v ON v.team_id=i.team_id AND v.plugin_id=i.plugin_id AND v.digest=i.digest
         WHERE r.team_id=$1 AND generation=$2 AND r.id=$3 AND r.expires_at>now() AND r.expected=coalesce(i.revision,0)")
-        .bind(&app.config.team_id).bind(app.config.generation).bind(id).fetch_optional(&mut **tx).await?.ok_or_else(stale)
+        .bind(&app.config.team_id).bind(app.config.generation).bind(id).fetch_optional(&mut **tx).await?.ok_or_else(stale)?;
+        (attempt.evidence, attempt.signature) =
+            split(std::mem::take(&mut attempt.evidence)).ok_or_else(stale)?;
+        Ok(attempt)
     }
     fn action(&self) -> &str {
         match (self.state.as_deref(), self.known) {
@@ -389,7 +486,9 @@ async fn review(State(app): State<App>, headers: HeaderMap, Json(r): Json<Review
         })?;
         let digest = hash(&payload);
         let new_id = Uuid::new_v4();
-        let evidence = json!({"templateDigest": a.digest});
+        // The signature covers the uploaded archive, whose digest is kept
+        // as the template digest. It stays with the review.
+        let evidence = join(json!({"templateDigest": a.digest}), a.signature.as_ref());
         let count = sqlx::query(
             "UPDATE plugin_reviews SET id=$1,payload=$2,digest=$3,evidence=$4
              WHERE id=$5 AND team_id=$6 AND generation=$7 AND digest=$8 AND expires_at>now()",
@@ -418,8 +517,15 @@ async fn review(State(app): State<App>, headers: HeaderMap, Json(r): Json<Review
         id = new_id;
         a = Attempt::get(&mut tx, &app, id).await?;
     }
-    let data = serde_json::from_slice(&a.payload).map_err(|_| stale())?;
+    let data: Value = serde_json::from_slice(&a.payload).map_err(|_| stale())?;
     let destination_field = destination::field(&data);
+    let prior: Option<Value> = a
+        .prior
+        .as_deref()
+        .map(serde_json::from_slice)
+        .transpose()
+        .map_err(|_| stale())?;
+    let model = model_text::review(&data, prior.as_ref());
     let saved: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM plugin_settings WHERE team_id=$1 AND plugin_id=$2)",
     )
@@ -430,8 +536,9 @@ async fn review(State(app): State<App>, headers: HeaderMap, Json(r): Json<Review
     tx.commit().await?;
     Ok(Json(
         json!({"saved":saved,"id":id,"destinationField":destination_field,"plugin":a.plugin_id,"revision":a.expected,"action":a.action(),"digest":a.digest,"source":a.source,"priorSource":a.previous_source,"evidence":a.evidence,
+        "signature":signature::describe(a.signature.as_ref()),
         "callback":broker::oauth::redirect_uri(&app.config.public_url, &a.plugin_id),
-        "candidate":describe(&a.payload)?,"prior":a.prior.as_deref().map(describe).transpose()?}),
+        "candidate":describe(&a.payload)?,"prior":a.prior.as_deref().map(describe).transpose()?,"model":model}),
     ))
 }
 
@@ -471,6 +578,7 @@ async fn commit(
         expected: 0,
         action: String::new(),
         file: None,
+        signature: None,
         publisher: None,
         target: None,
         reviewed_digest: None,
@@ -526,7 +634,17 @@ async fn commit(
                 ));
             }
             req.approval = approval(&data["manifest.json"]).map_err(|_| stale())?;
-            upload = Some(a.payload);
+            // The staged signature must cover this archive, or the upload it
+            // was built from when the destination was set during review.
+            if a.signature.as_ref().is_some_and(|record| {
+                record.digest != a.digest && a.evidence["templateDigest"] != record.digest
+            }) {
+                return Err(stale());
+            }
+            upload = Some(Upload {
+                payload: a.payload,
+                signature: a.signature,
+            });
         }
         Decision::Disable { plugin, revision } => {
             req.plugin = plugin;
@@ -557,11 +675,24 @@ async fn commit(
         .bind(&req.plugin)
         .execute(&mut *tx)
         .await?;
-    let revision = change(team, tx, req, upload).await.map_err(install_error)?;
-    Ok(Json(json!({"revision":revision})))
+    let done = change(&app, tx, req, upload).await.map_err(install_error)?;
+    Ok(Json(
+        json!({"revision":done.revision,"signature":signature::describe(done.signature.as_ref())}),
+    ))
 }
 
-pub(super) fn candidate(source: String, payload: Vec<u8>) -> Result<Version> {
+/// Take the detached signature a package source delivered with its evidence.
+/// It is unverified input, so it never stays in the evidence.
+pub(super) fn fetched_signature(evidence: &mut Value) -> Option<Vec<u8>> {
+    let text = evidence.as_object_mut()?.remove(signature::KEY)?;
+    Some(
+        text.as_str()
+            .and_then(|text| STANDARD.decode(text).ok())
+            .unwrap_or_default(),
+    )
+}
+
+pub(super) async fn candidate(source: String, payload: Vec<u8>) -> Result<Version> {
     archive::decode(&payload)?;
     let data: Value = serde_json::from_slice(&payload)?;
     let m = &data["manifest.json"];
@@ -593,7 +724,7 @@ pub(super) fn candidate(source: String, payload: Vec<u8>) -> Result<Version> {
         release: m["version"].as_str().unwrap().into(),
         approval: approval(m)?,
     };
-    snapshot::check(&v, &data)?;
+    snapshot::check(&v, &data).await?;
     Ok(v)
 }
 
@@ -627,10 +758,10 @@ mod tests {
         data
     }
 
-    fn admit(mut data: Value) -> Result<Version> {
+    async fn admit(mut data: Value) -> Result<Version> {
         let setup = &mut data["manifest.json"]["setup"]["plugins"][0];
         setup["revision"] = json!(revision(setup)?);
-        candidate("Local archive".into(), serde_json::to_vec(&data)?)
+        candidate("Local archive".into(), serde_json::to_vec(&data)?).await
     }
 
     #[test]
@@ -654,28 +785,32 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn registration_requires_exact_review_and_matching_setup() -> Result<()> {
+    #[tokio::test]
+    async fn registration_requires_exact_review_and_matching_setup() -> Result<()> {
         for source in ["explicit", "metadata"] {
             let data = bundle(source);
-            let approved = admit(data.clone())?;
+            let approved = admit(data.clone()).await?;
             let mut changed = data.clone();
             let m = &mut changed["manifest.json"];
             let new_url = json!("https://api.queue.example/other");
             m["access"]["plugins"][0]["credential"]["registration"]["registration_endpoint"] =
                 new_url.clone();
-            assert!(admit(changed.clone()).is_err());
+            assert!(admit(changed.clone()).await.is_err());
             changed["manifest.json"]["setup"]["plugins"][0]["auth"][0]["oauth"]["registration"]["registration_endpoint"] =
                 new_url;
-            let mut updated = admit(changed)?;
+            let mut updated = admit(changed).await?;
             updated.approval = approved.approval;
-            assert!(snapshot::check(&updated, &updated.validate()?).is_err());
+            assert!(
+                snapshot::check(&updated, &updated.validate()?)
+                    .await
+                    .is_err()
+            );
         }
         Ok(())
     }
 
-    #[test]
-    fn registration_rejects_unsafe_declarations_even_when_setup_agrees() {
+    #[tokio::test]
+    async fn registration_rejects_unsafe_declarations_even_when_setup_agrees() {
         for (key, value) in [
             ("issuer", "https://other.example"),
             ("issuer", "http://auth.queue.example"),
@@ -692,15 +827,15 @@ mod tests {
             let m = &mut data["manifest.json"];
             m["access"]["plugins"][0]["credential"]["registration"][key] = json!(value);
             m["setup"]["plugins"][0]["auth"][0]["oauth"]["registration"][key] = json!(value);
-            assert!(admit(data).is_err(), "{key}");
+            assert!(admit(data).await.is_err(), "{key}");
         }
         for key in ["pkce", "public_client"] {
             let mut data = bundle("metadata");
             data["manifest.json"]["access"]["plugins"][0]["credential"][key] = json!(false);
-            assert!(admit(data).is_err());
+            assert!(admit(data).await.is_err());
         }
         let mut data = bundle("explicit");
         data["manifest.json"]["setup"]["plugins"][0]["auth"][0]["oauth"]["scopes"] = json!([]);
-        assert!(admit(data).is_err());
+        assert!(admit(data).await.is_err());
     }
 }

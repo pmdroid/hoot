@@ -292,7 +292,7 @@ async fn channels_from_before_the_permission_keep_mockups(
         let (pool, migrations) = (pool.clone(), &migrations);
         async move {
             for migration in migrations.iter().filter(|m| (m.version < 87) == before) {
-                sqlx::raw_sql(&migration.sql).execute(&pool).await?;
+                sqlx::raw_sql(migration.sql.clone()).execute(&pool).await?;
             }
             anyhow::Ok(())
         }

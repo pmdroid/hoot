@@ -1,18 +1,21 @@
-//! The only staging workflow allowed to send a personal Linear credential.
-//! Fixed GraphQL documents, a durable receipt, no provider retry and no Paws
-//! user-token/API handoff. The worker already authorizes the tool and audience.
+//! The only workflow allowed to send a personal Linear credential: a
+//! host-owned tool that creates one issue as the requesting member's own
+//! linked Linear account and delegates it to the configured Paws agent.
+//! Fixed GraphQL documents, a durable receipt, no provider retry, no shared
+//! credential fallback and no Paws user-token/API handoff.
 use super::*;
-use crate::{
-    Access, Grant, Job, Workspace, agent::Failure, broker::personal_oauth::GrantFence,
-    providers::apps::Summary, tools::Invocation,
-};
+use crate::{Job, broker::personal_oauth::GrantFence, providers::apps::Summary, tools::Handoff};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 const PROJECT: &str = "query HootLinearDelegationDestination($filter:ProjectFilter!,$delegate:UserFilter!){viewer{id app active guest organization{id}} projects(first:1,filter:$filter){nodes{id name}} users(first:1,filter:$delegate){nodes{id app active}}}";
 const FIELDS: &str = "id identifier url title state{name} creator{id} assignee{id} delegate{id app} team{id key} project{id name}";
 const ORIGIN: &str = "https://api.linear.app";
-
+/// The model-facing host tool. Offered only in the configured channel.
+pub(crate) const TOOL: &str = "linear_delegate_to_paws";
+/// The stored origin rows keep a plugin revision column from the bundled
+/// plugin era. The host-owned handoff has no plugin, so it records 0.
+const NO_PLUGIN_REVISION: i64 = 0;
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Destination {
@@ -38,6 +41,12 @@ impl Destination {
             }
             Err(_) => anyhow::bail!("invalid staged Linear handoff configuration"),
         }
+    }
+
+    /// The destination as a stable record, kept with each origin row so a
+    /// changed configuration stops its Paws notices.
+    fn resource(&self) -> Value {
+        json!({"team":self.team_id,"project":self.project_id,"delegate":self.delegate_id})
     }
 
     fn valid(&self) -> bool {
@@ -75,8 +84,7 @@ impl Destination {
 struct Scope<'a> {
     app: &'a App,
     job: &'a Job,
-    call: &'a Invocation,
-    grant: &'a Grant,
+    call: &'a Handoff,
     target: &'a Destination,
     config: &'a PersonalOAuthConfig,
     registration: String,
@@ -85,20 +93,16 @@ struct Scope<'a> {
     actor: Uuid,
     access_token: Zeroizing<String>,
     expires_at: i64,
-    plugin_revision: i64,
     binding: crate::paws_webhooks::LinearOriginBinding,
 }
 
 impl Scope<'_> {
     async fn current(&self) -> anyhow::Result<()> {
-        let live = crate::worker::plugin_scope(self.app, self.job, self.call).await?;
+        crate::worker::authorized(self.app, self.job, &[])
+            .await
+            .context("Linear handoff requester or channel changed")?;
         ensure!(
-            self.app.tools.verify_http(self.call, &live, None)? == self.grant
-                && self.job.pinned_grants().contains(self.grant),
-            "Linear write grant changed"
-        );
-        ensure!(
-            self.plugin_revision == installed_revision(self.app, self.job).await?
+            self.job.channel == self.target.channel_id
                 && self.fence == self.store.fence().await?
                 && Utc::now().timestamp() < self.expires_at,
             "Linear personal authority changed"
@@ -161,7 +165,7 @@ impl Scope<'_> {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&(
                 (
-                    "linear-handoff/v1",
+                    "linear-handoff/v2",
                     &self.registration,
                     self.binding.pin_digest()
                 ),
@@ -174,8 +178,6 @@ impl Scope<'_> {
                     self.job.scope_revision
                 ),
                 (
-                    self.grant,
-                    self.plugin_revision,
                     self.fence.connection_revision,
                     self.fence.grant_generation,
                     self.actor
@@ -215,18 +217,6 @@ impl Scope<'_> {
     }
 }
 
-async fn installed_revision(app: &App, job: &Job) -> anyhow::Result<i64> {
-    Ok(sqlx::query_scalar(
-        "SELECT i.revision FROM plugin_pins p JOIN plugin_installations i USING(team_id,plugin_id)
-         WHERE p.run_id=$1 AND p.team_id=$2 AND p.plugin_id='linear'
-         AND p.revision=i.revision AND i.state='enabled'",
-    )
-    .bind(job.id)
-    .bind(&job.team_id)
-    .fetch_one(&app.db)
-    .await?)
-}
-
 fn label(value: &Value) -> anyhow::Result<&str> {
     value
         .as_str()
@@ -237,42 +227,74 @@ fn matches_id(value: &Value, pin: Uuid) -> bool {
     value.as_str().and_then(|raw| Uuid::parse_str(raw).ok()) == Some(pin)
 }
 
-pub(crate) fn requested(call: &Invocation) -> bool {
-    call.plugin == "linear"
-        && call.tool == "linear_create_issue"
-        && call.operation == "Create"
-        && call.writes
-        && call.args["delegate_to_paws"] == true
+/// The configured destination, when this run may be offered the tool:
+/// an interactive run in the destination's channel.
+pub(crate) fn offered(app: &App, job: &Job) -> bool {
+    !job.scheduled && job.watch_parent.is_none() && configured_channel(app, &job.channel)
 }
 
-pub(crate) async fn run(
-    app: &App,
-    job: &Job,
-    live: &Workspace,
-    call: &Invocation,
-    grant: &Grant,
-    commit: Option<(&Value, Uuid)>,
-) -> Result<Summary, Failure> {
-    run_inner(app, job, live, call, grant, commit)
-        .await
-        .map_err(|_| Failure::App("Linear handoff"))
+/// Whether `channel` is the configured handoff destination's channel.
+fn configured_channel(app: &App, channel: &str) -> bool {
+    app.config
+        .personal_oauth
+        .as_ref()
+        .and_then(|config| config.handoff.as_ref())
+        .is_some_and(|target| target.channel_id == channel)
 }
 
-async fn run_inner(
+/// What the requester is asked to confirm, or why nothing can be proposed.
+pub(crate) enum Preview {
+    /// The exact destination and fingerprint the write is bound to.
+    Ready(Value),
+    /// The requester has no current linked Linear account.
+    Unlinked,
+}
+
+pub(crate) const UNLINKED: &str =
+    "Link or reconnect your own Linear account in Hoot before delegating. No issue was created.";
+
+/// Verify the requester's own grant, the configured destination and the
+/// paired Paws notifications, and return the exact preview. Sends nothing.
+pub(crate) async fn preview(app: &App, job: &Job, call: &Handoff) -> anyhow::Result<Preview> {
+    Ok(match prepare(app, job, call, false).await? {
+        Prepared::Ready(_, preview) => Preview::Ready(preview),
+        Prepared::Unlinked => Preview::Unlinked,
+    })
+}
+
+/// Create the issue once under the receipt, after the requester approved
+/// exactly `confirmed`.
+pub(crate) async fn commit(
     app: &App,
     job: &Job,
-    live: &Workspace,
-    call: &Invocation,
-    grant: &Grant,
-    commit: Option<(&Value, Uuid)>,
+    call: &Handoff,
+    confirmed: &Value,
+    receipt: Uuid,
 ) -> anyhow::Result<Summary> {
+    let Prepared::Ready(scope, preview) = prepare(app, job, call, true).await? else {
+        anyhow::bail!("personal Linear grant missing");
+    };
     ensure!(
-        requested(call)
-            && !job.scheduled
-            && job.watch_parent.is_none()
-            && grant.operation == Access::Write
-            && grant.connection == "shared"
-            && grant.approved,
+        confirmed == &preview,
+        "Linear handoff authorization changed"
+    );
+    authorization_receipt(app, job, call, confirmed, receipt).await?;
+    run(&scope, receipt, &preview).await
+}
+
+enum Prepared<'a> {
+    Ready(Box<Scope<'a>>, Value),
+    Unlinked,
+}
+
+async fn prepare<'a>(
+    app: &'a App,
+    job: &'a Job,
+    call: &'a Handoff,
+    committing: bool,
+) -> anyhow::Result<Prepared<'a>> {
+    ensure!(
+        call.valid() && !job.scheduled && job.watch_parent.is_none(),
         "invalid Linear handoff"
     );
     let config = approved(app, PROVIDER)
@@ -282,37 +304,26 @@ async fn run_inner(
         .handoff
         .as_ref()
         .context("Linear handoff not enabled")?;
-    let explicit_project = call.args["project"]
-        .as_str()
-        .and_then(|v| Uuid::parse_str(v).ok());
     ensure!(
-        job.channel == target.channel_id
-            && explicit_project == Some(target.project_id)
-            && call
-                .args
-                .get("team")
-                .is_none_or(|v| v == target.team_key.as_str()),
-        "request is outside the staged Linear destination"
+        job.channel == target.channel_id,
+        "request is outside the configured Linear destination"
     );
+    crate::worker::authorized(app, job, &[])
+        .await
+        .context("Linear handoff requester or channel changed")?;
     let binding = PersonalBinding {
         workspace: job.team_id.clone(),
         workspace_generation: job.generation,
         member: job.actor.clone(),
         provider: PROVIDER.into(),
-        connection: grant.connection.clone(),
+        connection: CONNECTION.into(),
     };
     let registration = config.registration(&app.config.public_url)?;
     let store =
         personal_grants::PersonalStore::new(app, binding)?.for_registration(registration.clone());
-    let clarification = || Summary {
-        data: json!({
-            "clarification":"Link or reconnect your own Linear account in Hoot before delegating. No issue was created."
-        }),
-        link: String::new(),
-    };
     let Some((fence, raw)) = store.read().await? else {
-        ensure!(commit.is_none(), "personal Linear grant missing");
-        return Ok(clarification());
+        ensure!(!committing, "personal Linear grant missing");
+        return Ok(Prepared::Unlinked);
     };
     let token: VerifiedGrant = serde_json::from_str(&raw)?;
     ensure!(
@@ -322,8 +333,8 @@ async fn run_inner(
         "invalid verified Linear grant"
     );
     if Utc::now().timestamp() >= token.expires_at {
-        ensure!(commit.is_none(), "personal Linear grant expired");
-        return Ok(clarification());
+        ensure!(!committing, "personal Linear grant expired");
+        return Ok(Prepared::Unlinked);
     }
     let binding = crate::paws_webhooks::require_origin_binding(
         app,
@@ -336,7 +347,6 @@ async fn run_inner(
         app,
         job,
         call,
-        grant,
         target,
         config,
         registration,
@@ -345,29 +355,33 @@ async fn run_inner(
         actor: token.actor_id,
         access_token: token.access_token,
         expires_at: token.expires_at,
-        plugin_revision: installed_revision(app, job).await?,
         binding,
     };
     let project_name = scope.preflight().await?;
     let digest = scope.fingerprint(&project_name)?;
-    let preview = json!({"project":target.project_id,"project_name":project_name,
-        "team":target.team_key,"team_id":target.team_id,"handoff_fingerprint":digest});
-    app.tools.check_workflow(call, live, &preview, false)?;
-    let Some((confirmed, receipt)) = commit else {
-        return Ok(Summary {
-            data: preview,
-            link: String::new(),
-        });
-    };
-    ensure!(
-        confirmed == &preview,
-        "Linear handoff authorization changed"
+    let mut summary = format!(
+        "Create a Linear issue as you in {project_name} ({}) for team {} and delegate it to Paws\n{}",
+        target.project_id, target.team_key, call.title
     );
-    authorization_receipt(app, job, call, confirmed, receipt).await?;
+    if !call.description.is_empty() {
+        summary.push('\n');
+        summary.push_str(&call.description);
+    }
+    let preview = json!({"project":target.project_id,"project_name":project_name,
+        "team":target.team_key,"team_id":target.team_id,"handoff_fingerprint":digest,
+        "summary":summary});
+    Ok(Prepared::Ready(Box::new(scope), preview))
+}
+
+async fn run(scope: &Scope<'_>, receipt: Uuid, preview: &Value) -> anyhow::Result<Summary> {
+    let (job, target, call) = (scope.job, scope.target, scope.call);
+    let digest = preview["handoff_fingerprint"]
+        .as_str()
+        .context("missing handoff fingerprint")?;
     scope.current().await?;
     let claim = scope
         .store
-        .claim_write(scope.fence, receipt, &digest)
+        .claim_write(scope.fence, receipt, digest)
         .await?;
     let issue = match claim {
         personal_grants::WriteClaim::Submit(id) => {
@@ -379,8 +393,8 @@ async fn run_inner(
                     &create,
                     json!({"input":{
                         "id":id,
-                        "title":call.args["title"],
-                        "description":call.args["description"].as_str().unwrap_or_default(),
+                        "title":call.title,
+                        "description":call.description,
                         "teamId":target.team_id,"projectId":target.project_id,
                         "assigneeId":scope.actor,"delegateId":target.delegate_id
                     }}),
@@ -394,15 +408,15 @@ async fn run_inner(
                     (id, result["issueCreate"]["issue"].clone())
                 }
                 // Ambiguous outcome: never re-submit. Read only the durable ID.
-                _ => (id, lookup(&scope, id).await?),
+                _ => (id, lookup(scope, id).await?),
             }
         }
-        personal_grants::WriteClaim::LookupOnly(id) => (id, lookup(&scope, id).await?),
+        personal_grants::WriteClaim::LookupOnly(id) => (id, lookup(scope, id).await?),
     };
     let summary = confirmed_issue(&issue.1, issue.0, scope.actor, target)?;
     scope.current().await?;
     crate::paws_webhooks::record_linear_origin(
-        app,
+        scope.app,
         crate::paws_webhooks::LinearOrigin {
             binding: &scope.binding,
             paws_workspace: &target.paws_workspace,
@@ -412,22 +426,28 @@ async fn run_inner(
                 .as_str()
                 .context("missing confirmed issue identifier")?,
             linear_user: scope.actor,
-            linear_organization: config.organization_id,
+            linear_organization: scope.config.organization_id,
             actor: &job.actor,
             channel: &job.channel,
             thread_ts: &job.root,
             scope_revision: job.scope_revision,
-            connection_id: &grant.connection,
-            connection_revision: grant.revision,
-            plugin_revision: scope.plugin_revision,
-            grant_resource: &grant.resource,
+            connection_id: CONNECTION,
+            connection_revision: scope.fence.connection_revision,
+            plugin_revision: NO_PLUGIN_REVISION,
+            grant_resource: &target.resource(),
             personal_connection_revision: scope.fence.connection_revision,
             personal_grant_generation: scope.fence.grant_generation,
         },
     )
     .await?;
-    app.tools.check_workflow(call, live, &summary.data, true)?;
     Ok(summary)
+}
+
+/// The destination a stored origin may still notify about: the configured
+/// handoff's resource and channel, when a handoff is configured.
+pub(crate) fn current_resource(app: &App) -> Option<(String, Value)> {
+    let target = app.config.personal_oauth.as_ref()?.handoff.as_ref()?;
+    Some((target.channel_id.clone(), target.resource()))
 }
 
 async fn lookup(scope: &Scope<'_>, id: Uuid) -> anyhow::Result<Value> {
@@ -496,40 +516,85 @@ fn confirmed_issue(
 async fn authorization_receipt(
     app: &App,
     job: &Job,
-    call: &Invocation,
+    call: &Handoff,
     target: &Value,
     id: Uuid,
 ) -> anyhow::Result<()> {
-    let allowed:bool=sqlx::query_scalar(
+    let allowed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM queue_runs r
          WHERE r.id=$1 AND r.token=$2 AND r.stage='read'
            AND r.lease_until>clock_timestamp() AND r.expires_at>clock_timestamp()
-           AND (EXISTS(SELECT FROM channel_action_runs a
-               LEFT JOIN channel_action_policy cp ON (cp.team_id,cp.generation,cp.channel)=(r.team_id,r.generation,r.channel)
-               WHERE a.run_id=r.id AND a.receipt=$3 AND a.fingerprint=sha256($4)
-                  AND (cp.updated_at IS NULL OR r.received_at>=cp.updated_at))
-             OR EXISTS(SELECT FROM queue_runs p
+           AND EXISTS(SELECT FROM queue_runs p
                WHERE p.id=$3 AND r.edit_of=p.id AND p.consumed_at IS NOT NULL
                   AND (p.team_id,p.generation,p.channel,p.actor,p.root,p.scope_revision)
                    =(r.team_id,r.generation,r.channel,r.actor,r.root,r.scope_revision)
-                  AND p.proposal->'action'->'Plugin'=$5 AND p.proposal->'target'=$6)))"
+                  AND p.proposal->'action'->'Handoff'=$4 AND p.proposal->'target'=$5))",
     )
-    .bind(job.id).bind(job.token).bind(id)
-    .bind(serde_json::to_vec(call)?).bind(serde_json::to_value(call)?).bind(target)
-    .fetch_one(&app.db).await?;
+    .bind(job.id)
+    .bind(job.token)
+    .bind(id)
+    .bind(serde_json::to_value(call)?)
+    .bind(target)
+    .fetch_one(&app.db)
+    .await?;
     ensure!(allowed, "missing exact Linear handoff confirmation");
     Ok(())
 }
 
+/// The Linear account behind a member's current personal link.
+pub(crate) struct LinkedIdentity {
+    pub(crate) fence: GrantFence,
+    pub(crate) user: Uuid,
+    pub(crate) organization: Uuid,
+}
+
+/// Read who a member's current personal link belongs to. The sealed grant is
+/// opened only for its account and organization; its tokens are dropped
+/// unread and nothing is sent to the provider. `None` when personal OAuth is
+/// not configured, the member has no link for the current connection
+/// settings, or the link is for another organization than the configured one.
+pub(crate) async fn linked_identity(
+    app: &App,
+    member: &str,
+    connection: &str,
+) -> anyhow::Result<Option<LinkedIdentity>> {
+    if app.config.personal_oauth.is_none() {
+        return Ok(None);
+    }
+    let config = approved(app, PROVIDER)
+        .await
+        .map_err(|_| anyhow!("personal Linear authorization unavailable"))?;
+    let binding = PersonalBinding {
+        workspace: app.config.team_id.clone(),
+        workspace_generation: app.config.generation,
+        member: member.to_owned(),
+        provider: PROVIDER.into(),
+        connection: connection.to_owned(),
+    };
+    let store = personal_grants::PersonalStore::new(app, binding)?
+        .for_registration(config.registration(&app.config.public_url)?);
+    let Some((fence, raw)) = store.read().await? else {
+        return Ok(None);
+    };
+    let grant: VerifiedGrant = serde_json::from_str(&raw)?;
+    Ok(
+        (!grant.actor_id.is_nil() && grant.organization_id == config.organization_id).then_some(
+            LinkedIdentity {
+                fence,
+                user: grant.actor_id,
+                organization: grant.organization_id,
+            },
+        ),
+    )
+}
+
 #[cfg(test)]
-pub(crate) async fn fixture(
-    app: &mut App,
+pub(crate) fn config_fixture(
     binding_id: Uuid,
     paws_workspace: String,
     paws_project: Uuid,
-) -> anyhow::Result<()> {
-    let mut cfg = crate::fixtures::config();
-    cfg.personal_oauth = Some(PersonalOAuthConfig {
+) -> PersonalOAuthConfig {
+    PersonalOAuthConfig {
         client_id: "linear-personal-client".into(),
         organization_id: Uuid::from_u128(101),
         handoff: Some(Destination {
@@ -542,22 +607,30 @@ pub(crate) async fn fixture(
             paws_workspace,
             paws_project,
         }),
-    });
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn fixture(
+    app: &mut App,
+    binding_id: Uuid,
+    paws_workspace: String,
+    paws_project: Uuid,
+) -> anyhow::Result<()> {
+    let mut cfg = crate::fixtures::config();
+    cfg.personal_oauth = Some(config_fixture(binding_id, paws_workspace, paws_project));
     let registration = cfg
         .personal_oauth
         .as_ref()
         .unwrap()
         .registration(&cfg.public_url)?;
     app.config = std::sync::Arc::new(cfg);
-    sqlx::query("INSERT INTO plugin_settings(team_id,plugin_id,connection_id,revision,schema_revision,settings,updated_by)
-        VALUES ($1,'linear','shared',17,repeat('a',64),'{}','U1') ON CONFLICT DO NOTHING")
-        .bind(&app.config.team_id).execute(&app.db).await?;
     let binding = PersonalBinding {
         workspace: app.config.team_id.clone(),
         workspace_generation: app.config.generation,
         member: "U2".into(),
         provider: PROVIDER.into(),
-        connection: "shared".into(),
+        connection: CONNECTION.into(),
     };
     let store = personal_grants::PersonalStore::new(app, binding)?.for_registration(registration);
     let payload = Zeroizing::new(serde_json::to_string(&VerifiedGrant {
@@ -569,4 +642,40 @@ pub(crate) async fn fixture(
     })?);
     store.replace(store.fence().await?, Some(&payload)).await?;
     Ok(())
+}
+
+/// Link `member` to a Linear account again, as a completed consent would, or
+/// unlink them when `linear_user` is `None`. Returns the new fence.
+#[cfg(test)]
+pub(crate) async fn relink_fixture(
+    app: &App,
+    member: &str,
+    linear_user: Option<Uuid>,
+) -> anyhow::Result<GrantFence> {
+    let config = app.config.personal_oauth.as_ref().unwrap();
+    let binding = PersonalBinding {
+        workspace: app.config.team_id.clone(),
+        workspace_generation: app.config.generation,
+        member: member.into(),
+        provider: PROVIDER.into(),
+        connection: CONNECTION.into(),
+    };
+    let store = personal_grants::PersonalStore::new(app, binding)?
+        .for_registration(config.registration(&app.config.public_url)?);
+    let payload = linear_user
+        .map(|actor_id| {
+            serde_json::to_string(&VerifiedGrant {
+                access_token: Zeroizing::new("linear-personal-token-fixture".into()),
+                refresh_token: Zeroizing::new("linear-refresh-token-fixture".into()),
+                expires_at: Utc::now().timestamp() + 600,
+                organization_id: config.organization_id,
+                actor_id,
+            })
+            .map(Zeroizing::new)
+        })
+        .transpose()?;
+    store
+        .replace(store.fence().await?, payload.as_ref().map(|p| p.as_str()))
+        .await?;
+    store.fence().await
 }

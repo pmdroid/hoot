@@ -17,6 +17,7 @@ use crate::{Channel, Config, Delivery, EditDelivery, FileError, Job, Member, Sla
 
 pub mod handoff;
 mod markdown;
+pub(crate) mod members;
 mod thread;
 pub use thread::Thread;
 pub(crate) mod http;
@@ -41,6 +42,7 @@ pub struct Client {
     working_scope_missing: AtomicBool,
     working_reaction_used: AtomicBool,
     plain_plan_blocks: AtomicBool,
+    members: members::Members,
     #[cfg(test)]
     test_api: Option<String>,
 }
@@ -52,6 +54,7 @@ pub fn new(http: reqwest::Client, config: Arc<Config>) -> Client {
         working_scope_missing: AtomicBool::new(false),
         working_reaction_used: AtomicBool::new(false),
         plain_plan_blocks: AtomicBool::new(false),
+        members: members::Members::default(),
         #[cfg(test)]
         test_api: None,
     }
@@ -209,7 +212,7 @@ pub(crate) fn citation(url: &str, source: &[crate::Grant]) -> Option<String> {
     {
         return Some(link);
     }
-    let label = crate::plugins::citation(url, source)?;
+    let label = crate::broker::scoped::citation(url, source)?;
     Some(format!("<{}|{label}>", url.replace('&', "&amp;")))
 }
 
@@ -356,6 +359,7 @@ pub(crate) fn proposal_update(
         Some(Cancelled) if !authorized => "Cancelled".into(),
         Some(Cancelled) => format!("Cancelled by {actor}"),
         Some(Changed) => "Access or the proposal changed. Request a fresh proposal.".into(),
+        Some(Mismatch) => "This no longer matches the action you approved, so nothing was changed. Request a fresh proposal.".into(),
         Some(Failed) => "Could not apply this change.".into(),
         Some(Unknown) => "The outcome could not be verified. I won’t retry this change.".into(),
         Some(Scheduled { at }) => format!(
@@ -364,6 +368,7 @@ pub(crate) fn proposal_update(
         ),
         Some(BehaviorConfigured { summary }) if authorized => format!("✅ {summary}"),
         Some(Configured | BehaviorConfigured { .. }) => "✅ Settings updated".into(),
+        Some(Remembered) => "✅ MEMORY.md updated".into(),
         Some(Started) => "✅ Started".into(),
         Some(Succeeded { .. }) if !authorized => "✅ Change applied".into(),
         Some(Succeeded {
@@ -436,6 +441,7 @@ fn add_controls(body: &mut Value, id: Uuid, proposal: &Value) {
         a if a.get("Status").is_some() => "Update status",
         a if a.get("Follow").is_some() => "Follow issue",
         a if a.get("Manage").is_some() => "Disconnect",
+        a if a.get("Memory").is_some() => "Save to memory",
         _ => "Approve",
     };
     body["blocks"].as_array_mut().expect("reply blocks").push(json!({
@@ -485,6 +491,24 @@ pub(crate) fn visual_message(
     if mention {
         caption.insert_str(0, &format!("<@{actor}> "));
     }
+    let regenerate = json!({"type":"button","action_id":crate::visuals::REGENERATE,"value":v.handle,
+        "text":{"type":"plain_text","text":"Regenerate"}});
+    // A generated image has no HTML source, and each regenerate is paid.
+    let (origin, buttons) = if v.generated {
+        (
+            "Generated image · Regenerate makes a new paid request",
+            json!([regenerate]),
+        )
+    } else {
+        (
+            "PNG rendered from static HTML",
+            json!([
+                {"type":"button","action_id":crate::visuals::DOWNLOAD,"value":v.handle,
+                 "text":{"type":"plain_text","text":"Download HTML"}},
+                regenerate
+            ]),
+        )
+    };
     Some(json!({
         "channel": channel, "thread_ts": root,
         "text": format!("{} (version {})", v.title, v.version),
@@ -494,13 +518,8 @@ pub(crate) fn visual_message(
             {"type":"image","slack_file":{"id":v.file_id},"alt_text":v.alt_text,
              "title":{"type":"plain_text","text":v.title}},
             {"type":"context","elements":[{"type":"plain_text",
-             "text":format!("Version {} · PNG rendered from static HTML", v.version)}]},
-            {"type":"actions","block_id":crate::visuals::BLOCK,"elements":[
-                {"type":"button","action_id":crate::visuals::DOWNLOAD,"value":v.handle,
-                 "text":{"type":"plain_text","text":"Download HTML"}},
-                {"type":"button","action_id":crate::visuals::REGENERATE,"value":v.handle,
-                 "text":{"type":"plain_text","text":"Regenerate"}}
-            ]}
+             "text":format!("Version {} · {origin}", v.version)}]},
+            {"type":"actions","block_id":crate::visuals::BLOCK,"elements":buttons}
         ],
         "unfurl_links":false, "unfurl_media":false, "reply_broadcast":false
     }))
@@ -1146,8 +1165,22 @@ impl Slack for Client {
 
     async fn member(&self, id: &str) -> Result<Member> {
         ensure!(valid_id(id, "UW"), "Invalid Slack user");
-        let data = lookup(self.get("users.info").query(&[("user", id)])).await?;
-        parse_member(&data["user"], &self.config.team_id, id)
+        let team = &self.config.team_id;
+        let member = lookup(self.get("users.info").query(&[("user", id)]))
+            .await
+            .and_then(|data| parse_member(&data["user"], team, id));
+        // A live answer refreshes what read-only requests may reuse, and an
+        // ineligible member or a failed lookup removes it at once.
+        self.members.observe(team, id, &member);
+        member
+    }
+
+    async fn recent_member(&self, id: &str) -> Result<Member> {
+        ensure!(valid_id(id, "UW"), "Invalid Slack user");
+        match self.members.recent(&self.config.team_id, id) {
+            Some(member) => Ok(member),
+            None => self.member(id).await,
+        }
     }
 
     async fn channel(&self, id: &str, actor: Option<&str>) -> Result<Channel> {

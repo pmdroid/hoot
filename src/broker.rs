@@ -19,7 +19,6 @@
 //!
 //! No provider-specific code lives here. A new provider adds an access
 //! declaration, a planner and an approval entry.
-#![cfg_attr(not(test), allow(dead_code))]
 
 pub(crate) mod connection;
 mod credential;
@@ -27,7 +26,6 @@ pub(crate) mod graphql;
 pub(crate) mod manifest;
 pub(crate) mod mcp;
 pub(crate) mod oauth;
-pub(crate) mod paws;
 #[allow(dead_code, reason = "personal OAuth is not routed yet")]
 pub(crate) mod personal_oauth;
 pub(crate) mod policy;
@@ -58,17 +56,6 @@ use store::{Outcome, Receipt, Store};
 pub(crate) const SHARED: &str = "shared";
 const MAX_TEXT: usize = 256;
 const MAX_TOKEN_RESPONSE: usize = 64 * 1024;
-const PAWS_ISSUES_ROUTE: &str = "/api/integrations/hoot/v1/issues";
-
-fn paws_create(plugin: &str, operation: &str, op: &Operation) -> bool {
-    plugin == "paws"
-        && operation == "create"
-        && op.access == Access::Write
-        && op.method == "POST"
-        && op.route == PAWS_ISSUES_ROUTE
-        && op.mcp.is_none()
-        && op.graphql.is_none()
-}
 
 static APPROVALS: LazyLock<Approvals> = LazyLock::new(|| {
     policy::parse(include_str!("broker/approved.json")).expect("invalid reviewed approvals")
@@ -252,7 +239,6 @@ pub(crate) struct Planned {
     input: Value,
     source: crate::plugins::Planner,
     link: Option<String>,
-    paws_issue: bool,
 }
 
 impl Operation {
@@ -281,9 +267,6 @@ impl Operation {
 }
 
 impl Planned {
-    pub(crate) fn paws_issue(&self) -> bool {
-        self.paws_issue
-    }
     /// Only exact route scopes are supported. A plugin cannot substitute a
     /// different path segment or silently omit a restricted dimension.
     pub fn covers(&self, resource: &Value) -> bool {
@@ -366,13 +349,10 @@ pub(crate) trait Guard: Send + Sync {
 
 pub(crate) struct Broker {
     resource: Value,
-    legacy: Option<(String, store::Fields)>,
     guard: Option<Box<dyn Guard>>,
     registry: Arc<Registry>,
     store: Option<Arc<dyn Store>>,
-    http: reqwest::Client,
-    paws_grant: Option<Zeroizing<String>>,
-    paws_issue_id: Option<Arc<std::sync::Mutex<Option<uuid::Uuid>>>>,
+    http: crate::egress::Client,
     pub(crate) runtime: Option<crate::registry::Dispatch>,
     /// Tests send approved requests to a local mock after every check.
     #[cfg(test)]
@@ -407,8 +387,13 @@ pub(crate) fn connection_id(raw: &str) -> bool {
 }
 
 impl Broker {
-    /// Callers must supply the approved revision and a client that refuses redirects.
-    pub fn new(registry: Arc<Registry>, store: Arc<dyn Store>, http: reqwest::Client) -> Self {
+    /// Callers must supply the approved revision and the egress client, which
+    /// refuses redirects and destinations that are not public.
+    pub fn new(
+        registry: Arc<Registry>,
+        store: Arc<dyn Store>,
+        http: impl Into<crate::egress::Client>,
+    ) -> Self {
         Self {
             store: Some(store),
             registry,
@@ -420,16 +405,13 @@ impl Broker {
         self.store.as_deref().context("missing credential store")
     }
 
-    pub(crate) fn stateless(http: reqwest::Client) -> Self {
+    pub(crate) fn stateless(http: impl Into<crate::egress::Client>) -> Self {
         Self {
             resource: Value::Null,
-            legacy: None,
             guard: None,
             registry: Registry::bundled(),
             store: None,
-            http,
-            paws_grant: None,
-            paws_issue_id: None,
+            http: http.into(),
             runtime: None,
             #[cfg(test)]
             rewrite: None,
@@ -440,29 +422,6 @@ impl Broker {
         self.resource = resource.clone();
         self
     }
-    pub fn paired(mut self, plugin: &str, key: &str) -> Result<Self> {
-        let approval = approvals()
-            .get(plugin)
-            .context("unapproved legacy connection")?;
-        let parts: Vec<_> = key.split(':').collect();
-        ensure!(
-            !approval.legacy_fields.is_empty() && parts.len() == approval.legacy_fields.len(),
-            "invalid key count"
-        );
-        let fields = approval
-            .legacy_fields
-            .iter()
-            .cloned()
-            .zip(
-                parts
-                    .into_iter()
-                    .map(|s| Zeroizing::new(s.as_bytes().to_vec())),
-            )
-            .collect();
-        self.legacy = Some((plugin.to_owned(), fields));
-        Ok(self)
-    }
-
     pub fn guarded(mut self, guard: impl Guard + 'static) -> Self {
         self.guard = Some(Box::new(guard));
         self
@@ -672,18 +631,6 @@ impl Broker {
                 "MCP requests require an MCP operation"
             );
         }
-        if paws_create(&declaration.plugin, operation, op) {
-            ensure!(
-                body.as_ref()
-                    .and_then(Value::as_object)
-                    .is_some_and(|body| {
-                        body.len() == 2
-                            && body.get("title").is_some_and(Value::is_string)
-                            && body.get("description").is_some_and(Value::is_string)
-                    }),
-                "unexpected issue brief fields"
-            );
-        }
         if let Some(body) = &body {
             ensure!(
                 serde_json::to_vec(body)?.len() <= MAX_BODY,
@@ -724,13 +671,19 @@ impl Broker {
             },
             input,
             source: source.into(),
-            paws_issue: paws_create(&declaration.plugin, operation, op),
         })
     }
 
     /// Send a planned request with the credential of `principal` and let the
     /// plugin project the response. The principal is resolved by the host
     /// from the verified channel, so a plan can never pick another one.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "broker tests drive the engine through this entry point"
+        )
+    )]
     pub async fn execute(
         &self,
         planned: Planned,
@@ -775,7 +728,7 @@ impl Broker {
         loop {
             self.check().await?;
             self.check_target(&planned.url).await?;
-            let mut headers = credential::headers_for(
+            let headers = credential::headers_for(
                 self,
                 declaration,
                 connection,
@@ -784,17 +737,7 @@ impl Broker {
                 &planned.operation,
             )
             .await?;
-            if planned.paws_issue {
-                ensure!(confirmation.is_some(), "Paws issue requires confirmation");
-                headers.push((
-                    "X-Paws-User-Grant".into(),
-                    self.paws_grant
-                        .as_ref()
-                        .context("Paws member is not linked")?
-                        .clone(),
-                ));
-            }
-            let mut response = match if observed_read {
+            let response = match if observed_read {
                 Access::Read
             } else {
                 planned.access
@@ -822,8 +765,7 @@ impl Broker {
                 }
                 Access::Write => {
                     let receipt = &confirmation.expect("checked above").receipt;
-                    self.write(&mut planned, connection, receipt, &headers)
-                        .await?
+                    self.write(&planned, connection, receipt, &headers).await?
                 }
             };
             self.check().await?;
@@ -840,17 +782,6 @@ impl Broker {
                     body,
                     &response,
                 );
-            }
-            if planned.paws_issue
-                && let Some(fields) = response.as_object_mut()
-                && let Some(id) = fields.remove("issue_id")
-                && let Some(result) = &self.paws_issue_id
-                && let Ok(mut result) = result.lock()
-            {
-                *result = id
-                    .as_str()
-                    .and_then(|s| uuid::Uuid::parse_str(s).ok())
-                    .filter(|id| !id.is_nil());
             }
             let mut input = planned.input;
             let pages = input["results"].as_array_mut().context("missing results")?;
@@ -894,7 +825,7 @@ impl Broker {
         ensure!(plan.access == Access::Read, "setup requires read");
         let d = self.registry.get(plugin)?;
         let headers = match fields {
-            Some(fields) => credential::setup_headers(self, d, fields).await?,
+            Some(fields) => credential::setup_headers(self, d, fields, op).await?,
             None => {
                 credential::headers_for(self, d, connection, Access::Read, &plan.url, op).await?
             }
@@ -907,16 +838,14 @@ impl Broker {
         finished(step)
     }
 
-    pub async fn validate_keys(&self, plugin: &str, operation: &str) -> Result<()> {
-        ensure!(self.legacy.is_some(), "missing candidate keys");
-        let result = self
-            .setup_read(plugin, SHARED, operation, json!({}), None)
-            .await?;
-        ensure!(result["valid"] == true, "invalid credentials");
-        Ok(())
-    }
-
     /// Convenience for reads: plan and execute.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "broker tests drive reads through this entry point"
+        )
+    )]
     pub async fn read_operation(
         &self,
         principal: &Principal,
@@ -968,7 +897,7 @@ impl Broker {
 
     async fn write(
         &self,
-        planned: &mut Planned,
+        planned: &Planned,
         connection: &str,
         receipt: &str,
         headers: &[(String, Zeroizing<String>)],
@@ -984,19 +913,6 @@ impl Broker {
             })
             .await?;
         self.check().await?;
-        let op = self
-            .registry
-            .get(&planned.plugin)?
-            .operations
-            .get(&planned.operation)
-            .context("undeclared operation")?;
-        if paws_create(&planned.plugin, &planned.operation, op) {
-            // This metadata does not change the approved issue brief or its
-            // digest. The same single-use receipt always produces one key.
-            let request_id = state_digest(&format!("hoot/paws-create/v1:{receipt}"));
-            planned.body.as_mut().context("missing issue brief")?["request_id"] =
-                Value::String(request_id);
-        }
         let result = self.send(planned, headers, None).await.map(|p| p.0);
         let outcome = match &result {
             Ok(_) => Outcome::Succeeded,
@@ -1018,15 +934,19 @@ impl Broker {
         }
     }
 
-    fn wire(&self, url: &Url) -> Url {
+    /// The address a request is sent to. Every outbound call passes here, so
+    /// a destination that is a non-public address or a local name stops
+    /// before a request is built.
+    fn wire(&self, url: &Url) -> Result<Url> {
+        crate::egress::admit(url)?;
         #[cfg(test)]
         if let Some(base) = &self.rewrite {
             let mut wired = base.clone();
             wired.set_path(url.path());
             wired.set_query(url.query());
-            return wired;
+            return Ok(wired);
         }
-        url.clone()
+        Ok(url.clone())
     }
 
     async fn send(
@@ -1040,7 +960,10 @@ impl Broker {
             .map_err(Failure::Rejected)?;
         let mut req = self
             .http
-            .request(planned.method.clone(), self.wire(&planned.url))
+            .request(
+                planned.method.clone(),
+                self.wire(&planned.url).map_err(Failure::Rejected)?,
+            )
             .header("Accept", "application/json");
         for (name, value) in headers {
             let mut value = reqwest::header::HeaderValue::from_str(value)
@@ -1081,11 +1004,7 @@ impl Broker {
             req,
             planned.max_bytes,
             planned.timeout,
-            if planned.paws_issue {
-                ResponseKind::PawsIssue
-            } else {
-                ResponseKind::Json
-            },
+            ResponseKind::Json,
             exhausted,
         )
         .await?;
@@ -1121,10 +1040,13 @@ impl Broker {
                 if let Some(runtime) = &self.runtime {
                     runtime.check().await.map_err(Failure::Rejected)?;
                 }
-                let second = self.http.get(self.wire(&target)).header(
-                    reqwest::header::RANGE,
-                    format!("bytes=-{}", text.tail_bytes),
-                );
+                let second = self
+                    .http
+                    .get(self.wire(&target).map_err(Failure::Rejected)?)
+                    .header(
+                        reqwest::header::RANGE,
+                        format!("bytes=-{}", text.tail_bytes),
+                    );
                 let mut response = second
                     .send()
                     .await
@@ -1182,7 +1104,7 @@ impl Broker {
         };
         let mut req = self
             .http
-            .request(plan.method.clone(), self.wire(&plan.url))
+            .request(plan.method.clone(), self.wire(&plan.url)?)
             .header("Accept", "application/json")
             .header("User-Agent", "Hoot");
         for h in headers {
@@ -1225,7 +1147,7 @@ impl Broker {
         let url = Url::parse(url)?;
         let mut req = self
             .http
-            .post(self.wire(&url))
+            .post(self.wire(&url)?)
             .header("Accept", "application/json");
         if let Some(auth) = auth {
             let mut value = reqwest::header::HeaderValue::from_str(auth)?;
@@ -1249,7 +1171,12 @@ impl Broker {
             .await
             .map(|(data, _)| data)
             .map_err(|err| match err {
-                Failure::Rejected(inner) if inner.is::<crate::settings::RefreshRejected>() => inner,
+                Failure::Rejected(inner)
+                    if inner.is::<crate::settings::RefreshRejected>()
+                        || inner.is::<crate::egress::Refused>() =>
+                {
+                    inner
+                }
                 _ => ReadFailure::Denied.into(),
             })
     }
@@ -1352,11 +1279,22 @@ enum ResponseKind {
     Json,
     OAuthRefresh,
     Registration,
-    PawsIssue,
+}
+
+/// A failed credential request reads as denied, unless Hoot itself refused
+/// the destination, which only the operator can fix.
+fn denied(failure: Failure) -> anyhow::Error {
+    match failure {
+        Failure::Rejected(e) if e.is::<crate::egress::Refused>() => e,
+        _ => ReadFailure::Denied.into(),
+    }
 }
 
 fn send_failure(error: reqwest::Error, retryable: bool) -> Failure {
-    if error.is_builder() {
+    if crate::egress::refused(&error) {
+        // Nothing was sent, so this is neither retried nor left uncertain.
+        Failure::Rejected(crate::egress::Refused.into())
+    } else if error.is_builder() {
         Failure::Rejected(anyhow!("invalid request"))
     } else if retryable && error.is_connect() {
         Failure::Temporary {
@@ -1491,35 +1429,18 @@ async fn receive_page(
     exhausted: Option<&str>,
 ) -> Result<(Value, String), Failure> {
     tokio::time::timeout(deadline, async {
-        let mut response = req.send().await.map_err(|e| {
-            if e.is_builder() {
-                Failure::Rejected(anyhow!("invalid request"))
-            } else if e.is_connect() {
-                Failure::Temporary {
-                    delay: retry::Temporary(Duration::ZERO),
-                    reason: None,
-                }
-            } else {
-                Failure::Unknown(anyhow!("provider request failed"))
-            }
-        })?;
+        let mut response = req.send().await.map_err(|e| send_failure(e, true))?;
         let status = response.status();
         if status.is_redirection() {
             return Err(Failure::Unknown(anyhow!("unauthorized redirect")));
         }
         if !status.is_success() {
             let code = status.as_u16();
-            if code == 401 && matches!(kind, ResponseKind::PawsIssue) {
-                return Err(Failure::Rejected(paws::UserGrantRejected.into()));
-            }
             if matches!(code, 400 | 401)
                 && matches!(kind, ResponseKind::OAuthRefresh)
-                && response_body(&mut response, limit).await.is_ok_and(|body| {
-                    matches!(
-                        body["error"].as_str(),
-                        Some("invalid_grant" | "bad_refresh_token")
-                    )
-                })
+                && response_body(&mut response, limit)
+                    .await
+                    .is_ok_and(|body| crate::oauth_flow::refresh_rejected(&body))
             {
                 return Err(Failure::Rejected(crate::settings::RefreshRejected.into()));
             }
@@ -1715,4 +1636,3 @@ pub(crate) fn state_digest(state: &str) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests;
-

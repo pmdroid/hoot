@@ -57,20 +57,34 @@ pub(super) async fn save_limits(
     require_admin(&app, &headers, true).await?;
     let Json(change) = body.map_err(|_| ApiError::bad("Invalid request limits."))?;
     let (max_cost, max_timeout) = app.config.limits.request_ceilings();
-    if change.cost_micros.is_some_and(|n| !(100_000..=max_cost).contains(&n))
-        || change.timeout_secs.is_some_and(|n| !(5..=max_timeout).contains(&n))
+    if change
+        .cost_micros
+        .is_some_and(|n| !(100_000..=max_cost).contains(&n))
+        || change
+            .timeout_secs
+            .is_some_and(|n| !(5..=max_timeout).contains(&n))
     {
-        return Err(ApiError::bad("Request limits must be within the server limits."));
+        return Err(ApiError::bad(
+            "Request limits must be within the server limits.",
+        ));
     }
     let row = store(&app.db, &app.config.team_id, app.config.generation, change)
         .await?
         .ok_or_else(|| {
-            ApiError::new(StatusCode::CONFLICT, "Request limits changed. Reload and try again.")
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "Request limits changed. Reload and try again.",
+            )
         })?;
     Ok(Json(dto(&app, row)))
 }
 
-async fn store(pool: &sqlx::PgPool, team: &str, generation: i64, change: Change) -> sqlx::Result<Option<Row>> {
+async fn store(
+    pool: &sqlx::PgPool,
+    team: &str,
+    generation: i64,
+    change: Change,
+) -> sqlx::Result<Option<Row>> {
     sqlx::query_as::<_, Row>(
         "UPDATE workspace SET request_cost_micros=$3,request_timeout_secs=$4,
             request_limits_revision=request_limits_revision+1
@@ -89,11 +103,17 @@ async fn store(pool: &sqlx::PgPool, team: &str, generation: i64, change: Change)
 #[cfg(test)]
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn request_limits_persist_once_and_fence_stale_workspace(pool: sqlx::PgPool) -> anyhow::Result<()> {
+async fn request_limits_persist_once_and_fence_stale_workspace(
+    pool: sqlx::PgPool,
+) -> anyhow::Result<()> {
     sqlx::query("INSERT INTO workspace(team_id,generation) VALUES ('T1',1),('T2',1)")
         .execute(&pool)
         .await?;
-    let set = || Change { revision: 0, cost_micros: Some(200_000), timeout_secs: Some(6) };
+    let set = || Change {
+        revision: 0,
+        cost_micros: Some(200_000),
+        timeout_secs: Some(6),
+    };
     let (a, b) = tokio::join!(store(&pool, "T1", 1, set()), store(&pool, "T1", 1, set()));
     let expected = Some((Some(200_000), Some(6), 1));
     assert!(matches!((a?, b?), (x, None) | (None, x) if x == expected));
@@ -105,7 +125,19 @@ async fn request_limits_persist_once_and_fence_stale_workspace(pool: sqlx::PgPoo
     .fetch_one(&pool)
     .await?;
     assert_eq!(unchanged, (None, None, 0));
-    assert_eq!(store(&pool, "T1", 1, Change { revision: 1, cost_micros: None, timeout_secs: None }).await?,
-        Some((None, None, 2)));
+    assert_eq!(
+        store(
+            &pool,
+            "T1",
+            1,
+            Change {
+                revision: 1,
+                cost_micros: None,
+                timeout_secs: None
+            }
+        )
+        .await?,
+        Some((None, None, 2))
+    );
     Ok(())
 }

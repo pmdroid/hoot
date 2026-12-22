@@ -77,26 +77,15 @@ pub(crate) async fn update(app: &App, job: &Job) -> Result<EditDelivery> {
         let hook = hook
             .and_then(|s| STANDARD.decode(s).ok())
             .and_then(|sealed| {
-                crate::visuals::open(
-                    &app.config,
-                    &app.config.key_id,
-                    edit_of,
-                    "approval_response",
-                    &sealed,
-                )
-                .ok()
+                crate::visuals::open_unlabelled(&app.config, edit_of, "approval_response", &sealed)
+                    .ok()
             })
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .map(zeroize::Zeroizing::new);
         if authorized
             && let Some(sealed) = continuation_reply
-            && let Ok(raw) = crate::visuals::open(
-                &app.config,
-                &app.config.key_id,
-                job.id,
-                "approved_reply",
-                &sealed,
-            )
+            && let Ok(raw) =
+                crate::visuals::open_unlabelled(&app.config, job.id, "approved_reply", &sealed)
             && let Ok(text) = String::from_utf8(raw)
         {
             crate::slack::append_result(&mut body, &text, job);

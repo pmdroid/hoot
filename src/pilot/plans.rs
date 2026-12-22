@@ -161,17 +161,33 @@ async fn native_stop_fences_only_the_requesters_run_and_replays_once(db: PgPool)
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn approval_pause_uses_generic_plan_and_resumes_same_message(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
+    let (p, _, log) = super::http::fixture(db).await?;
     p.providers.choices.lock().unwrap().push_back(batch(&[
         ("update_plan", plan("Handle the confidential change")),
         (
-            "linear_create_issue",
-            json!({"team":"ENG","title":"Confidential title"}),
+            "http_fixture_create",
+            json!({"project":"p1","title":"Confidential title"}),
         ),
     ]));
+    // The posting gate runs on the wall clock. Keep the new plan inside it for
+    // the whole run, however slow, then let it pass.
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_plan() RETURNS trigger LANGUAGE plpgsql AS
+           $$BEGIN NEW.created_at := clock_timestamp()+interval '10 minutes'; RETURN NEW; END$$;
+         CREATE TRIGGER hold_plan BEFORE INSERT ON queue_plans
+           FOR EACH ROW EXECUTE FUNCTION hold_plan();",
+    )
+    .execute(&p.app.db)
+    .await?;
     let id = p.ask(1, "U2", "Create a test issue").await?;
-    tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+    assert!(p.slack.plan_posts.lock().unwrap().is_empty());
+    let passed = sqlx::query(
+        "UPDATE queue_plans SET created_at=clock_timestamp()-interval '1 second'
+         WHERE state='waiting'",
+    )
+    .execute(&p.app.db)
+    .await?;
+    assert_eq!(passed.rows_affected(), 1);
     crate::plan::sweep(&p.app).await?;
     {
         let posts = p.slack.plan_posts.lock().unwrap();
@@ -200,7 +216,7 @@ async fn approval_pause_uses_generic_plan_and_resumes_same_message(db: PgPool) -
         .choices
         .lock()
         .unwrap()
-        .push_back(smart_reply("The issue was created."));
+        .push_back(smart_reply("The item was created."));
     worker::process(&p.app, &read).await?;
     if let Some(send) = queue::claim(&p.app).await?
         && send.edit_of.is_some()
@@ -217,6 +233,7 @@ async fn approval_pause_uses_generic_plan_and_resumes_same_message(db: PgPool) -
     assert_eq!(last["ts"], waiting_ts);
     assert!(!last.to_string().contains("Confidential"));
     drop(updates);
+    assert_eq!(super::http::writes(&log), 1);
     assert_eq!(p.slack.plan_posts.lock().unwrap().len(), 1);
     assert!(
         p.slack
@@ -230,26 +247,31 @@ async fn approval_pause_uses_generic_plan_and_resumes_same_message(db: PgPool) -
 }
 
 async fn host_plan_during_real_reads(db: PgPool, terminal: &str) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    if terminal == "waiting" {
-        p.connected().await?;
-    }
+    // Sentry reads for a final answer. The clarification comes from the
+    // generic HTTP fixture plugin, whose team picker asks for input.
+    let p = if terminal == "waiting" {
+        super::http::fixture(db).await?.0
+    } else {
+        Pilot::new(db).await?
+    };
     let gate = Arc::new(tokio::sync::Notify::new());
     *p.providers.issue_detail_gate.lock().unwrap() = Some(gate.clone());
-    let last = if terminal == "waiting" {
-        batch(&[(
-            "linear_create_issue",
-            json!({"title":"Check timeout","description":"A bounded fix"}),
-        )])
+    if terminal == "waiting" {
+        p.providers.choices.lock().unwrap().extend([
+            batch(&[("http_fixture_detail", json!({"project":"p1","id":"a1"}))]),
+            batch(&[("http_fixture_items", json!({"project":"p1"}))]),
+            batch(&[("http_fixture_choose_team", json!({"project":"p1"}))]),
+            smart_reply("The work is ready for the requester."),
+        ]);
     } else {
-        smart_reply("The synthetic incident is understood.")
-    };
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[("linear_list_open_issues", json!({}))]),
-        batch(&[("linear_get_issue", json!({"identifier":"ENG-42"}))]),
-        last,
-        smart_reply("The work is ready for the requester."),
-    ]);
+        p.providers.choices.lock().unwrap().extend([
+            batch(&[("load_skill", json!({"id":"sentry/sentry"}))]),
+            batch(&[("sentry_list_issues", json!({"minutes":30}))]),
+            batch(&[("sentry_get_issue", json!({"issue_id":"17"}))]),
+            smart_reply("The synthetic incident is understood."),
+            smart_reply("The work is ready for the requester."),
+        ]);
+    }
     assert!(
         queue::admit(
             &p.app,
@@ -314,7 +336,7 @@ async fn host_plan_during_real_reads(db: PgPool, terminal: &str) -> Result<()> {
                 .any(|(channel, actor, text)| {
                     channel == "C1"
                         && actor == "U2"
-                        && text.contains("Which team key should own the issue?")
+                        && text.contains("Which Queue team should handle this?")
                 })
         );
         assert!(p.slack.sent.lock().unwrap().is_empty());

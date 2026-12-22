@@ -1,13 +1,13 @@
 import { expect, test } from "bun:test";
 import { definePlugin, defineRestPlugin } from "./index";
 import { LIMITS, MANIFEST_VERSION, defineTools, tool, toolManifest, z } from "./tools";
-import datadog from "../../plugins/datadog/tools";
+import signals from "./fixtures/skills/tools";
 import graphql from "./fixtures/graphql/tools";
 import graphqlPlanner from "./fixtures/graphql/index";
 import memo from "./fixtures/memo/tools";
 import cases from "./fixtures/tool-cases.json";
 
-const manifest = () => JSON.parse(toolManifest([datadog, graphql, memo]));
+const manifest = () => JSON.parse(toolManifest([signals, graphql, memo]));
 const advertised = () => manifest().providers.flatMap((p: any) => p.tools);
 
 const planner = defineRestPlugin("sample", {
@@ -41,34 +41,30 @@ const provider = (overrides: Record<string, unknown> = {}) =>
 test("REST and GraphQL fixtures produce prefixed tools bound to planner operations", () => {
   const m = manifest();
   expect(m.version).toBe(MANIFEST_VERSION);
-  expect(m.providers.map((p: any) => p.id)).toEqual(["datadog", "graphql_fixture", "memo_fixture"]);
+  expect(m.providers.map((p: any) => p.id)).toEqual(["graphql_fixture", "memo_fixture", "signals"]);
   expect(m.providers.map((p: any) => p.operations)).toEqual([
-    ["alerts", "history", "logs", "metrics", "monitor", "monitors", "setup_validate", "traces"],
     ["Comment", "Search"],
     ["count", "save"],
+    ["alerts", "logs", "metrics", "monitor", "monitors", "traces"],
   ]);
   expect(advertised().map((t: any) => [t.name, t.operation, t.access])).toEqual([
-    ["datadog_get_monitor", "monitor", "read"],
-    ["datadog_list_alerting_monitors", "alerts", "read"],
-    ["datadog_list_monitors", "monitors", "read"],
-    ["datadog_query_metrics", "metrics", "read"],
-    ["datadog_query_metrics_range", "metrics", "read"],
-    ["datadog_search_events", "history", "read"],
-    ["datadog_search_logs", "logs", "read"],
-    ["datadog_search_logs_range", "logs", "read"],
-    ["datadog_search_traces", "traces", "read"],
-    ["datadog_search_traces_range", "traces", "read"],
     ["graphql_fixture_comment", "Comment", "write"],
     ["graphql_fixture_search_issues", "Search", "read"],
     ["memo_fixture_count_words", "count", "read"],
     ["memo_fixture_save", "save", "write"],
     ["memo_fixture_tally", "count", "read"],
+    ["signals_get_monitor", "monitor", "read"],
+    ["signals_list_alerting_monitors", "alerts", "read"],
+    ["signals_list_monitors", "monitors", "read"],
+    ["signals_query_metrics", "metrics", "read"],
+    ["signals_search_logs", "logs", "read"],
+    ["signals_search_traces", "traces", "read"],
   ]);
-  const gql = m.providers[1];
+  const gql = m.providers[0];
   expect(gql.display_name).toBe("GraphQL fixture");
   expect(gql.instructions).toContain("Search before answering");
   expect(gql.write_instructions).toContain("Draft a comment only");
-  expect(m.providers[0].write_instructions).toBeUndefined();
+  expect(m.providers[2].write_instructions).toBeUndefined();
   expect(gql.legacy).toEqual([
     { name: "graphql_fixture_find_issues", tool: "graphql_fixture_search_issues" },
   ]);
@@ -89,7 +85,7 @@ test("every example is in the description Rig sends and validates against the ge
 test("generated schemas and Zod agree with the host on shared argument cases", () => {
   const byName = new Map(advertised().map((t: any) => [t.name, t]));
   const source = new Map(
-    [datadog, graphql, memo].flatMap((p) =>
+    [signals, graphql, memo].flatMap((p) =>
       p.tools.map((t) => [`${p.id}_${t.name}`, t.input] as const),
     ),
   );
@@ -103,14 +99,14 @@ test("generated schemas and Zod agree with the host on shared argument cases", (
 });
 
 test("the manifest is deterministic and independent of declaration order", () => {
-  const first = toolManifest([datadog, graphql]);
-  expect(toolManifest([graphql, datadog])).toBe(first);
-  expect(toolManifest([datadog, graphql])).toBe(first);
+  const first = toolManifest([signals, graphql]);
+  expect(toolManifest([graphql, signals])).toBe(first);
+  expect(toolManifest([signals, graphql])).toBe(first);
   expect(first.endsWith("\n")).toBe(true);
 });
 
 test("the manifest carries only metadata", () => {
-  const text = toolManifest([datadog, graphql, memo]);
+  const text = toolManifest([signals, graphql, memo]);
   const keys = new Set<string>();
   const walk = (v: unknown) => {
     if (Array.isArray(v)) v.forEach(walk);
@@ -176,8 +172,8 @@ test("invalid declarations are rejected", () => {
       "reserved tool",
       () =>
         provider({
-          plugin: { id: "linear", operations: ["items"] },
-          tools: [items({ name: "get_issue" })],
+          plugin: { id: "sentry", operations: ["items"] },
+          tools: [items({ name: "list_issues" })],
         }),
     ],
     [
@@ -256,7 +252,7 @@ test("invalid declarations are rejected", () => {
     ],
     ["legacy still advertised", () => provider({ legacy: { sample_list_items: "list_items" } })],
     ["legacy to unknown tool", () => provider({ legacy: { sample_old: "missing" } })],
-    ["legacy reserved", () => provider({ legacy: { linear_get_issue: "list_items" } })],
+    ["legacy reserved", () => provider({ legacy: { sentry_list_issues: "list_items" } })],
     ["non-object output", () => items({ output: z.string() })],
     [
       "non-strict output",
@@ -312,7 +308,7 @@ test("the GraphQL fixture planner runs the operation a tool binds", () => {
 });
 
 test("output schemas are strict, bounded and in the manifest", () => {
-  const count = manifest().providers[2].tools[0];
+  const count = manifest().providers[1].tools[0];
   expect(count.output).toEqual({
     type: "object",
     properties: {
@@ -335,5 +331,5 @@ test("output schemas are strict, bounded and in the manifest", () => {
   expect(out.properties.items.maxItems).toBe(5);
   expect(out.properties.items.items.properties.note.type).toEqual(["string", "null"]);
   // Tools without an output schema keep their Rust host binding.
-  expect(manifest().providers[1].tools[0].output).toBeUndefined();
+  expect(manifest().providers[0].tools[0].output).toBeUndefined();
 });

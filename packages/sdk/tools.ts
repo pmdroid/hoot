@@ -71,7 +71,6 @@ export const RESERVED_TOOLS: readonly string[] = Object.freeze([]);
  * only bound to the same planner operation, so the name keeps its meaning.
  */
 export const STANDALONE_TOOLS: Readonly<Record<string, string>> = Object.freeze({
-  linear_get_issue: "linear/issue",
 });
 
 /** A host-approved planner. REST plugins list operations automatically. */

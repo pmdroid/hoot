@@ -1,44 +1,4 @@
 {
-  "datadog": [
-    {
-      "name": "datadog",
-      "instructions": "./SKILL.md",
-      "tools": [
-        "datadog_list_monitors",
-        "datadog_list_alerting_monitors",
-        "datadog_get_monitor",
-        "datadog_query_metrics",
-        "datadog_search_logs",
-        "datadog_search_traces",
-        "datadog_search_events",
-        "datadog_query_metrics_range",
-        "datadog_search_logs_range",
-        "datadog_search_traces_range"
-      ]
-    },
-    {
-      "name": "investigate_alert",
-      "instructions": "./skills/investigate-alert.md",
-      "tools": [
-        "datadog_list_alerting_monitors",
-        "datadog_get_monitor",
-        "datadog_search_logs",
-        "datadog_search_events",
-        "datadog_search_logs_range",
-        "datadog_query_metrics_range"
-      ]
-    },
-    {
-      "name": "analyze_latency",
-      "instructions": "./skills/analyze-latency.md",
-      "tools": [
-        "datadog_query_metrics",
-        "datadog_search_traces",
-        "datadog_query_metrics_range",
-        "datadog_search_traces_range"
-      ]
-    }
-  ],
   "github": [
     {
       "name": "github",
@@ -123,39 +83,5 @@
       ]
     }
   ],
-  "linear": [
-    {
-      "name": "linear",
-      "instructions": "./SKILL.md",
-      "tools": [
-        "linear_list_teams",
-        "linear_list_projects",
-        "linear_get_project",
-        "linear_list_open_issues",
-        "linear_search_issue_titles",
-        "linear_get_issue"
-      ]
-    },
-    {
-      "name": "draft_change",
-      "instructions": "./skills/draft-change.md",
-      "tools": [
-        "linear_list_teams",
-        "linear_list_projects",
-        "linear_search_issue_titles",
-        "linear_get_issue",
-        "linear_create_issue",
-        "linear_add_comment",
-        "linear_update_status"
-      ]
-    },
-    {
-      "name": "follow",
-      "instructions": "./skills/follow.md",
-      "tools": [
-        "linear_get_issue",
-        "linear_follow_issue"
-      ]
-    }
   ]
 }

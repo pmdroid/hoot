@@ -3,6 +3,7 @@ import { Admins } from "./Admins";
 import { WorkspaceGuidance } from "./Channels";
 import { WorkspaceNetwork } from "./WorkspaceNetwork";
 import { OpenRouter } from "./OpenRouter";
+import { Queue } from "./Queue";
 import { SaveBar, SelectRow, StatusPill, useDraft } from "./controls";
 import { Heading, Notice, useDashboard } from "./shared";
 import { workspaceUrl } from "./routes";
@@ -106,16 +107,7 @@ function GeneralSettings() {
           reason={!defaults ? "This server does not expose channel defaults." : undefined}
           onChange={(mode) => draft.setDraft({ ...draft.draft, mode })}
         />
-        <SelectRow
-          label="Who can change participation?"
-          value={String(draft.draft.mode_locked)}
-          options={[
-            { value: "false", label: "Channel members" },
-            { value: "true", label: "Workspace admins" },
-          ]}
-          disabled={busy || !defaults}
-          onChange={(locked) => draft.setDraft({ ...draft.draft, mode_locked: locked === "true" })}
-        />
+        <p>Only Hoot admins can change a channel’s participation, in the dashboard and in Slack.</p>
         <Notice error={error} />
         {defaults && (
           <SaveBar
@@ -212,6 +204,7 @@ function AdvancedSettings() {
           . Secrets and raw environment values are never shown here.
         </p>
       </section>
+      <Queue />
       <section className="panel pad stack" aria-label="Workspace availability">
         <div className="between">
           <h2>Workspace availability</h2>

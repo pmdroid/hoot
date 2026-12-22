@@ -49,6 +49,10 @@ pub(super) fn bind(payload: &[u8], input: &str) -> Result<Vec<u8>> {
         "invalid destination"
     );
     manifest::origin(raw)?;
+    ensure!(
+        crate::egress::admit(&url::Url::parse(raw)?).is_ok(),
+        "destination must be a public HTTPS service, not a local or private address"
+    );
 
     let access = data.pointer_mut(ACCESS).context("missing access")?;
     ensure!(
@@ -123,6 +127,35 @@ mod tests {
             DESTINATION_ORIGIN,
         ] {
             assert!(bind(&raw, invalid).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn destination_must_be_a_public_service_at_save_time() -> Result<()> {
+        let raw = serde_json::to_vec(&sample())?;
+        for local in [
+            "https://127.0.0.1",
+            "https://10.0.0.8:8443",
+            "https://169.254.169.254",
+            "https://192.168.1.20",
+            "https://[::1]",
+            "https://[::ffff:a00:8]",
+            "https://[fd00::8]:8443",
+            "https://localhost",
+            "https://queue",
+            "https://queue.local",
+            "https://queue.internal:8443",
+            "https://queue.default.svc.cluster.local",
+        ] {
+            let error = bind(&raw, local).unwrap_err().to_string();
+            assert_eq!(
+                error, "destination must be a public HTTPS service, not a local or private address",
+                "{local}"
+            );
+        }
+        for public in ["https://tenant.queue.example", "https://1.1.1.1:8443"] {
+            assert!(bind(&raw, public).is_ok(), "{public}");
         }
         Ok(())
     }
