@@ -565,6 +565,16 @@ pub async fn run(app: App, mut stop: tokio::sync::watch::Receiver<()>) {
 }
 
 #[cfg(test)]
+pub(crate) async fn paired_origin_fixture_for_linear(app: &App) -> (Uuid, String, Uuid) {
+    let s = Settings {
+        project: None,
+        ..tests::settings()
+    };
+    let id = setup::paired_origin_fixture(app, &s).await;
+    (id, s.workspace, Uuid::from_u128(106))
+}
+
+#[cfg(test)]
 pub(crate) use tests::{ISSUE, issue_event, send_fixture_event, settings as fixture_settings};
 
 #[cfg(test)]
@@ -781,14 +791,4 @@ mod tests {
         assert_eq!(out.status(), StatusCode::OK);
         assert_eq!(out.headers()[CHALLENGE], "probe-1234");
     }
-}
-
-#[cfg(test)]
-pub(crate) async fn paired_origin_fixture_for_linear(app: &App) -> (Uuid, String, Uuid) {
-    let s = Settings {
-        project: None,
-        ..tests::settings()
-    };
-    let id = setup::paired_origin_fixture(app, &s).await;
-    (id, s.workspace, Uuid::from_u128(106))
 }

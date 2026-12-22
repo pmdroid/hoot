@@ -1578,9 +1578,15 @@ async fn slow_turns_show_thread_status_without_affecting_delivery(db: PgPool) ->
         assert!(queue::admit(&p.app, &question(n, "U2", "Explain further")).await?);
         p.step(Stage::Read).await?;
         p.step(Stage::Send).await?;
-        assert_eq!(
-            std::mem::take(&mut *p.slack.statuses.lock().unwrap()),
-            [true, false].map(|busy| ("C1".to_owned(), "100.000001".to_owned(), busy))
+        // Phase labels may refresh the busy status; it is set first and cleared last.
+        let statuses = std::mem::take(&mut *p.slack.statuses.lock().unwrap());
+        let at = |busy| ("C1".to_owned(), "100.000001".to_owned(), busy);
+        assert!(statuses.len() >= 2, "{statuses:?}");
+        assert_eq!(statuses.last(), Some(&at(false)));
+        assert!(
+            statuses[..statuses.len() - 1]
+                .iter()
+                .all(|s| *s == at(true))
         );
     }
     assert_eq!(p.slack.sent.lock().unwrap().len(), 3);
@@ -2200,7 +2206,7 @@ async fn slack_channel_read_request_uses_native_behavior_tool_and_button(db: PgP
         send.answer
             .as_deref()
             .unwrap()
-            .contains("replies only when useful")
+            .contains("selectively triages eligible human messages")
     );
     worker::process(&p.app, &send).await?;
     assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
@@ -2612,9 +2618,9 @@ async fn journal_traces_success_denial_retry_and_silence_without_content(db: PgP
 
 mod grants;
 
+mod images;
 mod recall;
 mod visuals;
-mod images;
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]

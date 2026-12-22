@@ -263,11 +263,11 @@ Active projects accept eligible replies after 30 minutes. Mention Hoot if Slack 
 
 ## Channel write approvals
 
-For a channel with no saved confirmation policy, Hoot can perform a requested plugin write without a second prompt if the channel already has live write access. Hoot still checks the requester, the tool and the action target. Read-only connections do not gain write access, and watches and Hoot's own administrative controls keep their separate rules.
+By default, every plugin write asks first: the requester gets a private preview and can confirm or cancel it within ten minutes. Hoot still checks the requester, the tool and the action target, read-only connections never gain write access, and watches and Hoot's own administrative controls keep their separate rules.
 
-To ask before applying changes, open **Review write approvals** in the channel's settings, turn on **Require confirmation for writes**, and save. Requesters can then confirm or cancel a private preview within ten minutes. Admins can exempt individual tools in this mode, including by choosing **Always allow in this channel** on an eligible Slack preview. Exempting a whole MCP dispatcher covers its permitted remote operations, including those used when Hoot engages in Smart mode.
+Admins can exempt individual tools in a channel, including by choosing **Always allow in this channel** on an eligible Slack preview. To let every current write run without a preview, open **Review write approvals** in the channel's settings, turn off **Require confirmation for writes**, and save. Exempting a whole MCP dispatcher covers its permitted remote operations, including those used when Hoot engages in Smart mode. Content Hoot reads during a run, such as issue text, comments or channel memory, can steer the model, so keep confirmation on in channels whose sources you do not fully trust.
 
-Previously saved confirmation policies stay in effect. Channel access or installed plugin revision changes clear individual exemptions but do not turn confirmation off. Review channel membership and tool grants before allowing writes without a prompt.
+Saved policies stay in effect, including channels saved earlier with confirmation turned off. Channel access or installed plugin revision changes clear individual exemptions but do not turn confirmation off. Review channel membership and tool grants before allowing writes without a prompt.
 
 Hoot stores the paused Rig conversation encrypted with the proposal in PostgreSQL. On approval the actual tool result goes back to the model. On cancellation the model receives a decline. Additional proposed changes require another approval. The follow-up stays private. If the model cannot continue after approval, Hoot adds a private notice to the receipt. Check which steps completed before repeating the request.
 

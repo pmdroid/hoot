@@ -679,7 +679,11 @@ impl Providers for FakeProviders {
         Ok(crate::ImageRoute {
             provider: "studio".into(),
             // The test model "maker/dear" always lists above the default cap.
-            micro_usd: if model == "maker/dear" { 900_000 } else { micro_usd },
+            micro_usd: if model == "maker/dear" {
+                900_000
+            } else {
+                micro_usd
+            },
             resolution: true,
         })
     }

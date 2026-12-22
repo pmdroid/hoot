@@ -9,7 +9,7 @@ The four provider migrations expose 32 public names for 31 planner operations. A
 | GitHub #38 | 9 | Repositories accessible to the approved installation | `plugins/github/setup.ts` offers GitHub App installation and optional OAuth. It tests `setup_repositories`. |
 | Sentry #51 | 8 | Six common reads and either `sentry_list_issues` or `sentry_list_project_issues` | `plugins/sentry/setup.ts` tests `setup_organizations` and discovers projects and environments. |
 
-[Setup parity](SETUP_PARITY.md) tracks activation separately. Setup reads never become model tools by virtue of appearing in the planner.
+Setup reads never become model tools by virtue of appearing in the planner.
 
 ## Changes since the 40-tool baseline
 

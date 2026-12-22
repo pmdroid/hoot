@@ -193,10 +193,16 @@ impl Policy {
 
 impl Limits {
     pub(crate) fn restrict_attempts(&mut self, cost: Option<i32>, timeout: Option<i32>) {
-        if let Some(cost) = cost.and_then(|n| u64::try_from(n).ok()).filter(|n| *n >= 100_000) {
+        if let Some(cost) = cost
+            .and_then(|n| u64::try_from(n).ok())
+            .filter(|n| *n >= 100_000)
+        {
             self.per_request = self.per_request.min(cost);
         }
-        if let Some(timeout) = timeout.and_then(|n| u64::try_from(n).ok()).filter(|n| *n >= 5) {
+        if let Some(timeout) = timeout
+            .and_then(|n| u64::try_from(n).ok())
+            .filter(|n| *n >= 5)
+        {
             self.chat_timeout = self.chat_timeout.min(Duration::from_secs(timeout));
         }
     }
@@ -217,7 +223,8 @@ mod tests {
         limits.restrict_attempts(Some(3_000_000), Some(90));
         assert_eq!(limits.per_request, 200_000);
         assert_eq!(limits.chat_timeout, Duration::from_secs(6));
-        let mut saved: Limits = serde_json::from_value(serde_json::to_value(limits).unwrap()).unwrap();
+        let mut saved: Limits =
+            serde_json::from_value(serde_json::to_value(limits).unwrap()).unwrap();
         let mut spare = Duration::ZERO;
         policy.resume(&mut saved, &mut spare);
         assert_eq!(saved.chat_timeout, Duration::from_secs(6));

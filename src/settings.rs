@@ -252,11 +252,9 @@ async fn save_independent_review(
 async fn image_models(State(app): State<App>, headers: HeaderMap) -> Response {
     auth::require(&app, &headers, true).await?;
     let key = key_for(&app, Provider::OpenRouter, None).await?;
-    let models = app
-        .providers
-        .image_models(&key)
-        .await
-        .map_err(|_| ApiError::bad("Cannot load OpenRouter image models. Check the API key and retry."))?;
+    let models = app.providers.image_models(&key).await.map_err(|_| {
+        ApiError::bad("Cannot load OpenRouter image models. Check the API key and retry.")
+    })?;
     Ok(Json(json!({ "models": models })))
 }
 

@@ -187,7 +187,11 @@ fn body(request: &ImageRequest<'_>) -> Value {
 /// Exactly one PNG under the size limit, and the cost the provider reported.
 fn made(body: &Value) -> Result<ImageMade> {
     let invalid = || Fault::new(Class::InvalidResponse, "image response invalid");
-    let [picture] = body["data"].as_array().map(Vec::as_slice).ok_or_else(invalid)? else {
+    let [picture] = body["data"]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(invalid)?
+    else {
         return Err(invalid().into());
     };
     ensure!(
@@ -248,8 +252,9 @@ impl Client {
             listing["id"] == model,
             Fault::new(Class::InvalidResponse, "image endpoints mismatch")
         );
-        route(&listing, prompt_bytes)
-            .ok_or_else(|| Fault::new(Class::Rejected, "no priced PNG route for image model").into())
+        route(&listing, prompt_bytes).ok_or_else(|| {
+            Fault::new(Class::Rejected, "no priced PNG route for image model").into()
+        })
     }
 
     pub(in crate::providers) async fn image_request(
@@ -335,10 +340,16 @@ mod tests {
 
     #[test]
     fn model_ids_are_safe_in_a_path() {
-        for id in ["bytedance-seed/seedream-4.5", "openai/gpt-image-2:free", "a/b_c"] {
+        for id in [
+            "bytedance-seed/seedream-4.5",
+            "openai/gpt-image-2:free",
+            "a/b_c",
+        ] {
             assert!(valid_model(id), "{id}");
         }
-        for id in ["", "a", "a/", "/b", "a/b/c", "a/.b", "a/b c", "a/b#c", "a/b%2f", "a\\b/c"] {
+        for id in [
+            "", "a", "a/", "/b", "a/b/c", "a/.b", "a/b c", "a/b#c", "a/b%2f", "a\\b/c",
+        ] {
             assert!(!valid_model(id), "{id}");
         }
     }
@@ -346,11 +357,15 @@ mod tests {
     #[test]
     fn the_listed_price_is_worked_out_before_a_request_or_not_at_all() {
         let price = |entries: Value, resolution| listed(&entries, resolution, 1000);
-        let entry = |billable: &str, unit: &str, cost: f64| {
-            json!({"billable":billable,"unit":unit,"cost_usd":cost})
-        };
-        assert_eq!(price(json!([entry("output_image", "image", 0.05)]), false), Some(50_000));
-        assert_eq!(price(json!([entry("output_image", "request", 0.007)]), false), Some(7_000));
+        let entry = |billable: &str, unit: &str, cost: f64| json!({"billable":billable,"unit":unit,"cost_usd":cost});
+        assert_eq!(
+            price(json!([entry("output_image", "image", 0.05)]), false),
+            Some(50_000)
+        );
+        assert_eq!(
+            price(json!([entry("output_image", "request", 0.007)]), false),
+            Some(7_000)
+        );
         // Variants are alternatives: the dearest one counts.
         let mut dear = entry("output_image", "image", 0.12);
         dear["variant"] = json!("4K");
@@ -363,11 +378,17 @@ mod tests {
             price(json!([entry("output_image", "megapixel", 0.01)]), true),
             Some(10_486)
         );
-        assert_eq!(price(json!([entry("output_image", "megapixel", 0.01)]), false), None);
+        assert_eq!(
+            price(json!([entry("output_image", "megapixel", 0.01)]), false),
+            None
+        );
         // Prompt text is charged at most one token per byte.
         assert_eq!(
             price(
-                json!([entry("output_image", "image", 0.02), entry("input_text", "token", 0.000001)]),
+                json!([
+                    entry("output_image", "image", 0.02),
+                    entry("input_text", "token", 0.000001)
+                ]),
                 false
             ),
             Some(21_000)
@@ -375,7 +396,10 @@ mod tests {
         // What Hoot never sends costs nothing.
         assert_eq!(
             price(
-                json!([entry("output_image", "image", 0.02), entry("input_reference", "image", 9.0)]),
+                json!([
+                    entry("output_image", "image", 0.02),
+                    entry("input_reference", "image", 9.0)
+                ]),
                 false
             ),
             Some(20_000)
@@ -384,7 +408,10 @@ mod tests {
         // cannot be checked first.
         for entries in [
             json!([entry("output_image", "token", 0.00004)]),
-            json!([entry("output_image", "image", 0.02), entry("surcharge", "request", 0.1)]),
+            json!([
+                entry("output_image", "image", 0.02),
+                entry("surcharge", "request", 0.1)
+            ]),
             json!([entry("input_text", "token", 0.000001)]),
             json!([entry("output_image", "image", -1.0)]),
             json!([entry("output_image", "image", 5000.0)]),
@@ -420,7 +447,11 @@ mod tests {
         let chosen = route(&body, 1000).unwrap();
         assert_eq!(
             chosen,
-            ImageRoute { provider: "fair".into(), micro_usd: 30_000, resolution: false }
+            ImageRoute {
+                provider: "fair".into(),
+                micro_usd: 30_000,
+                resolution: false
+            }
         );
         let request = ImageRequest {
             model: "maker/good",
@@ -434,8 +465,18 @@ mod tests {
                 "output_format":"png","aspect_ratio":"1:1",
                 "provider":{"only":["fair"],"allow_fallbacks":false}})
         );
-        let tiered = ImageRoute { provider: "dear".into(), micro_usd: 80_000, resolution: true };
-        assert_eq!(body_of(&ImageRequest { route: &tiered, ..request })["resolution"], "1K");
+        let tiered = ImageRoute {
+            provider: "dear".into(),
+            micro_usd: 80_000,
+            resolution: true,
+        };
+        assert_eq!(
+            body_of(&ImageRequest {
+                route: &tiered,
+                ..request
+            })["resolution"],
+            "1K"
+        );
         assert_eq!(route(&json!({"endpoints":[]}), 1000), None);
         assert_eq!(route(&json!({}), 1000), None);
     }
@@ -448,7 +489,10 @@ mod tests {
     fn only_one_png_under_the_limit_is_kept() {
         let b64 = |bytes: &[u8]| STANDARD.encode(bytes);
         let answer = |data: Value| json!({"created":1,"data":data,"usage":{"cost":0.04}});
-        let good = made(&answer(json!([{"b64_json":b64(&png(64)),"media_type":"image/png"}]))).unwrap();
+        let good = made(&answer(
+            json!([{"b64_json":b64(&png(64)),"media_type":"image/png"}]),
+        ))
+        .unwrap();
         assert_eq!((good.png.len(), good.cost_micro_usd), (64, Some(40_000)));
         // The cost and the media type are optional, and padding may be absent.
         let bare = made(&json!({"data":[{"b64_json":STANDARD_NO_PAD.encode(png(65))}]})).unwrap();
