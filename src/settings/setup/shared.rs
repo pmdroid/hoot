@@ -174,7 +174,6 @@ pub(super) async fn commit(
     let plugin = entry.id.as_str();
     let Change::Save {
         choice,
-        values,
         private,
         credential,
         consume,
@@ -203,13 +202,6 @@ pub(super) async fn commit(
             .map_err(|_| Refused::Invalid)?
             .to_owned(),
     );
-    let value = |name: &str| {
-        values
-            .get(name)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or(Refused::Invalid)
-    };
     let selection = match plugin {
         p if p == paired::id() => {
             if key.as_str() == "oauth" {

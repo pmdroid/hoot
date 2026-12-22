@@ -36,7 +36,7 @@ current URL forms and skill names before relying on them.
 ## Scope it to one project and environment
 
 Pin the arguments in the connection policy, as described in
-[Native MCP connection policy](native-mcp-policy.md). For example, to keep
+[Native MCP connection policy](https://github.com/pmdroid/hoot/blob/main/docs/native-mcp-policy.md). For example, to keep
 issue searches in one project and environment and cap the size of what reaches
 the model:
 

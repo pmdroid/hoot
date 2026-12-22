@@ -45,8 +45,6 @@ test("every bundled provider declares its Apps entry from the SDK", () => {
   }
 });
 
-});
-
 test("GitHub keeps the App with its PEM upload, installation and user OAuth", () => {
   expect(entry(github).icon).toEqual({
     path: expect.stringContaining("M12 .297c-6.63"),

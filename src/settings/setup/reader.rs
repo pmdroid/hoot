@@ -87,11 +87,6 @@ impl Reads for Pg {
     ) -> Result<Value> {
         let app = &self.0;
         let broker = setup_broker(app, plugin).await?;
-        let mut fields = Fields::new();
-        let params = json!({});
-        let query = json!({});
-        let body = Value::Null;
-        let op = operation.to_owned();
         let limit = options.get("limit").and_then(Value::as_u64).unwrap_or(50);
         ensure!((1..=100).contains(&limit), "invalid limit");
         if self.plans(plugin, operation) {
@@ -128,11 +123,6 @@ impl Reads for Pg {
             }
             _ => bail!("unsupported setup operation"),
         }
-        let call = json!({"operation":op,"params":params,"query":query,"body":body});
-        let (data, _) = broker
-            .bundled_setup_read(plugin, &op, call, &fields)
-            .await?;
-        Ok(data)
     }
 }
 
@@ -148,9 +138,9 @@ mod tests {
 
     #[test]
     fn only_pinned_mcp_setup_reads_are_planned_by_the_broker() {
-        assert!(discovers("sentry", "setup_organizations"));
-        assert!(discovers("sentry", "setup_projects"));
         for (plugin, operation) in [
+            ("sentry", "setup_organizations"),
+            ("sentry", "setup_projects"),
             ("sentry", "setup_environments"),
             ("sentry", "organizations"),
             ("sentry", "setup_unknown"),

@@ -87,9 +87,7 @@ impl Pilot {
                 json!({"provider":"openrouter","key":"fixture-secret-or","model":"google/flash"}),
             )
             .await?;
-        pilot
-            .configure(json!({"provider":"linear","key":"fixture-secret-linear"}))
-            .await?;
+        credentials::connect(&pilot, "github", json!({"owner":"acme"}), "code=good").await?;
         assert!(!workspace(&pilot.app).await?.active);
         pilot.activate().await?;
         Ok(pilot)

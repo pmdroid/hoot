@@ -30,6 +30,7 @@ const guides = {
   slack: "Slack",
   openrouter: "OpenRouter",
   linear: "Linear",
+  sentry: "Sentry",
   github: "GitHub",
   datadog: "Datadog",
 };
