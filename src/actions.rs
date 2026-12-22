@@ -300,7 +300,7 @@ pub(crate) async fn stage_run(
     let always = match &a {
         Action::Plugin(call) => settings::approvals::button(app, j, call, &target).await,
         Action::Native(_) => settings::approvals::native_button(app, j, &target).await,
-        Action::Handoff(_) => settings::approvals::handoff_button(app, j).await,
+        // Delegated work asks every time, so it never offers an exception.
         _ => None,
     };
     // Keep instruction text out of the plaintext proposal row. The target
@@ -748,7 +748,7 @@ async fn apply_inner(
         return Ok(native_apply(app, j, id, p, call, target).await);
     }
     if let Action::Handoff(call) = &a {
-        return Ok(handoff_apply(app, j, id, p, call, target).await);
+        return Ok(handoff_apply(app, j, id, call, target).await);
     }
     let Action::Plugin(call) = &a else {
         let summary = configure(app, j, &a, target).await?;
@@ -892,7 +892,6 @@ async fn handoff_apply(
     app: &App,
     j: &Job,
     id: Uuid,
-    p: &Value,
     call: &crate::tools::Handoff,
     target: &Value,
 ) -> Outcome {
@@ -900,14 +899,6 @@ async fn handoff_apply(
     match handoff::preview(app, j, call).await {
         Ok(handoff::Preview::Ready(fresh)) if fresh == *target => {}
         _ => return Outcome::Changed,
-    }
-    if j.ts == format!("button:{id}")
-        && j.text == format!("always {id}")
-        && settings::approvals::remember_handoff(app, j, &p["always"])
-            .await
-            .is_err()
-    {
-        return Outcome::Changed;
     }
     let Ok(row) = handoff::commit(app, j, call, target, id).await else {
         return Outcome::Unknown;

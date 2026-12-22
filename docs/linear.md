@@ -33,11 +33,11 @@ An argument rule passes when the pointer matches nothing, so add `"required": tr
 
 ## Confirmation
 
-Native MCP writes follow the channel's write policy in **Channel actions**. When no write policy has been saved, writes run without a confirmation card. Save a write policy before you turn on writes if each new issue, comment or status change should be confirmed in the thread.
+Native MCP writes follow the channel's write policy in **Channel actions**. Each write asks for confirmation in the thread until an admin lists that tool as one that may run without asking.
 
 ## Personal handoff to Paws
 
-When someone asks Hoot to have Paws implement a change, Hoot offers a host tool, `linear_delegate_to_paws`. It creates one Linear issue as the requester's own linked Linear account in an administrator-configured team and project, and delegates it to the Paws agent. It never uses the shared system account. The tool appears only in the configured channel, for a person's own request, and follows that channel's write policy under the key `linear/delegate_to_paws`. Setup and checks are in [Personal Linear handoff staging](https://github.com/pmdroid/hoot/blob/main/docs/personal-linear-handoff-staging.md).
+When someone asks Hoot to have Paws implement a change, Hoot offers a host tool, `linear_delegate_to_paws`. It creates one Linear issue as the requester's own linked Linear account in an administrator-configured team and project, and delegates it to the Paws agent. It never uses the shared system account. The tool appears only in the configured channel, for a person's own request, and it always waits for the requester to confirm, whatever the channel's write policy says. Setup and checks are in [Personal Linear handoff staging](https://github.com/pmdroid/hoot/blob/main/docs/personal-linear-handoff-staging.md).
 
 ## Upgrading from the bundled plugin
 

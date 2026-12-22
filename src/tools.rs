@@ -239,6 +239,11 @@ args!(Wait {
 fn wait_seconds(_: &mut rig_core::schemars::SchemaGenerator) -> rig_core::schemars::Schema {
     rig_core::schemars::json_schema!({"type":"integer","minimum":1,"maximum":60})
 }
+args!(Memory {
+    /// The MEMORY.md revision the drafted change was made from. The change
+    /// itself stays encrypted in the proposal target.
+    revision: i64
+});
 args!(Handoff {
     /// Short issue title, 1–180 UTF-8 bytes. Only LF is allowed among control characters.
     #[schemars(length(min = 1, max = 180), extend("x-maxUtf8Bytes" = 180))]
@@ -258,11 +263,6 @@ impl Handoff {
             && clean(&self.description)
     }
 }
-args!(Memory {
-    /// The MEMORY.md revision the drafted change was made from. The change
-    /// itself stays encrypted in the proposal target.
-    revision: i64
-});
 /// Version of [`Invocation`]. `packages/sdk/index.ts` exports the same value.
 pub const INVOCATION_VERSION: u32 = 1;
 

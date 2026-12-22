@@ -649,8 +649,6 @@ where
                     && crate::plugins::check_ready().await;
                 let waits = interactive
                     .then(|| Arc::new(wait::Waits::new(budget.cutoff(), input.limits.duration)));
-                let handoff = interactive
-                    && crate::settings::personal_oauth::handoff::offered(&scope.0, &scope.1);
                 // Offered only when the person asked for a visual and an admin
                 // picked an image model. The channel permission, the price and
                 // the caps are checked, and audited, at the call itself.
@@ -662,6 +660,8 @@ where
                 } else {
                     None
                 };
+                let handoff = interactive
+                    && crate::settings::personal_oauth::handoff::offered(&scope.0, &scope.1);
                 let ctx = extra::Context {
                     scope,
                     notes: notes.clone(),
@@ -670,8 +670,8 @@ where
                     review,
                     checks,
                     waits,
-                    handoff,
                     images,
+                    handoff,
                 };
                 let admin = crate::actions::is_admin(&ctx.scope.0, &ctx.scope.1)
                     .await

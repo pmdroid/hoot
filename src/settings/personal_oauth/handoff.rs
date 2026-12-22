@@ -13,9 +13,6 @@ const FIELDS: &str = "id identifier url title state{name} creator{id} assignee{i
 const ORIGIN: &str = "https://api.linear.app";
 /// The model-facing host tool. Offered only in the configured channel.
 pub(crate) const TOOL: &str = "linear_delegate_to_paws";
-/// The channel write policy key an administrator may allow without
-/// per-request confirmation.
-pub(crate) const POLICY_KEY: &str = "linear/delegate_to_paws";
 /// The stored origin rows keep a plugin revision column from the bundled
 /// plugin era. The host-owned handoff has no plugin, so it records 0.
 const NO_PLUGIN_REVISION: i64 = 0;
@@ -237,7 +234,7 @@ pub(crate) fn offered(app: &App, job: &Job) -> bool {
 }
 
 /// Whether `channel` is the configured handoff destination's channel.
-pub(crate) fn configured_channel(app: &App, channel: &str) -> bool {
+fn configured_channel(app: &App, channel: &str) -> bool {
     app.config
         .personal_oauth
         .as_ref()
@@ -265,8 +262,8 @@ pub(crate) async fn preview(app: &App, job: &Job, call: &Handoff) -> anyhow::Res
     })
 }
 
-/// Create the issue once under the receipt, after the requester (or the
-/// channel write policy) approved exactly `confirmed`.
+/// Create the issue once under the receipt, after the requester approved
+/// exactly `confirmed`.
 pub(crate) async fn commit(
     app: &App,
     job: &Job,
@@ -523,23 +520,23 @@ async fn authorization_receipt(
     target: &Value,
     id: Uuid,
 ) -> anyhow::Result<()> {
-    let allowed:bool=sqlx::query_scalar(
+    let allowed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM queue_runs r
          WHERE r.id=$1 AND r.token=$2 AND r.stage='read'
            AND r.lease_until>clock_timestamp() AND r.expires_at>clock_timestamp()
-           AND (EXISTS(SELECT FROM channel_action_runs a
-               LEFT JOIN channel_action_policy cp ON (cp.team_id,cp.generation,cp.channel)=(r.team_id,r.generation,r.channel)
-               WHERE a.run_id=r.id AND a.receipt=$3 AND a.fingerprint=sha256($4)
-                  AND (cp.updated_at IS NULL OR r.received_at>=cp.updated_at))
-             OR EXISTS(SELECT FROM queue_runs p
+           AND EXISTS(SELECT FROM queue_runs p
                WHERE p.id=$3 AND r.edit_of=p.id AND p.consumed_at IS NOT NULL
                   AND (p.team_id,p.generation,p.channel,p.actor,p.root,p.scope_revision)
                    =(r.team_id,r.generation,r.channel,r.actor,r.root,r.scope_revision)
-                  AND p.proposal->'action'->'Handoff'=$5 AND p.proposal->'target'=$6)))"
+                  AND p.proposal->'action'->'Handoff'=$4 AND p.proposal->'target'=$5))",
     )
-    .bind(job.id).bind(job.token).bind(id)
-    .bind(serde_json::to_vec(call)?).bind(serde_json::to_value(call)?).bind(target)
-    .fetch_one(&app.db).await?;
+    .bind(job.id)
+    .bind(job.token)
+    .bind(id)
+    .bind(serde_json::to_value(call)?)
+    .bind(target)
+    .fetch_one(&app.db)
+    .await?;
     ensure!(allowed, "missing exact Linear handoff confirmation");
     Ok(())
 }
@@ -591,8 +588,6 @@ pub(crate) async fn linked_identity(
     )
 }
 
-/// A configured personal Linear handoff for tests: channel C1, team ENG and
-/// the paired Paws binding.
 #[cfg(test)]
 pub(crate) fn config_fixture(
     binding_id: Uuid,

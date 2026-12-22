@@ -37,10 +37,8 @@ after provider-confirmed attribution and never sends the Slack identity to Paws.
    inconclusive, Hoot should not file a Paws issue. In that channel, explicitly ask Hoot to create and delegate one synthetic
    issue to Paws in the configured Linear project. Hoot offers the tool only in
    the configured channel and only for a person's own request, never to a
-   scheduled or watch run. It follows the channel's write policy under the key
-   `linear/delegate_to_paws`: with no saved policy it runs without a
-   confirmation card, so save a policy first to require one. Confirm it if the
-   channel's policy requires confirmation. Check Linear for the expected human creator
+   scheduled or watch run. It always shows a confirmation card, whatever the
+   channel's write policy says, and only the requester can confirm it. Check Linear for the expected human creator
    and assignee, the exact Paws delegate, team and project. A successful response
    means delegated, not that a runner is online or a PR is ready.
 5. Verify a signed Paws question or review-ready update routes by private DM, with a link to the originating Slack thread, to the original
