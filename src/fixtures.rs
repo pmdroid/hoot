@@ -24,6 +24,7 @@ pub fn config() -> Config {
         github_app: None,
         mcp_reads: Default::default(),
         mcp_status: None,
+        plugin_signatures: Default::default(),
         github_client: Some(("test-client".into(), "test-secret".into())),
         client_secret: "secret".into(),
         public_url: "https://hoot.example".into(),

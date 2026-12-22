@@ -104,6 +104,39 @@ gh release create v1.0.0 plugin.hoot plugin.hoot.sig --generate-notes
 The consumer needs only the prebuilt archive and an external trust anchor.
 Never run installation scripts to obtain a planner.
 
+### How a Hoot deployment checks the signature
+
+An operator can pin your public key for the publisher name your releases
+install under. Hoot then verifies `plugin.hoot.sig` against the exact bytes
+of `plugin.hoot` on every install and update, and refuses the archive when
+the check fails or the signature is missing. Send operators the base64
+encoding of `public.der` and its SHA-256 fingerprint over a channel they
+already trust, not inside the package.
+
+```sh
+base64 -w0 public.der
+sha256sum public.der
+```
+
+- **npm.** Hoot reads `plugin.hoot.sig` from the same tarball as
+  `plugin.hoot`. Keep both in the files allowlist. The publisher name is
+  `npm:` followed by the package name, for example `npm:@acme/hoot-queue`.
+- **Local upload and `hoot plugins`.** The admin supplies `plugin.hoot.sig`
+  beside the archive, so publish it wherever you publish `plugin.hoot`.
+- **Release assets.** Attach `plugin.hoot.sig` to the release as shown above.
+  Hoot does not read that asset from a release yet, so a deployment that
+  requires your signature installs the release as a local upload with both
+  files.
+
+The signature must be the raw 64-byte Ed25519 signature that the OpenSSL
+command above writes, not a PEM or base64 wrapping. Sign the archive you
+publish. For an archive with a configurable destination, the admin's choice
+is applied after the check, so the signature of the published file stays
+valid. Once a deployment has installed a signed release of your plugin it
+stops accepting unsigned ones, so keep signing every release. To rotate the
+key, give operators the new public key before the first release signed
+with it. They can trust both keys during the changeover.
+
 ## Running isolated plugins
 
 Use the same Hoot binary for the service and its children on each replica.

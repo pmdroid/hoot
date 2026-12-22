@@ -218,6 +218,11 @@ changes and any publisher change before supplying the pin. The approval
 ceiling follows the broker approval format. Existing channel grants remain
 necessary. A plugin cannot grant itself access by declaring a tool.
 
+When the publisher signs its releases, add `"signature": "plugin.hoot.sig"`
+with the path of the detached signature file. The section Require signed
+plugin archives below explains the keys Hoot checks it against. The
+approval itself cannot carry a signature.
+
 For **disable**, **enable** or **remove**, send only action, plugin, actor
 and expected. Removal keeps a tombstone, encrypted settings and history.
 Use **enable** to restore a reviewed release. For **rollback**, also set
@@ -309,6 +314,7 @@ The repository's `.env.example` lists every variable that configures the `hoot` 
 | `HOOT_ENCRYPTION_KEY_ID` | A stable label such as `v1` for that specific encryption key. |
 | `HOOT_LOG` | Optional. Default `info`. See section 6, Read the logs. |
 | `HOOT_INSTANCE` | Optional replica name shown in every log line. Default `<hostname>-<pid>`. |
+| `HOOT_PLUGIN_SIGNATURES` | Optional JSON with the public keys trusted to sign plugin archives, per publisher. See the section Require signed plugin archives. An invalid value stops startup. |
 
 Store the encryption key and its ID in a secret manager, separately from database backups. Every restart must use the same key and ID to decrypt saved credentials. Restrict access to the service environment, database and backups.
 
@@ -494,6 +500,7 @@ Inside a run, the agent, the bundled plugins and the provider clients log the st
 | `provider.retry` | `decision="retry"` with `delay_ms`, or `decision="give_up"` with `limit="attempts"` or `limit="retry_after"`. |
 | `plugin.run` | A failed bundled plugin step with `plugin` and `plugin_exception`, `plugin_timeout`, `plugin_output` or `plugin_contract`. |
 | `agent.run` | The final outcome with `tools_offered`, `tool_calls`, `rounds`, `requests`, `invalid_calls` and `corrections`. Reasons include `answered_with_tools`, `model_chose_no_tools`, `no_tools_offered`, `access_revoked`, `provider_failed`, `missing_connection`, `model_temporary` and `model_error`. For rejected replies, `cause` identifies the validation check. See `run.investigate` for the reason delivered to Slack. |
+| `plugins.signature` | An archive install or update by `plugin`: `verified`, `unsigned` (a warning) with the `operation` and new `revision`, or `rejected` with `untrusted_signature`, `signature_required` or `signed_before`. |
 | `skill.load` | Reserved for plugin skills: the trusted `plugin` and `skill` IDs, a `revision` digest prefix, `outcome` (`offered`, `loaded`, `repeated`, `rejected`) with a fixed `reason`, and the `chars` of loaded Markdown. Never its text. |
 | `connection.test`, `connection.retest`, `credential.save`, `oauth.callback`, `oauth.refresh` | Apps setup steps, outside any run. Failures report `rejected`, `forbidden`, `stale`, `missing`, `client_missing`, `refresh_failed` or `error`. |
 
@@ -609,8 +616,13 @@ installs dependencies or builds source.
 Compare the displayed SHA-256 with a digest obtained independently from
 the publisher. For npm, Hoot also checks the tarball against the registry's
 SHA-512 value. The account reported by npm is a claim. Neither checksum
-authenticates the author. Check the destinations, credentials, tools and
-skills before accepting the capabilities. Pending reviews last one hour.
+authenticates the author. For a local install you can also select the
+publisher's `plugin.hoot.sig` file. An npm package carries it beside the
+archive. The review states **Signature verified** with the fingerprint of
+the trusted key, or names the archive as unsigned. A verified signature
+shows who published the bytes, not that they are safe. Check the
+destinations, credentials, tools and skills before accepting the
+capabilities. Pending reviews last one hour.
 Another admin can open the same review from Apps on any replica.
 
 Connect and test the app through its generated form. New plugins have no
@@ -634,6 +646,88 @@ pending reviews, worker reports and pending login URLs. Committed releases
 and grants remain in the registry.
 
 
+## Require signed plugin archives
+
+A publisher can sign each `plugin.hoot` with an Ed25519 key and ship the
+detached signature as `plugin.hoot.sig`. Hoot checks that signature on
+every archive install and update: the `hoot plugins` command, a local
+upload in Apps, an npm package and the update scheduler. Plugins bundled
+with Hoot are not archives and are not affected.
+
+Set `HOOT_PLUGIN_SIGNATURES` to tell Hoot which public keys to trust for
+which publisher. Obtain each key from the publisher over a channel you
+already trust, never from the package being installed.
+
+```json
+{
+  "require": false,
+  "publishers": {
+    "npm:@acme/hoot-queue": ["MCowBQYDK2VwAyEA..."],
+    "Local archive": ["MCowBQYDK2VwAyEA...", "MCowBQYDK2VwAyEA..."]
+  }
+}
+```
+
+- A publisher name is the source shown in the Apps review: `npm:` followed
+  by the package name, `Local archive` for every file uploaded in Apps, or
+  the `publisher` value sent to `hoot plugins`. Names match exactly.
+- A key is the base64 encoding of the public key in DER form. From a
+  public key file run `openssl pkey -pubin -in public.pem -outform DER | base64 -w0`,
+  or `base64 -w0 public.der` when the publisher supplies the DER file.
+  Up to 16 keys per publisher, so an old and a new key can overlap.
+- Hoot shows a key as its fingerprint, the SHA-256 of the DER file
+  (`sha256sum public.der`). Compare it with the publisher's fingerprint.
+- `require` set to true refuses every unsigned archive, from any publisher.
+
+Hoot applies these rules. A refusal installs nothing and changes nothing.
+
+| Archive | Result |
+| --- | --- |
+| Signed, and a key trusted for its publisher verifies it | Accepted. The review and the installed plugin details show the key fingerprint. |
+| Signed, and no trusted key verifies it | Refused. This includes a signature for different bytes, a damaged signature file and a publisher with no configured key. |
+| Unsigned, and the publisher has keys or `require` is true | Refused. |
+| Unsigned, and an earlier release of the same plugin was installed with a verified signature | Refused, even after the keys are removed from the setting. |
+| Unsigned, with none of the above | Accepted as before and marked unsigned in the review, the result and a warning in the log. |
+
+A signed plugin therefore cannot be replaced by an unsigned archive. To
+move such a plugin to a build without a publisher signature, for example
+your own patched archive, sign that archive with a key you control and
+trust that key for the publisher name you install it under. A plugin whose
+release assets are fetched from a repository in **Discover plugins** counts
+as unsigned, because Hoot does not read a signature from release assets
+yet. Install a signed release of such a plugin as a local archive with
+both files.
+
+Keys uploaded under `Local archive` are trusted for every local upload.
+List only keys whose owners you would let publish any locally installed
+plugin, or install with `hoot plugins` under a publisher name of its own.
+For an archive with a configurable destination, Hoot verifies the uploaded
+file and then applies the destination chosen in the review.
+
+Give every replica and every host that runs `hoot plugins` the same value
+and restart after changing it. A change applies to later installs and
+updates. Installed releases keep running, and **rollback** or **enable**
+reactivates a release that was already accepted without a new check. To
+stop trusting a key, remove it, then disable or uninstall any release it
+verified that you no longer trust. The fingerprint of each verified
+release is in `plugin_versions.approval -> 'signature' ->> 'key'`.
+
+Each decision is logged as `plugins.signature` with the `plugin`:
+`verified` or `unsigned` (a warning) with the `operation` and the new
+`revision`, or `rejected` with the reason `untrusted_signature`,
+`signature_required` or `signed_before`.
+
+```sh
+journalctl -u hoot --since today -o cat --grep 'event="plugins.signature"'
+```
+
+Signature records are stored with the approved release and need no
+migration. A Hoot binary from before this feature cannot load a registry
+in which an enabled archive release has a verified signature. Before
+running an older binary, disable or uninstall those plugins, or keep
+`HOOT_PLUGIN_SIGNATURES` unset until every replica is upgraded.
+
+
 ## Discover and update plugins
 
 **Discover plugins** searches bundled plugins, staged community packages
@@ -642,7 +736,9 @@ GitHub release with the exact owner/repository and tag (1.2.3 or v1.2.3),
 or leave the tag blank for the latest stable release. Publish one prebuilt
 plugin.hoot asset with a GitHub SHA-256 digest. Source archives, drafts,
 prereleases and mismatched versions are rejected. Compare the release
-and asset IDs and digest with a trusted source.
+and asset IDs and digest with a trusted source. A release staged this way
+is treated as unsigned, as the section Require signed plugin archives
+explains.
 
 By default HOOT_ROLE=all includes update polling. HOOT_ROLE=scheduler
 runs only the plugin update scheduler with the usual Hoot configuration.
@@ -650,7 +746,8 @@ Other role values skip plugin polling. Each scheduler checks one source
 at a time, waiting 30 seconds between attempts. PostgreSQL holds claims
 for two minutes and caches successful checks for six hours. Failures
 back off from 15 minutes to 16 hours. A failed check preserves the last
-verified candidate and the running installation.
+verified candidate and the running installation. A candidate that the
+signature rules would refuse counts as a failed check and is never offered.
 
 Refresh Apps to review a newer release. Notes are supplied by the
 publisher (release body or npm releaseNotes). Compare setup fields,
