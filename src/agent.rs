@@ -490,6 +490,15 @@ where
     {
         offer.load_native(run.clone()).await;
     }
+    if tools
+        && !memory_only
+        && let Some(run) = scope.as_ref()
+    {
+        // Loaded for every run, resumed ones too: a remote call is a read
+        // only under an approval that is current now.
+        let reviews = crate::settings::setup::reviewed_reads(&run.0).await;
+        notes.lock().unwrap().reads.review(reviews);
+    }
     let check = {
         let offer = offer.clone();
         let notes = notes.clone();

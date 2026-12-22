@@ -283,19 +283,24 @@ available. Building, inspecting and installing bundles never register a client.
 
 ## Trusted MCP reads
 
-Hoot treats a generic MCP call as a read by default when the gateway lists that tool with `annotations.readOnlyHint: true` during the current run. Hoot counts the call against the read budget, uses read retries and includes its result as evidence. No approval or write receipt is required. The dispatcher still needs a channel write grant. Only connect gateways you trust to describe side effects accurately. A false annotation can cause a write to run without approval or be retried.
+Hoot treats a generic MCP call as a read only when someone reviewed that remote tool as a read and the gateway lists it during the current run. A reviewed read counts against the read budget, uses read retries and includes its result as evidence. No approval or write receipt is required. The dispatcher still needs a channel write grant.
 
-For nested calls, automatic discovery requires one read-only selector whose output schema declares a string `query_id` and a `tools` array, and one dispatcher whose input schema declares string `tool_name` and `query_id` fields. The selector must return the matching tool in `result.structuredContent.tools` with `annotations.readOnlyHint: true`. Unverified calls follow the channel's normal approval rules.
+A server annotation is advice. `annotations.readOnlyHint: true` alone never makes a call a read. A tool that reports `readOnlyHint: false` or `destructiveHint: true` asks for confirmation even when it was reviewed. There are two reviewed lists:
 
-To restrict a plugin to a specific endpoint or explicitly pair a dispatcher with a selector, set this variable on each worker and restart Hoot.
+- An administrator marks tools read-only in **Apps** when approving the connection's tool catalog (see `docs/mcp-tool-catalog-review.md`). This covers shared API-key connections. The tool's description, schemas and hints must still match what was reviewed.
+- The operator lists remote tool names under `reads` in `HOOT_MCP_READS`. Use this for connections the dashboard review cannot reach and for tools a selector recommends.
+
+To list reviewed reads, pin a plugin to a specific endpoint or explicitly pair a dispatcher with a selector, set this variable on each worker and restart Hoot.
 
 ```sh
-HOOT_MCP_READS='{"sample":{"endpoint":"https://api.example.com/mcp/sample","selectors":{"Example_UseTool":"Example_SelectTools"}}}'
+HOOT_MCP_READS='{"sample":{"endpoint":"https://api.example.com/mcp/sample","reads":["Example_SelectTools","Example_ListItems"],"selectors":{"Example_UseTool":"Example_SelectTools"}}}'
 ```
 
 Hoot checks the exact plugin, endpoint and connection against the broker’s own observation of `tools/list`. Use the remote name in `args.name`. Hoot checks the outgoing request again. Text in a prompt or tool description cannot authorize a read.
 
-For a pinned gateway, the `selectors` map replaces automatic pairing and binds a nested dispatcher to its read-only recommendation tool. The latter must return `result.structuredContent` with a string `query_id` and a `tools` array. An item needs `name` or `tool_name` and explicit `read_only: true` or `annotations.readOnlyHint: true`. The call must match both the inner tool and query ID in `arguments`. Without this evidence normal approval rules apply, even to a name like `Gmail.ListEmails`.
+For nested calls, automatic discovery pairs one selector whose output schema declares a string `query_id` and a `tools` array with one dispatcher whose input schema declares string `tool_name` and `query_id` fields. For a pinned gateway, the `selectors` map replaces automatic pairing and binds a nested dispatcher to its recommendation tool. The selector must be a reviewed read and return `result.structuredContent` with a string `query_id` and a `tools` array. An item needs `name` or `tool_name`. A nested call is a read only when `reads` lists the inner tool, the item does not report `read_only: false`, `readOnlyHint: false` or `destructiveHint: true`, and the call matches both the inner tool and query ID in `arguments`. Otherwise normal approval rules apply, even to a name like `Gmail.ListEmails`.
+
+Upgrading: earlier versions trusted `readOnlyHint: true` without a review. After upgrading, such tools ask for confirmation until an administrator marks them read-only or the operator adds them to `reads`.
 
 ### Result length and discovery
 
