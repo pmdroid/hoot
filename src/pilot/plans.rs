@@ -260,31 +260,22 @@ async fn approval_pause_uses_generic_plan_and_resumes_same_message(db: PgPool) -
 }
 
 async fn host_plan_during_real_reads(db: PgPool, terminal: &str) -> Result<()> {
-    // Sentry reads for a final answer. The clarification comes from the
-    // generic HTTP fixture plugin, whose team picker asks for input.
-    let p = if terminal == "waiting" {
-        super::http::fixture(db).await?.0
-    } else {
-        Pilot::new(db).await?
-    };
+    let (p, _, _) = super::http::fixture(db).await?;
     let gate = Arc::new(tokio::sync::Notify::new());
     *p.providers.issue_detail_gate.lock().unwrap() = Some(gate.clone());
-    if terminal == "waiting" {
-        p.providers.choices.lock().unwrap().extend([
-            batch(&[("http_fixture_detail", json!({"project":"p1","id":"a1"}))]),
-            batch(&[("http_fixture_items", json!({"project":"p1"}))]),
-            batch(&[("http_fixture_choose_team", json!({"project":"p1"}))]),
-            smart_reply("The work is ready for the requester."),
-        ]);
+    let list = batch(&[("http_fixture_items", json!({"project":"p1"}))]);
+    let detail = batch(&[("http_fixture_detail", json!({"project":"p1","id":"a1"}))]);
+    let next = if terminal == "waiting" {
+        batch(&[("http_fixture_choose_team", json!({"project":"p1"}))])
     } else {
-        p.providers.choices.lock().unwrap().extend([
-            batch(&[("load_skill", json!({"id":"sentry/sentry"}))]),
-            batch(&[("sentry_list_issues", json!({"minutes":30}))]),
-            batch(&[("sentry_get_issue", json!({"issue_id":"17"}))]),
-            smart_reply("The synthetic incident is understood."),
-            smart_reply("The work is ready for the requester."),
-        ]);
-    }
+        smart_reply("The synthetic incident is understood.")
+    };
+    p.providers.choices.lock().unwrap().extend([
+        list,
+        detail,
+        next,
+        smart_reply("The work is ready for the requester."),
+    ]);
     assert!(
         queue::admit(
             &p.app,

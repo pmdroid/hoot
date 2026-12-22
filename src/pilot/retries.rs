@@ -209,12 +209,14 @@ async fn a_denied_or_unverified_requester_gets_no_repeat_and_no_notice(db: PgPoo
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn an_attempt_that_ran_a_tool_is_reported_not_repeated(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
+    let (p, _, requests) = http::fixture(db).await?;
     let (log, _guard) = Capture::start();
     ask(&p, 1, "U1").await?;
     // The model asks for one read, then its provider fails.
-    (p.providers.choices.lock().unwrap())
-        .push_back(batch(&[("sentry_list_issues", json!({"minutes":30}))]));
+    (p.providers.choices.lock().unwrap()).push_back(batch(&[(
+        "http_fixture_detail",
+        json!({"project":"p1","id":"a1"}),
+    )]));
     unavailable(&p, 1);
     let job = attempt(&p).await?;
     assert!(job.acted.load(Ordering::Acquire));
@@ -222,7 +224,7 @@ async fn an_attempt_that_ran_a_tool_is_reported_not_repeated(db: PgPool) -> Resu
     assert_eq!(row(&p, job.id).await?.0, "send");
     p.step(Stage::Send).await?;
     assert!(queue::claim(&p.app).await?.is_none());
-    assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
+    assert_eq!(requests.lock().unwrap().len(), 1);
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 1);
     assert!(

@@ -55,6 +55,9 @@ pub(super) async fn fixture_from(mut p: Pilot, db: PgPool) -> Result<(Pilot, App
             seen.lock().unwrap().push(uri.to_string());
             match uri.to_string().as_str() {
                 "/v1/projects/p1/items?limit=5&state=open" => {
+                    if let Some(response) = fake.next_result.lock().unwrap().take() {
+                        return axum::Json(response).into_response();
+                    }
                     // A test may hold the list until it releases the shared gate.
                     let gate = fake.issue_detail_gate.lock().unwrap().clone();
                     if let Some(gate) = gate {
@@ -73,9 +76,14 @@ pub(super) async fn fixture_from(mut p: Pilot, db: PgPool) -> Result<(Pilot, App
                     "choices":[{"label":"Desktop","value":"p2"}, {"label":"Platform","value":"p1"}]
                 }))
                 .into_response(),
-                "/v1/projects/p1/detail?id=a1" => {
-                    axum::Json(json!({"title":"First item"})).into_response()
-                }
+                "/v1/projects/p1/detail?id=a1" => axum::Json(
+                    fake.next_result
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap_or_else(|| json!({"title":"First item"})),
+                )
+                .into_response(),
 
                 "/v1/projects/p1/detail?id=slow" => {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
