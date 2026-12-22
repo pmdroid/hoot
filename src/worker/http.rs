@@ -274,7 +274,7 @@ struct Request<'a> {
     grant: &'a Grant,
     commit: Option<(&'a Value, uuid::Uuid)>,
     reads: Option<&'a broker::mcp::reads::Reads>,
-    /// The write as the person confirmed it, for the plugin's own check.
+    /// The digest of the mutation shown on the confirmation card.
     confirmed: Option<&'a str>,
 }
 

@@ -247,6 +247,7 @@ async fn bundled_workflow_calls_stop_at_a_private_destination() {
         Access::Read,
         None,
         None,
+        None,
     )
     .await
     .err()
