@@ -9,7 +9,7 @@ import { McpOAuthApps, useNativeMcpOAuth } from "./McpOAuthApps";
 import { useBrowserTraversal } from "./navigation";
 import { useNavigate } from "react-router";
 import { useEffect, useRef, useState } from "react";
-import { AppCards, AppSetup, useApps } from "./AppSetup";
+import { AppSetup, useApps } from "./AppSetup";
 import { GrantEditor, type GrantEditorProps } from "./Channels";
 import { SearchField, StatusPill } from "./controls";
 import { appName } from "./appPresentation";
@@ -777,6 +777,3 @@ export function Connections() {
     </div>
   );
 }
-
-/** Kept for callers that only need the legacy manifest cards. */
-export { AppCards };

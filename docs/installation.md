@@ -44,7 +44,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     channel_settings, channel_invitations, channel_grants, channel_action_policy,
     channel_action_runs, workspace_network_rules, channel_network_rules,
     plugin_credentials, plugin_settings, plugin_setup_candidates, plugin_setup_reads,
-    visual_artifacts, plugin_oauth_state, plugin_oauth_clients, plugin_grants,
+    visual_artifacts, image_generations, plugin_oauth_state, plugin_oauth_clients, plugin_grants,
     plugin_write_receipts, plugin_workers, memory_documents, memory_dm_receipts,
     mcp_context, mcp_skill_snapshots TO hoot_app;
 
@@ -86,6 +86,27 @@ GRANT EXECUTE ON FUNCTION hoot_native_mcp_record_tool(uuid, uuid, uuid, text),
 ```
 
 Keep the runtime role separate from the schema owner. Do not give `hoot_app` direct access to `native_mcp_run_reads` or `native_mcp_delivery_reads`: host functions enforce the current run and lease before reading or recording those receipts.
+
+### Rolling back a migration
+
+At startup Hoot compares the migrations recorded in the database with the ones built into the executable and stops with `Migration mismatch` on any difference. To return to an older executable, undo the newer migrations first:
+
+1. Back up PostgreSQL and stop every replica of the newer release. Drain queued work where the notes for a migration ask for it.
+2. As the migration role, run the script in `migrations/rollback` for each migration the older executable does not have, newest first, in one transaction. Every migration has a script of the same name. For example, to return to the release before 0088:
+
+   ```sh
+   psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -1 \
+     -f migrations/rollback/0089_image_generation.sql \
+     -f migrations/rollback/0088_native_mcp_preview_actors.sql
+   ```
+
+3. Reapply the runtime grants of the older release, then start the older executable.
+
+Each script restores the schema of the migration before it and removes its own row from `_sqlx_migrations`, so the older executable finds exactly the migrations it was built with. The scripts do not open a transaction of their own. Always pass `-1`: with it, a script that fails changes nothing, and neither do the other scripts of the same run. The comment at the top of a script says what it discards, and some scripts refuse to run until pending work is drained or a setting is changed. A rollback does not bring back data that the migration or the script removed; restore the backup if you need it.
+
+The older executable also checks its bundled plugins. If a bundled plugin changed between the two releases and is enabled, the older executable stops with `unapproved embedded upgrade`. Disable that plugin in the newer release before you roll back. It stays disabled under the older executable, which cannot run the newer bundle, until you upgrade again. Never edit database pins by hand.
+
+`tests/check-rollbacks.sh` checks every script against a disposable PostgreSQL server, and CI runs it for every change. It compares schemas and migration records in an empty database. It does not check what a script does to stored rows.
 
 ### Upgrading to the runtime registry
 
@@ -202,6 +223,19 @@ Migration 0020 adds the visual_artifacts table. Each row is one version of a req
 
 Reapply the database grants above, which now include visual_artifacts, before serving traffic. Reinstall the Slack app with the optional `files:write` and `im:write` scopes described in the [Slack guide](slack.md) to post images and send **Download HTML** files. Without them, Hoot explains that the scope is missing. To roll back, stop every replica of the newer build, then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0020_visuals.sql) with `psql -1` as the migration role before you start the older binary. Images already posted in Slack stay, but their buttons stop working.
 
+### Upgrading to image generation
+
+Migration 0089 adds an Image generation permission to channel_settings, off for every channel, an image model to workspace, empty until an admin picks one, a kind column to visual_artifacts, and the image_generations table. That table holds one row per paid image request with the channel, the model, the listed price, the reported cost and the outcome. It never holds the prompt, and rows are deleted after 30 days. The migration changes no existing row, and queued runs are unaffected.
+
+Reapply the database grants above, which now include image_generations, before serving traffic. Nothing changes in Slack until an admin picks an image model and turns the permission on for a channel, as the [Slack guide](slack.md) describes under Generated images. Two optional settings tune the spend caps, and invalid values prevent startup.
+
+| Variable | Default | Allowed |
+| --- | ---: | --- |
+| `HOOT_IMAGE_MICRO_USD` | 100000 | 1000–1000000 |
+| `HOOT_IMAGES_PER_CHANNEL_DAY` | 20 | 1–1000 |
+
+To roll back, stop every replica of the newer build, then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0089_image_generation.sql) with `psql -1` as the migration role before you start the older binary. The script deletes stored generated images and the image request rows. Images already posted in Slack stay, but their buttons stop working.
+
 ### Upgrading to the plugin access broker
 
 Migration 0021 adds three tables for plugins that declare their network access and credentials in `access.ts`: single-use OAuth state (`plugin_oauth_state`, stored only as a SHA-256 digest), encrypted OAuth grants (`plugin_grants`) and write receipts (`plugin_write_receipts`). It changes no existing table. Linear and GitHub OAuth callbacks, refresh tokens, GitHub App installations, channel grants and environment fallbacks keep working, and nobody needs to reconnect.
@@ -212,7 +246,7 @@ Reapply the database grants above, which now include the three tables, before se
 
 Hoot stores one encrypted `MEMORY.md` body per active channel and one private body per verified direct message. There are no entry rows, per-entry metadata, or background learning and consolidation. Conversation summaries still belong to individual threads.
 
-Drain queued work and stop the older replicas before applying migration 0052 with `hoot migrate`. Repeat the runtime grants for `memory_documents` and `memory_dm_receipts`, and keep the same encryption key and key ID on every replica. Start the new replicas together. The new documents start empty intentionally. The new runtime does not import or read legacy entries, and the upgrade does not delete their historical ciphertext. Keep database snapshots and installation keys protected; don't restore an older binary against the upgraded schema without first verifying a compatible backup and rollback procedure on an isolated database.
+Drain queued work and stop the older replicas before applying migration 0052 with `hoot migrate`. Repeat the runtime grants for `memory_documents` and `memory_dm_receipts`, and keep the same encryption key and key ID on every replica. Start the new replicas together. The new documents start empty intentionally. The new runtime does not import or read legacy entries, and the upgrade does not delete their historical ciphertext. Keep database snapshots and installation keys protected; don't restore an older binary against the upgraded schema without first verifying a compatible backup and rollback procedure on an isolated database. `migrations/rollback/0052_memory_documents.sql` drops both tables and every stored document.
 
 From **Memory**, choose a channel to view the Markdown. A channel you can access appears even when its document is empty. Authorized edits replace the body at its current revision. If a concurrent edit wins, reload and reconcile before saving. Keep requester-only results and secrets out of shared Markdown. DMs are never shown on the shared dashboard. A memory document is context, not permission to use a tool or take an action.
 
@@ -321,6 +355,7 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 | `run.confirm` | `confirmed`, `cancelled` or `ignored` for a proposal button or command. |
 | `check.run` | A quick check finished `ok` or was `refused` with a fixed `reason` such as `timeout`, `exception`, `busy` or `result_too_large`, and `elapsed_ms`. `unavailable` (`jail_unavailable`) means this host cannot isolate scripts, so the tool is not offered. The script and its result are never logged. |
 | `render.sandbox` | The mockup browser's sandbox test: `ready=true`, or `ready=false` with a fixed `reason` (`browser_missing`, `jail_unavailable`, `sandbox_missing`, `browser_failed`, `browser_timeout`, `unsupported_host`). Mockups fall back to a text flow until a later test passes. `render.failed` names the same reasons for one render, and `render.limit` reports a browser stopped at the memory limit. The page is never logged. |
+| `image.generate` | One image request: `made` with `bytes`, the listed price as `estimated` and the reported `cost` in micro-USD, `denied` with a fixed `reason` (`images_off`, `no_image_model`, `busy`, `price_unlisted`, `over_price_cap`, `over_daily_cap`, `too_close_to_time_limit`), `unpriced`, `refused`, `failed` or `unknown` with a fixed `cause`, or `over_price_cap` when OpenRouter reported a higher cost than the cap for a picture that was already made. The prompt and the picture are never logged. |
 | `agent.wait` | A pause inside a run finished `ok` with `elapsed_ms`, or was `refused` (`too_close_to_time_limit`, `wait_limit_reached`, `waiting_budget_spent`, `too_many_runs_waiting`, `invalid_seconds`). |
 | `slack.reply` | `sent`, `retry` (`rate_limited`), `rejected` (`slack_error` with Slack's `code`, `reply_too_long`, `stale_installation`) or `uncertain`. A truncated reply has `reason="truncated"`. |
 | `slack.receipt` | The reply was `confirmed` by the API `response` or the Slack `echo`. |
@@ -708,7 +743,7 @@ Migration 0049 adds workspace and channel network rule tables plus content-free 
 
 Apply 0049 with `hoot migrate` and reapply the runtime grants in **Prepare PostgreSQL**.
 
-Apply migration 0053 with all older replicas stopped; it needs no new runtime table grants. Do not roll back to an older binary while any channel uses Block all: the old binary would inherit workspace rules instead of enforcing the block. Replace those controls with an equivalent restriction before rolling back.
+Apply migration 0053 with all older replicas stopped; it needs no new runtime table grants. Do not roll back to an older binary while any channel uses Block all: the old binary would inherit workspace rules instead of enforcing the block. Replace those controls with an equivalent restriction before rolling back. `migrations/rollback/0053_channel_network_modes.sql` refuses to run while a channel uses Block all.
 
 The broker checks the actual outbound origin before every send and allowed text redirect hop, including retries and hosted MCP, against live rules. OAuth sign-in and installation traffic stay separate and continue to use their existing reviewed destinations. Admin previews show affected plugins and channels; committing requires the current policy revision, so a stale preview cannot overwrite a newer change. Audit rows contain only fixed outcomes/reasons, actor, revision and safe references, never URLs or payloads.
 

@@ -482,19 +482,6 @@ pub(super) async fn paired_origin_fixture(app: &App, s: &Settings) -> Uuid {
         .execute(&app.db).await.unwrap();
     id
 }
-pub(super) async fn still_active(app: &App, id: Uuid, scope: &str) -> Result<bool> {
-    if app.paws_notifications.is_some() {
-        return Ok(false);
-    }
-    let Some(binding) = load(app, id).await? else {
-        return Ok(false);
-    };
-    if binding.callback != callback(app, id).map_err(|_| anyhow::anyhow!("callback changed"))? {
-        return Ok(false);
-    }
-    Ok(binding.active(app)?.is_some_and(|s| s.scope_tag() == scope))
-}
-
 pub(super) async fn drain(app: &App) -> Result<()> {
     if app.paws_notifications.is_some() {
         return Ok(());

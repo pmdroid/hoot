@@ -291,7 +291,12 @@ async fn capture(binary: &Path, doc: String, preset: Preset, memory: u64) -> Res
 fn measured(preset: Preset, content: &serde_json::Value) -> Facts {
     let (width, height) = preset.size();
     let side = |name: &str, least: u32| {
-        (content[name].as_f64().unwrap_or_default().ceil().clamp(0., 100_000.) as u32).max(least)
+        (content[name]
+            .as_f64()
+            .unwrap_or_default()
+            .ceil()
+            .clamp(0., 100_000.) as u32)
+            .max(least)
     };
     Facts {
         preset,

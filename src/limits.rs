@@ -16,6 +16,10 @@ pub struct Policy {
     tokens: usize,
     micros: usize,
     per_request: usize,
+    /// The most one generated image may cost, in micro-USD.
+    image_micros: usize,
+    /// Images one channel may ask for in any 24 hours.
+    images_per_day: usize,
     profiles: [[usize; 4]; 3],
 }
 
@@ -69,6 +73,16 @@ impl Policy {
         (self.per_request as i32, self.chat_timeout.as_secs() as i32)
     }
 
+    /// The price cap for one generated image, in micro-USD.
+    pub(crate) fn image_price_cap(self) -> u64 {
+        self.image_micros as u64
+    }
+
+    /// Paid image requests one channel may make in any 24 hours.
+    pub(crate) fn images_per_day(self) -> i64 {
+        self.images_per_day as i64
+    }
+
     pub(crate) fn longest(&self) -> Duration {
         Duration::from_secs(self.seconds as u64)
     }
@@ -115,6 +129,8 @@ impl Policy {
                 profile("HOOT_EFFORT_DEEP", [50, 480, 524288, 5000])?,
             ],
             per_request: setting("HOOT_REQUEST_MICRO_USD", 720000, 720000, 3600000)?,
+            image_micros: setting("HOOT_IMAGE_MICRO_USD", 100_000, 1_000, 1_000_000)?,
+            images_per_day: setting("HOOT_IMAGES_PER_CHANNEL_DAY", 20, 1, 1_000)?,
             message_bytes: setting("HOOT_SLACK_MESSAGE_BYTES", 6000, 1, 40000)?,
             calls,
             reads: setting("HOOT_MAX_PROVIDER_READS", calls, 1, calls)?,
@@ -177,10 +193,16 @@ impl Policy {
 
 impl Limits {
     pub(crate) fn restrict_attempts(&mut self, cost: Option<i32>, timeout: Option<i32>) {
-        if let Some(cost) = cost.and_then(|n| u64::try_from(n).ok()).filter(|n| *n >= 100_000) {
+        if let Some(cost) = cost
+            .and_then(|n| u64::try_from(n).ok())
+            .filter(|n| *n >= 100_000)
+        {
             self.per_request = self.per_request.min(cost);
         }
-        if let Some(timeout) = timeout.and_then(|n| u64::try_from(n).ok()).filter(|n| *n >= 5) {
+        if let Some(timeout) = timeout
+            .and_then(|n| u64::try_from(n).ok())
+            .filter(|n| *n >= 5)
+        {
             self.chat_timeout = self.chat_timeout.min(Duration::from_secs(timeout));
         }
     }
@@ -201,7 +223,8 @@ mod tests {
         limits.restrict_attempts(Some(3_000_000), Some(90));
         assert_eq!(limits.per_request, 200_000);
         assert_eq!(limits.chat_timeout, Duration::from_secs(6));
-        let mut saved: Limits = serde_json::from_value(serde_json::to_value(limits).unwrap()).unwrap();
+        let mut saved: Limits =
+            serde_json::from_value(serde_json::to_value(limits).unwrap()).unwrap();
         let mut spare = Duration::ZERO;
         policy.resume(&mut saved, &mut spare);
         assert_eq!(saved.chat_timeout, Duration::from_secs(6));
