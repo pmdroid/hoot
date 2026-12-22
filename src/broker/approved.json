@@ -240,9 +240,6 @@
         "deployments": "GET /repos/{owner}/{repo}/deployments",
         "deployment_statuses": "GET /repos/{owner}/{repo}/deployments/{deployment_id}/statuses"
       }
-    },
-      }
-    },
     }
   }
 }
