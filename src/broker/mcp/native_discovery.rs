@@ -1,5 +1,6 @@
-//! Native MCP metadata review and separately authorized, guarded read calls.
-//! Discovery cannot call tools. Runtime sends one exact approved read.
+//! Native MCP metadata review and separately authorized, guarded calls.
+//! Discovery cannot call tools. Runtime sends one exact approved read, or one
+//! exact approved write whose outcome is classified once the frame is sent.
 use super::{
     catalog_review::{self, PageSource, Tool},
     hosted::{HootClient, LATEST, PREVIOUS},
@@ -158,6 +159,156 @@ pub(crate) async fn invoke_read(
     .context("MCP read timed out")?
 }
 
+/// How one approved write ended. Only `Succeeded` and `Failed` are
+/// definitive: a write whose frame may have reached the server and then
+/// timed out, broke off or returned no complete answer is `Uncertain` and
+/// is never retried.
+#[derive(Debug)]
+pub(crate) enum WriteOutcome {
+    /// The server completed the call. `None` when its answer cannot be
+    /// released, for example because it reflected a credential.
+    Succeeded(Option<Value>),
+    /// Nothing was sent, or the server reported a tool error.
+    Failed,
+    Uncertain,
+}
+
+/// The exact frame of one approved write. The caller builds it before any
+/// network I/O, so it can tell afterwards whether the frame left Hoot.
+pub(crate) fn prepare_write(
+    approval: &NativeReadApproval<'_>,
+    arguments: Value,
+) -> Result<Arc<ReadFrame>> {
+    ensure!(
+        !approval.read_only
+            && super::tool_name(&approval.tool.name)
+            && approval.fingerprint.len() == 64
+            && approval.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+            && arguments.is_object()
+            && serde_json::to_vec(&arguments)?.len() <= MAX_ARGUMENTS,
+        "MCP write is not an approved bounded invocation"
+    );
+    ensure!(
+        valid_native_tool_args(&approval.tool.input_schema, &arguments),
+        "MCP arguments do not satisfy the reviewed input schema"
+    );
+    let policy = approval.policy.for_write(&approval.tool.name);
+    policy.check_arguments(&arguments)?;
+    Ok(Arc::new(ReadFrame {
+        name: approval.tool.name.clone(),
+        arguments,
+        policy,
+        state: AtomicU8::new(0),
+    }))
+}
+
+/// Sends one approved write on a fresh peer after the catalog fingerprint
+/// is verified again on that same peer. The guard is the same as a read's.
+pub(crate) async fn invoke_write(
+    approval: NativeReadApproval<'_>,
+    target: &PinnedTarget,
+    credentials: HeaderMap,
+    guard: Arc<dyn Guard>,
+    frame: Arc<ReadFrame>,
+) -> WriteOutcome {
+    let endpoint = target.endpoint();
+    let transport = match target.transport_with(credentials.clone(), TIMEOUT, MAX_RESPONSE, {
+        let (endpoint, guard, frame) = (endpoint.clone(), guard.clone(), frame.clone());
+        move |http| GuardedHttp {
+            http,
+            endpoint,
+            guard,
+            read: Some(frame),
+        }
+    }) {
+        Ok(transport) => transport,
+        Err(_) => return WriteOutcome::Failed,
+    };
+    write_on(
+        transport,
+        endpoint,
+        endpoint,
+        &credentials,
+        guard.as_ref(),
+        approval,
+        frame,
+    )
+    .await
+}
+
+async fn write_on(
+    transport: StreamableHttpClientTransport<GuardedHttp>,
+    endpoint: &Url,
+    reviewed_endpoint: &Url,
+    credentials: &HeaderMap,
+    guard: &dyn Guard,
+    approval: NativeReadApproval<'_>,
+    frame: Arc<ReadFrame>,
+) -> WriteOutcome {
+    let sent = frame.clone();
+    let outcome = tokio::time::timeout(TIMEOUT, async {
+        let peer = connect(transport, endpoint, credentials, guard).await?;
+        let outcome = async {
+            let tools = list_peer(&peer, endpoint, credentials, guard).await?;
+            ensure!(
+                reviewed_fingerprint(
+                    &tools,
+                    approval.workspace,
+                    approval.generation,
+                    approval.id,
+                    approval.revision,
+                    reviewed_endpoint.as_str(),
+                    approval.credential_instance,
+                )? == approval.fingerprint
+                    && tools.iter().any(|tool| tool == approval.tool),
+                "MCP approved catalog or tool changed"
+            );
+            check(guard, endpoint).await?;
+            let request = serde_json::from_value::<ClientRequest>(json!({
+                "method":"tools/call",
+                "params":{"name":frame.name,"arguments":frame.arguments},
+            }))?;
+            ensure!(
+                matches!(request, ClientRequest::CallToolRequest(_)),
+                "invalid approved MCP write"
+            );
+            frame.arm()?;
+            // From here the server may have acted. Errors are classified by
+            // whether the frame left Hoot, never retried.
+            let Ok(ServerResult::CallToolResult(result)) = peer.peer().send_request(request).await
+            else {
+                return Ok(WriteOutcome::Uncertain);
+            };
+            let Ok(payload) = serde_json::to_value(result) else {
+                return Ok(WriteOutcome::Uncertain);
+            };
+            if !(payload["resultType"].is_null() || payload["resultType"] == "complete") {
+                return Ok(WriteOutcome::Uncertain);
+            }
+            if !(payload["isError"].is_null() || payload["isError"] == false) {
+                return Ok(WriteOutcome::Failed);
+            }
+            // The write happened. A revoked grant or an unreleasable answer
+            // only withholds the result.
+            let released = (check(guard, endpoint).await.is_ok()
+                && !contains_credential(&payload, credentials))
+            .then(|| frame.policy.release(&payload).ok())
+            .flatten();
+            Ok(WriteOutcome::Succeeded(released))
+        }
+        .await;
+        let _ = tokio::time::timeout(Duration::from_millis(250), peer.close()).await;
+        outcome
+    })
+    .await;
+    match outcome {
+        Ok(Ok(outcome)) => outcome,
+        // Before the frame was handed to the transport nothing was sent.
+        _ if sent.sent() => WriteOutcome::Uncertain,
+        _ => WriteOutcome::Failed,
+    }
+}
+
 fn prepare_read(approval: &NativeReadApproval<'_>, arguments: Value) -> Result<Arc<ReadFrame>> {
     ensure!(
         approval.read_only
@@ -249,7 +400,8 @@ async fn invoke_on(
     result
 }
 
-struct ReadFrame {
+/// One approved read or write `tools/call` frame.
+pub(crate) struct ReadFrame {
     name: String,
     arguments: Value,
     policy: ReadPolicy,
@@ -258,6 +410,11 @@ struct ReadFrame {
 }
 
 impl ReadFrame {
+    /// Whether the transport took the frame, so the server may have seen it.
+    pub(crate) fn sent(&self) -> bool {
+        self.state.load(Ordering::Acquire) == 2
+    }
+
     fn arm(&self) -> Result<()> {
         ensure!(
             self.state
@@ -678,6 +835,61 @@ pub(crate) async fn invoke_fixture(
         Some(frame.clone()),
     );
     invoke_on(
+        transport,
+        &wire,
+        reviewed,
+        &credentials,
+        guard.as_ref(),
+        approval,
+        frame,
+    )
+    .await
+}
+
+/// The write counterpart of [`invoke_fixture`], for integration tests.
+#[cfg(test)]
+pub(crate) async fn invoke_write_fixture(
+    approval: NativeReadApproval<'_>,
+    reviewed: &Url,
+    fixture: &str,
+    credentials: HeaderMap,
+    guard: Arc<dyn Guard>,
+    frame: Arc<ReadFrame>,
+) -> WriteOutcome {
+    let Ok(wire) = Url::parse(fixture) else {
+        return WriteOutcome::Failed;
+    };
+    if !(wire.scheme() == "http" && wire.host_str() == Some("127.0.0.1")) {
+        return WriteOutcome::Failed;
+    }
+    struct DialFixture {
+        reviewed: Url,
+        wire: Url,
+        live: Arc<dyn Guard>,
+    }
+    #[async_trait::async_trait]
+    impl Guard for DialFixture {
+        async fn check(&self) -> Result<()> {
+            self.live.check().await
+        }
+
+        async fn check_target(&self, target: &Url) -> Result<()> {
+            ensure!(*target == self.wire, "native MCP runtime fixture changed");
+            self.live.check_target(&self.reviewed).await
+        }
+    }
+    let guard = Arc::new(DialFixture {
+        reviewed: reviewed.clone(),
+        wire: wire.clone(),
+        live: guard,
+    });
+    let transport = tests::test_transport_with(
+        &wire,
+        credentials.clone(),
+        guard.clone(),
+        Some(frame.clone()),
+    );
+    write_on(
         transport,
         &wire,
         reviewed,
@@ -1230,7 +1442,7 @@ mod tests {
         )
         .unwrap();
         let policy: NativePolicy = serde_json::from_value(policy).unwrap();
-        policy.validate(["get_file_contents"]).unwrap();
+        policy.validate(["get_file_contents"], []).unwrap();
         let approval = NativeReadApproval {
             id: connection,
             revision: 7,
@@ -1340,6 +1552,181 @@ mod tests {
         let (released, calls) = policy_read(windowed, json!({}), huge).await;
         assert!(released.is_err());
         assert_eq!(calls, 1);
+    }
+
+    /// One approved write against a synthetic peer. Returns the outcome and
+    /// how many `tools/call` frames reached the server.
+    async fn fixture_write(case: &'static str, arguments: Value) -> (Option<WriteOutcome>, usize) {
+        let allowed = Arc::new(Active(AtomicBool::new(true)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let listed = Arc::new(AtomicUsize::new(0));
+        let (endpoint, server) = serve(Router::new().route(
+            "/mcp",
+            any({
+                let (calls, listed) = (calls.clone(), listed.clone());
+                move |method: Method, bytes: axum::body::Bytes| {
+                    let (calls, listed) = (calls.clone(), listed.clone());
+                    async move {
+                        if method != Method::POST {
+                            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+                        }
+                        let rpc: Value = serde_json::from_slice(&bytes).unwrap();
+                        let reply =
+                            |result| json!({"jsonrpc":"2.0","id":rpc["id"],"result":result});
+                        match rpc["method"].as_str().unwrap() {
+                            "server/discover" => StatusCode::BAD_REQUEST.into_response(),
+                            "initialize" => Json(reply(json!({
+                                "protocolVersion":"2025-11-25","capabilities":{"tools":{}},
+                                "serverInfo":{"name":"synthetic","version":"1"},
+                            })))
+                            .into_response(),
+                            "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                            "tools/list" => {
+                                let drift = case == "drift" && listed.fetch_add(1, Ordering::SeqCst) > 0;
+                                Json(reply(json!({"tools":[{
+                                    "name":"create_fixture_note",
+                                    "description":if drift {"changed"} else {"Create a synthetic note"},
+                                    "inputSchema":{"type":"object","properties":{
+                                        "title":{"type":"string"},"team":{"type":"string"}},
+                                        "required":["title"],"additionalProperties":false},
+                                }]})))
+                                .into_response()
+                            }
+                            "tools/call" => {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                match case {
+                                    "bad gateway" => StatusCode::BAD_GATEWAY.into_response(),
+                                    "tool error" => Json(reply(json!({
+                                        "content":[{"type":"text","text":"rejected"}],"isError":true,
+                                    })))
+                                    .into_response(),
+                                    _ => Json(reply(json!({"content":[
+                                        {"type":"text","text":"Synthetic note created"},
+                                        {"type":"image","data":"AAAA","mimeType":"image/png"},
+                                    ]})))
+                                    .into_response(),
+                                }
+                            }
+                            method => panic!("unapproved fixture operation {method}"),
+                        }
+                    }
+                }
+            }),
+        ))
+        .await;
+        let headers = HeaderMap::new();
+        let tools = list_on(
+            test_transport(&endpoint, headers.clone(), allowed.clone()),
+            &endpoint,
+            &headers,
+            allowed.as_ref(),
+        )
+        .await
+        .unwrap();
+        let connection = Uuid::from_u128(44);
+        let reviewed = reviewed_fingerprint(
+            &tools,
+            "Tfixture",
+            3,
+            connection,
+            7,
+            endpoint.as_str(),
+            "v1:test",
+        )
+        .unwrap();
+        let policy: NativePolicy = serde_json::from_value(json!({"tools":{"create_fixture_note":{
+            "arguments":[{"pointer":"/team","required":true,"one_of":["ENG"]}]
+        }}}))
+        .unwrap();
+        policy.validate([], ["create_fixture_note"]).unwrap();
+        let approval = NativeReadApproval {
+            id: connection,
+            revision: 7,
+            workspace: "Tfixture",
+            generation: 3,
+            credential_instance: "v1:test",
+            fingerprint: &reviewed,
+            tool: &tools[0],
+            read_only: case == "read approval",
+            policy: &policy,
+        };
+        let outcome = match prepare_write(&approval, arguments) {
+            Err(_) => None,
+            Ok(frame) => {
+                if case == "revoked" {
+                    allowed.0.store(false, Ordering::SeqCst);
+                }
+                let transport = test_transport_with(
+                    &endpoint,
+                    headers.clone(),
+                    allowed.clone(),
+                    Some(frame.clone()),
+                );
+                Some(
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        write_on(
+                            transport,
+                            &endpoint,
+                            &endpoint,
+                            &headers,
+                            allowed.as_ref(),
+                            approval,
+                            frame,
+                        ),
+                    )
+                    .await
+                    .unwrap(),
+                )
+            }
+        };
+        server.abort();
+        (outcome, calls.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn native_write_runs_once_and_classifies_ambiguous_outcomes() {
+        let ok = json!({"title":"Synthetic","team":"ENG"});
+        let (outcome, calls) = fixture_write("success", ok.clone()).await;
+        let Some(WriteOutcome::Succeeded(Some(released))) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(released["text"], json!(["Synthetic note created"]));
+        assert!(!released.to_string().contains("AAAA"));
+        assert_eq!(calls, 1);
+        // A tool error is a clear failure; a broken answer may have acted.
+        let (outcome, calls) = fixture_write("tool error", ok.clone()).await;
+        assert!(matches!(outcome, Some(WriteOutcome::Failed)), "{outcome:?}");
+        assert_eq!(calls, 1);
+        let (outcome, calls) = fixture_write("bad gateway", ok.clone()).await;
+        assert!(
+            matches!(outcome, Some(WriteOutcome::Uncertain)),
+            "{outcome:?}"
+        );
+        assert_eq!(calls, 1, "an uncertain write is never retried");
+        // Catalog drift or a revoked grant stops before the write frame.
+        for case in ["drift", "revoked"] {
+            let (outcome, calls) = fixture_write(case, ok.clone()).await;
+            assert!(
+                matches!(outcome, Some(WriteOutcome::Failed)),
+                "{case}: {outcome:?}"
+            );
+            assert_eq!(calls, 0, "{case}");
+        }
+        // Policy, schema and read-only approvals refuse before any network call.
+        for (case, arguments) in [
+            ("policy", json!({"title":"Synthetic","team":"OPS"})),
+            ("policy", json!({"title":"Synthetic"})),
+            (
+                "schema",
+                json!({"title":"Synthetic","team":"ENG","extra":true}),
+            ),
+            ("read approval", ok.clone()),
+        ] {
+            let (outcome, calls) = fixture_write(case, arguments).await;
+            assert!(outcome.is_none(), "{case}: {outcome:?}");
+            assert_eq!(calls, 0, "{case}");
+        }
     }
 
     #[tokio::test]

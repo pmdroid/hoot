@@ -1,6 +1,7 @@
-//! Administrator policy for approved native MCP reads. It is sealed inside the
+//! Administrator policy for approved native MCP tools. It is sealed inside the
 //! catalog approval, so changing it always needs a new approval. Arguments are
-//! checked before any network I/O; results are shaped before release.
+//! checked before any network I/O, for reads and writes alike; read results
+//! are shaped before release. Write results get a fixed minimal shaping.
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -11,8 +12,11 @@ pub(crate) const MAX_READ_RESPONSE: usize = 32 * 1024;
 /// Transport ceiling for a read whose policy windows text. Fixed by Hoot.
 pub(crate) const MAX_SHAPED_READ: usize = 256 * 1024;
 
-/// Applies to every approved read of the connection.
+/// Argument rules apply to every approved tool of the connection; a result
+/// rule applies to every approved read.
 pub(crate) const EVERY_READ: &str = "*";
+/// The released window of a write result. Fixed by Hoot.
+const WRITE_WINDOW: usize = 8 * 1024;
 const MAX_TOOLS: usize = 64;
 const MAX_RULES: usize = 32;
 const MAX_DROPS: usize = 32;
@@ -90,7 +94,7 @@ impl NativePolicy {
         }
         for (name, tool) in &self.tools {
             if name != EVERY_READ && !super::tool_name(name) {
-                return Err("Connection policy tool keys must be \"*\" or an approved read.");
+                return Err("Connection policy tool keys must be \"*\" or an approved tool.");
             }
             if tool.arguments.len() > MAX_RULES {
                 return Err("A connection policy tool can have at most 32 argument rules.");
@@ -145,23 +149,47 @@ impl NativePolicy {
         Ok(())
     }
 
-    /// Approval-time check against the reviewed selection.
+    /// Approval-time check against the reviewed selection. A write's entry
+    /// takes argument rules only; its result shaping is fixed by Hoot.
     pub(crate) fn validate<'a>(
         &self,
         reads: impl IntoIterator<Item = &'a str>,
+        writes: impl IntoIterator<Item = &'a str>,
     ) -> Result<(), &'static str> {
         self.check_limits()?;
         let reads: BTreeSet<_> = reads.into_iter().collect();
-        if self
-            .tools
-            .keys()
-            .any(|name| name != EVERY_READ && !reads.contains(name.as_str()))
-        {
-            return Err(
-                "Connection policy entries must be \"*\" or a selected tool marked read-only.",
-            );
+        let writes: BTreeSet<_> = writes.into_iter().collect();
+        for (name, tool) in &self.tools {
+            if name == EVERY_READ || reads.contains(name.as_str()) {
+                continue;
+            }
+            if !writes.contains(name.as_str()) {
+                return Err("Connection policy entries must be \"*\" or a selected tool.");
+            }
+            if tool.result.is_some() {
+                return Err("A write tool's policy entry cannot have a result rule.");
+            }
         }
         Ok(())
+    }
+
+    /// The argument rules of `*` and the write's own entry, with Hoot's
+    /// fixed result shaping: text only, credential checked, a bounded window.
+    pub(crate) fn for_write(&self, name: &str) -> ReadPolicy {
+        // Catalog tool names never contain `*`.
+        let arguments = [EVERY_READ, name]
+            .into_iter()
+            .filter_map(|key| self.tools.get(key))
+            .flat_map(|tool| tool.arguments.iter().cloned())
+            .collect();
+        ReadPolicy {
+            arguments,
+            result: ResultRule {
+                drop: Vec::new(),
+                max_text_bytes: Some(WRITE_WINDOW),
+                reject_binary: false,
+            },
+        }
     }
 
     pub(crate) fn for_tool(&self, name: &str) -> ReadPolicy {
@@ -775,9 +803,12 @@ mod tests {
     #[test]
     fn approval_validation_limits_keys_and_sizes() {
         let reads = ["get_file", "search"];
-        let ok = |value: Value| policy(value).validate(reads);
+        let ok = |value: Value| policy(value).validate(reads, ["write_file"]);
         ok(json!({"tools":{"*":{},"get_file":{"result":{"max_text_bytes":1024}}}})).unwrap();
-        ok(json!({"tools":{"write_file":{}}})).unwrap_err();
+        ok(json!({"tools":{"write_file":{"arguments":[{"pointer":"/repo","one_of":["a"]}]}}}))
+            .unwrap();
+        ok(json!({"tools":{"write_file":{"result":{"reject_binary":true}}}})).unwrap_err();
+        ok(json!({"tools":{"other_write":{}}})).unwrap_err();
         ok(json!({"tools":{"not selected":{}}})).unwrap_err();
         ok(json!({"tools":{"get_file":{"arguments":[{"pointer":"path"}]}}})).unwrap_err();
         ok(json!({"tools":{"get_file":{"arguments":[{"pointer":"/p","deny":[""]}]}}})).unwrap_err();
@@ -803,8 +834,45 @@ mod tests {
         let many: Map<String, Value> = (0..65).map(|i| (format!("t{i}"), json!({}))).collect();
         let names: Vec<String> = (0..65).map(|i| format!("t{i}")).collect();
         policy(json!({ "tools": many }))
-            .validate(names.iter().map(String::as_str))
+            .validate(names.iter().map(String::as_str), [])
             .unwrap_err();
+    }
+
+    #[test]
+    fn write_policy_takes_argument_rules_and_a_fixed_result_window() {
+        let sealed = policy(json!({"tools":{
+            "*":{"arguments":[{"pointer":"/team","required":true,"one_of":["ENG"]}],
+                 "result":{"drop":["/secret"],"reject_binary":true}},
+            "create_issue":{"arguments":[{"pointer":"/project","one_of":["web"]}]}
+        }}));
+        let write = sealed.for_write("create_issue");
+        assert_eq!(write.arguments.len(), 2);
+        assert!(write.result.drop.is_empty() && !write.result.reject_binary);
+        assert_eq!(write.result.max_text_bytes, Some(WRITE_WINDOW));
+        write
+            .check_arguments(&json!({"team":"ENG","project":"web"}))
+            .unwrap();
+        write.check_arguments(&json!({"team":"ENG"})).unwrap();
+        for denied in [
+            json!({"project":"web"}),
+            json!({"team":"OPS","project":"web"}),
+            json!({"team":"ENG","project":"api"}),
+        ] {
+            assert_eq!(
+                write.check_arguments(&denied).unwrap_err().to_string(),
+                DENIED
+            );
+        }
+        // Released write text is a bounded window, not a rejection.
+        let released = write
+            .release(
+                &json!({"content":[{"type":"text","text":"x".repeat(20_000)},
+                {"type":"image","data":"AAAA"}]}),
+            )
+            .unwrap();
+        assert!(serde_json::to_vec(&released).unwrap().len() <= MAX_READ_RESPONSE);
+        assert_eq!(released["text"].as_array().unwrap().len(), 2);
+        assert!(!released.to_string().contains("AAAA"));
     }
 
     #[test]

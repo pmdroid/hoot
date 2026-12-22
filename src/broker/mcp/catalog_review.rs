@@ -133,6 +133,11 @@ impl<'a> Reviewed<'a> {
     pub(crate) fn refuted_read(&self) -> bool {
         self.read() && refuted(self.tool.annotations())
     }
+
+    /// A selected tool not marked read-only, for policy validation.
+    pub(crate) fn write_name(&self) -> Option<&str> {
+        (self.access == "write").then_some(self.tool.name.as_str())
+    }
 }
 
 pub(crate) fn select<'a>(

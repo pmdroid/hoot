@@ -80,6 +80,7 @@ GRANT SELECT ON channel_workspace, native_mcp_catalog_current_connections,
 GRANT UPDATE (scope_revision) ON channel_workspace TO hoot_app;
 GRANT EXECUTE ON FUNCTION mcp_skill_snapshots_current(), mcp_tool_catalog_approvals_current(),
     hoot_native_mcp_live_read(uuid, uuid, text, uuid, boolean),
+    hoot_native_mcp_live_write(uuid, uuid, uuid, boolean),
     hoot_native_mcp_record_read(uuid, uuid, uuid),
     hoot_native_mcp_delivery_read(uuid, uuid),
     hoot_configured_mcp_origins(text, bigint) TO hoot_app;
@@ -829,3 +830,15 @@ this hint. Omit or revoke those two privileges on the runtime role to keep
 ordinary BM25 discovery only. Do not grant additional direct table access for this
 feature. Rollback 0082 discards only ranking hints, not approved connections,
 answers or delivery receipts.
+
+### Native MCP channel writes
+
+Migration 0097 adds a write switch to each channel's native MCP grant. It is
+off for every existing grant, so nothing new runs until an administrator turns
+it on. Approved writes run as the connection's shared account and go through
+the channel write policy and the existing confirmation card; receipts use the
+existing `plugin_write_receipts` table. The runtime role needs only the new
+`hoot_native_mcp_live_write` function privilege in the grant block above.
+Stop newer replicas before `migrations/rollback/0097_native_mcp_channel_writes.sql`;
+the rollback removes the switch and the function, and pending native write
+confirmations then abort without contacting the server.
