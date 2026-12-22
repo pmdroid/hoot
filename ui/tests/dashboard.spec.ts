@@ -33,6 +33,7 @@ type Api = {
   queue: object;
   extraAdmin?: boolean;
   serveModelCatalog?: boolean;
+  reverifyChannel?: boolean;
   expectPost: (path: string, body: object | null, response: object | null, status?: number) => void;
 };
 
@@ -124,6 +125,12 @@ const test = base.extend<{ api: Api }>({
           expect.soft(req.headers().origin).toBe(origin);
           expect.soft(req.postDataJSON()).toEqual({});
           return route.fulfill({ json: { models } });
+        }
+        if (path === "/api/channel" && api.reverifyChannel && writes.length === 0) {
+          expect.soft(req.headers()["x-csrf-token"]).toBe("test-csrf");
+          expect.soft(req.headers().origin).toBe(origin);
+          expect.soft(req.postDataJSON()).toEqual({ channel: channel.id });
+          return route.fulfill({ json: channel });
         }
         const next = writes.shift();
         if (!next || next.path !== path) return reject();
@@ -527,7 +534,7 @@ test("change installed plugin grants on an active channel", async ({ page, api }
     },
     { ...api.settings, plugins: [{ ...shared, write_channels: [] }], revision: 5 },
   );
-  api.expectPost("channel", { channel: channel.id }, channel);
+  api.reverifyChannel = true;
   await page.goto("/?setup_channel=C123");
   await expect(page.getByLabel("Sample access")).toHaveValue("write");
   await page.getByLabel("Sample access").selectOption("read");
