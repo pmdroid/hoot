@@ -451,7 +451,6 @@ const PUBLIC: &[&str] = &[
     "/api/logout",
     "/slack/events",
     "/slack/interactions",
-    "/api/integrations/paws/v1/webhooks",
     "/api/integrations/paws/v1/webhooks/{id}",
 ];
 
