@@ -241,8 +241,6 @@
         "deployment_statuses": "GET /repos/{owner}/{repo}/deployments/{deployment_id}/statuses"
       }
     },
-      }
-    },
     "sentry": {
       "origins": [
         "https://sentry.io",
