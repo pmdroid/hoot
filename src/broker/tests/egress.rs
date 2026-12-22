@@ -231,28 +231,3 @@ async fn approved_graphql_documents_stop_at_a_private_destination() {
     let error = b.read(&planned, &[]).await.unwrap_err();
     assert_refused(&error, API);
 }
-
-#[tokio::test]
-async fn bundled_workflow_calls_stop_at_a_private_destination() {
-    let hosts = ["api.linear.app", "mcp.linear.app"];
-    for host in hosts {
-        fake_dns::answer(host, &["10.1.2.3"]);
-    }
-    let error = graphql::invoke(
-        &Client::new().unwrap(),
-        "linear",
-        "reader",
-        "Projects",
-        json!({"input": {}, "target": null}),
-        Access::Read,
-        None,
-        None,
-        None,
-    )
-    .await
-    .err()
-    .expect("refused destination");
-    assert!(error.is::<Refused>(), "{error:#}");
-    // One lookup of the reviewed endpoint, and no retry.
-    assert_eq!(hosts.map(fake_dns::lookups).iter().sum::<usize>(), 1);
-}

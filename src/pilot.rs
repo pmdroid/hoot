@@ -818,9 +818,7 @@ fn only_listed_return_pages_are_public() {
             "{route}"
         );
     }
-    let paired = crate::providers::connection::id();
-    assert!(!paired.is_empty());
-    assert!(auth::public_route(&format!("/auth/{paired}/callback")));
+    assert!(!auth::public_route("/auth/linear/callback"));
     for route in [
         "/auth/unlisted/callback",
         "/auth/callback",
