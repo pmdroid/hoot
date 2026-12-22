@@ -85,6 +85,12 @@ fn release_conflict() -> ApiError {
 }
 
 fn install_error(error: anyhow::Error) -> ApiError {
+    if error.downcast_ref::<DestinationConnected>().is_some() {
+        return ApiError::new(
+            StatusCode::CONFLICT,
+            "This version changes where the app connects. Disconnect the app first, then approve the update and connect it again.",
+        );
+    }
     if error
         .downcast_ref::<sqlx::Error>()
         .and_then(sqlx::Error::as_database_error)

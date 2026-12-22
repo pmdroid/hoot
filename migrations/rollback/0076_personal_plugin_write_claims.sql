@@ -1,6 +1,5 @@
 -- Do not roll back a deployment with live write claims: removing their
 -- tombstones would permit duplicate submission of approved receipts.
-BEGIN;
 LOCK TABLE personal_plugin_write_claims IN ACCESS EXCLUSIVE MODE;
 DO $$
 BEGIN
@@ -9,5 +8,8 @@ BEGIN
   END IF;
 END $$;
 DROP TABLE personal_plugin_write_claims;
-DELETE FROM _sqlx_migrations WHERE version = 76;
-COMMIT;
+DO $$ BEGIN
+    IF to_regclass('_sqlx_migrations') IS NOT NULL THEN
+        DELETE FROM _sqlx_migrations WHERE version = 76;
+    END IF;
+END $$;

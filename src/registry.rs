@@ -135,7 +135,9 @@ pub(crate) async fn seed(app: &App, tx: &mut Tx<'_>) -> Result<()> {
                 {
                     ensure!(
                         state != "enabled",
-                        "unapproved embedded upgrade for {id} from {previous} to {digest}. Check the build and src/registry/upgrades.json"
+                        "unapproved embedded upgrade for {id} from {previous} to {digest}. Check the build and src/registry/upgrades.json. This binary bundled its plugins with Bun {}; reviewed digests come from Bun {}",
+                        env!("HOOT_BUILD_BUN"),
+                        env!("HOOT_PINNED_BUN")
                     );
                     continue;
                 }
@@ -217,6 +219,19 @@ async fn record(tx: &mut Tx<'_>, team: &str, v: &Version, c: Change<'_>) -> Resu
 // Previous effective releases are retained, but their authority must never
 // address a different origin. The workspace and review transaction lock the
 // install decision before this reset and the new revision commit together.
+/// Saved credentials stay bound to the destination they were entered for, so
+/// a connected app must be disconnected before its destination changes.
+#[derive(Debug)]
+pub(crate) struct DestinationConnected;
+
+impl std::fmt::Display for DestinationConnected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("disconnect before changing the plugin destination")
+    }
+}
+
+impl std::error::Error for DestinationConnected {}
+
 async fn reset_destination_connection(tx: &mut Tx<'_>, team: &str, plugin: &str) -> Result<()> {
     for sql in [
         "DELETE FROM plugin_credentials WHERE team_id=$1 AND plugin_id IN ($2, $2 || ':settings')",
@@ -406,10 +421,9 @@ async fn change(team: &str, mut tx: Tx<'_>, r: Request, upload: Option<Vec<u8>>)
                     .bind(id)
                     .fetch_one(&mut *tx)
                     .await?;
-                    ensure!(
-                        !connected,
-                        "disconnect before changing the plugin destination"
-                    );
+                    if connected {
+                        return Err(DestinationConnected.into());
+                    }
                 }
                 reset_destination_connection(&mut tx, team, id).await?;
             }

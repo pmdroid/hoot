@@ -247,8 +247,8 @@ async fn pause_invalidates_old_tests_and_blocks_stale_activation(db: PgPool) {
 async fn changing_channel_defaults_preserves_existing_channels(db: PgPool) {
     let app = fixtures::app(db).await;
     let h = auth::admin_headers(&app).await;
-    sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode)
-        SELECT team_id,generation,'C1','existing',true,scope_revision,'threads' FROM workspace")
+    sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,lock_mode)
+        SELECT team_id,generation,'C1','existing',true,scope_revision,'threads',false FROM workspace")
         .execute(&app.db).await.unwrap();
     let before = workspace(&app).await.unwrap();
     let change = json!({"revision":before.revision,"mode":"smart_sleeping","mode_locked":true});

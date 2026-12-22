@@ -226,9 +226,11 @@ async fn slack_unlocked_member_guidance_requires_same_person(db: PgPool) -> Resu
     assert_eq!(seeded.rows_affected(), 1);
     assert_eq!(channel_mode().await?, "threads");
 
-    sqlx::query("INSERT INTO dashboard_admin(team_id, actor, name) VALUES ('T1','U2','Test admin')")
-        .execute(&p.app.db)
-        .await?;
+    sqlx::query(
+        "INSERT INTO dashboard_admin(team_id, actor, name) VALUES ('T1','U2','Test admin')",
+    )
+    .execute(&p.app.db)
+    .await?;
     p.providers
         .choices
         .lock()

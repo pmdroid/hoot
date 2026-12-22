@@ -475,7 +475,10 @@ mod tests {
         .await?;
         assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
         let rejected: Value = serde_json::from_slice(&to_bytes(rejected.into_body(), 1024).await?)?;
-        assert_eq!(rejected, json!({"error":"MCP tools could not be listed for this connection."}));
+        assert_eq!(
+            rejected,
+            json!({"error":"MCP tools could not be listed for this connection."})
+        );
         upstream_denies.store(false, Ordering::SeqCst);
 
         let preview = request(

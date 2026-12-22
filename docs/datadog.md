@@ -48,8 +48,6 @@ Datadog monitors and alerts use the regional hosted MCP endpoint `https://mcp.<s
 
 The Datadog card and setup screen are declared in [plugins/datadog/setup.ts](https://github.com/pmdroid/hoot/blob/main/plugins/datadog/setup.ts) and drawn by the shared Apps renderer. The screen asks for the Datadog site, the API key and the application key. No monitor ID is asked for. **Test connection** validates the key pair. Saved keys, OAuth grants and channel approvals carry over without reconnecting, because the auth choices keep their existing ids.
 
-Until this Hoot build can run the plugin's setup reads, the generated entry is listed as unavailable and Apps keeps the screen described above. The [parity matrix](https://github.com/pmdroid/hoot/blob/main/packages/sdk/SETUP_PARITY.md) lists what remains before the built-in screen is removed.
-
 ## Historical investigations
 
 Use the original alert's event time and timezone. Slack delivery and the current clock can be much later. For events, metrics, logs and spans, send `start` and `end` with whole seconds and a UTC designator or explicit numeric offset. Omit `minutes`. Each interval must end by now and cover at most 24 hours. The start is included and the end excluded.

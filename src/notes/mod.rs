@@ -257,6 +257,19 @@ pub(crate) fn requested(text: &str) -> bool {
         .iter()
         .find_map(|prefix| input.strip_prefix(prefix))
         .unwrap_or(&input);
+    // "Forget the project" and "forget this thread" erase project history,
+    // which the project tool handles. They are not memory edits.
+    if let Some(rest) = text.strip_prefix("forget ")
+        && !rest.contains("memory")
+        && rest.split_whitespace().take(3).any(|word| {
+            matches!(
+                word.trim_matches(|c: char| !c.is_alphanumeric()),
+                "project" | "thread" | "history"
+            )
+        })
+    {
+        return false;
+    }
     [
         "remember ",
         "forget ",

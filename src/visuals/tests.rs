@@ -175,7 +175,10 @@ async fn correction_stages_only_normalized_html() {
     assert_eq!(bad["generated"], false);
     assert!(!bad["hint"].as_str().unwrap().contains("private"));
     assert!(notes.lock().unwrap().page.is_none());
-    let good = stage_html(&notes, &fragment("<div class='box'>Input → Check<br/>Done</div>"));
+    let good = stage_html(
+        &notes,
+        &fragment("<div class='box'>Input → Check<br/>Done</div>"),
+    );
     assert_eq!(good["generated"], true);
     render_once(&renderer, &notes, true).await.unwrap();
     assert_eq!(renderer.calls.load(Ordering::Relaxed), 1);
@@ -242,7 +245,12 @@ async fn a_page_gets_its_layout_facts_and_one_corrected_render() {
         json!({"screen":"390x844","page_width":520,"page_height":1300,
             "overflows_sideways":true,"taller_than_screen":true,"cut_off_in_picture":false})
     );
-    assert!(result["next"].as_str().unwrap().contains("one corrected page"));
+    assert!(
+        result["next"]
+            .as_str()
+            .unwrap()
+            .contains("one corrected page")
+    );
     // Numbers and fixed words only: nothing of the page comes back.
     assert!(!result.to_string().contains("Checkout") && !result.to_string().contains("row"));
     {
@@ -250,11 +258,17 @@ async fn a_page_gets_its_layout_facts_and_one_corrected_render() {
         let visual = n.visual.as_ref().unwrap();
         assert_eq!(visual.page.css, ".row{width:520px}");
         assert_eq!(visual.page.preset, artifacts::Preset::Phone);
-        assert_eq!(visual.alt.as_deref(), Some("A checkout screen with the total."));
+        assert_eq!(
+            visual.alt.as_deref(),
+            Some("A checkout screen with the total.")
+        );
     }
     // Asking again without a new page renders nothing.
     let again = render_once(&renderer, &notes, true).await.unwrap();
-    assert_eq!(again["note"].as_str().unwrap().split('.').next(), Some("Already rendered"));
+    assert_eq!(
+        again["note"].as_str().unwrap().split('.').next(),
+        Some("Already rendered")
+    );
     assert_eq!(renderer.calls.load(Ordering::Relaxed), 1);
 
     // One corrected page replaces the first picture.
@@ -267,7 +281,12 @@ async fn a_page_gets_its_layout_facts_and_one_corrected_render() {
     );
     let staged = stage_html(&notes, &fixed);
     assert_eq!(staged["generated"], true);
-    assert!(staged["next"].as_str().unwrap().contains("replaces the first picture"));
+    assert!(
+        staged["next"]
+            .as_str()
+            .unwrap()
+            .contains("replaces the first picture")
+    );
     let result = render_once(&renderer, &notes, true).await.unwrap();
     assert_eq!(result["rendered"], true);
     assert_eq!(result["layout"]["overflows_sideways"], false);
@@ -282,10 +301,23 @@ async fn a_page_gets_its_layout_facts_and_one_corrected_render() {
         assert_eq!(n.renders, MAX_RENDERS);
     }
     // Two renders are the limit: no third page, no third render.
-    assert_eq!(stage_html(&notes, &fragment("<h1>Other</h1>"))["generated"], false);
+    assert_eq!(
+        stage_html(&notes, &fragment("<h1>Other</h1>"))["generated"],
+        false
+    );
     render_once(&renderer, &notes, true).await.unwrap();
     assert_eq!(renderer.calls.load(Ordering::Relaxed), 2);
-    assert!(notes.lock().unwrap().visual.as_ref().unwrap().page.html.contains("Total due"));
+    assert!(
+        notes
+            .lock()
+            .unwrap()
+            .visual
+            .as_ref()
+            .unwrap()
+            .page
+            .html
+            .contains("Total due")
+    );
 }
 
 #[tokio::test]
@@ -295,7 +327,10 @@ async fn the_first_picture_stands_when_its_correction_does_not_render() {
     stage_html(&notes, &fragment(RULECHECK));
     render_once(&renderer, &notes, true).await.unwrap();
     renderer.fail.store(true, Ordering::Relaxed);
-    assert_eq!(stage_html(&notes, &fragment("<h1>Fixed</h1>"))["generated"], true);
+    assert_eq!(
+        stage_html(&notes, &fragment("<h1>Fixed</h1>"))["generated"],
+        true
+    );
     let result = render_once(&renderer, &notes, true).await.unwrap();
     assert_eq!(result["rendered"], false);
     assert!(result["reason"].as_str().unwrap().contains("first picture"));
@@ -309,11 +344,23 @@ async fn the_first_picture_stands_when_its_correction_does_not_render() {
 fn a_page_outside_the_grammar_is_refused_with_a_fixed_hint() {
     let notes = Mutex::new(Notes::default());
     for (request, word) in [
-        (page("<p>x</p>", ".a{background:url(private.png)}", "phone", None), "selectors"),
-        (page("<p>x</p>", &".a{color:red}".repeat(700), "phone", None), "8192"),
+        (
+            page("<p>x</p>", ".a{background:url(private.png)}", "phone", None),
+            "selectors",
+        ),
+        (
+            page("<p>x</p>", &".a{color:red}".repeat(700), "phone", None),
+            "8192",
+        ),
         (page("<p>x</p>", "", "watch", None), "phone or desktop"),
-        (page("<p>x</p>", "", "desktop", Some("See <b>private</b>")), "plain sentence"),
-        (page("<p>x</p>", "", "desktop", Some("at https://example.org")), "plain sentence"),
+        (
+            page("<p>x</p>", "", "desktop", Some("See <b>private</b>")),
+            "plain sentence",
+        ),
+        (
+            page("<p>x</p>", "", "desktop", Some("at https://example.org")),
+            "plain sentence",
+        ),
         (page("<img>", "", "desktop", None), "listed static elements"),
     ] {
         let refused = stage_html(&notes, &request);
@@ -337,7 +384,10 @@ async fn renderer_failure_and_pending_proposals_stop_safely() {
         assert_eq!(result["reason"], RENDER_FAILED);
     }
     assert_eq!(renderer.calls.load(Ordering::Relaxed), 1);
-    assert_eq!(stage_html(&notes, &fragment("<p>Replacement</p>"))["generated"], false);
+    assert_eq!(
+        stage_html(&notes, &fragment("<p>Replacement</p>"))["generated"],
+        false
+    );
     let text = fallback(RULECHECK, RULECHECK, RENDER_FAILED);
     assert!(!artifacts::has_markup(&text));
     assert!(text.contains("[Load rules]"));
