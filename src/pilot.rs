@@ -1412,11 +1412,12 @@ async fn socket_and_http_buttons_validate_receipt_actor_expiry_and_first_click(
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn github_oauth_and_tool_access_require_separate_channel_approval(db: PgPool) -> Result<()> {
-    let mut p = Pilot::new(db).await?;
+    let mut p = Pilot::start(db, false).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let mut tools = agent::Catalog::bundled()?;
     tools.endpoint = Some(format!("http://{}", listener.local_addr()?));
     p.app.tools = Arc::new(tools);
+    p.app.registry = Arc::default();
     p.app.http = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -1859,7 +1860,7 @@ async fn github_backend_installation_is_bound_once_and_pending(db: PgPool) -> Re
         PrivateKey,
         pkcs1::{EncodeRsaPrivateKey, LineEnding},
     };
-    let mut p = Pilot::new(db).await?;
+    let mut p = Pilot::start(db, false).await?;
     Arc::get_mut(&mut p.app.config).unwrap().github_client = None;
     let pem = PrivateKey::new(&mut rand10::rng(), 2048)?.to_pkcs1_pem(LineEnding::LF)?;
     Arc::get_mut(&mut p.app.config).unwrap().github_app = Some(config::GithubApp {

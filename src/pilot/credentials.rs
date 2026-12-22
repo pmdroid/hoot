@@ -80,7 +80,7 @@ pub(super) async fn connect(
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn database_oauth_clients_authorize_without_environment(db: PgPool) -> Result<()> {
-    let mut p = Pilot::new(db).await?;
+    let mut p = Pilot::start(db, false).await?;
     let config = Arc::get_mut(&mut p.app.config).unwrap();
     config.github_client = None;
     let fields = json!({"client_id":"test-client","client_secret":"test-secret"});
@@ -112,7 +112,7 @@ async fn database_oauth_clients_authorize_without_environment(db: PgPool) -> Res
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn credential_changes_require_csrf_and_current_revision(db: PgPool) -> Result<()> {
-    let mut p = Pilot::new(db).await?;
+    let mut p = Pilot::start(db, false).await?;
     let revision = workspace(&p.app).await?.revision;
     let fields = json!({"client_id":"test-client","client_secret":"fixture-secret-replacement"});
     let csrf = p.headers.remove("x-csrf-token").unwrap();
@@ -138,7 +138,7 @@ async fn credential_changes_require_csrf_and_current_revision(db: PgPool) -> Res
 async fn encrypted_pem_upload_supports_installation_and_blocks_identity_swap(
     db: PgPool,
 ) -> Result<()> {
-    let mut p = Pilot::new(db).await?;
+    let mut p = Pilot::start(db, false).await?;
     Arc::get_mut(&mut p.app.config).unwrap().github_client = None;
     let revision = workspace(&p.app).await?.revision;
     let fields =
@@ -189,7 +189,7 @@ async fn encrypted_pem_upload_supports_installation_and_blocks_identity_swap(
 async fn adopting_existing_clients_keeps_encrypted_grants_and_channel_approval(
     db: PgPool,
 ) -> Result<()> {
-    let mut p = Pilot::new(db).await?;
+    let mut p = Pilot::start(db, false).await?;
     connect(&p, "github", json!({"owner":"acme"}), "code=good").await?;
     p.share("github").await?;
     let scope = workspace(&p.app).await?.scope_revision;
