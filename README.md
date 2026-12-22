@@ -2,7 +2,7 @@
 
 Hoot investigates GitHub repositories, Sentry issues, Linear tickets and Datadog telemetry in shared threads across approved Slack channels. One Rust executable serves the dashboard, connects to Slack over Socket Mode or signed HTTP, and runs four PostgreSQL-backed workers. The React dashboard, setup guides, owl artwork and SQLx migrations are embedded. There is no separate frontend server or Redis. An admin can also connect [hosted MCP servers](docs/try-hosted-mcp.md). Two optional sign-ins use a person's own vendor account: [GitHub user OAuth](docs/github.md#optional-user-oauth) for an installed GitHub App, and a member's [personal Linear connection](docs/personal-linear-handoff-staging.md), which an operator enables with environment variables.
 
-Plugin execution requires Linux x86-64 or arm64 with seccomp and Linux 5.9 or later. Check the [worker requirements and threat model](packages/sdk/BUNDLES.md#running-isolated-plugins) on every replica before deployment.
+Plugin execution requires Linux x86-64 or arm64 with seccomp and Linux 5.9 or later. Landlock, namespaces and the kernel's lock against executable memory are added where the host offers them, and `hoot check` prints which apply. Check the [worker requirements and threat model](packages/sdk/BUNDLES.md#running-isolated-plugins) on every replica before deployment.
 
 ## Setup guides
 

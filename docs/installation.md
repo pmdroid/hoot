@@ -325,7 +325,7 @@ Every dashboard response carries `Strict-Transport-Security: max-age=31536000`, 
 ## 4. Connect the workspace
 
 1. Follow [Set up Slack](slack.md) for the app, scopes, redirect URL and all eight `SLACK_` variables. The bot token, app-level token and sign-in client secret serve different purposes.
-2. Run `hoot check`. It checks database migrations, the Slack bot and saved credentials. A fresh Socket Mode installation also checks the Socket Mode handshake. A passed check still requires a browser login to verify the redirect and sign-in credentials.
+2. Run `hoot check`. It checks database migrations, the Slack bot and saved credentials, and prints which [isolation layers](https://github.com/pmdroid/hoot/blob/main/packages/sdk/BUNDLES.md#isolation-layers) plugin workers get on this host. A fresh Socket Mode installation also checks the Socket Mode handshake. A passed check still requires a browser login to verify the redirect and sign-in credentials.
 3. Start one instance with `hoot serve`. Open `HOOT_PUBLIC_URL`. Choose **Sign in with Slack** as an active Slack workspace owner or admin and confirm **Claim ownership**. Hoot starts paused.
 4. In **Apps**, [set up OpenRouter](openrouter.md) and at least one data source. Choose an installed plugin or a bundled app such as [GitHub](github.md), [Sentry](sentry.md), [Linear](linear.md) or [Datadog](datadog.md). Allow outbound HTTPS to the connected services, including `github.com` and `api.github.com` for GitHub, `api.linear.app` for Linear and the selected regional API site for Datadog. Tests expire after five minutes or a restart. Saving a key does not activate replies.
 5. Invite Hoot to each channel. Open the setup link or **Activation → Add channel**, verify the channel and select its sources. Select **Activate Hoot**. OpenRouter can charge for setup probes and answers.
@@ -399,6 +399,7 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 | `queue.retry` | `scheduled` with `delay_ms`, or `waiting` for a Slack receipt. Hoot never posts the same reply twice. |
 | `queue.lease`, `run.interrupted` | A worker stopped after a lost claim or changed scope (`lease_or_scope_lost`), a deadline (`lease_deadline`), or a database failure (`renew_database`, `renew_timeout`). |
 | `run.finish` | Terminal state: `sent`, `silent`, `cancelled`, `failed`, `exhausted`, `unconfirmed` or `expired` (after 24 hours). |
+| `plugin.isolation` | Logged once by `hoot serve`: the kernel layers around plugin workers on this host. `full`, or `reduced` with the `count` of optional layers in use and the missing ones in `reason` (`landlock`, `user_namespace`, `network_namespace`, `ipc_namespace`, `uts_namespace`, `exec_lock`, joined by commas). `unavailable` (`jail_unavailable`) means no worker can be isolated, so plugin code does not run. See [isolation layers](https://github.com/pmdroid/hoot/blob/main/packages/sdk/BUNDLES.md#isolation-layers). |
 | `startup`, `startup.migrate`, `shutdown` | Process start, migration result, listening address and failures with `reason` and `cause`. |
 
 Repeated failures in background loops (`slack.socket`, `queue.claim`, `queue.cleanup`, `slack.invitation`) are logged once a minute at most, with the number of `suppressed` repeats.
