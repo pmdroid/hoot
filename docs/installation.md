@@ -27,7 +27,7 @@ CREATE ROLE hoot_app LOGIN;
 CREATE DATABASE hoot OWNER hoot_migrator;
 ```
 
-Inject `MIGRATION_DATABASE_URL` for the migration command alone. For example, the URL without a password would be `postgresql://hoot_migrator@localhost/hoot`. Configure verified TLS for network connections. Run `hoot migrate`. A second run should report that migrations are current.
+Inject `MIGRATION_DATABASE_URL` for the migration command alone. Hoot refuses to run `check` or `serve` while it is set. For example, the URL without a password would be `postgresql://hoot_migrator@localhost/hoot`. Configure verified TLS for network connections. Run `hoot migrate`. A second run should report that migrations are current.
 
 Connect to the **hoot** database as the schema owner and apply the complete runtime grant block below after migrations. The block is safe to reapply after upgrades. If your database or service role uses a different name, replace `hoot` in the database grant or `hoot_app` throughout, respectively.
 
@@ -88,6 +88,26 @@ GRANT EXECUTE ON FUNCTION hoot_native_mcp_record_tool(uuid, uuid, uuid, text),
 
 Keep the runtime role separate from the schema owner. Do not give `hoot_app` direct access to `native_mcp_run_reads` or `native_mcp_delivery_reads`: host functions enforce the current run and lease before reading or recording those receipts.
 
+### Upgrading Hoot
+
+Read the release notes, or the commit history for a source build, for every
+release you skip. Then:
+
+1. Back up PostgreSQL. Keep `HOOT_ENCRYPTION_KEY` and `HOOT_ENCRYPTION_KEY_ID`
+   unchanged and stored separately from the backup.
+2. Drain queued work and pending approvals, then stop every older replica.
+   All replicas must run the same release, because they need identical
+   bundled plugins and enforce the same checks.
+3. Run `hoot migrate` with the migration role, then reapply the complete
+   runtime grant block above.
+4. Start one replica first. It records bundled plugin upgrades and pins
+   queued work. Then start the other replicas on the same release.
+
+To roll back, follow **Rolling back a migration** below.
+Before rolling back past migration 0053, replace every channel's **Block all
+app requests** mode with an equivalent restriction, because an older binary
+inherits the workspace rules instead.
+
 ### Rolling back a migration
 
 At startup Hoot compares the migrations recorded in the database with the ones built into the executable and stops with `Migration mismatch` on any difference. To return to an older executable, undo the newer migrations first:
@@ -137,16 +157,37 @@ Migration 0091 adds three columns to `plugin_oauth_state`. While someone connect
 
 To roll back, stop every replica of the newer build, then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0091_plugin_oauth_state_sealed_verifier.sql) with `psql -v ON_ERROR_STOP=1 -1 -f` as the migration role before you start the older binary. It removes pending sign-ins that hold an encrypted verifier, so those people start again. Connected apps are unaffected.
 
-### Upgrading to the runtime registry
+### Upgrading to previews after outside content
 
-Apply migration 0026 and the runtime grants above before starting Hoot. Drain
-older workers before the first upgrade so they cannot bypass registry checks.
-Start one replica first to seed the bundled defaults and pin existing queued
-work. Other replicas can then start against the same database. All replicas
-must have identical embedded planners while those plugins use legacy host
-outputs. Drain workers before upgrading. A reviewed replacement starts a
-new epoch, so queued work cannot use the replacement under an old approval.
-Disabled installations stay disabled and removed plugins stay removed.
+Migration 0092 adds the list of tools a channel still runs without a preview after outside content has entered a run (see **Channel write approvals** in the [Slack guide](slack.md)). It starts empty, so channels that allow writes without a preview ask again for runs that have read anything until an admin fills it in. Stop older workers before applying it; the existing grants cover the new column. To roll back, stop every replica of the newer build and run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0092_channel_action_outside.sql) with `psql -1` as the migration role. The exceptions are lost and the older binary goes back to its previous policy.
+
+### Removing the old memory tables
+
+Migration 0098 drops the old memory entry storage that 0052 left in place, together with its content. It removes the tables note_scopes, note_files, note_operations, note_revisions, note_deletions and note_maintenance, the memory_vectors table if you applied the optional semantic memory script, the learn_pending column of queue_runs and the workspace_memory column of workspace. No release since 0052 reads or writes them, so Markdown memory, queued work and the runtime grants above are unchanged. The optional semantic memory script is no longer shipped.
+
+The drop cannot be undone from Hoot. If you want a copy of the old entries, back them up before you run `hoot migrate`, for example with `pg_dump --format=custom --table='note_*' --table=memory_vectors --file=hoot-old-memory.dump` as the migration role, or keep a full database backup. The entries are encrypted, so keep the installation key and key ID that wrote them with the copy. Stop any replica older than 0052 before migrating.
+
+To roll back, stop every replica of the newer build, then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0098_drop_unused_memory_schema.sql) with `psql -1` as the migration role before you start the older binary. The script recreates the tables and columns empty. It cannot restore the dropped entries; restore those from your backup if you need them.
+
+### Upgrading to notification-only Paws (0099)
+
+Paws archive 1.8.0 only configures signed notifications, and work reaches Paws through the Linear app. This release removes the older direct Paws path: creating Paws issues with a member-linked Paws account from archive 1.7.0 and older, the Paws account link pages, and the notifications for issues created that way. Migration 0099 drops `paws_link_attempts`, `paws_member_grants`, `paws_notification_origins` and the `paws_ticket` column of `dashboard_login`. The stored personal Paws grants are deleted for good. Revoke Hoot's grants in Paws if you no longer need them.
+
+Before upgrading Hoot, upgrade the Paws app to the 1.8.0 archive as `extensions/paws/README.md` describes, and connect notifications with a new setup code. The new release refuses to install an older Paws archive, and it does not start while one is enabled. If startup reports that Paws archives before 1.8.0 are no longer supported, disable the app with **hoot plugins** (`{"action":"disable","plugin":"paws","actor":"operator","expected":<revision>}`), start Hoot, then install the 1.8.0 archive as an update in **Apps** and enable it.
+
+Stop older replicas before running `hoot migrate`; they still write the dropped column at sign-in. Reapply the runtime grants in **Prepare PostgreSQL**, which no longer name the dropped tables. To roll back, stop newer replicas and run `migrations/rollback/0099_drop_direct_paws_links.sql` with `psql -v ON_ERROR_STOP=1 -1 -f` as the migration role before starting the older binary, then reapply that binary's runtime grants. The rollback recreates the tables empty; members link their Paws accounts again on the older build.
+
+### Removing environment-configured Paws webhooks
+
+This release removes the Paws notification receiver that Hoot configured from `HOOT_PAWS_WEBHOOK_SUBSCRIPTION`, `HOOT_PAWS_WEBHOOK_WORKSPACE`, `HOOT_PAWS_WEBHOOK_PROJECT`, `HOOT_PAWS_WEBHOOK_ORIGIN` and `HOOT_PAWS_WEBHOOK_KEY_FILE`, and the unpaired callback `/api/integrations/paws/v1/webhooks` that it served. Paws notifications now come only through a webhook paired in **Connections → Paws → Paws notifications**. No migration is needed.
+
+If your deployment sets those variables, pair the webhook in the dashboard before upgrading, or notices that Paws sends to the old callback are lost. On the current release, remove the variables and restart Hoot, because the dashboard refuses to pair while they are set. Then paste a new setup code from Paws Workspace → Webhooks, disable the old subscription in Paws, and delete the signing key file. The upgraded release ignores the variables and logs a `startup.paws_webhook` warning that names any that are still set. To roll back, an older binary reads the variables again; leave them unset there to keep the paired receiver.
+
+### Plugin registry
+
+A reviewed replacement of an installed plugin starts a new epoch, so queued
+work cannot use the replacement under an old approval. Disabled
+installations stay disabled and removed plugins stay removed.
 
 For each plugin, `src/registry/upgrades.json` pins the exact compiled SHA-256
 digest in `current` and lists the reviewed predecessors it accepts in `from`.
@@ -178,16 +219,6 @@ then start this release. Compare
 `current` digests in `src/registry/upgrades.json` to check. A disabled
 bundled plugin on an earlier build does not stop startup, but it is not
 upgraded either, so let the previous release upgrade it too.
-
-For the Sentry migration from the initial registry release, drain all workers
-before starting the new binary. The first replica records the new embedded
-revision and preserves channel grants, saved credentials and installation
-state. Work pinned to the previous Sentry revision loses access to that
-plugin. Submit a fresh request after the upgrade if needed.
-
-The GitHub upgrade preserves installation state, saved credentials and channel
-approvals. Jobs pinned to the previous release lose access and need a new
-request.
 
 Use **hoot plugins** on a trusted administration host with the service
 configuration. It reads one JSON change from standard input and prints the
@@ -244,78 +275,32 @@ fields prevent activation. History and pinned versions are retained.
 Replicas reconcile on notification and every 30 seconds. Access checks
 read PostgreSQL even when the listener is disconnected.
 
-To revert the schema, stop every replica and back up the registry first.
-The rollback script drops version history and job pins. An older binary
-will use its bundled defaults again, including previously disabled ones.
+### Channel grants
 
-### Upgrading to channel grants
+Each `channel_grants` row grants one channel read or write access to one plugin connection, limited to a resource such as a Sentry project or Datadog site. Access checks, tool offers, credential loads and audit entries use these rows. Each queued run keeps the grants it was admitted with. A revoked, changed or newly approved grant stops a run that is already queued rather than widening it. A grant for a new plugin starts unapproved.
 
-Migration 0016 adds the channel_grants table. Each row grants one channel read or write access to one plugin connection, limited to a resource such as a Sentry project or Datadog site. Access checks, tool offers, credential loads and audit entries use these rows. Hoot no longer checks provider columns or pending-source lists.
+### Inline visuals
 
-- The migration backfills grants from the existing provider settings of every channel. Approved sources stay approved, pending sources stay pending, and no channel gains access. OAuth grants, refresh tokens, GitHub installations, environment fallbacks and active channels are unchanged. Nobody needs to reconnect.
-- Settings still save to the existing columns. Database triggers rebuild the matching grants in the same transaction, so a replica on the previous build and one on the new build always see the same access.
-- Each queued run keeps the grants it was admitted with. A revoked, changed or newly approved grant stops a run that is already queued rather than widening it. Runs that were queued during the upgrade adopt their channel's current approved grants.
-- A grant for a new plugin starts unapproved and needs no migration.
+Each version of a requested mockup or diagram is stored in `visual_artifacts`, with the request, HTML and PNG encrypted under the installation key. Rows expire with their queue run after 24 hours. Posting images and **Download HTML** files needs the optional `files:write` and `im:write` scopes described in the [Slack guide](slack.md). Without them, Hoot explains that the scope is missing.
 
-Reapply the database grants above, which now include channel_grants, before serving traffic. The service role runs the triggers, so it needs write access to the table. To roll back, stop every replica of the newer build. Then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0016_connection_grants.sql) with `psql -1` as the migration role before you start the older binary. Settings stayed in the existing columns, so no access is lost.
+### Image generation
 
-### Upgrading to the Sentry fixed-channel capability
-
-Migration 0019 adds the `sentry_fixed` capability to the Sentry grant of every channel fixed to one project and environment. All-project grants keep `sentry_all`. The two capabilities choose between the fixed-channel and the explicit-project issue lookup, and no channel gains access. Queued runs get the same capability, so they continue after the upgrade. To roll back, stop every replica of the newer build and roll back 0020 first if it is installed. Then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0019_sentry_fixed_capability.sql) with `psql -1` as the migration role, before the 0016 script if you roll back that far.
-
-### Upgrading to inline visuals
-
-Migration 0020 adds the visual_artifacts table. Each row is one version of a requested mockup or diagram, with the request, HTML and PNG encrypted under the installation key. Rows expire with their queue run after 24 hours. Earlier versions stay until then. The migration changes no existing table, and queued runs are unaffected.
-
-Reapply the database grants above, which now include visual_artifacts, before serving traffic. Reinstall the Slack app with the optional `files:write` and `im:write` scopes described in the [Slack guide](slack.md) to post images and send **Download HTML** files. Without them, Hoot explains that the scope is missing. To roll back, stop every replica of the newer build, then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0020_visuals.sql) with `psql -1` as the migration role before you start the older binary. Images already posted in Slack stay, but their buttons stop working.
-
-### Upgrading to image generation
-
-Migration 0089 adds an Image generation permission to channel_settings, off for every channel, an image model to workspace, empty until an admin picks one, a kind column to visual_artifacts, and the image_generations table. That table holds one row per paid image request with the channel, the model, the listed price, the reported cost and the outcome. It never holds the prompt, and rows are deleted after 30 days. The migration changes no existing row, and queued runs are unaffected.
-
-Reapply the database grants above, which now include image_generations, before serving traffic. Nothing changes in Slack until an admin picks an image model and turns the permission on for a channel, as the [Slack guide](slack.md) describes under Generated images. Two optional settings tune the spend caps, and invalid values prevent startup.
+Image generation stays off until an admin picks an image model and turns the Image generation permission on for a channel, as the [Slack guide](slack.md) describes under Generated images. The image_generations table holds one row per paid image request with the channel, the model, the listed price, the reported cost and the outcome. It never holds the prompt, and rows are deleted after 30 days. Two optional settings tune the spend caps, and invalid values prevent startup.
 
 | Variable | Default | Allowed |
 | --- | ---: | --- |
 | `HOOT_IMAGE_MICRO_USD` | 100000 | 1000–1000000 |
 | `HOOT_IMAGES_PER_CHANNEL_DAY` | 20 | 1–1000 |
 
-To roll back, stop every replica of the newer build, then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0089_image_generation.sql) with `psql -1` as the migration role before you start the older binary. The script deletes stored generated images and the image request rows. Images already posted in Slack stay, but their buttons stop working.
-
-### Upgrading to the plugin access broker
-
-Migration 0021 adds three tables for plugins that declare their network access and credentials in `access.ts`: single-use OAuth state (`plugin_oauth_state`, stored only as a SHA-256 digest), encrypted OAuth grants (`plugin_grants`) and write receipts (`plugin_write_receipts`). It changes no existing table. Linear and GitHub OAuth callbacks, refresh tokens, GitHub App installations, channel grants and environment fallbacks keep working, and nobody needs to reconnect.
-
-Reapply the database grants above, which now include the three tables, before serving traffic. To roll back, stop every replica of the newer build and run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0021_plugin_broker.sql) with `psql -1` as the migration role. Bundled providers do not use these tables yet, so no access is lost. Receipts with status `started` or `uncertain` describe writes whose outcome is unknown. Review them before you drop the table.
-
 ### Plain Markdown memory
 
 Hoot stores one encrypted `MEMORY.md` body per active channel and one private body per verified direct message. There are no entry rows, per-entry metadata, or background learning and consolidation. Conversation summaries still belong to individual threads.
 
-Drain queued work and stop the older replicas before applying migration 0052 with `hoot migrate`. Repeat the runtime grants for `memory_documents` and `memory_dm_receipts`, and keep the same encryption key and key ID on every replica. Start the new replicas together. The new documents start empty intentionally. The new runtime does not import or read legacy entries, and the upgrade does not delete their historical ciphertext; migration 0098 does, as described below. Keep database snapshots and installation keys protected; don't restore an older binary against the upgraded schema without first verifying a compatible backup and rollback procedure on an isolated database. `migrations/rollback/0052_memory_documents.sql` drops both tables and every stored document.
-
 From **Memory**, choose a channel to view the Markdown. A channel you can access appears even when its document is empty. Authorized edits replace the body at its current revision. If a concurrent edit wins, reload and reconcile before saving. Keep requester-only results and secrets out of shared Markdown. DMs are never shown on the shared dashboard. A memory document is context, not permission to use a tool or take an action.
 
-### Removing the old memory tables
+### App credentials
 
-Migration 0098 drops the old memory entry storage that 0052 left in place, together with its content. It removes the tables note_scopes, note_files, note_operations, note_revisions, note_deletions and note_maintenance, the memory_vectors table if you applied the optional semantic memory script, the learn_pending column of queue_runs and the workspace_memory column of workspace. No release since 0052 reads or writes them, so Markdown memory, queued work and the runtime grants above are unchanged. The optional semantic memory script is no longer shipped.
-
-The drop cannot be undone from Hoot. If you want a copy of the old entries, back them up before you run `hoot migrate`, for example with `pg_dump --format=custom --table='note_*' --table=memory_vectors --file=hoot-old-memory.dump` as the migration role, or keep a full database backup. The entries are encrypted, so keep the installation key and key ID that wrote them with the copy. Stop any replica older than 0052 before migrating.
-
-To roll back, stop every replica of the newer build, then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0098_drop_unused_memory_schema.sql) with `psql -1` as the migration role before you start the older binary. The script recreates the tables and columns empty. It cannot restore the dropped entries; restore those from your backup if you need them.
-
-### Upgrading app credentials
-
-1. Back up PostgreSQL and separately secure the original HOOT_ENCRYPTION_KEY and HOOT_ENCRYPTION_KEY_ID. Retain the existing environment and key mounts. Keep request bodies out of proxy logs.
-2. Migrate and start Hoot. Verify an existing Linear lookup and GitHub repository listing without reconnecting. Keep the registered callback URLs unchanged.
-3. Optionally save the same client ID and secret or GitHub App details in **Apps**. Each saved form takes precedence over its environment settings as a unit. Changes take effect without a restart. Hoot never displays saved values. A matching client ID cannot prove that a replacement secret is valid. Verify refresh before retiring the old secret.
-4. Disconnect before switching identities or deleting credentials used by a grant. Disconnecting removes the grant separately from the saved app configuration.
-
-For rollback, restore matching environment values and mounts before reverting the binary. Keep the database and current refresh tokens intact. An older binary cannot use dashboard-only client settings. If it rejects the newer migration, use a compatible build or restore the coordinated backup. Restoring stale refresh tokens can require reauthorization.
-
-Migration 0014 preserves your existing channel and reply mode. Reapply the grants above after migrating and add the two [Slack membership events](slack.md).
-
-Remove `MIGRATION_DATABASE_URL` from the runtime environment. Hoot rejects it on `check` and `serve`. Keep `DATABASE_URL` pointed at the same database using `hoot_app`.
+Bundled app credentials can come from the environment or from **Apps**. Each form saved in **Apps**, such as a client ID and secret or GitHub App details, takes precedence over its environment settings as a unit. Changes take effect without a restart. Hoot never displays saved values. A matching client ID cannot prove that a replacement secret is valid. Verify refresh before retiring the old secret, and keep the registered callback URLs unchanged. Disconnect before switching identities or deleting credentials used by a grant. Disconnecting removes the grant separately from the saved app configuration.
 
 ## 3. Configure the service
 
@@ -593,21 +578,13 @@ A reply cut off by the output token limit shows `reason="truncated_reply" finish
 
 ## Slack handoff storage
 
-Apply migration 0027 and reapply the table grants above before deploying. All replicas need access to both handoff tables. Selections and random destination references expire after five minutes. Rows contain Slack identifiers, a selected permalink or a message fingerprint, and are deleted with the source run. They contain no destination transcript.
-
-To remove the tables, stop newer replicas and run [the handoff rollback](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0027_handoff.sql) with `psql -1` as the migration role. Outstanding references will stop working.
+All replicas need access to both handoff tables. Selections and random destination references expire after five minutes. Rows contain Slack identifiers, a selected permalink or a message fingerprint, and are deleted with the source run. They contain no destination transcript.
 
 ### Approved handoff delivery
 
-Apply migration 0028 before enabling handoffs and upgrade all workers together. It extends the existing tables and retains encrypted drafts until the source run is removed. Only eligible answers completed after this migration can supply source evidence. Keep the encryption key consistent across replicas. Enable Slack interactivity and message events for confirmations and delivery receipts.
+Encrypted drafts are retained until the source run is removed. Keep the encryption key consistent across replicas. Enable Slack interactivity and message events for confirmations and delivery receipts.
 
 A preview parks its source run until a click or expiry. Before calling Slack the worker records `reconcile` in `handoff_destinations`. A successful response or verified bot echo records the reply timestamp. Only a definite rate limit permits another dispatch. If the result remains unknown, check the destination in Slack before starting a new request. Never reset a pending send manually. Keep message text, links and approval identifiers out of diagnostics.
-
-To roll back, stop workers, let outstanding approvals expire and run [the outbox rollback](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0028_handoff_outbox.sql) with `psql -1` before rolling back 0027. This removes pending previews and continuation summaries.
-
-## Multipart Slack replies
-
-Stop older workers before enabling multipart delivery. Apply migration 0029 with the migration role and restart all replicas on the same release. The existing queue_runs privileges cover the remaining rendered sections and per-part receipts. For rollback, drain pending multipart replies first, stop workers and run migrations/rollback/0029_slack_parts.sql with psql -1. The script refuses to discard pending parts.
 
 ## Dashboard destinations
 
@@ -632,7 +609,6 @@ network settings, because saving or enabling a connection does not change them.
 
 ## Install a plugin from Apps
 
-Apply migrations through 0031 and the service grants above on the shared database.
 Sign in as an owner or admin. In **Apps**, choose **Install or update**.
 Enter a scoped npm name and an exact version, or leave the version blank
 to resolve latest once. For a local install select a prebuilt .hoot file
@@ -665,12 +641,6 @@ disable a release, review the previous release for rollback or uninstall.
 Disabling, uninstalling or changing permissions revokes channel approvals.
 Recheck saved settings after a release change. Uninstall retains encrypted
 settings and release history. Disconnect first to delete credentials.
-
-To roll back migration 0030, stop upgraded replicas and run
-migrations/rollback/0030_plugin_reviews.sql with psql -1. This discards
-pending reviews, worker reports and pending login URLs. Committed releases
-and grants remain in the registry.
-
 
 ## Require signed plugin archives
 
@@ -753,7 +723,6 @@ in which an enabled archive release has a verified signature. Before
 running an older binary, disable or uninstall those plugins, or keep
 `HOOT_PLUGIN_SIGNATURES` unset until every replica is upgraded.
 
-
 ## Discover and update plugins
 
 **Discover plugins** searches bundled plugins, staged community packages
@@ -781,11 +750,6 @@ permissions and skill text. Disconnect before approving incompatible
 settings changes. Only approval can activate a candidate. Rollback uses
 the previously approved archive even when the source is unavailable.
 
-Before reverting migration 0030 or 0026, stop the schedulers and upgraded
-replicas and run migrations/rollback/0031_plugin_updates.sql with psql -1.
-This discards update notices, cached downloads and source evidence.
-Installed archives, digests and approval history remain.
-
 ## Shared Slack thread history
 
 Set the same environment on every replica and restart them together. Omitted values use the defaults below. Empty, signed, nonnumeric or out-of-range values fail startup.
@@ -804,37 +768,27 @@ After final delivery Hoot can make an additional paid, tool-free OpenRouter call
 
 The encrypted checkpoint belongs to a single thread and audience. It carries the goal, decisions and corrections, outstanding and completed work, explicit owners and references with attribution. Treat these as leads. Hoot checks access again before model use and delivery. A missing Slack page or unavailable checkpoint leaves gaps, which Hoot flags alongside recent evidence. This summary cannot authorize actions, authorize a memory edit or serve as handoff evidence.
 
-On restart a shorter finite policy caps existing deadlines from the original question time, including turns previously kept indefinitely. A longer policy or zero applies to new confirmations and cannot extend an existing deadline. Pre-upgrade turns retain their original deadlines. Expired evidence becomes unreadable immediately and cleanup normally runs every minute. A checkpoint expires at the earliest evidence boundary and is discarded on purge. Loss of channel access, changed grants, a paused channel or a replaced installation can remove history sooner, even under indefinite retention. Muting and the follow-up window still control participation.
+On restart a shorter finite policy caps existing deadlines from the original question time, including turns previously kept indefinitely. A longer policy or zero applies to new confirmations and cannot extend an existing deadline. To retire indefinite storage, restart with a finite policy. Expired evidence becomes unreadable immediately and cleanup normally runs every minute. A checkpoint expires at the earliest evidence boundary and is discarded on purge. Loss of channel access, changed grants, a paused channel or a replaced installation can remove history sooner, even under indefinite retention. Muting and the follow-up window still control participation.
 
 Raw jobs, watches and delivery payloads remain on the 24-hour queue clock. Approval buttons still expire after ten minutes. Confirmed exchanges that use only the channel’s MEMORY.md are available to eligible participants in the same thread while channel access and the document revision still match. Editing the document invalidates those exchanges for future recall. Revision-bound exchanges stay out of background summaries and project citations. Existing requester-only history keeps its original audience. Hoot excludes private recall, proposal and button flows, watch notifications and unconfirmed sends from shared history. The queue and Slack can hold their own copies. Forgetting stored history does not delete Slack messages, independent memory documents or backups. The database retains routing, grant, timestamp and sequence metadata alongside authenticated ciphertext. Protect snapshots and WAL archives, keep the installation key and key ID separately, and apply your deletion policy to restored backups before serving traffic. Monitor disk usage when opting into indefinite storage.
 
-### Upgrade and rollback
-
-Stop all workers, back up PostgreSQL, apply migrations 0034 and 0035 with `hoot migrate` and repeat the service grants above. The first `hoot serve` imports eligible unexpired replies under the installation key before starting workers. Migration caps locally extended job deadlines at 24 hours without restarting expired work.
-
-For rollback, drain pending answers, stop replicas and run `psql -v ON_ERROR_STOP=1 -1 -f migrations/rollback/0035_thread_compaction.sql` to remove maintenance claims and delivery fences. This preserves encrypted history. To also roll back thread storage run `psql -v ON_ERROR_STOP=1 -1 -f migrations/rollback/0034_thread_history.sql` as the migration role before starting the previous release. The script refuses to lose longer-lived turns or checkpoints or expose forgotten queue rows. If blocked, let the newer release drain and purge the affected data first. To retire indefinite storage, restart with a finite policy. The rollback leaves repaired job deadlines in place.
-
 ## Project threads
 
-Migration 0036 uses the existing runtime grants on `queue_threads` and `queue_runs`. No new Slack scopes are requested. See [Slack setup](slack.md) for event coverage and examples.
+Project threads need no extra Slack scopes. See [Slack setup](slack.md) for event coverage and examples.
 
 The shared goal, decisions and tasks occupy at most 8 KiB encrypted on the existing root. The project deadline is fixed at confirmation using `HOOT_THREAD_RETENTION_DAYS` (default 24 hours, explicit zero indefinite). Edits, pause and resume never renew it. To allow multi-day projects, configure the same longer policy on all replicas before starting them. Reducing the policy shortens existing deadlines on startup. Conversation turns still expire individually. Summaries and verified references follow the existing checkpoint rules. Ordinary queue and approval content remains subject to the 24-hour ceiling.
 
 Cleanup clears expired projects and those without an active matching channel and plugin scope. Forget removes the history, cancels scoped queue work and keeps a content-free root marker to prevent automatic Slack rereads, plus delivery identifiers for the confirmation. It does not erase Slack, separate Notes or external service records. Audit events `project.change` and `project.dashboard` record operation and opaque identifiers without project text.
 
-To roll back, drain queued work and stop all replicas. Run `psql -v ON_ERROR_STOP=1 -1 -f migrations/rollback/0036_projects.sql` as the migration role before rolling back 0035. This discards project records and retains ordinary thread history. Older versions do not suppress automatic Slack rereads.
+## OAuth client registration
 
-### OAuth client registration (0037)
-
-Grant the runtime role SELECT, INSERT, UPDATE and DELETE on `plugin_oauth_clients`. All replicas need the same encryption key and public URL. The table retains encrypted registration responses and unresolved attempts across disconnects. No existing credential or grant is converted.
+`plugin_oauth_clients` retains encrypted registration responses and unresolved attempts across disconnects. All replicas need the same encryption key and public URL.
 
 If a registration outcome is unknown, reconcile it with the issuer before retrying. Prefer entering the recovered public client ID in Apps. Only after confirming that no client was created, stop all replicas and have the database operator remove the specific unresolved row by team, plugin, connection and attempt UUID with `ciphertext IS NULL`. Restart and click Connect.
 
-To roll back, stop all replicas and back up the table securely. Run `psql -v ON_ERROR_STOP=1 -1 -f migrations/rollback/0037_oauth_clients.sql` as the migration role. This removes registration history including unresolved attempts. Restore the history before re-enabling automatic registration.
+## Resume Slack requests after MCP login
 
-### Resume Slack requests after MCP login (0038)
-
-Run `hoot migrate` before starting the updated workers. Drain older workers before enabling this flow. All replicas need the same encryption key and status configuration. Enable interactivity for the configured transport in the [Slack guide](slack.md).
+All replicas need the same encryption key and status configuration. Enable interactivity for the configured transport in the [Slack guide](slack.md).
 
 When a gateway sends a structured URL challenge, the requester sees private sign-in links, **I’ve signed in** and **Cancel** in the original thread. Only that requester can use the controls. Access acquired through the gateway can be shared by the channel. If you use only gateway OAuth, click **I’ve signed in** after completing all links. Hoot keeps the original question and tool arguments.
 
@@ -850,93 +804,49 @@ Inject the token from secret storage. Use a credential allowed to read authoriza
 
 Hoot stores the invocation and opaque state encrypted in the existing queue. It releases the worker while waiting, then rechecks channel access, plugin revision, connection and the planned request. A completed read goes back to the model as evidence for the original question. Hoot resumes a confirmed write only for a stateful challenge on that exact operation within its original approval window, using a single-use receipt. An ambiguous write is never automatically repeated. Waits expire after at most 15 minutes. A second challenge or a legacy `-32042` error requires a fresh request. Dashboard connection tests still require a manual retest.
 
-To roll back, drain all workers first. The rollback for 0038 cancels pending authorizations and drops their encrypted payloads.
+## MCP discovery and thread routes
 
-## Channel approvals
-
-Stop older workers and apply migration 0039 before starting the new binary. Reapply the runtime grants in **Prepare PostgreSQL** as the migration owner.
-
-Drain pending actions before rolling back migration 0039.
-
-Migration 0092 adds the list of tools a channel still runs without a preview after outside content has entered a run (see **Channel write approvals** in the [Slack guide](slack.md)). It starts empty, so channels that allow writes without a preview ask again for runs that have read anything until an admin fills it in. Stop older workers before applying it; the existing grants cover the new column. To roll back, stop every replica of the newer build and run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0092_channel_action_outside.sql) with `psql -1` as the migration role. The exceptions are lost and the older binary goes back to its previous policy.
-
-### MCP discovery and thread routes (0040)
-
-Apply migration 0040 and reapply the runtime grants in **Prepare PostgreSQL** before starting the updated workers.
-
-Hoot keeps encrypted discovery metadata for up to 45 minutes. The cache is shared by workers for the same workspace, channel, grants, connection and installed revision. A gateway sign-in invalidates older discovery for that plugin. The host stores tool names, short descriptions, input field names, types, required flags, standard boolean annotations and supported schema constraints such as size and numeric limits. Rig registers up to 32 compatible remote operations on the next turn and restores direct tools on subsequent messages. Older records without schemas remain routing hints until the gateway lists the tools again. It excludes result content, input values, examples, defaults and selection IDs.
+Hoot keeps encrypted discovery metadata for up to 45 minutes. The cache is shared by workers for the same workspace, channel, grants, connection and installed revision. A gateway sign-in invalidates older discovery for that plugin. The host stores tool names, short descriptions, input field names, types, required flags, standard boolean annotations and supported schema constraints such as size and numeric limits. Rig registers up to 32 compatible remote operations on the next turn and restores direct tools on subsequent messages. It excludes result content, input values, examples, defaults and selection IDs.
 
 The separate encrypted route for a completed call contains only the dispatcher and remote tool names. Hoot loads up to six recent routes from that thread. Private receipts stay scoped to the requester. Expired or forgotten runs cannot supply context. Cached data helps the model select a route. A new run still needs fresh evidence for read-only passthrough and may need a new selection ID.
 
-Drain updated workers before applying `migrations/rollback/0040_mcp_discovery.sql`. Rolling back removes cached metadata and route history.
-
 For diagnostics, `plugin.discovery` reports failures to read or save metadata. `plugin.output` with `reason="max_length_reached"` indicates a possible clipped projection.
 
-### Scheduled thread replies (0041)
-
-Apply migration 0041 and reapply the runtime grants in **Prepare PostgreSQL**. Upgrade all workers together before creating schedules so every worker enforces read-only turns.
+## Scheduled thread replies
 
 Workers poll PostgreSQL alongside the normal queue. No cron process or new Slack scope is required. The pending prompt is encrypted with the workspace key. Proposals and active runs follow the regular queue retention rules. A due prompt becomes a normal queued turn in the same transaction that consumes the schedule. If Hoot is offline, a wake can catch up for up to 24 hours. Check `schedule.wake` for the queued count. Zero means the scheduled turn was no longer eligible.
 
-Drain pending schedules and scheduled deliveries before running `migrations/rollback/0041_thread_wakes.sql` in a transaction.
+## Slack native status and live plans
 
-### Slack native status and live plans (0048)
+`queue_plans` stores one encrypted latest progress snapshot per logical request plus metadata, revisions, the Slack plan message timestamp and bounded retry fields. The snapshot content is authenticated encryption; task labels are not stored in plaintext. `slack_thread_status` stores only the latest lifecycle state per thread so replicas serialize transitions. Plans follow the originating queue run's expiry and are removed by normal queue cleanup. The plan messages use `chat:write`. If Slack denies the native status scope, the working reaction uses `reactions:write`; see [the Slack setup guide](slack.md). Optional native Stop requires subscribing to the `agent_session_stopped` event; without that subscription Slack shows a noninteractive indicator and Hoot retains ordinary text Stop.
 
-Apply migration 0048 and reapply the runtime grants in **Prepare PostgreSQL** before starting workers that publish native Slack agent-session status or editable plan checklists.
+## Channel behavior, guidance and locks
 
-`queue_plans` stores one encrypted latest progress snapshot per logical request plus metadata, revisions, the Slack plan message timestamp and bounded retry fields. The snapshot content is authenticated encryption; task labels are not stored in plaintext. `slack_thread_status` stores only the latest lifecycle state per thread so replicas serialize transitions. Plans follow the originating queue run's expiry and are removed by normal queue cleanup. The plan messages use `chat:write`. If Slack denies the native status scope, the working reaction uses `reactions:write`; see [the Slack setup guide](slack.md). Optional native Stop requires subscribing to the `agent_session_stopped` event; without that subscription Slack shows a noninteractive indicator and Hoot retains ordinary text Stop. Drain pending plan deliveries before running `migrations/rollback/0048_slack_plans.sql`; rolling back discards encrypted checklist rows and status serialization rows without changing final answer receipts.
-
-### Channel behavior, guidance and locks (0047)
-
-Apply additive migration 0047 with `hoot migrate` before starting the updated binary. It adds the behavior revision, sleeping Smart idle clock, per-field member-edit locks, encrypted channel instructions and workspace guidance, plus the content-free `channel_behavior_audit` table. Existing channel rows keep admin-only member-edit locks during the upgrade; newly activated channels start unlocked with that policy shown during setup. Reapply the runtime grants in **Prepare PostgreSQL** as the schema owner.
+Each channel has a behavior revision, a sleeping Smart idle clock, per-field member-edit locks and encrypted channel instructions. The workspace has encrypted guidance. Changes are audited in the content-free `channel_behavior_audit` table. Newly activated channels start with member edits unlocked, and setup shows that policy.
 
 Instructions and workspace guidance use the existing workspace encryption key and key ID with authenticated encryption. Raw tables, audit rows, queue proposals and logs contain ciphertext or changed field names, never instruction text. Keep backups and the key protected together. Changing the key without re-encrypting makes guidance unreadable.
 
-**Rolling upgrade and rollback.** Apply 0047 first, then start all replicas on the new release. Older replicas may ignore the new rows and keep using legacy reply modes; drain queued turns and pending approvals before switching traffic if all replicas must agree on new modes. To roll back, stop newer replicas, back up PostgreSQL, and run [the 0047 rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0047_channel_behavior.sql) with `psql -v ON_ERROR_STOP=1 -1 -f` as the migration role before starting the older binary. The rollback maps sleeping Smart and every-conversation channels back to legacy Smart settings and removes encrypted guidance. Restore from backup if you need to retain the new tables. Restricted service grants for tables introduced after 0016 remain additive; no provider-specific migration is required for installed plugins or hosted MCP apps.
+## Optional outbound destination restrictions
 
-### Optional outbound destination restrictions (0049)
-
-Migration 0049 adds workspace and channel network rule tables plus content-free policy audit rows. An empty workspace rule set leaves approved plugin behavior unchanged. Migration 0053 adds an explicit **Block all app requests** mode per channel. It does not reinterpret existing rows: empty channel rules inherit workspace policy; nonempty rules allow only selected destinations within that policy. Destinations are exact HTTPS origins declared by plugin operations. Documentation links are not network grants.
-
-Apply 0049 with `hoot migrate` and reapply the runtime grants in **Prepare PostgreSQL**.
-
-Apply migration 0053 with all older replicas stopped; it needs no new runtime table grants. Do not roll back to an older binary while any channel uses Block all: the old binary would inherit workspace rules instead of enforcing the block. Replace those controls with an equivalent restriction before rolling back. `migrations/rollback/0053_channel_network_modes.sql` refuses to run while a channel uses Block all.
+Admins can restrict outbound destinations with workspace and channel network rules. Policy changes write content-free audit rows. An empty workspace rule set leaves approved plugin behavior unchanged. A channel can also use **Block all app requests**. Otherwise empty channel rules inherit workspace policy; nonempty rules allow only selected destinations within that policy. Destinations are exact HTTPS origins declared by plugin operations. Documentation links are not network grants. Removing restrictions returns to the approved plugin ceiling; it never expands beyond reviewed grants and origins.
 
 The broker checks the actual outbound origin before every send and allowed text redirect hop, including retries and hosted MCP, against live rules. OAuth sign-in and installation traffic stay separate and continue to use their existing reviewed destinations. Admin previews show affected plugins and channels; committing requires the current policy revision, so a stale preview cannot overwrite a newer change. Audit rows contain only fixed outcomes/reasons, actor, revision and safe references, never URLs or payloads.
 
-To roll back, stop newer replicas and run [the 0049 rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0049_channel_network_policy.sql) with `psql -v ON_ERROR_STOP=1 -1 -f` as the migration role before starting the older binary. Removing restrictions returns to the approved plugin ceiling; it never expands beyond reviewed grants and origins.
+## Paws notifications
 
-Migration 0054 adds short-lived Paws login attempts and encrypted personal grants. Reapply the runtime grants in **Prepare PostgreSQL** after migrating. Stop newer Hoot replicas before running `migrations/rollback/0054_paws_member_links.sql`; rolling it back removes Hoot's local personal links. Revoke any remaining grants in Paws if retiring the integration. Migration 0099 drops these tables again; see **Upgrading to notification-only Paws (0099)** below.
+Paws notifications are optional. Hoot keeps notification receipts and the originating request of each verified Linear hand-off.
 
-Migration 0056 adds optional Paws notification receipts and local originating request bindings. Reapply the runtime grants in **Prepare PostgreSQL** after migrating. Configure the webhook by following `extensions/paws/README.md`. To roll back, disable the sender subscription and stop newer Hoot replicas before running `migrations/rollback/0056_paws_webhooks.sql`. Pending notices are discarded by rollback; no issues or personal links are deleted. Migration 0099 drops `paws_notification_origins` with the direct Paws path; `paws_notification_events` stays for paired notifications.
+Verified Linear-first handoffs have a local return path, pinned to the notification binding and the personal grant. Recording a verified origin needs INSERT and the idempotent conflict update on `issue_id`, which the runtime grant block above includes. A signed event without a matching local origin does not contact Slack. A matched event can send a private status and a link back to the original Slack thread, but never issue or PR contents. Reordered events that say a question has already been answered suppress a later notification for that same question.
 
-Migration 0058 creates the local return path for verified Linear-first handoffs. Migration 0077 adds the binding and personal-grant pins used by the production origin writer. Reapply the runtime grants in **Prepare PostgreSQL** after migrating; recording a verified origin needs INSERT and the idempotent conflict update on `issue_id`. A signed event without a matching local origin does not contact Slack. A matched event can send a private status and a link back to the original Slack thread, but never issue or PR contents. Reordered events that say a question has already been answered suppress a later notification for that same question. Stop newer Hoot replicas before running `migrations/rollback/0058_linear_paws_notification_origins.sql`. The rollback discards local Linear-origin bindings and answer receipts, not Linear issues or Slack posts.
+From Connections → Paws → Paws notifications, an admin pastes a short-lived code issued under Paws Workspace → Webhooks. The host sends it only to the exact HTTPS origin already approved for the installed Paws app. No Paws runtime credential is used. The generated signing key is encrypted before Paws challenges the callback. Signed runtime events are retried by Paws while the binding is pending. Manage rotation and disconnection in Paws; Hoot does not yet manage those actions. See [the staging walkthrough](https://github.com/pmdroid/hoot/blob/main/docs/hoot-paws-notification-staging.md).
 
-Migration 0060 adds optional host-owned Paws webhook setup. Reapply the runtime grants in **Prepare PostgreSQL** after migrating. From Connections → Paws → Paws notifications, an admin pastes a short-lived code issued under Paws Workspace → Webhooks. The host sends it only to the exact HTTPS origin already approved for the installed Paws app. No Paws runtime credential is used. The generated signing key is encrypted before Paws challenges the callback. Signed runtime events are retried by Paws while the binding is pending. Hoot no longer reads environment settings for this receiver; see **Removing environment-configured Paws webhooks** below. Manage rotation and disconnection in Paws; Hoot does not yet manage those actions. See [the staging walkthrough](https://github.com/pmdroid/hoot/blob/main/docs/hoot-paws-notification-staging.md). Stop newer replicas and disable the sender in Paws before rolling back 0060; the rollback removes the local signing key, not the remote Paws subscription.
+## Private plugin choices
 
-Migration 0061 extends the existing paused-run receipt with requester-private choices.
-It needs no new runtime table grants. Interactive choices use the same Slack DM scopes as private approvals (`im:write` and `chat:write`). Hoot posts one durable DM, binds its receipt to the original run, and resumes only from the requester’s selection. If private DM delivery cannot be attempted, Hoot can show the choice labels in a requester-only notice. An uncertain send is never repeated.
-Stop newer replicas before `migrations/rollback/0061_structured_plugin_choices.sql`; the
-rollback cancels pending choices and preserves ordinary URL sign-in continuations.
+A paused run can ask its requester to choose privately. Interactive choices use the same Slack DM scopes as private approvals (`im:write` and `chat:write`). Hoot posts one durable DM, binds its receipt to the original run, and resumes only from the requester’s selection. If private DM delivery cannot be attempted, Hoot can show the choice labels in a requester-only notice. An uncertain send is never repeated.
 
+## Native MCP follow-up tool suggestions
 
-### Upgrading to notification-only Paws (0099)
-
-Paws archive 1.8.0 only configures signed notifications, and work reaches Paws through the Linear app. This release removes the older direct Paws path: creating Paws issues with a member-linked Paws account from archive 1.7.0 and older, the Paws account link pages, and the notifications for issues created that way. Migration 0099 drops `paws_link_attempts`, `paws_member_grants`, `paws_notification_origins` and the `paws_ticket` column of `dashboard_login`. The stored personal Paws grants are deleted for good. Revoke Hoot's grants in Paws if you no longer need them.
-
-Before upgrading Hoot, upgrade the Paws app to the 1.8.0 archive as `extensions/paws/README.md` describes, and connect notifications with a new setup code. The new release refuses to install an older Paws archive, and it does not start while one is enabled. If startup reports that Paws archives before 1.8.0 are no longer supported, disable the app with **hoot plugins** (`{"action":"disable","plugin":"paws","actor":"operator","expected":<revision>}`), start Hoot, then install the 1.8.0 archive as an update in **Apps** and enable it.
-
-Stop older replicas before running `hoot migrate`; they still write the dropped column at sign-in. Reapply the runtime grants in **Prepare PostgreSQL**, which no longer name the dropped tables. To roll back, stop newer replicas and run `migrations/rollback/0099_drop_direct_paws_links.sql` with `psql -v ON_ERROR_STOP=1 -1 -f` as the migration role before starting the older binary, then reapply that binary's runtime grants. The rollback recreates the tables empty; members link their Paws accounts again on the older build.
-
-### Removing environment-configured Paws webhooks
-
-This release removes the Paws notification receiver that Hoot configured from `HOOT_PAWS_WEBHOOK_SUBSCRIPTION`, `HOOT_PAWS_WEBHOOK_WORKSPACE`, `HOOT_PAWS_WEBHOOK_PROJECT`, `HOOT_PAWS_WEBHOOK_ORIGIN` and `HOOT_PAWS_WEBHOOK_KEY_FILE`, and the unpaired callback `/api/integrations/paws/v1/webhooks` that it served. Paws notifications now come only through a webhook paired in **Connections → Paws → Paws notifications**. No migration is needed.
-
-If your deployment sets those variables, pair the webhook in the dashboard before upgrading, or notices that Paws sends to the old callback are lost. On the current release, remove the variables and restart Hoot, because the dashboard refuses to pair while they are set. Then paste a new setup code from Paws Workspace → Webhooks, disable the old subscription in Paws, and delete the signing key file. The upgraded release ignores the variables and logs a `startup.paws_webhook` warning that names any that are still set. To roll back, an older binary reads the variables again; leave them unset there to keep the paired receiver.
-
-### Native MCP follow-up tool suggestions
-
-Migration 0082 keeps up to three hashes of tools used per authorized native read
+Hoot keeps up to three hashes of tools used per authorized native read
 run. A follow-up keeps up to four slots inside the existing discovery limit for
 prior tools: native reads from the same requester and exact reviewed connection,
 and installed MCP routes that the host recorded in the same thread. Hoot only
@@ -947,5 +857,4 @@ pass the current run's full read checks. The hint cannot execute the tool by its
 The runtime grant block above includes the two optional function privileges for
 this hint. Omit or revoke those two privileges on the runtime role to keep
 ordinary BM25 discovery only. Do not grant additional direct table access for this
-feature. Rollback 0082 discards only ranking hints, not approved connections,
-answers or delivery receipts.
+feature.

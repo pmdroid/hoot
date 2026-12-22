@@ -206,5 +206,5 @@ failing on a large read:
 - It does not change an existing approval. Revoke and approve again to add or
   change a policy.
 - It is not a parser for each provider's query language. Pin structured
-  arguments where the tool has them, and test denials in staging as the
-  [cutover checklist](native-mcp-cutover.md) describes.
+  arguments where the tool has them, and test denials in staging
+  before you switch over.
