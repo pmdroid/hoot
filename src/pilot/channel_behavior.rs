@@ -715,11 +715,15 @@ async fn sleeping_smart_and_every_conversation_admission(db: PgPool) -> Result<(
 #[ignore = "requires disposable PostgreSQL"]
 async fn network_restrictions_preview_version_intersection_and_access(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
-    p.connected().await?;
+    sqlx::query("INSERT INTO native_mcp_connections(team_id,generation,id,revision,display_name,endpoint,auth)
+                 VALUES('T1',1,$1,1,'Network fixture','https://mcp.fixture.example/tools','{\"kind\":\"none\"}')")
+        .bind(uuid::Uuid::new_v4())
+        .execute(&p.app.db)
+        .await?;
     let u1 = auth::test_headers(&p.app, "U1").await;
     let u2 = auth::test_headers(&p.app, "U2").await;
     let workspace_allows_api =
-        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://sentry.io").await?;
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.github.com").await?;
     assert!(
         workspace_allows_api,
         "no restrictions preserves approved behavior"
@@ -743,7 +747,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
         &u1,
         Method::POST,
         "/api/workspace/network",
-        Some(json!({"revision": 1, "origins": ["https://sentry.io:8443"]})),
+        Some(json!({"revision": 1, "origins": ["https://api.github.com:8443"]})),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_port}");
@@ -753,7 +757,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
         &u1,
         Method::POST,
         "/api/workspace/network/preview",
-        Some(json!({"revision": 1, "origins": ["https://mcp.sentry.dev"]})),
+        Some(json!({"revision": 1, "origins": ["https://mcp.fixture.example"]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{preview}");
@@ -764,7 +768,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
             .as_array()
             .unwrap()
             .iter()
-            .any(|p| p["plugin"] == "sentry")
+            .any(|p| p["plugin"] == "github")
     );
     assert!(
         preview["affected_channels"]
@@ -774,7 +778,8 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
             .any(|c| c["id"] == "C1")
     );
     assert!(
-        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.github.com").await?,
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://other.fixture.example")
+            .await?,
         "preview must not persist"
     );
     // Commit workspace restriction; unrelated approved origins become denied.
@@ -783,17 +788,19 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
         &u1,
         Method::POST,
         "/api/workspace/network",
-        Some(json!({"revision": 1, "origins": ["https://sentry.io", "https://mcp.sentry.dev"]})),
+        Some(json!({"revision": 1, "origins": ["https://api.github.com", "https://mcp.fixture.example"]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{workspace}");
     assert_eq!(workspace["revision"], 2);
     assert_eq!(workspace["restricted"], true);
     assert!(
-        !crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.github.com").await?
+        !crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://other.fixture.example")
+            .await?
     );
     assert!(
-        !crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://sentry.io:8443").await?
+        !crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.github.com:8443")
+            .await?
     );
     // Channel restriction intersects workspace; channel deny wins.
     let (status, channel, _) = call(
@@ -801,14 +808,17 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
         &u1,
         Method::POST,
         "/api/channels/C1/network",
-        Some(json!({"revision": 1, "origins": ["https://mcp.sentry.dev"]})),
+        Some(json!({"revision": 1, "origins": ["https://mcp.fixture.example"]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{channel}");
     assert_eq!(channel["revision"], 2);
-    assert!(!crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://sentry.io").await?);
     assert!(
-        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://mcp.sentry.dev").await?
+        !crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.github.com").await?
+    );
+    assert!(
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://mcp.fixture.example")
+            .await?
     );
     // Stale policy preview cannot commit.
     let (status, stale, _) = call(
@@ -826,8 +836,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
         call(&p.app, &u2, Method::GET, "/api/channels/C1/access", None).await;
     assert_eq!(status, StatusCode::OK, "{member_view}");
     let member_dest = member_view["destinations"].as_array().unwrap();
-    assert!(member_dest.iter().any(|d| d["host"] == "mcp.sentry.dev"));
-    assert!(member_dest.iter().all(|d| d["host"] != "sentry.io"));
+    assert!(member_dest.iter().all(|d| d["host"] != "api.github.com"));
     assert_eq!(member_view["policy"]["channel"]["restricted"], true);
     assert_eq!(member_view["policy"]["workspace"]["restricted"], true);
     let (status, admin_view, _) =
@@ -837,7 +846,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
         .as_array()
         .unwrap()
         .iter()
-        .find(|d| d["host"] == "sentry.io")
+        .find(|d| d["host"] == "api.github.com")
         .expect("admin sees denied destination");
     assert_eq!(denied["policy"]["allowed"], false);
     assert!(
@@ -857,7 +866,9 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{cleared_channel}");
-    assert!(crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://sentry.io").await?);
+    assert!(
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.github.com").await?
+    );
     let (status, cleared_workspace, _) = call(
         &p.app,
         &u1,
@@ -868,7 +879,8 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
     .await;
     assert_eq!(status, StatusCode::OK, "{cleared_workspace}");
     assert!(
-        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.github.com").await?
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://other.fixture.example")
+            .await?
     );
     let audits: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM network_policy_audit WHERE team_id='T1' AND outcome='updated'",
@@ -910,15 +922,17 @@ async fn network_restrictions_channel_modes_preview_save_and_restart(db: PgPool)
             .as_array()
             .unwrap()
             .iter()
-            .any(|origin| origin == "https://sentry.io")
+            .any(|origin| origin == "https://api.github.com")
     );
-    assert!(crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://sentry.io").await?);
+    assert!(
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.github.com").await?
+    );
     let (status, data, _) = call(
         &p.app,
         &admin,
         Method::POST,
         workspace,
-        Some(json!({"revision":1,"origins":["https://sentry.io"]})),
+        Some(json!({"revision":1,"origins":["https://api.github.com"]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{data}");
@@ -926,9 +940,9 @@ async fn network_restrictions_channel_modes_preview_save_and_restart(db: PgPool)
     assert_eq!(status, StatusCode::CONFLICT, "{data}");
     for invalid in [
         json!({"revision":1,"mode":"allowlist","origins":[]}),
-        json!({"revision":1,"mode":"block_all","origins":["https://sentry.io"]}),
-        json!({"revision":1,"mode":"allowlist","origins":["https://mcp.sentry.dev"]}),
-        json!({"revision":1,"mode":"allowlist","origins":["https://sentry.io/issues"]}),
+        json!({"revision":1,"mode":"block_all","origins":["https://api.github.com"]}),
+        json!({"revision":1,"mode":"allowlist","origins":["https://mcp.fixture.example"]}),
+        json!({"revision":1,"mode":"allowlist","origins":["https://api.github.com/issues"]}),
     ] {
         let (status, data, _) = call(&p.app, &admin, Method::POST, channel, Some(invalid)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{data}");
@@ -944,10 +958,14 @@ async fn network_restrictions_channel_modes_preview_save_and_restart(db: PgPool)
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(saved["revision"], 2);
     assert_eq!(saved["effective_origins"], json!([]));
-    assert_eq!(saved["available_origins"], json!(["https://sentry.io"]));
+    assert_eq!(
+        saved["available_origins"],
+        json!(["https://api.github.com"])
+    );
     let restarted = App::new(p.app.db.clone(), fixtures::config())?;
     assert!(
-        !crate::channels::network_allowed(&restarted, "T1", 1, "C1", "https://sentry.io").await?
+        !crate::channels::network_allowed(&restarted, "T1", 1, "C1", "https://api.github.com")
+            .await?
     );
     let (status, view, _) = call(
         &p.app,
@@ -980,10 +998,11 @@ async fn network_restrictions_channel_modes_preview_save_and_restart(db: PgPool)
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(saved["mode"], "inherit");
     assert!(
-        crate::channels::network_allowed(&restarted, "T1", 1, "C1", "https://sentry.io").await?
+        crate::channels::network_allowed(&restarted, "T1", 1, "C1", "https://api.github.com")
+            .await?
     );
     assert!(
-        !crate::channels::network_allowed(&restarted, "T1", 1, "C1", "https://mcp.sentry.dev")
+        !crate::channels::network_allowed(&restarted, "T1", 1, "C1", "https://mcp.fixture.example")
             .await?
     );
     Ok(())
