@@ -2,10 +2,6 @@
 //! confirmation, forgetting and checkpoint publication across replicas.
 use crate::{App, Job, Turn};
 use anyhow::{Result, anyhow, ensure};
-use chacha20poly1305::{
-    XChaCha20Poly1305, XNonce,
-    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
-};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
@@ -24,6 +20,7 @@ macro_rules! authorized {
 }
 
 pub(crate) mod project;
+pub(crate) mod rekey;
 #[derive(Clone, Serialize, FromRow, PartialEq)]
 struct Scope {
     team_id: String,
@@ -62,42 +59,80 @@ impl Scope {
     }
 
     fn requester(&self, app: &App, actor: &str) -> Result<Value> {
-        use hmac::{Hmac, Mac};
-        let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&app.config.key)?;
-        mac.update(&self.aad(app, ("requester", actor))?);
+        use hmac::Mac;
+        // A stored audience is a lookup identifier, so it is derived from the
+        // index key and its ID. Both stay the same across a key rotation.
+        let index = app.config.index_key();
+        let mut mac = index.mac();
+        mac.update(&self.aad_for(index.id(), ("requester", actor))?);
         self.restricted(&format!("{:x}", mac.finalize().into_bytes()))
     }
 
+    /// Associated data for a value sealed under the current key.
     fn aad(&self, app: &App, identity: impl Serialize) -> Result<Vec<u8>> {
+        self.aad_for(&app.config.key_id, identity)
+    }
+
+    fn aad_for(&self, key_id: &str, identity: impl Serialize) -> Result<Vec<u8>> {
         Ok(serde_json::to_vec(&(
             "hoot/thread/v1",
-            &app.config.key_id,
+            key_id,
             self,
             identity,
         ))?)
     }
+
+    /// Open a value whose associated data names the key that sealed it and
+    /// say which key that was. No key ID is stored, so the current key is
+    /// tried first, then older keys in order.
+    fn open_with<'a>(
+        &self,
+        config: &'a crate::Config,
+        identity: impl Serialize,
+        sealed: &[u8],
+    ) -> Result<(&'a str, Zeroizing<Vec<u8>>)> {
+        ensure!(sealed.len() >= 24, "invalid history");
+        for key in config.opening_keys() {
+            if let Some(bytes) = key.open_joined(&self.aad_for(key.id(), &identity)?, sealed) {
+                return Ok((key.id(), bytes));
+            }
+        }
+        Err(anyhow!("history authentication failed"))
+    }
+
+    fn open(
+        &self,
+        app: &App,
+        identity: impl Serialize,
+        sealed: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        Ok(self.open_with(&app.config, identity, sealed)?.1)
+    }
 }
 
 pub(super) fn seal(app: &App, aad: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
-    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
-    let mut sealed = nonce.to_vec();
-    sealed.extend(
-        XChaCha20Poly1305::new((&app.config.key).into())
-            .encrypt(&nonce, Payload { msg, aad })
-            .map_err(|_| anyhow!("history encryption failed"))?,
-    );
-    Ok(sealed)
+    app.config
+        .sealing_key()
+        .seal_joined(aad, msg)
+        .map_err(|_| anyhow!("history encryption failed"))
 }
 
+/// Open a value whose associated data does not name a key. Any configured key
+/// may have sealed it.
 pub(super) fn open(app: &App, aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    let (nonce, msg) = sealed
-        .split_at_checked(24)
-        .ok_or_else(|| anyhow!("invalid history"))?;
-    Ok(Zeroizing::new(
-        XChaCha20Poly1305::new((&app.config.key).into())
-            .decrypt(XNonce::from_slice(nonce), Payload { msg, aad })
-            .map_err(|_| anyhow!("history authentication failed"))?,
-    ))
+    Ok(open_with(&app.config, aad, sealed)?.1)
+}
+
+fn open_with<'a>(
+    config: &'a crate::Config,
+    aad: &[u8],
+    sealed: &[u8],
+) -> Result<(&'a str, Zeroizing<Vec<u8>>)> {
+    ensure!(sealed.len() >= 24, "invalid history");
+    config
+        .opening_keys()
+        .find_map(|key| Some((key.id(), key.open_joined(aad, sealed)?)))
+        .ok_or_else(|| anyhow!("history authentication failed"))
 }
 
 #[derive(FromRow)]
@@ -419,17 +454,14 @@ pub async fn read(
             .fetch_one(&mut *tx)
             .await?
     {
-        let aad = s.aad(
-            app,
-            (
-                "checkpoint",
-                state.history_version,
-                v,
-                through,
-                state.checkpoint_until,
-            ),
-        )?;
-        match open(app, &aad, &bytes) {
+        let identity = (
+            "checkpoint",
+            state.history_version,
+            v,
+            through,
+            state.checkpoint_until,
+        );
+        match s.open(app, identity, &bytes) {
             Ok(raw) => Some(Checkpoint {
                 through,
                 bytes: raw.to_vec(),
@@ -533,8 +565,7 @@ pub async fn read(
             access_scope: row.access_scope,
             ..s.clone()
         };
-        let aad = scope.aad(app, ("turn", row.run_id, row.seq, row.ts))?;
-        let bytes = open(app, &aad, &row.sealed)?;
+        let bytes = scope.open(app, ("turn", row.run_id, row.seq, row.ts), &row.sealed)?;
         if scope.access_scope == s.access_scope {
             return Ok(Some(serde_json::from_slice(&bytes)?));
         }

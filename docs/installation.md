@@ -323,11 +323,39 @@ The repository's `.env.example` lists every variable that configures the `hoot` 
 | `HOOT_ENCRYPTION_KEY` | Base64 encoding of 32 random bytes. Generate once with `openssl rand -base64 32` in a private terminal. |
 | `HOOT_ENCRYPTION_KEY_ID` | A stable label such as `v1` for that specific encryption key. |
 | `HOOT_AUDIT_RETENTION_DAYS` | Optional. Default `180`. Keep audit rows for 30–3650 days. Only an explicit `0` keeps them indefinitely. See Audit retention below. |
+| `HOOT_ENCRYPTION_PREVIOUS_KEYS` | Optional. Only while you rotate the encryption key: the keys that came before the current one, as comma-separated `ID:KEY` pairs. See **Rotate the encryption key**. |
+| `HOOT_ENCRYPTION_INDEX_KEY` | Optional. One `ID:KEY` pair: the key this installation started with. Required once you have rotated, and kept for good. See **Rotate the encryption key**. |
 | `HOOT_LOG` | Optional. Default `info`. See section 6, Read the logs. |
 | `HOOT_INSTANCE` | Optional replica name shown in every log line. Default `<hostname>-<pid>`. |
 | `HOOT_PLUGIN_SIGNATURES` | Optional JSON with the public keys trusted to sign plugin archives, per publisher. See the section Require signed plugin archives. An invalid value stops startup. |
 
-Store the encryption key and its ID in a secret manager, separately from database backups. Every restart must use the same key and ID to decrypt saved credentials. Restrict access to the service environment, database and backups.
+Store the encryption key and its ID in a secret manager, separately from database backups. Every restart must use the same key and ID to decrypt saved credentials, unless you are following the rotation steps below. Restrict access to the service environment, database and backups.
+
+### Rotate the encryption key
+
+Hoot seals every new value with the current key, `HOOT_ENCRYPTION_KEY`, and records `HOOT_ENCRYPTION_KEY_ID` beside it where the table has a column for it. A rotation adds a new current key, keeps the old one for opening until nothing depends on it, and then removes it. An installation that never rotates sets neither of the two optional variables and behaves as before.
+
+Key IDs may use up to 64 letters, digits, `.`, `_` and `-`. Use a new ID for every new key and never reuse an ID for a different key. Hoot accepts up to eight previous keys.
+
+1. Back up PostgreSQL. Generate a new key with `openssl rand -base64 32` and choose a new ID, for example `v2`.
+2. In the service environment of every replica set:
+   - `HOOT_ENCRYPTION_KEY` and `HOOT_ENCRYPTION_KEY_ID` to the new key and its ID.
+   - `HOOT_ENCRYPTION_PREVIOUS_KEYS` to the old pair, for example `v1:<old key>`. On a later rotation, put the newest of the old keys first.
+   - `HOOT_ENCRYPTION_INDEX_KEY` to the pair this installation started with, for example `v1:<first key>`. Set it at the first rotation and never change it afterwards.
+3. Run `hoot check`, then restart all replicas together. A replica that still runs with only the old key cannot open values the new replicas write. From here on new values use the new key and older values still open. To avoid restarting everything at once, first roll out the new pair in `HOOT_ENCRYPTION_PREVIOUS_KEYS` with the old key still current and `HOOT_ENCRYPTION_INDEX_KEY` set, so every replica can open both, and swap the two in a second rollout.
+4. With the same environment, but `MIGRATION_DATABASE_URL` in place of `DATABASE_URL`, run `hoot rekey --dry-run`. It changes nothing and prints, for every table, how many values are under each key ID. Then run `hoot rekey`. The service can keep running.
+5. Read the report. `hoot rekey` works in small batches and can be interrupted and run again at any time. Values the service was using at that moment are skipped and listed as still on the old key; run the command again until the line for rewritten tables says that no rows remain on an older key. The command exits with an error if a value does not open with any configured key. Such values are left unchanged; check that the previous keys and the index key are the right ones.
+6. Some values are short-lived and are not rewritten: pending sign-ins and setup tests (minutes to an hour), rendered visuals and pending approvals, plans and questions (up to a day). The report lists the counted ones under **left to expire**. Wait a day, then run `hoot rekey --dry-run` again and confirm that no table shows the old ID.
+7. Remove the old key from `HOOT_ENCRYPTION_PREVIOUS_KEYS`. Keep `HOOT_ENCRYPTION_INDEX_KEY`. Run `hoot check`, which fails if stored values still name a key ID that is no longer configured or if memory no longer opens, then restart all replicas. `hoot serve` logs the same findings as `startup.keys` warnings and keeps running.
+
+`hoot rekey` connects as the migration role because the runtime role cannot rewrite every table. It prints counts and key IDs only, never keys or stored values. Like `hoot migrate`, run it as a one-off command and keep `MIGRATION_DATABASE_URL` out of the running service.
+
+What to expect:
+
+- The index key is not used to seal anything after the rotation. Hoot derives the lookup identifiers of channel memory and of private thread history from the first key, and these identifiers cannot be recomputed from stored data. Without the index key Hoot would treat existing memory as empty. It therefore stays in the environment for the life of the installation and needs the same protection as the current key.
+- Tool lists that an admin approved for a hosted MCP server or a plugin are tied to the stored credential they were read with. After `hoot rekey` moves those credentials, review and approve the affected tool lists again in **Apps**.
+- `hoot rekey` only handles the current installation generation. Values of earlier generations are unreachable to the service and are left as they are.
+- To go back to the old key before step 7, make the old key and ID current again, list the new pair in `HOOT_ENCRYPTION_PREVIOUS_KEYS`, keep `HOOT_ENCRYPTION_INDEX_KEY`, restart all replicas and run `hoot rekey`. It moves the values written in the meantime back to the old key.
 
 If a reverse proxy terminates HTTPS, forward requests to the loopback address, preserve the browser's `Origin` and cookies, and pass through the Slack callback query. Disable logging of request bodies, callback queries and credentials. The service needs outbound TLS to Slack, OpenRouter and Sentry.
 

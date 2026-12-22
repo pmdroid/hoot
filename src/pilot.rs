@@ -22,6 +22,7 @@ mod plans;
 mod privileges;
 mod projects;
 mod queue_budgets;
+mod rekey;
 mod reviews;
 mod scenario;
 mod signals;

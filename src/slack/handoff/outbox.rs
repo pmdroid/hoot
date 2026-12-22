@@ -73,9 +73,8 @@ pub(crate) async fn echo(
 }
 
 fn decode(app: &App, id: Uuid, draft: &[u8]) -> Result<String> {
-    Ok(String::from_utf8(visuals::open(
+    Ok(String::from_utf8(visuals::open_unlabelled(
         &app.config,
-        &app.config.key_id,
         id,
         "handoff",
         draft,

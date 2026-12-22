@@ -19,7 +19,7 @@ pub(crate) mod manifest;
 mod mcp_skills;
 pub(crate) use mcp_skills::{review_current, reviewed_reads};
 mod reader;
-mod registration;
+pub(super) mod registration;
 mod shared;
 pub(crate) mod store;
 #[cfg(test)]

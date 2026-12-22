@@ -128,7 +128,7 @@ impl Binding {
     }
 }
 
-fn purpose(origin: &str, revision: i64) -> String {
+pub(crate) fn purpose(origin: &str, revision: i64) -> String {
     format!("paws:webhook:setup:{revision}:{origin}")
 }
 

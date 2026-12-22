@@ -14,7 +14,7 @@ use sqlx::{Postgres, Transaction};
 
 pub(crate) struct PgStore(pub App);
 
-fn purpose(connection: &str) -> anyhow::Result<String> {
+pub(super) fn purpose(connection: &str) -> anyhow::Result<String> {
     Ok(serde_json::to_string(&("plugin-grant/v1", connection))?)
 }
 

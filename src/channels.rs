@@ -231,8 +231,26 @@ fn workspace_guidance_id(team: &str, generation: i64) -> Uuid {
     stable_id(&format!("hoot/workspace-guidance/{team}/{generation}"))
 }
 
+/// The row ID and field that stored guidance is sealed under: a channel's, or
+/// the workspace's when no channel is given.
+pub(crate) fn guidance_binding(
+    config: &crate::Config,
+    channel: Option<&str>,
+) -> (Uuid, &'static str) {
+    match channel {
+        Some(channel) => (
+            guidance_id(&config.team_id, config.generation, channel),
+            "channel_instructions",
+        ),
+        None => (
+            workspace_guidance_id(&config.team_id, config.generation),
+            "workspace_instructions",
+        ),
+    }
+}
+
 fn open_text(app: &App, id: Uuid, field: &str, sealed: &[u8]) -> Option<String> {
-    let bytes = crate::visuals::open(&app.config, &app.config.key_id, id, field, sealed).ok()?;
+    let bytes = crate::visuals::open_unlabelled(&app.config, id, field, sealed).ok()?;
     String::from_utf8(bytes).ok()
 }
 fn seal_text(app: &App, id: Uuid, field: &str, text: &str) -> Result<Vec<u8>, ApiError> {
@@ -1844,9 +1862,8 @@ pub(crate) async fn slack_commit(
                 let sealed = URL_SAFE_NO_PAD
                     .decode(raw)
                     .map_err(|_| "Invalid pending guidance.".to_owned())?;
-                let bytes = crate::visuals::open(
+                let bytes = crate::visuals::open_unlabelled(
                     &app.config,
-                    &app.config.key_id,
                     origin_id,
                     "behavior_instructions",
                     &sealed,
@@ -1863,9 +1880,8 @@ pub(crate) async fn slack_commit(
             let sealed = URL_SAFE_NO_PAD
                 .decode(raw)
                 .map_err(|_| "Invalid pending guidance.".to_owned())?;
-            let bytes = crate::visuals::open(
+            let bytes = crate::visuals::open_unlabelled(
                 &app.config,
-                &app.config.key_id,
                 origin_id,
                 "behavior_instructions",
                 &sealed,

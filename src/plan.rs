@@ -295,7 +295,7 @@ fn seal(app: &App, id: Uuid, snapshot: &PlanSnapshot) -> Result<Vec<u8>> {
     crate::visuals::seal(&app.config, id, FIELD, &raw)
 }
 fn open(app: &App, id: Uuid, sealed: &[u8]) -> Result<PlanSnapshot> {
-    let raw = crate::visuals::open(&app.config, &app.config.key_id, id, FIELD, sealed)?;
+    let raw = crate::visuals::open_unlabelled(&app.config, id, FIELD, sealed)?;
     Ok(serde_json::from_slice(&raw)?)
 }
 

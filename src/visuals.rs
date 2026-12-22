@@ -9,10 +9,6 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chacha20poly1305::{
-    XChaCha20Poly1305, XNonce,
-    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
-};
 use rand::RngCore;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -412,36 +408,25 @@ fn caption(model_text: &str, title: &str) -> String {
     }
 }
 
-fn aad(config: &Config, id: Uuid, field: &str) -> Result<Vec<u8>> {
+fn aad(config: &Config, key_id: &str, id: Uuid, field: &str) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&(
         "hoot/visual/v1",
         &config.team_id,
         config.generation,
         id,
         field,
-        &config.key_id,
+        key_id,
     ))?)
 }
 
 /// Nonce followed by ciphertext, bound to this installation, row and field.
 pub(crate) fn seal(config: &Config, id: Uuid, field: &str, bytes: &[u8]) -> Result<Vec<u8>> {
-    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
-    let aad = aad(config, id, field)?;
-    let mut out = nonce.to_vec();
-    out.extend(
-        XChaCha20Poly1305::new((&config.key).into())
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: bytes,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| anyhow::anyhow!("visual encryption failed"))?,
-    );
-    Ok(out)
+    let key = config.sealing_key();
+    key.seal_joined(&aad(config, key.id(), id, field)?, bytes)
+        .map_err(|_| anyhow::anyhow!("visual encryption failed"))
 }
 
+/// Open a value whose row records the ID of the key that sealed it.
 pub(crate) fn open(
     config: &Config,
     key_id: &str,
@@ -449,25 +434,45 @@ pub(crate) fn open(
     field: &str,
     sealed: &[u8],
 ) -> Result<Vec<u8>> {
-    ensure!(key_id == config.key_id, "wrong visual key version");
+    let key = config.opening_key(key_id)?;
     ensure!(sealed.len() > 24, "invalid sealed visual");
-    let (nonce, ciphertext) = sealed.split_at(24);
-    let aad = aad(config, id, field)?;
-    XChaCha20Poly1305::new((&config.key).into())
-        .decrypt(
-            XNonce::from_slice(nonce),
-            Payload {
-                msg: ciphertext,
-                aad: &aad,
-            },
-        )
-        .map_err(|_| anyhow::anyhow!("visual authentication failed"))
+    key.open_joined(&aad(config, key_id, id, field)?, sealed)
+        .map(|bytes| bytes.to_vec())
+        .ok_or_else(|| anyhow::anyhow!("visual authentication failed"))
+}
+
+/// Open a value stored without a key ID and say which key opened it. The
+/// current key is tried first, then older keys in configured order. A wrong
+/// key fails authentication, so at most one can succeed.
+pub(crate) fn open_unlabelled_with<'a>(
+    config: &'a Config,
+    id: Uuid,
+    field: &str,
+    sealed: &[u8],
+) -> Result<(&'a str, Vec<u8>)> {
+    ensure!(sealed.len() > 24, "invalid sealed visual");
+    for key in config.opening_keys() {
+        if let Some(bytes) = key.open_joined(&aad(config, key.id(), id, field)?, sealed) {
+            return Ok((key.id(), bytes.to_vec()));
+        }
+    }
+    anyhow::bail!("visual authentication failed")
+}
+
+/// Open a value stored without a key ID.
+pub(crate) fn open_unlabelled(
+    config: &Config,
+    id: Uuid,
+    field: &str,
+    sealed: &[u8],
+) -> Result<Vec<u8>> {
+    open_unlabelled_with(config, id, field, sealed).map(|(_, bytes)| bytes)
 }
 
 /// 192 random bits. Unrelated to the row, the run or the Slack message.
 pub(crate) fn handle() -> String {
     let mut bytes = [0u8; 24];
-    OsRng.fill_bytes(&mut bytes);
+    chacha20poly1305::aead::OsRng.fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
 }
 

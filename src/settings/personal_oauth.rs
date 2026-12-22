@@ -10,7 +10,7 @@ use axum::{
 use chrono::Utc;
 use url::Url;
 
-const PROVIDER: &str = "linear";
+pub(super) const PROVIDER: &str = "linear";
 const AUTHORIZE: &str = "https://linear.app/oauth/authorize";
 const TOKEN: &str = "https://api.linear.app/oauth/token";
 const GRAPHQL: &str = "https://api.linear.app/graphql";
@@ -59,7 +59,7 @@ impl PersonalOAuthConfig {
         format!("{public_url}/auth/me/plugins/{PROVIDER}/callback")
     }
 
-    fn registration(&self, public_url: &str) -> anyhow::Result<String> {
+    pub(super) fn registration(&self, public_url: &str) -> anyhow::Result<String> {
         let descriptor = serde_json::to_string(&(
             "personal-oauth-user/v1",
             PROVIDER,
