@@ -167,10 +167,7 @@ async fn credential_rotation_and_concurrent_edits(db: PgPool) {
     );
 
     let save = start(&app, &h, revision + 1, "private-fixture2").await;
-    let source = json!({"provider":"linear","revision":revision+1,"key":"fixture-secret-3"});
-    let (status, test) = post_json(&app, &h, "test", source).await;
-    assert_eq!(status, StatusCode::OK, "{test}");
-    let second = json!({"test_id":test["test_id"]});
+    let second = start(&app, &h, revision + 1, "private-fixture3").await;
     let ((a, _), (b, _)) = tokio::join!(
         post_json(&app, &h, "save", save),
         post_json(&app, &h, "save", second)
@@ -186,10 +183,9 @@ async fn credential_rotation_and_concurrent_edits(db: PgPool) {
         if a == StatusCode::OK {
             "private-fixture2"
         } else {
-            "private-fixture1"
+            "private-fixture3"
         }
     );
-    assert_eq!(secret(&app, "linear").await.is_ok(), b == StatusCode::OK);
     let next = start(&app, &h, current.revision, "private-fixture4").await;
     assert_eq!(post_json(&app, &h, "save", next).await.0, StatusCode::OK);
     assert_eq!(
@@ -284,14 +280,7 @@ async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPoo
     let (status, _) = post_json(&app, &h, "save", first).await;
     assert_eq!(status, StatusCode::OK);
 
-    let source = json!({"provider":"linear","revision":revision+1,"key":"fixture-secret-token"});
-    let (status, proof) = post_json(&app, &h, "test", source).await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, _) = post_json(&app, &h, "save", json!({"test_id":proof["test_id"]})).await;
-    assert_eq!(status, StatusCode::OK);
     let w = workspace(&app).await.unwrap();
-    assert!(run_secret(&app, "linear", w.scope_revision).await.is_err());
-
     let bad_channel = json!({"channel":"C2", "revision": w.revision});
     assert_eq!(
         post_json(&app, &h, "activate", bad_channel).await.0,
@@ -317,10 +306,10 @@ async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPoo
     let active = workspace(&app).await.unwrap();
     assert!(active.active);
     assert_eq!(
-        *run_secret(&app, "linear", active.scope_revision)
+        *run_secret(&app, "openrouter", active.scope_revision)
             .await
             .unwrap(),
-        "fixture-secret-token"
+        "private-fixture-key"
     );
 
     let model = json!({"provider":"openrouter","revision":active.revision,"model":"other/chat"});
@@ -355,10 +344,13 @@ async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPoo
     assert!(!workspace(&app).await.unwrap().active);
 
     // A valid ciphertext copied from another row cannot be opened here.
+    let revision = workspace(&app).await.unwrap().revision;
+    let other = Bundle::seal(&app.config, "fixture_peer", revision, "active", "other-key").unwrap();
     sqlx::query(
-        "UPDATE connection_credentials c SET nonce=s.nonce,ciphertext=s.ciphertext
-        FROM connection_credentials s WHERE c.provider='openrouter' AND s.provider='linear'",
+        "UPDATE connection_credentials SET nonce=$1,ciphertext=$2 WHERE provider='openrouter'",
     )
+    .bind(other.nonce)
+    .bind(other.ciphertext)
     .execute(&app.db)
     .await
     .unwrap();

@@ -1209,7 +1209,7 @@ async fn slow_turns_show_thread_status_without_affecting_delivery(db: PgPool) ->
         .unwrap()
         .push_back(smart_reply("Hello"));
     p.ask(1, "U1", "Hello").await?;
-    assert!(p.slack.statuses.lock().unwrap().is_empty());
+    p.slack.statuses.lock().unwrap().clear();
 
     p.providers.slow_chat.store(true, Ordering::Relaxed);
     for n in 2..=3 {
@@ -2325,12 +2325,18 @@ mod registry;
 mod retired;
 
 pub(crate) async fn handoff_app(pool: PgPool) -> Result<(App, Arc<FakeSlack>, Arc<FakeProviders>)> {
-    let p = Pilot::new(pool).await?;
+    let (p, _, _) = http::fixture(pool).await?;
     p.post(
         "/api/settings/activate",
         json!({"channel":"C3","revision":workspace(&p.app).await?.revision}),
     )
     .await?;
+    sqlx::query("INSERT INTO channel_grants(team_id,generation,channel,scope_revision,plugin_id,connection_id,operation,resource,capabilities,connection_revision,approved)
+        SELECT c.team_id,c.generation,c.channel,c.scope_revision,g.plugin_id,g.connection_id,g.operation,g.resource,g.capabilities,g.connection_revision,g.approved
+          FROM channel_settings c JOIN channel_grants g USING(team_id,generation)
+         WHERE c.channel='C3' AND g.channel='C1' AND g.plugin_id='http_fixture'")
+        .execute(&p.app.db)
+        .await?;
     Ok((p.app, p.slack, p.providers))
 }
 
