@@ -256,7 +256,7 @@ async fn verify_issuer(
     if !store::Pg(app.clone()).allow_read(&who(&session)).await? {
         return Err(Error::Limited.into());
     }
-    let endpoint = review.registration.verified_endpoint(&app.http).await.map_err(|_| {
+    let endpoint = review.registration.verified_endpoint(&app.egress).await.map_err(|_| {
         ApiError::bad("Could not verify the issuer and registration endpoint. Review the plugin before registering a client.")
     })?;
     Ok(Json(serde_json::json!({"registration_endpoint":endpoint})))

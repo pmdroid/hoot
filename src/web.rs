@@ -211,7 +211,6 @@ pub fn router(app: App) -> Router {
         )
         .route("/docs/{name}", get(guide))
         .merge(auth::routes())
-        .merge(crate::paws_links::routes())
         .merge(crate::notification_setup::routes())
         .merge(crate::paws_webhooks::routes())
         .merge(crate::notes::dashboard::routes())

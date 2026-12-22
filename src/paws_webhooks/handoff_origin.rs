@@ -126,10 +126,7 @@ pub(super) async fn cleanup(app: &App) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn drain(app: &App, s: &Settings, binding: Option<uuid::Uuid>) -> Result<()> {
-    let Some(binding) = binding else {
-        return Ok(());
-    };
+pub(super) async fn drain(app: &App, s: &Settings, binding: uuid::Uuid) -> Result<()> {
     let cfg = &app.config;
     let mut tx = app.db.begin().await?;
     let row: Option<Notice> = sqlx::query_as(
@@ -150,9 +147,6 @@ pub(super) async fn drain(app: &App, s: &Settings, binding: Option<uuid::Uuid>) 
            AND o.expires_at>clock_timestamp()
            AND e.state='pending' AND e.expires_at>clock_timestamp() AND e.retry_at<=clock_timestamp()
            AND e.kind IN ('pull_request.ready','question.opened')
-           AND NOT EXISTS(SELECT 1 FROM paws_notification_origins p
-             WHERE p.team_id=e.team_id AND p.generation=e.generation AND p.subscription=e.subscription
-               AND p.issue_id=e.issue_id AND p.expires_at>clock_timestamp())
          ORDER BY e.expires_at,e.event_id LIMIT 1 FOR UPDATE OF e SKIP LOCKED",
     )
     .bind(&cfg.team_id).bind(cfg.generation).bind(&s.subscription).bind(s.scope_tag())
@@ -338,7 +332,7 @@ mod tests {
             send(&app, &s, binding, ready.clone()).await,
             StatusCode::ACCEPTED
         );
-        drain(&app, &s, Some(binding)).await.unwrap();
+        drain(&app, &s, binding).await.unwrap();
         assert!(slack.paws_notices.lock().unwrap().is_empty());
         record_linear_origin(&app, origin("123.000456"))
             .await
@@ -364,7 +358,7 @@ mod tests {
             StatusCode::ACCEPTED
         );
         for _ in 0..2 {
-            drain(&app, &s, Some(binding)).await.unwrap();
+            drain(&app, &s, binding).await.unwrap();
         }
         {
             let notices = slack.paws_notices.lock().unwrap();
@@ -379,7 +373,7 @@ mod tests {
                 StatusCode::ACCEPTED
             );
         }
-        drain(&app, &s, Some(binding)).await.unwrap();
+        drain(&app, &s, binding).await.unwrap();
         assert_eq!(slack.paws_notices.lock().unwrap().len(), 1);
         assert_eq!(
             send(
@@ -393,7 +387,7 @@ mod tests {
         );
         sqlx::query("UPDATE personal_plugin_grants SET grant_generation=8,key_id=NULL,nonce=NULL,ciphertext=NULL WHERE actor='U1'")
             .execute(&app.db).await.unwrap();
-        drain(&app, &s, Some(binding)).await.unwrap();
+        drain(&app, &s, binding).await.unwrap();
         assert_eq!(slack.paws_notices.lock().unwrap().len(), 1);
         assert!(
             record_linear_origin(&app, origin("123.000456"))
@@ -460,7 +454,7 @@ mod tests {
             async move {
                 let event = question("question.opened", id, PROJECT);
                 assert_eq!(send(app, s, binding, event).await, StatusCode::ACCEPTED);
-                drain(app, s, Some(binding)).await.unwrap();
+                drain(app, s, binding).await.unwrap();
             }
         };
 

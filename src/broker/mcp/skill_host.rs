@@ -121,7 +121,7 @@ impl ApprovedTransport for Client {
         let mut send = self
             .broker
             .http
-            .post(self.broker.wire(&self.target.url))
+            .post(self.broker.wire(&self.target.url)?)
             .timeout(self.target.timeout)
             .header("Accept", "application/json, text/event-stream")
             .header("MCP-Protocol-Version", "2026-07-28")

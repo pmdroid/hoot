@@ -66,28 +66,19 @@ fn set_cookie(response: &mut Response, name: &str, token: &str, seconds: u32) {
     );
 }
 
-#[derive(Default, Deserialize)]
-struct SlackLogin {
-    paws_ticket: Option<uuid::Uuid>,
-}
-
-async fn start(
-    State(app): State<App>,
-    Query(params): Query<SlackLogin>,
-) -> Result<Response, ApiError> {
+async fn start(State(app): State<App>) -> Result<Response, ApiError> {
     let cfg = &app.config;
     let browser = random_token();
     let state = random_token();
     let nonce = random_token();
     // Expired challenges and sessions are removed by `cleanup`, not here.
     sqlx::query(
-        "INSERT INTO dashboard_login(challenge, nonce, team_id, generation, paws_ticket) VALUES($1,$2,$3,$4,$5)",
+        "INSERT INTO dashboard_login(challenge, nonce, team_id, generation) VALUES($1,$2,$3,$4)",
     )
     .bind(digest(&browser, &state))
     .bind(&nonce)
     .bind(&cfg.team_id)
     .bind(cfg.generation)
-    .bind(params.paws_ticket)
     .execute(&app.db)
     .await?;
     let mut login =
@@ -296,15 +287,11 @@ async fn slack_member(app: &App, actor: &str, how: Membership) -> Result<Member,
     Ok(member)
 }
 
-async fn consume_login(
-    app: &App,
-    browser: &str,
-    state: &str,
-) -> Result<(String, Option<uuid::Uuid>), ApiError> {
+async fn consume_login(app: &App, browser: &str, state: &str) -> Result<String, ApiError> {
     let cfg = &app.config;
-    sqlx::query_as(
+    sqlx::query_scalar::<_, String>(
         "DELETE FROM dashboard_login
-        WHERE challenge=$1 AND team_id=$2 AND generation=$3 AND expires_at>now() RETURNING nonce,paws_ticket",
+        WHERE challenge=$1 AND team_id=$2 AND generation=$3 AND expires_at>now() RETURNING nonce",
     )
     .bind(digest(browser, state))
     .bind(&cfg.team_id)
@@ -328,9 +315,9 @@ async fn accept_login(
     browser: &str,
     params: Callback,
     old: Option<&str>,
-) -> Result<(String, Option<uuid::Uuid>), Refused> {
+) -> Result<String, Refused> {
     let state = params.state.ok_or(Refused::Unknown)?;
-    let (nonce, paws_ticket) = consume_login(app, browser, &state)
+    let nonce = consume_login(app, browser, &state)
         .await
         .map_err(|_| Refused::Unknown)?;
     let session = async {
@@ -339,10 +326,7 @@ async fn accept_login(
         live_member(app, &actor).await?;
         Ok::<_, ApiError>(create_session(app, &actor, &team, old).await?)
     };
-    match session.await {
-        Ok(raw) => Ok((raw, paws_ticket)),
-        Err(_) => Err(Refused::Attempt),
-    }
+    session.await.map_err(|_| Refused::Attempt)
 }
 
 /// Records a failed sign-in that began in this installation. The number of
@@ -408,12 +392,8 @@ async fn callback(
         None => Err(Refused::Unknown),
     };
     let mut response = match result {
-        Ok((raw, paws_ticket)) => {
-            let next = paws_ticket.map_or_else(
-                || "/".to_owned(),
-                |ticket| format!("/auth/paws/connect?ticket={ticket}"),
-            );
-            let mut r = Redirect::to(&next).into_response();
+        Ok(raw) => {
+            let mut r = Redirect::to("/").into_response();
             set_cookie(&mut r, SESSION_COOKIE, &raw, 3600);
             r
         }
@@ -502,12 +482,10 @@ const PUBLIC: &[&str] = &[
     "/docs",
     "/docs/{name}",
     "/auth/slack",
-    "/auth/paws/connect",
     "/api/session",
     "/api/logout",
     "/slack/events",
     "/slack/interactions",
-    "/api/integrations/paws/v1/webhooks",
     "/api/integrations/paws/v1/webhooks/{id}",
 ];
 
@@ -520,7 +498,6 @@ const PUBLIC: &[&str] = &[
 /// matched in [`public_route`].
 pub(crate) const CALLBACKS: &[&str] = &[
     "/auth/slack/callback",
-    "/auth/paws/callback",
     "/auth/github/callback",
     "/auth/me/plugins/{provider}/callback",
     "/auth/plugins/{plugin}/callback",
@@ -628,11 +605,6 @@ pub(crate) async fn member_session(
     let session = session(app, raw).await?.ok_or_else(ApiError::forbidden)?;
     live_member(app, &session.actor).await?;
     Ok(session)
-}
-
-pub(crate) fn member_csrf(headers: &HeaderMap) -> Result<String, ApiError> {
-    let raw = cookie(headers, SESSION_COOKIE).ok_or_else(ApiError::forbidden)?;
-    Ok(digest("csrf", raw))
 }
 
 async fn dashboard_session(
@@ -1044,9 +1016,7 @@ mod tests {
     #[ignore = "requires disposable PostgreSQL"]
     async fn login_challenges_are_bound_to_browser_and_single_use(pool: PgPool) {
         let app = fixtures::app(pool).await;
-        let r = start(State(app.clone()), Query(SlackLogin::default()))
-            .await
-            .unwrap();
+        let r = start(State(app.clone())).await.unwrap();
         let location = Url::parse(r.headers()[header::LOCATION].to_str().unwrap()).unwrap();
         let query = location
             .query_pairs()
@@ -1069,10 +1039,7 @@ mod tests {
         );
         assert!(consume_login(&app, browser, "foreign").await.is_err());
         assert_eq!(
-            consume_login(&app, browser, &query["state"])
-                .await
-                .unwrap()
-                .0,
+            consume_login(&app, browser, &query["state"]).await.unwrap(),
             query["nonce"]
         );
         assert!(consume_login(&app, browser, &query["state"]).await.is_err());
@@ -1352,17 +1319,13 @@ mod tests {
         .execute(&app.db)
         .await
         .unwrap();
-        start(State(app.clone()), Query(SlackLogin::default()))
-            .await
-            .unwrap();
+        start(State(app.clone())).await.unwrap();
         sqlx::query("UPDATE dashboard_login SET expires_at=now()-interval '1 minute'")
             .execute(&app.db)
             .await
             .unwrap();
         // Starting a sign-in adds its own challenge and removes nothing.
-        start(State(app.clone()), Query(SlackLogin::default()))
-            .await
-            .unwrap();
+        start(State(app.clone())).await.unwrap();
         assert_eq!(count(&app, ROWS).await, 22);
         cleanup(&app).await.unwrap();
         assert_eq!(count(&app, ROWS).await, 11);

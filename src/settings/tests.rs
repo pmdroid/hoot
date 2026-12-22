@@ -25,6 +25,7 @@ fn config() -> Config {
         github_app: None,
         mcp_reads: Default::default(),
         mcp_status: None,
+        plugin_signatures: Default::default(),
         github_client: None,
         client_secret: String::new(),
         public_url: "https://example.org".into(),

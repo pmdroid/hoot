@@ -28,7 +28,8 @@ pub(super) async fn check(v: &Version, data: &Value) -> Result<Option<Arc<broker
     if v.source == "embedded" {
         return Ok(None);
     }
-    let approvals = broker::policy::parse(&v.approval.to_string())?;
+    ensure!(!retired_paws(data), RETIRED_PAWS);
+    let approvals = broker::policy::parse(&v.access_approval().to_string())?;
     let manifest = broker::manifest::parse(&data["manifest.json"]["access"].to_string())?;
     let access = broker::Registry::new(manifest, &approvals);
     let declaration = access.get(&v.plugin_id)?;

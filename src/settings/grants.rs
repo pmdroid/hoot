@@ -381,7 +381,7 @@ pub(super) async fn test_keys(
     let broker = Broker::new(
         broker::Registry::bundled(),
         std::sync::Arc::new(PgStore(app.clone())),
-        app.http.clone(),
+        app.egress.clone(),
     )
     .scoped(&json!({"site":site}))
     .paired(plugin, key)?;
@@ -536,17 +536,6 @@ pub(crate) async fn fixture_fields(app: &App, plugin: &str, revision: i64) -> an
     vault::replace(app, &mut tx, plugin, "shared", revision, &fields).await?;
     tx.commit().await?;
     Ok(())
-}
-
-pub(crate) async fn paws_service_fields(
-    app: &App,
-    revision: i64,
-) -> anyhow::Result<crate::broker::store::Fields> {
-    let record = super::vault::load(app, crate::broker::paws::PLUGIN, crate::broker::SHARED)
-        .await?
-        .filter(|r| r.revision == revision)
-        .context("Paws connection changed")?;
-    Ok(record.fields)
 }
 
 #[cfg(test)]

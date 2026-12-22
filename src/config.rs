@@ -140,6 +140,8 @@ fn slack_transport_requires_only_its_own_secret() {
 pub struct Config {
     pub(crate) mcp_reads: crate::broker::mcp::reads::Policy,
     pub(crate) mcp_status: Option<crate::worker::resume::Status>,
+    /// Public keys trusted to sign plugin archives, by publisher.
+    pub(crate) plugin_signatures: crate::registry::signature::Policy,
     pub threads: Threads,
     pub(crate) audit_days: i32,
     pub limits: crate::limits::Policy,
@@ -235,6 +237,10 @@ impl Config {
                 &env::var("HOOT_MCP_READS").unwrap_or_else(|_| "{}".into()),
             )?,
             mcp_status: crate::worker::resume::Status::from_env()?,
+            plugin_signatures: crate::registry::signature::parse(
+                &env::var("HOOT_PLUGIN_SIGNATURES").unwrap_or_else(|_| "{}".into()),
+            )
+            .context("Invalid HOOT_PLUGIN_SIGNATURES")?,
             github_client: match (
                 env::var_os("GITHUB_CLIENT_ID"),
                 env::var_os("GITHUB_CLIENT_SECRET"),

@@ -28,6 +28,9 @@ mod process {
     pub(super) fn invoke(_: &str, _: Option<&[u8]>, _: &AtomicBool) -> Result<String> {
         anyhow::bail!("plugin isolation unavailable")
     }
+    pub(super) fn status() -> Result<Isolation> {
+        anyhow::bail!("plugin isolation unavailable")
+    }
 }
 pub use process::worker as plugin_worker;
 
@@ -158,6 +161,106 @@ fn wait_slot(slots: &'static Semaphore, limit: Duration) -> Option<SemaphorePerm
             return None;
         }
         std::thread::park_timeout(left);
+    }
+}
+
+/// The optional kernel layers around a plugin worker, as a freshly jailed
+/// worker on this host reported them. The syscall filter is not listed: a
+/// worker never runs without it. A layer is missing only where the kernel or
+/// the container does not offer it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Isolation {
+    /// The Landlock ABI enforced with every access denied, or 0 without it.
+    pub landlock: u8,
+    /// A user namespace of its own, in which the worker is nobody.
+    pub user_namespace: bool,
+    /// A network namespace of its own, with no interface that is up.
+    pub network_namespace: bool,
+    /// An IPC namespace of its own.
+    pub ipc_namespace: bool,
+    /// A UTS namespace of its own.
+    pub uts_namespace: bool,
+    /// The kernel itself refuses executable memory, besides the filter.
+    pub exec_lock: bool,
+}
+
+impl Isolation {
+    fn layers(&self) -> [(&'static str, bool); 6] {
+        [
+            ("landlock", self.landlock > 0),
+            ("user_namespace", self.user_namespace),
+            ("network_namespace", self.network_namespace),
+            ("ipc_namespace", self.ipc_namespace),
+            ("uts_namespace", self.uts_namespace),
+            ("exec_lock", self.exec_lock),
+        ]
+    }
+
+    /// Fixed names of the layers this host does not apply.
+    pub fn missing(&self) -> Vec<&'static str> {
+        let missing = self.layers().into_iter().filter(|(_, on)| !on);
+        missing.map(|(name, _)| name).collect()
+    }
+}
+
+/// One line for an operator: the active layers, then the missing ones.
+impl std::fmt::Display for Isolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("seccomp")?;
+        for (name, _) in self.layers().into_iter().filter(|(_, on)| *on) {
+            write!(f, ", {name}")?;
+            if name == "landlock" {
+                write!(f, " (ABI {})", self.landlock)?;
+            }
+        }
+        match self.missing().as_slice() {
+            [] => Ok(()),
+            missing => write!(f, "; not available on this host: {}", missing.join(", ")),
+        }
+    }
+}
+
+/// Which layers isolate plugin workers on this host. Starts one jailed
+/// worker from the plugin slots that runs no plugin code. Fails where a
+/// worker cannot be jailed at all.
+pub fn isolation() -> Result<Isolation> {
+    off_runtime(|| {
+        let _slot =
+            wait_slot(&SLOTS, WAIT).ok_or_else(|| Fault::new(Class::Busy, "plugin slot busy"))?;
+        process::status()
+    })
+}
+
+/// Log once at startup which layers this host applies, so a reduced jail is
+/// visible without running `hoot check`.
+pub(crate) fn report_isolation() {
+    match isolation() {
+        Ok(layers) => {
+            let missing = layers.missing();
+            let count = layers.layers().len() - missing.len();
+            if missing.is_empty() {
+                tracing::info!(
+                    event = "plugin.isolation",
+                    outcome = "full",
+                    count,
+                    "plugin workers run with every isolation layer"
+                );
+            } else {
+                tracing::warn!(
+                    event = "plugin.isolation",
+                    outcome = "reduced",
+                    count,
+                    reason = %missing.join(","),
+                    "this host does not offer every plugin isolation layer"
+                );
+            }
+        }
+        Err(_) => tracing::warn!(
+            event = "plugin.isolation",
+            outcome = "unavailable",
+            reason = "jail_unavailable",
+            "plugin workers cannot be isolated on this host"
+        ),
     }
 }
 

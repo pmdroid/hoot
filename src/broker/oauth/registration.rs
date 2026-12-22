@@ -54,7 +54,7 @@ impl<'a> Request<'a> {
         let request = self
             .broker
             .http
-            .post(self.broker.wire(&endpoint))
+            .post(self.broker.wire(&endpoint)?)
             .header("Accept", "application/json")
             .json(&json!({
                 "client_name":"Hoot",

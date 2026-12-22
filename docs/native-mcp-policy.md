@@ -241,6 +241,19 @@ failing on a large read:
 { "tools": { "*": { "result": { "max_text_bytes": 16000 } } } }
 ```
 
+## Identity: system accounts by default
+
+A native connection acts as its own shared account: the header credential an
+administrator saved, or no credential for a keyless server. Reads and writes
+both run as that account, so create and update operations appear as the
+connection's bot or service user, not as the person who asked. A write never
+uses a personal sign-in and never falls back between a person and the shared
+account. Scope the shared credential to what the channel may change.
+
+The exception is acting as the requester. Today that is the Linear plugin's
+path where a person assigns or delegates an issue to an agent, which must
+happen as that person. Keep that path on the Linear plugin.
+
 ## What a policy does not do
 
 - It does not enable writes. The channel's write switch and write policy
@@ -253,5 +266,5 @@ failing on a large read:
 - It does not change an existing approval. Revoke and approve again to add or
   change a policy.
 - It is not a parser for each provider's query language. Pin structured
-  arguments where the tool has them, and test denials in staging as the
-  [cutover checklist](native-mcp-cutover.md) describes.
+  arguments where the tool has them, and test denials in staging
+  before you switch over.

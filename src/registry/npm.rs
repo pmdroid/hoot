@@ -48,7 +48,7 @@ pub(super) async fn fetch(app: &App, name: &str, version: &str) -> Result<(Vec<u
     let integrity = metadata["dist"]["integrity"]
         .as_str()
         .context("integrity")?;
-    let payload = unpack(&data, integrity, name, resolved)?;
+    let (payload, signature) = unpack(&data, integrity, name, resolved)?;
     let account = metadata["_npmUser"]["name"]
         .as_str()
         .filter(|s| s.len() <= 128 && part(s));
@@ -58,10 +58,14 @@ pub(super) async fn fetch(app: &App, name: &str, version: &str) -> Result<(Vec<u
         .chars()
         .take(4096)
         .collect::<String>();
-    Ok((
-        payload,
-        json!({"account":account,"integrity":integrity,"notes":notes,"version":resolved}),
-    ))
+    let mut evidence =
+        json!({"account":account,"integrity":integrity,"notes":notes,"version":resolved});
+    // The detached signature travels with the evidence until staging checks
+    // it. It is unverified here.
+    if let Some(signature) = signature {
+        evidence[signature::KEY] = json!(STANDARD.encode(signature));
+    }
+    Ok((payload, evidence))
 }
 
 pub(super) fn exact(s: &str) -> bool {
@@ -71,7 +75,14 @@ pub(super) fn exact(s: &str) -> bool {
             .all(|n| n.parse::<u32>().is_ok_and(|v| v.to_string() == n))
 }
 
-fn unpack(data: &[u8], integrity: &str, name: &str, version: &str) -> Result<Vec<u8>> {
+/// The prebuilt archive and, when the package ships one, its detached
+/// `plugin.hoot.sig`.
+fn unpack(
+    data: &[u8],
+    integrity: &str,
+    name: &str,
+    version: &str,
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     ensure!(
         integrity == format!("sha512-{}", STANDARD.encode(Sha512::digest(data))),
         "integrity mismatch"
@@ -84,19 +95,21 @@ fn unpack(data: &[u8], integrity: &str, name: &str, version: &str) -> Result<Vec
     let mut tar = tar::Archive::new(decoded.as_slice());
     let mut bundle = None;
     let mut meta = None;
+    let mut signature = None;
     for (i, file) in tar.entries()?.raw(true).enumerate() {
         let mut file = file?;
         ensure!(
             i < 128 && file.header().entry_type().is_file(),
             "unexpected tar entry"
         );
-        let target = match file.path_bytes().as_ref() {
-            b"package/plugin.hoot" => &mut bundle,
-            b"package/package.json" => &mut meta,
+        let (target, limit) = match file.path_bytes().as_ref() {
+            b"package/plugin.hoot" => (&mut bundle, archive::LIMIT),
+            b"package/package.json" => (&mut meta, archive::LIMIT),
+            b"package/plugin.hoot.sig" => (&mut signature, archive::SIGNATURE_LEN),
             _ => continue,
         };
         ensure!(
-            target.is_none() && file.size() <= archive::LIMIT as u64,
+            target.is_none() && file.size() <= limit as u64,
             "invalid file"
         );
         let mut bytes = Vec::new();
@@ -112,7 +125,7 @@ fn unpack(data: &[u8], integrity: &str, name: &str, version: &str) -> Result<Vec
             && value["manifest.json"]["version"] == version,
         "package mismatch"
     );
-    Ok(bytes)
+    Ok((bytes, signature))
 }
 
 #[cfg(test)]
@@ -120,12 +133,24 @@ pub(crate) mod tests {
     use super::*;
     use std::io::Write;
     pub(crate) fn package(name: &str, version: &str, bytes: &[u8]) -> Result<(Vec<u8>, String)> {
+        signed_package(name, version, bytes, None)
+    }
+    pub(crate) fn signed_package(
+        name: &str,
+        version: &str,
+        bytes: &[u8],
+        signature: Option<&[u8]>,
+    ) -> Result<(Vec<u8>, String)> {
         let package=json!({"name":name,"version":version,"scripts":{"install":"exit 1"},"dependencies":{"ignored":"1.0.0"}}).to_string();
         let mut tar = tar::Builder::new(Vec::new());
-        for (path, body) in [
+        let mut files = vec![
             ("package/package.json", package.as_bytes()),
             ("package/plugin.hoot", bytes),
-        ] {
+        ];
+        if let Some(signature) = signature {
+            files.push(("package/plugin.hoot.sig", signature));
+        }
+        for (path, body) in files {
             let mut h = tar::Header::new_gnu();
             h.set_size(body.len() as u64);
             h.set_cksum();
@@ -144,10 +169,28 @@ pub(crate) mod tests {
         let archive: Value = serde_json::from_slice(bytes)?;
         let version = archive["manifest.json"]["version"].as_str().unwrap();
         let (data, sri) = package(name, version, bytes)?;
-        assert_eq!(unpack(&data, &sri, name, version)?, bytes);
+        assert_eq!(unpack(&data, &sri, name, version)?, (bytes.to_vec(), None));
         assert!(unpack(&data, "sha512-invalid", name, version).is_err());
         assert!(unpack(&data, &sri, name, "2.99.0").is_err());
         assert!(!part("../evil") && !exact("^1.0.0"));
+        Ok(())
+    }
+    #[test]
+    fn detached_signature_travels_with_the_package() -> Result<()> {
+        let name = "@fixture/queue";
+        let bytes = include_bytes!("queue.hoot");
+        let archive: Value = serde_json::from_slice(bytes)?;
+        let version = archive["manifest.json"]["version"].as_str().unwrap();
+        // The bytes are carried as they are. Staging decides whether they verify.
+        for signature in [vec![7; 64], vec![7; 10], Vec::new()] {
+            let (data, sri) = signed_package(name, version, bytes, Some(&signature))?;
+            assert_eq!(
+                unpack(&data, &sri, name, version)?,
+                (bytes.to_vec(), Some(signature))
+            );
+        }
+        let (data, sri) = signed_package(name, version, bytes, Some(&[7; 65]))?;
+        assert!(unpack(&data, &sri, name, version).is_err());
         Ok(())
     }
 }

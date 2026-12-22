@@ -94,7 +94,7 @@ type Post = {
 };
 type Api = {
   apps: AppsResponse;
-  pawsNotifications: "available" | "pending" | "connected" | "server_managed";
+  pawsNotifications: "available" | "pending" | "connected";
   pawsNotificationProject?: string | null;
   set: (state: AppState) => void;
   /** Queue an expected POST. Every queued POST must arrive, in order, with this body. */

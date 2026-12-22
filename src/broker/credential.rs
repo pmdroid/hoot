@@ -40,6 +40,13 @@ fn api_headers_with(d: &Declaration, fields: &Fields, prefix: Option<&str>) -> R
         .collect()
 }
 
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "broker tests check credential placement through this wrapper"
+    )
+)]
 pub(super) async fn headers(
     broker: &Broker,
     declaration: &Declaration,

@@ -12,6 +12,7 @@ pub(crate) mod broker;
 mod channels;
 pub mod config;
 pub(crate) mod diag;
+mod egress;
 mod images;
 mod limits;
 mod mcp_skill_store;
@@ -20,12 +21,13 @@ mod plan;
 mod plugins;
 #[doc(hidden)]
 pub use plugins::plugin_worker;
+pub use plugins::{Isolation, isolation as plugin_isolation};
 mod recall;
 pub mod registry;
 mod review;
 pub use agent::plugin::archive;
 mod notification_setup;
-mod paws_links;
+mod oauth_flow;
 pub mod paws_webhooks;
 pub mod policy;
 pub mod providers;
@@ -54,11 +56,12 @@ pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!();
 #[derive(Clone)]
 pub struct App {
     pub(crate) registry: Arc<registry::Cache>,
-    pub(crate) paws_notifications: Option<Arc<paws_webhooks::Settings>>,
     pub(crate) work_ready: Arc<queue::events::Wake>,
     pub db: PgPool,
     pub config: Arc<Config>,
     pub http: reqwest::Client,
+    /// For destinations chosen by a plugin or an admin. Reaches only public addresses.
+    pub(crate) egress: egress::Client,
     #[cfg(test)]
     pub(crate) broker_endpoint: Option<String>,
     pub slack: Arc<dyn Slack>,
@@ -96,7 +99,6 @@ impl App {
         Ok(Self {
             registry: Arc::default(),
             work_ready: Arc::default(),
-            paws_notifications: paws_webhooks::Settings::load()?.map(Arc::new),
             db,
             slack: Arc::new(slack::new(http.clone(), config.clone())),
             providers: Arc::new({
@@ -106,6 +108,7 @@ impl App {
             }),
             config,
             http,
+            egress: egress::Client::new()?,
             #[cfg(test)]
             broker_endpoint: None,
             policy: Arc::new(TeamPolicy),
@@ -125,6 +128,13 @@ pub fn check_renderer(app: &App) {
     tokio::spawn(async move {
         let _ = renderer.check().await;
     });
+}
+
+/// Log in the background which kernel layers isolate plugin workers on this
+/// host. A host that offers fewer layers keeps running plugins and says so.
+pub fn check_plugin_isolation() {
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || span.in_scope(plugins::report_isolation));
 }
 
 /// Installation changes invalidate outstanding work without reopening the owner claim.

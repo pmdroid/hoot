@@ -76,6 +76,7 @@ async fn send(
     guard: Option<&dyn super::Guard>,
     #[cfg(test)] endpoint: Option<&str>,
 ) -> Result<Value> {
+    crate::egress::admit(&plan.url)?;
     let url = plan.url.as_str();
     #[cfg(test)]
     let url = endpoint.unwrap_or(url);
@@ -161,7 +162,7 @@ impl Broker {
             json!({"call":{"operation":operation,"params":{},"query":{},"body":variables}}),
         )?;
         #[cfg(test)]
-        let url = self.wire(&request.url);
+        let url = self.wire(&request.url)?;
         send(
             &self.http,
             key,
