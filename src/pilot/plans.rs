@@ -300,17 +300,19 @@ async fn host_plan_during_real_reads(db: PgPool, terminal: &str) -> Result<()> {
     *p.providers.issue_detail_gate.lock().unwrap() = Some(gate.clone());
     let list = batch(&[("http_fixture_items", json!({"project":"p1"}))]);
     let detail = batch(&[("http_fixture_detail", json!({"project":"p1","id":"a1"}))]);
-    let next = if terminal == "waiting" {
-        batch(&[("http_fixture_choose_team", json!({"project":"p1"}))])
-    } else {
-        smart_reply("The synthetic incident is understood.")
-    };
-    p.providers.choices.lock().unwrap().extend([
-        list,
-        detail,
-        next,
-        smart_reply("The work is ready for the requester."),
-    ]);
+    let mut replies = vec![detail, list];
+    match terminal {
+        "waiting" => replies.extend([
+            batch(&[("http_fixture_choose_team", json!({"project":"p1"}))]),
+            smart_reply("The work is ready for the requester."),
+        ]),
+        "failed" => replies.extend(std::iter::repeat_n(
+            json!({"finish_reason":"length","message":{"role":"assistant","content":"PLANTED-ERROR"}}),
+            12,
+        )),
+        _ => replies.push(smart_reply("The synthetic incident is understood.")),
+    }
+    p.providers.choices.lock().unwrap().extend(replies);
     assert!(
         queue::admit(
             &p.app,
@@ -319,24 +321,23 @@ async fn host_plan_during_real_reads(db: PgPool, terminal: &str) -> Result<()> {
         .await?
     );
     let release = async {
-        let seen = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
-                if p.slack
+                let checking_sources = p
+                    .slack
                     .labels
                     .lock()
                     .unwrap()
                     .iter()
-                    .any(|label| label == "is checking sources…")
-                {
+                    .any(|label| label == "is checking sources…");
+                let published = !p.slack.plan_posts.lock().unwrap().is_empty();
+                if checking_sources && published {
                     break;
                 }
-                p.slack.label_changed.notified().await;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         })
         .await;
-        if terminal == "failed" {
-            p.providers.deny_chat.store(true, Ordering::Relaxed);
-        }
         gate.notify_one();
         seen
     };
