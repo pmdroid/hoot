@@ -321,18 +321,20 @@ async fn host_plan_during_real_reads(db: PgPool, terminal: &str) -> Result<()> {
         .await?
     );
     let release = async {
-        let seen = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
-                if p.slack
+                let checking_sources = p
+                    .slack
                     .labels
                     .lock()
                     .unwrap()
                     .iter()
-                    .any(|label| label == "is checking sources…")
-                {
+                    .any(|label| label == "is checking sources…");
+                let published = !p.slack.plan_posts.lock().unwrap().is_empty();
+                if checking_sources && published {
                     break;
                 }
-                p.slack.label_changed.notified().await;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         })
         .await;
