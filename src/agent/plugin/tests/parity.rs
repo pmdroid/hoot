@@ -28,19 +28,14 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
     let providers = manifest["providers"].as_array().unwrap();
     assert_eq!(providers.len(), matrix.providers.len());
     let mut seen = BTreeSet::new();
-    for (project, writer, blocked, tools) in [
-        ("42", true, false, true),
-        (crate::Source::ALL, true, false, true),
-        ("42", false, false, true),
-        ("42", true, true, true),
-        ("42", true, false, false),
+    for (writer, blocked, tools) in [
+        (true, false, true),
+        (false, false, true),
+        (true, true, true),
+        (true, false, false),
     ] {
         let mut w = granted(Workspace {
             github_owner: "acme".into(),
-            org: if project == "*" { "*" } else { "acme" }.into(),
-            project: if project == "*" { "*" } else { "api" }.into(),
-            environment: if project == "*" { "*" } else { "prod" }.into(),
-            project_id: project.into(),
             linear_writes: writer,
             ..workspace()
         });
@@ -239,7 +234,7 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
     for inventory in matrix.providers.values() {
         assert!(inventory.keys().all(|name| seen.contains(name)));
     }
-    assert_eq!(matrix.renamed.len(), 12);
+    assert_eq!(matrix.renamed.len(), 7);
     for name in matrix.renamed.values() {
         if matches!(
             name.as_str(),

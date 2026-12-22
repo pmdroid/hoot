@@ -245,7 +245,12 @@ export default defineSetup({
       id: "target",
       title: "Target",
       fields: [
-        field.dynamicSelect({ id: "organization", label: "Organization", source: "organizations", required: true }),
+        field.dynamicSelect({
+          id: "organization",
+          label: "Organization",
+          source: "organizations",
+          required: true,
+        }),
         field.dynamicSelect({
           id: "repository",
           label: "Repository",
@@ -254,7 +259,11 @@ export default defineSetup({
           required: true,
         }),
         field.boolean({ id: "autoCreatePR", label: "Open a pull request when done" }),
-        field.text({ id: "prTitlePrefix", label: "Title prefix", visibleWhen: { field: "autoCreatePR", equals: true } }),
+        field.text({
+          id: "prTitlePrefix",
+          label: "Title prefix",
+          visibleWhen: { field: "autoCreatePR", equals: true },
+        }),
         field.slackChannel({ id: "channel", label: "Channel", required: true }),
       ],
     }),
@@ -303,7 +312,11 @@ export default defineAccess({
   operations: {
     items: http.get(API, "/v1/projects/{project}/items", { query: ["limit"] }),
     search: http.post("read", API, "/v1/search", { maxBytes: 65536 }),
-    graph: http.graphql(API, "/graphql", "query Items($first: Int!) { items(first: $first) { id } }"),
+    graph: http.graphql(
+      API,
+      "/graphql",
+      "query Items($first: Int!) { items(first: $first) { id } }",
+    ),
     create: http.post("write", API, "/v1/projects/{project}/items", { timeoutMs: 5000 }),
   },
 });

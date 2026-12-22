@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef } from "react";
 import type { ReactNode } from "react";
 import { ApiError } from "./api";
-import type { Dashboard, Member, Provider, Source } from "./types";
+import type { Dashboard, Member, Provider } from "./types";
 
 export const DashboardContext = createContext<Dashboard | null>(null);
 export function useDashboard() {
@@ -13,14 +13,11 @@ export function useDashboard() {
 export const names = {
   slack: "Slack",
   openrouter: "OpenRouter",
-  sentry: "Sentry",
   github: "GitHub",
   datadog: "Datadog",
+  linear: "Linear",
+  sentry: "Sentry",
 };
-export function sourceName(s: Source) {
-  if (s.project === "*") return "All accessible Sentry projects and environments";
-  return s.org + " / " + s.project + " · " + s.environment;
-}
 export function Mark({ name, size = 32 }: { name: string; size?: number }) {
   if (name === "github")
     return (
@@ -155,7 +152,11 @@ export function Heading({ children }: { children: string }) {
     </h1>
   );
 }
-export function Guide({ provider }: { provider?: Provider | "slack" | "datadog" }) {
+export function Guide({
+  provider,
+}: {
+  provider?: Provider | "slack" | "linear" | "sentry" | "datadog";
+}) {
   const label = provider ? names[provider] + " setup guide" : "Setup guides";
   return (
     <a
@@ -234,25 +235,12 @@ export function Notice({
 }
 
 export function Preview() {
-  const {
-    settings: { sentry, github },
-  } = useDashboard();
-  const scope =
-    sentry && sentry.project !== "*" ? " in " + sentry.project + " · " + sentry.environment : "";
-  const messages =
-    !sentry && github
-      ? [
-          ["Alex", "@Hoot is PR 42 ready?"],
-          ["Hoot", "The build passed, but the integration test failed."],
-          ["Sam", "What changed?"],
-          ["Hoot", "The PR updates checkout validation."],
-        ]
-      : [
-          ["Alex", "@Hoot sentry 30m"],
-          ["Hoot", "Sentry recorded a timeout" + scope + " in the last 30 minutes."],
-          ["Sam", "How many times did it happen?"],
-          ["Hoot", "Sentry counted seven occurrences in that window."],
-        ];
+  const messages = [
+    ["Alex", "@Hoot is PR 42 ready?"],
+    ["Hoot", "The build passed, but the integration test failed."],
+    ["Sam", "What changed?"],
+    ["Hoot", "The PR updates checkout validation."],
+  ];
   return (
     <aside className="panel preview stack">
       <div className="row">
@@ -274,7 +262,6 @@ export function Preview() {
           <div className="tight">
             <strong>{who}</strong>
             <p>{text}</p>
-            {i === 1 && (sentry || !github) && <small>Sentry · Example issue</small>}
           </div>
         </div>
       ))}

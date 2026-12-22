@@ -70,9 +70,7 @@ export const RESERVED_TOOLS: readonly string[] = Object.freeze([]);
  * Standalone lookups a provider may declare under their original name, but
  * only bound to the same planner operation, so the name keeps its meaning.
  */
-export const STANDALONE_TOOLS: Readonly<Record<string, string>> = Object.freeze({
-  sentry_list_issues: "sentry/issues",
-});
+export const STANDALONE_TOOLS: Readonly<Record<string, string>> = Object.freeze({});
 
 /** A host-approved planner. REST plugins list operations automatically. */
 export interface Planner<Operation extends string = string> {

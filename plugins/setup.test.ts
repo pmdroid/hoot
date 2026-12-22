@@ -6,9 +6,7 @@
 import { expect, test } from "bun:test";
 import { operationRefs, type PluginSetup } from "../packages/sdk/setup";
 import github from "./github/setup";
-import sentry from "./sentry/setup";
 import githubPlanner from "./github/index";
-import sentryPlanner from "./sentry/index";
 import { installation, user } from "./github/auth";
 
 type Entry = Record<string, any>;
@@ -32,27 +30,19 @@ function read(planner: any, operation: string, args: Entry, response: unknown) {
 }
 
 test("every bundled provider declares its Apps entry from the SDK", () => {
-  expect([github, sentry].map((s) => s.id)).toEqual(["github", "sentry"]);
-  for (const setup of [github, sentry]) {
+  expect([github].map((s) => s.id)).toEqual(["github"]);
+  for (const setup of [github]) {
     for (const ref of operationRefs(setup.entry))
       expect(
         (
           {
             github: githubPlanner,
-            sentry: sentryPlanner,
           } as Entry
         )[setup.id].operations,
       ).toContain(ref.operation);
     expect(action(setup, "disconnect").confirm).toBeString();
     expect(action(setup, "rotate")).toBeDefined();
   }
-});
-
-test("Sentry declares its plugin icon", () => {
-  expect(entry(sentry).icon).toEqual({
-    path: expect.stringContaining("M13.91 2.505"),
-    color: "#362D59",
-  });
 });
 
 test("GitHub keeps the App with its PEM upload, installation and user OAuth", () => {
@@ -100,71 +90,4 @@ test("GitHub repository access lists what the installation reaches", () => {
     read(githubPlanner, "setup_repositories", { limit: 2, cursor: "2" }, { repositories: [] })
       .options,
   ).toEqual({ limit: 2, page: 2 });
-});
-
-test("Sentry discovers organizations, projects and environments with no required IDs", () => {
-  expect(auth(sentry)).toEqual([["sentry_token", "apiKey"]]);
-  // Nothing an admin must type: every ID comes from a discovery source.
-  for (const f of fields(sentry)) expect(["select", "dynamicSelect"]).toContain(f.kind);
-  // All projects needs no choice at all.
-  const required = (scope: string) =>
-    fields(sentry)
-      .filter((f) => f.required)
-      .filter((f) => !f.visible_when || f.visible_when.equals === scope)
-      .map((f) => f.id);
-  expect(required("all")).toEqual(["scope"]);
-  expect(required("one")).toEqual(["scope", "project", "environment"]);
-  expect(field(sentry, "scope").default).toBe("all");
-
-  const envelope = (value: unknown) => ({
-    jsonrpc: "2.0",
-    id: 1,
-    result: { content: [{ type: "text", text: JSON.stringify(value) }] },
-  });
-  const orgs = read(
-    sentryPlanner,
-    "setup_organizations",
-    { limit: 50 },
-    envelope({
-      organizations: [
-        { slug: "acme", name: "Acme", id: "1", features: ["x"] },
-        { slug: "../evil", name: "Bad" },
-      ],
-      hasMore: false,
-      nextCursor: null,
-    }),
-  );
-  expect(orgs.options).toBeUndefined();
-  expect(orgs.data).toEqual({
-    items: [{ slug: "acme", name: "acme" }],
-    complete: true,
-  });
-
-  const projects = read(
-    sentryPlanner,
-    "setup_projects",
-    { organization: "acme", query: "AP", limit: 50 },
-    envelope({
-      projects: [
-        { slug: "api", name: "API" },
-        { slug: "web", name: "Web" },
-      ],
-      hasMore: false,
-      nextCursor: null,
-    }),
-  );
-  expect(projects.options).toBeUndefined();
-  expect(projects.data).toEqual({
-    items: [{ slug: "api", name: "api" }],
-    complete: true,
-  });
-
-  const environments = read(
-    sentryPlanner,
-    "setup_environments",
-    { organization: "acme", project: "api" },
-    [{ name: "production" }, { name: "has space" }, { name: 3 }],
-  );
-  expect(environments.options).toEqual({ org: "acme", project: "api" });
-  expect(environments.data).toEqual({ items: [{ name: "production" }] });
 });

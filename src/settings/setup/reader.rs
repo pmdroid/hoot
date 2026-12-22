@@ -57,9 +57,9 @@ impl Reads for Pg {
     }
 
     fn serves(&self, plugin: &str) -> bool {
-        broker::Registry::bundled().get(plugin).is_ok_and(|d| {
-            d.connection.is_some() || plugin == providers::connection::id() || plugin == "sentry"
-        })
+        broker::Registry::bundled()
+            .get(plugin)
+            .is_ok_and(|d| d.connection.is_some() || plugin == providers::connection::id())
     }
 
     async fn connected_test(&self, plugin: &str, account: &str) -> Result<Option<Value>> {
@@ -87,11 +87,6 @@ impl Reads for Pg {
     ) -> Result<Value> {
         let app = &self.0;
         let broker = setup_broker(app, plugin).await?;
-        let mut fields = Fields::new();
-        let mut params = json!({});
-        let mut query = json!({});
-        let body = Value::Null;
-        let op = operation.to_owned();
         let limit = options.get("limit").and_then(Value::as_u64).unwrap_or(50);
         ensure!((1..=100).contains(&limit), "invalid limit");
         if self.plans(plugin, operation) {
@@ -126,36 +121,7 @@ impl Reads for Pg {
                     )
                     .await;
             }
-            ("sentry", "setup_environments") => {
-                fields.insert(
-                    "api_key".into(),
-                    bytes(field(credentials.context("missing token")?, "api_key")?),
-                );
-                for name in ["org", "project"] {
-                    if let Some(value) = options.get(name) {
-                        params[name] = value.clone();
-                    }
-                }
-                query = json!({"per_page":limit});
-                if let Some(cursor) = options.get("cursor") {
-                    query["cursor"] = cursor.clone();
-                }
-            }
             _ => bail!("unsupported setup operation"),
-        }
-        let call = json!({"operation":op,"params":params,"query":query,"body":body});
-        let (data, links) = broker
-            .bundled_setup_read(plugin, &op, call, &fields)
-            .await?;
-        match plugin {
-            "sentry" => {
-                ensure!(
-                    data.as_array().context("invalid list")?.len() <= limit as usize,
-                    "truncated list"
-                );
-                Ok(json!({"rows":data,"links":links}))
-            }
-            _ => Ok(data),
         }
     }
 }
@@ -172,9 +138,9 @@ mod tests {
 
     #[test]
     fn only_pinned_mcp_setup_reads_are_planned_by_the_broker() {
-        assert!(discovers("sentry", "setup_organizations"));
-        assert!(discovers("sentry", "setup_projects"));
         for (plugin, operation) in [
+            ("sentry", "setup_organizations"),
+            ("sentry", "setup_projects"),
             ("sentry", "setup_environments"),
             ("sentry", "organizations"),
             ("sentry", "setup_unknown"),

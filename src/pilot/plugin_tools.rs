@@ -45,14 +45,15 @@ async fn sdk_tools_keep_host_policy_and_revocation_across_instances(db: PgPool) 
 #[ignore = "requires disposable PostgreSQL"]
 async fn bundled_guides_load_without_provider_reads(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
+    p.connected().await?;
     p.providers.choices.lock().unwrap().extend([
-        batch(&[("load_skill", json!({"id":"sentry/sentry"}))]),
+        batch(&[("load_skill", json!({"id":"github/github"}))]),
         smart_reply("Done."),
     ]);
     p.ask(1, "U1", "Check the incident").await?;
     let prompts = p.providers.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 2);
-    let guide = json!(include_str!("../../plugins/sentry/SKILL.md")).to_string();
+    let guide = json!(include_str!("../../plugins/github/SKILL.md")).to_string();
     assert!(!prompts[0].to_string().contains(&guide));
     assert!(prompts[1].to_string().contains(&guide));
     assert!(p.providers.reads.lock().unwrap().is_empty());
@@ -115,7 +116,6 @@ async fn bundled_catalog_follows_the_channel_across_replicas(db: PgPool) -> Resu
             .iter()
             .any(|n| n.starts_with("github_"))
     );
-    assert!(instructions(2).contains("- sentry/sentry: "));
     Ok(())
 }
 
@@ -168,29 +168,36 @@ async fn malformed_batch_cannot_stage_a_write_or_replay_a_read(db: PgPool) -> Re
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn fifty_calls_and_a_refused_extra_call_produce_one_slack_answer(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
+    let (p, _, requests) = super::http::fixture(db).await?;
     {
         let mut choices = p.providers.choices.lock().unwrap();
         *p.providers.effort.lock().unwrap() = Some("DEEP".into());
         // Classification now uses one request. Batch two reads so all
         // 50 still fit alongside classification and the reserved answer.
         let mut first = batch(&[
-            ("sentry_list_issues", json!({"minutes":1})),
-            ("sentry_list_issues", json!({"minutes":2})),
+            (
+                "http_fixture_detail",
+                json!({"project":"p1","id":"budget-1"}),
+            ),
+            (
+                "http_fixture_detail",
+                json!({"project":"p1","id":"budget-2"}),
+            ),
         ]);
         first["message"]["tool_calls"][1]["id"] = json!("lookup-2");
         choices.push_back(first);
-        // The Sentry guide load spends one of the 50 calls.
-        for n in 3..=49 {
-            let mut read = batch(&[("sentry_list_issues", json!({"minutes":n}))]);
+        for n in 3..=50 {
+            let mut read = batch(&[(
+                "http_fixture_detail",
+                json!({"project":"p1","id":format!("budget-{n}")}),
+            )]);
             read["message"]["tool_calls"][0]["id"] = json!(format!("lookup-{n}"));
             choices.push_back(read);
         }
         choices.push_back(batch(&[("hoot_list_connections", json!({}))]));
     }
     p.ask(1, "U1", "Deep dive into timeouts").await?;
-    assert_eq!(p.providers.reads.lock().unwrap().len(), 49);
-    assert!(p.providers.calls.lock().unwrap().is_empty());
+    assert_eq!(requests.lock().unwrap().len(), 50);
     let prompts = p.providers.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 50);
     assert!(offered(&prompts[49]).is_empty());
@@ -198,8 +205,7 @@ async fn fifty_calls_and_a_refused_extra_call_produce_one_slack_answer(db: PgPoo
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 1);
     let answer = &posts[0].3;
-    assert!(answer.contains("Partial answer") && answer.contains("sentry_list_issues"));
-    assert!(!answer.contains("Sentry #17"));
+    assert!(answer.contains("Partial answer") && answer.contains("http_fixture_detail"));
     assert!(!answer.contains("OpenRouter") && !answer.contains("admin"));
     Ok(())
 }

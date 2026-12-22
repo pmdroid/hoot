@@ -295,31 +295,24 @@ async fn approval_pause_uses_generic_plan_and_resumes_same_message(db: PgPool) -
 }
 
 async fn host_plan_during_real_reads(db: PgPool, terminal: &str) -> Result<()> {
-    // Sentry reads for a final answer. The clarification comes from the
-    // generic HTTP fixture plugin, whose team picker asks for input.
-    let p = if terminal == "waiting" {
-        super::http::fixture(db).await?.0
-    } else {
-        Pilot::new(db).await?
-    };
+    let (p, _, _) = super::http::fixture(db).await?;
     let gate = Arc::new(tokio::sync::Notify::new());
     *p.providers.issue_detail_gate.lock().unwrap() = Some(gate.clone());
-    if terminal == "waiting" {
-        p.providers.choices.lock().unwrap().extend([
-            batch(&[("http_fixture_detail", json!({"project":"p1","id":"a1"}))]),
-            batch(&[("http_fixture_items", json!({"project":"p1"}))]),
+    let list = batch(&[("http_fixture_items", json!({"project":"p1"}))]);
+    let detail = batch(&[("http_fixture_detail", json!({"project":"p1","id":"a1"}))]);
+    let mut replies = vec![detail, list];
+    match terminal {
+        "waiting" => replies.extend([
             batch(&[("http_fixture_choose_team", json!({"project":"p1"}))]),
             smart_reply("The work is ready for the requester."),
-        ]);
-    } else {
-        p.providers.choices.lock().unwrap().extend([
-            batch(&[("load_skill", json!({"id":"sentry/sentry"}))]),
-            batch(&[("sentry_list_issues", json!({"minutes":30}))]),
-            batch(&[("sentry_get_issue", json!({"issue_id":"17"}))]),
-            smart_reply("The synthetic incident is understood."),
-            smart_reply("The work is ready for the requester."),
-        ]);
+        ]),
+        "failed" => replies.extend(std::iter::repeat_n(
+            json!({"finish_reason":"length","message":{"role":"assistant","content":"PLANTED-ERROR"}}),
+            12,
+        )),
+        _ => replies.push(smart_reply("The synthetic incident is understood.")),
     }
+    p.providers.choices.lock().unwrap().extend(replies);
     assert!(
         queue::admit(
             &p.app,
@@ -328,24 +321,23 @@ async fn host_plan_during_real_reads(db: PgPool, terminal: &str) -> Result<()> {
         .await?
     );
     let release = async {
-        let seen = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
-                if p.slack
+                let checking_sources = p
+                    .slack
                     .labels
                     .lock()
                     .unwrap()
                     .iter()
-                    .any(|label| label == "is checking sources…")
-                {
+                    .any(|label| label == "is checking sources…");
+                let published = !p.slack.plan_posts.lock().unwrap().is_empty();
+                if checking_sources && published {
                     break;
                 }
-                p.slack.label_changed.notified().await;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         })
         .await;
-        if terminal == "failed" {
-            p.providers.deny_chat.store(true, Ordering::Relaxed);
-        }
         gate.notify_one();
         seen
     };

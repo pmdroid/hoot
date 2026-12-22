@@ -1,4 +1,4 @@
-export type Provider = "openrouter" | "sentry" | "github";
+export type Provider = "openrouter" | "github";
 // `app:<id>` is the generated setup screen of a plugin from the Apps manifest.
 export type AppPage = `app:${string}`;
 export type Page =
@@ -26,7 +26,6 @@ export type Session = Member & {
   slack_role: string;
 };
 export type LoginSession = Session | { role: "anonymous"; team_id: string };
-export type Source = { org: string; project: string; environment: string };
 export type CredentialForm = {
   id: string;
   provider: string;
@@ -87,7 +86,6 @@ export type Settings = {
     effective_origins?: string[];
   };
   network_policy?: Settings["workspace_network"];
-  sentry: Source | null;
   independent_review?: {
     mode: "inherit" | "off" | "selected";
     model: string | null;

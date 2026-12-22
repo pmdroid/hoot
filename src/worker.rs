@@ -1562,12 +1562,14 @@ mod tests {
     }
     #[test]
     fn only_selected_current_evidence_is_linked() {
-        let source = crate::fixtures::citation_grants("example", "app", "5", "prod");
-        let url = "https://example.sentry.io/issues/17/?project=5&environment=prod".to_owned();
+        // A host-verified Slack message link stands in for any citable
+        // evidence. A link only the model offered is never published.
+        let source: Vec<crate::Grant> = Vec::new();
+        let url = "https://slack.com/archives/C0123ABCD/p1731234710123456".to_owned();
         let links = std::collections::BTreeMap::from([
             ("issue".into(), url.clone()),
             ("repo".into(), "https://github.com/acme/unrelated".into()),
-            ("wrong".into(), url.replace("project=5", "project=6")),
+            ("wrong".into(), url.replace("/p17", "/x17")),
             ("bad".into(), "https://example.invalid".into()),
         ]);
         let plain = "42 timeouts between 10:00 and 10:30 UTC.";

@@ -169,11 +169,11 @@ test("invalid declarations are rejected", () => {
     ["duplicate tool", () => provider({ tools: [items(), items()] })],
     ["reserved provider", () => provider({ plugin: { id: "slack", operations: ["items"] } })],
     [
-      "reserved tool",
+      "reserved provider",
       () =>
         provider({
-          plugin: { id: "sentry", operations: ["items"] },
-          tools: [items({ name: "list_issues" })],
+          plugin: { id: "hoot", operations: ["items"] },
+          tools: [items({ name: "list_repositories" })],
         }),
     ],
     [
@@ -252,7 +252,7 @@ test("invalid declarations are rejected", () => {
     ],
     ["legacy still advertised", () => provider({ legacy: { sample_list_items: "list_items" } })],
     ["legacy to unknown tool", () => provider({ legacy: { sample_old: "missing" } })],
-    ["legacy reserved", () => provider({ legacy: { sentry_list_issues: "list_items" } })],
+    ["invalid legacy name", () => provider({ legacy: { "sample invalid": "list_items" } })],
     ["non-object output", () => items({ output: z.string() })],
     [
       "non-strict output",

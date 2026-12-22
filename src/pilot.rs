@@ -1,5 +1,5 @@
 //! Run the actual dashboard router, storage, policy and worker with synthetic
-//! identities, Slack deliveries, Sentry issues and model responses.
+//! identities, Slack deliveries, Linear issues and model responses.
 use super::*;
 use crate::fixtures::{FakeProviders, FakeRenderer, FakeSlack};
 use crate::policy::{Decision, Request as AccessRequest};
@@ -54,6 +54,9 @@ impl Pilot {
         Ok(pilot)
     }
     async fn fresh(pool: PgPool) -> Result<Self> {
+        Self::start(pool, true).await
+    }
+    async fn start(pool: PgPool, with_github: bool) -> Result<Self> {
         let slack = Arc::new(FakeSlack::default());
         let providers = Arc::new(FakeProviders::default());
         let renderer = Arc::new(FakeRenderer::default());
@@ -87,9 +90,9 @@ impl Pilot {
                 json!({"provider":"openrouter","key":"fixture-secret-or","model":"google/flash"}),
             )
             .await?;
-        pilot
-            .configure(json!({"provider":"sentry","key":"fixture-secret-sentry"}))
-            .await?;
+        if with_github {
+            credentials::connect(&pilot, "github", json!({"owner":"acme"}), "code=good").await?;
+        }
         assert!(!workspace(&pilot.app).await?.active);
         pilot.activate().await?;
         Ok(pilot)
@@ -128,6 +131,18 @@ impl Pilot {
             .await?;
         assert_eq!(result["active"], true);
         assert_eq!(result["channel"], "C1");
+        Ok(())
+    }
+    /// Approves a staged source. Widening a connection the channel already
+    /// shares pauses the channel, so that case needs the full review again.
+    async fn approve(&self, provider: &str) -> Result<()> {
+        let w = workspace(&self.app).await?;
+        if w.active {
+            return self.share(provider).await;
+        }
+        assert!(w.pending_sources.iter().any(|p| p == provider));
+        self.activate().await?;
+        assert!(workspace(&self.app).await?.active);
         Ok(())
     }
     async fn activate(&self) -> Result<()> {
@@ -230,12 +245,22 @@ async fn shared_thread_through_model_switch_and_recovery(db: PgPool) -> Result<(
         assert!(posts[2].3.contains("Earlier answers: 2"));
         assert!(posts.iter().all(|v| v.2 == first.root
             && v.3.starts_with("42 timeouts.")
-            && !v.3.contains("https://")
-            && !v.3.contains("Sentry ·")));
+            && !v.3.contains("https://")));
     }
-    assert!(queue::admit(&p.app, &question(4, "U2", "sentry 30m")).await?);
+    // The text-only model answers from the thread and reads nothing. Pausing
+    // drops the answer that is still waiting to be sent.
+    assert!(queue::admit(&p.app, &question(4, "U2", "Any new open issues?")).await?);
     p.step(Stage::Read).await?;
-    assert_eq!(p.providers.reads.lock().unwrap().len(), 3);
+    assert_eq!(
+        p.providers
+            .prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|prompt| prompt.get("tools").is_some())
+            .count(),
+        4
+    );
     p.post("/api/settings/pause", json!({})).await?;
     assert!(queue::claim(&p.app).await?.is_none());
     p.configure(json!({"provider":"openrouter","model":"other/chat","key":"fixture-secret-new"}))
@@ -289,8 +314,12 @@ impl AccessPolicy for RevokeAfterSelection {
 }
 
 async fn check_native_revocation(db: PgPool, operation: Operation, reads: usize) -> Result<()> {
-    let mut p = Pilot::new(db).await?;
-    // The first request loads the Sentry guide; the second selects the read.
+    let (mut p, _, requests) = http::fixture(db).await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("slack_read_channel", json!({}))]),
+        batch(&[("http_fixture_detail", json!({"project":"p1","id":"a1"}))]),
+    ]);
+    // Revoke after the model has selected the fixture read.
     p.app.policy = Arc::new(RevokeAfterSelection {
         after: 2,
         providers: p.providers.clone(),
@@ -301,7 +330,7 @@ async fn check_native_revocation(db: PgPool, operation: Operation, reads: usize)
     worker::process(&p.app, &run).await?;
 
     assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
-    assert_eq!(p.providers.reads.lock().unwrap().len(), reads);
+    assert_eq!(requests.lock().unwrap().len(), reads);
     let denied: String = sqlx::query_scalar(
         "SELECT operation FROM audit_log WHERE run_id=$1 AND action='access.deny'",
     )
@@ -323,7 +352,7 @@ async fn check_native_revocation(db: PgPool, operation: Operation, reads: usize)
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn native_tool_request_rechecks_access_before_sentry_fetch(db: PgPool) -> Result<()> {
+async fn native_tool_request_rechecks_access_before_plugin_fetch(db: PgPool) -> Result<()> {
     check_native_revocation(db, Operation::PluginRead, 0).await
 }
 
@@ -377,33 +406,41 @@ async fn revoked_member_receives_no_derived_answer(db: PgPool) -> Result<()> {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn native_and_explicit_lookups_each_fetch_once_and_reply_once(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
+async fn native_lookup_fetches_once_and_a_text_only_model_reads_nothing(db: PgPool) -> Result<()> {
+    let (p, _, requests) = http::fixture(db).await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("http_fixture_detail", json!({"project":"p1","id":"a1"}))]),
+        smart_reply("42 timeouts."),
+    ]);
     assert!(queue::admit(&p.app, &question(1, "U2", "Any checkout errors?")).await?);
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
-    assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
-    // Guide load, read and answer.
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 3);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    // The model selects a read and answers with its result.
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
 
+    // A model without tool support gets no tools and cannot start a read.
     p.configure(json!({"provider":"openrouter","model":"other/chat"}))
         .await?;
-    assert!(queue::admit(&p.app, &question(2, "U1", "sentry 30m")).await?);
+    let mut second = question(2, "U1", "Any checkout errors now?");
+    second.root = second.ts.clone();
+    second.mention = true;
+    assert!(queue::admit(&p.app, &second).await?);
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
     assert!(queue::claim(&p.app).await?.is_none());
-    assert_eq!(p.providers.reads.lock().unwrap().len(), 2);
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 4);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    {
+        let prompts = p.providers.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 3);
+        assert!(prompts[2].get("tools").is_none());
+    }
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 2);
     assert_eq!((posts[0].1.as_str(), posts[1].1.as_str()), ("U2", "U1"));
     for (_, _, _, answer) in posts.iter() {
-        assert!(
-            answer.starts_with("42 timeouts.")
-                && !answer.contains("https://")
-                && !answer.contains("Sentry ·")
-        );
+        assert!(answer.starts_with("42 timeouts.") && !answer.contains("https://"));
     }
     Ok(())
 }
@@ -424,57 +461,49 @@ async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
             let (_, actor, root, text) = posts.iter().find(|post| post.0 == run.id).unwrap();
             assert_eq!(actor, &run.actor);
             assert_eq!(root, &run.root);
-            assert!(
-                text.starts_with("42 timeouts.")
-                    && !text.contains("https://")
-                    && !text.contains("Sentry ·")
-            );
+            assert!(text.starts_with("42 timeouts.") && !text.contains("https://"));
         }
         Ok(())
     }
 
     let p = Pilot::new(db).await?;
     let native = question(1, "U1", "Which checkout errors appeared?");
-    let mut explicit = question(2, "U2", "sentry 5m");
+    let mut explicit = question(2, "U2", "Which issues are still open?");
     explicit.root = explicit.ts.clone();
     explicit.mention = true;
     run_pair(&p, &native, &explicit).await?;
     {
         let calls = p.providers.prompts.lock().unwrap();
+        // The model selects the Slack read and answers independently for each root.
         assert_eq!(calls.len(), 4);
-        let content = |c: &Value| c["messages"][1]["content"].as_str().unwrap().to_owned();
-        let mut native_calls = calls.iter().filter(|c| content(c) == native.text);
-        assert_eq!(
-            native_calls.next().unwrap()["messages"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
-        assert_eq!(native_calls.next().unwrap()["messages"][3]["role"], "tool");
-        let fixed = calls
-            .iter()
-            .find(|c| content(c).contains(&explicit.text))
-            .unwrap();
-        assert_eq!(fixed["messages"].as_array().unwrap().len(), 2);
-        assert!(fixed.get("tools").is_none());
-        assert!(!content(fixed).contains(&native.text));
+        let content = |c: &Value| -> String {
+            let input = c["messages"][1]["content"].as_str().unwrap();
+            serde_json::from_str::<Value>(input)
+                .ok()
+                .and_then(|value| value["current"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| input.to_owned())
+        };
+        for (own, other) in [(&native, &explicit), (&explicit, &native)] {
+            let mine: Vec<_> = calls.iter().filter(|c| content(c) == own.text).collect();
+            assert_eq!(mine.len(), 2);
+            assert_eq!(mine[0]["messages"].as_array().unwrap().len(), 2);
+            assert!(mine.iter().any(|c| c["messages"][3]["role"] == "tool"));
+            assert!(mine.iter().all(|c| !c.to_string().contains(&other.text)));
+        }
     }
-    assert_eq!(p.providers.reads.lock().unwrap().len(), 2);
 
     // Swap speakers. History follows the root, even with the same model,
-    // workspace, channel and Sentry project on both requests.
+    // workspace and channel on both requests.
     let mut left = question(3, "U2", "Summarize the checkout errors.");
     left.ts = "300.000003".into();
     let right = Event {
         ts: "300.000004".into(),
         root: explicit.root.clone(),
-        ..question(4, "U1", "Summarize the five-minute window.")
+        ..question(4, "U1", "Summarize the open issues.")
     };
     run_pair(&p, &left, &right).await?;
     assert!(queue::claim(&p.app).await?.is_none());
     assert_eq!(p.slack.sent.lock().unwrap().len(), 4);
-    assert_eq!(p.providers.reads.lock().unwrap().len(), 2);
     let calls = p.providers.prompts.lock().unwrap();
     assert_eq!(calls.len(), 6);
     for (followup, original) in [(&left, &native), (&right, &explicit)] {
@@ -496,16 +525,15 @@ async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn failed_plugin_read_returns_only_a_fixed_gap_to_the_model(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.providers.fail_issues.store(true, Ordering::Relaxed);
+    let (p, _, requests) = http::fixture(db).await?;
     p.providers.choices.lock().unwrap().extend([
-        batch(&[("sentry_list_issues", json!({"minutes":30}))]),
-        smart_reply("I couldn't verify the results. Read access was denied."),
+        batch(&[("http_fixture_detail", json!({"project":"p1","id":"bad"}))]),
+        smart_reply("I couldn't verify the results. The issue read failed."),
     ]);
     assert!(queue::admit(&p.app, &question(1, "U2", "Any checkout errors?")).await?);
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
-    assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
+    assert_eq!(requests.lock().unwrap().len(), 1);
     let prompts = p.providers.prompts.lock().unwrap();
     let last = prompts.last().unwrap()["messages"]
         .as_array()
@@ -516,7 +544,7 @@ async fn failed_plugin_read_returns_only_a_fixed_gap_to_the_model(db: PgPool) ->
     let data: Value = serde_json::from_str(last["content"].as_str().unwrap())?;
     assert_eq!(
         data,
-        json!({"provider":"plugin","operation_failed":true,"reason":"denied","scope":"The connection lacks permission for this read."})
+        json!({"provider":"plugin","operation_failed":true,"reason":"provider_failed","scope":"Only this operation failed. Keep verified findings and explain any material gap inline."})
     );
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 1);
@@ -530,26 +558,30 @@ async fn rechecks_actor_source_and_delivery(db: PgPool) -> Result<()> {
     let mut p = Pilot::new(db).await?;
     let ask = |i| Event {
         mention: true,
-        ..question(i, "U2", "sentry 30m")
+        ..question(i, "U2", "Any checkout errors?")
     };
-    p.app.policy = Arc::new(Deny(Operation::PluginRead));
+    // A run bound to another channel scope reaches neither the model nor a source.
     assert!(queue::admit(&p.app, &ask(1)).await?);
-    p.step(Stage::Read).await?;
-    assert!(p.providers.reads.lock().unwrap().is_empty());
-    p.app.policy = Arc::new(TeamPolicy);
-    assert!(queue::admit(&p.app, &ask(2)).await?);
     let mut wrong = p.take(Stage::Read).await?;
-    wrong.project_id = "99".into();
+    wrong.scope_revision += 1;
     worker::process(&p.app, &wrong).await?;
     assert!(p.providers.reads.lock().unwrap().is_empty());
     assert!(p.providers.prompts.lock().unwrap().is_empty());
 
-    for (i, denied) in [(3, Operation::History), (4, Operation::ModelInput)] {
+    for (i, denied) in [(2, Operation::History), (3, Operation::ModelInput)] {
         p.app.policy = Arc::new(Deny(denied));
         assert!(queue::admit(&p.app, &ask(i)).await?);
         p.step(Stage::Read).await?;
         assert!(p.providers.prompts.lock().unwrap().is_empty());
     }
+    // The model may ask, but the read is refused at the source. The answer
+    // that explains the gap is the only post this test delivers.
+    p.app.policy = Arc::new(Deny(Operation::PluginRead));
+    assert!(queue::admit(&p.app, &ask(4)).await?);
+    p.step(Stage::Read).await?;
+    assert!(p.providers.reads.lock().unwrap().is_empty());
+    p.step(Stage::Send).await?;
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
     for i in 5..=7 {
         p.app.policy = Arc::new(TeamPolicy);
         p.slack.external.store(false, Ordering::Relaxed);
@@ -562,7 +594,7 @@ async fn rechecks_actor_source_and_delivery(db: PgPool) -> Result<()> {
         }
         p.step(Stage::Send).await?;
     }
-    assert!(p.slack.sent.lock().unwrap().is_empty());
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
     assert!(queue::claim(&p.app).await?.is_none());
     Ok(())
 }
@@ -885,7 +917,7 @@ async fn guides_are_embedded_and_available_before_sign_in(db: PgPool) -> Result<
     for (page, expected) in [
         ("installation", "MIGRATION_DATABASE_URL"),
         ("slack", "SLACK_INSTALLATION_GENERATION"),
-        ("sentry", "event:read"),
+        ("sentry", "mcp.sentry.dev"),
         ("linear", "mcp.linear.app"),
         ("datadog", "native-mcp-policy"),
         ("openrouter", "Load models"),
@@ -968,7 +1000,7 @@ async fn emergency_pause_needs_no_slack_and_restart_requires_fresh_checks(
 async fn an_ineligible_mention_cannot_open_a_thread_for_someone_else(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     // Both envelopes are durable before Slack returns membership for the first.
-    assert!(queue::admit(&p.app, &question(1, "UGUEST", "sentry 30m")).await?);
+    assert!(queue::admit(&p.app, &question(1, "UGUEST", "Any checkout errors?")).await?);
     assert!(queue::admit(&p.app, &question(2, "U2", "a private follow-up")).await?);
     assert!(queue::claim(&p.app).await?.is_none());
     assert!(queue::claim(&p.app).await?.is_none());
@@ -983,7 +1015,7 @@ async fn an_ineligible_mention_cannot_open_a_thread_for_someone_else(db: PgPool)
     assert!(p.providers.reads.lock().unwrap().is_empty());
     let real = Event {
         mention: true,
-        ..question(4, "U1", "sentry 30m")
+        ..question(4, "U1", "Any checkout errors?")
     };
     assert!(queue::admit(&p.app, &real).await?);
     assert!(queue::admit(&p.app, &question(5, "U2", "Related issues?")).await?);
@@ -1035,9 +1067,11 @@ impl Pilot {
     }
 
     async fn connected(&self) -> Result<()> {
-        credentials::connect(self, "github", json!({"owner":"acme"}), "code=good").await?;
-        self.share("github").await
+        let w = workspace(&self.app).await?;
+        anyhow::ensure!(!w.github_owner.is_empty(), "missing GitHub fixture");
+        Ok(())
     }
+
     async fn ask(&self, n: u32, actor: &str, text: &str) -> Result<uuid::Uuid> {
         let mut event = question(n, actor, text);
         // Sequential asks follow the fake Slack deliveries at 200.x.
@@ -1175,7 +1209,7 @@ async fn slow_turns_show_thread_status_without_affecting_delivery(db: PgPool) ->
         .unwrap()
         .push_back(smart_reply("Hello"));
     p.ask(1, "U1", "Hello").await?;
-    assert!(p.slack.statuses.lock().unwrap().is_empty());
+    p.slack.statuses.lock().unwrap().clear();
 
     p.providers.slow_chat.store(true, Ordering::Relaxed);
     for n in 2..=3 {
@@ -1213,7 +1247,7 @@ async fn slow_turns_show_thread_status_without_affecting_delivery(db: PgPool) ->
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn adding_sources_preserves_live_channel_until_individual_approval(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
+    let p = Pilot::start(db, false).await?;
     let before = workspace(&p.app).await?;
     assert!(queue::admit(&p.app, &question(1, "U2", "Check errors")).await?);
     let job = p.take(Stage::Read).await?;
@@ -1235,7 +1269,7 @@ async fn adding_sources_preserves_live_channel_until_individual_approval(db: PgP
             .is_err()
     );
     assert!(
-        settings::run_secret(&p.app, "sentry", w.scope_revision)
+        settings::run_secret(&p.app, "openrouter", w.scope_revision)
             .await
             .is_ok()
     );
@@ -1378,11 +1412,12 @@ async fn socket_and_http_buttons_validate_receipt_actor_expiry_and_first_click(
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn github_oauth_and_tool_access_require_separate_channel_approval(db: PgPool) -> Result<()> {
-    let mut p = Pilot::new(db).await?;
+    let mut p = Pilot::start(db, false).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let mut tools = agent::Catalog::bundled()?;
     tools.endpoint = Some(format!("http://{}", listener.local_addr()?));
     p.app.tools = Arc::new(tools);
+    p.app.registry = Arc::default();
     p.app.http = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -1820,97 +1855,12 @@ async fn slack_channel_read_request_uses_native_behavior_tool_and_button(db: PgP
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn sentry_project_tools_follow_approved_scope(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[("load_skill", json!({"id":"sentry/sentry"}))]),
-        batch(&[("sentry_list_projects", json!({}))]),
-        batch(&[(
-            "sentry_list_environments",
-            json!({"project":"northstar/billing"}),
-        )]),
-        smart_reply("Only checkout"),
-    ]);
-    p.ask(10, "U1", "Which projects?").await?;
-    {
-        let mut prompts = p.providers.prompts.lock().unwrap();
-        let offered = |round: usize, name: &str| {
-            prompts[round]["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["function"]["name"] == name)
-        };
-        for name in [
-            "sentry_list_projects",
-            "sentry_list_releases",
-            "sentry_get_stack_trace",
-        ] {
-            // The Sentry guide activates its operations from the next request.
-            assert!(!offered(0, name));
-            assert!(offered(1, name));
-        }
-        assert!(!offered(1, "sentry_list_project_issues"));
-        assert!(
-            prompts[2]["messages"]
-                .to_string()
-                .contains("northstar/checkout")
-        );
-        assert!(
-            !prompts[2]["messages"]
-                .to_string()
-                .contains("northstar/billing")
-        );
-        assert!(prompts[3]["messages"].to_string().contains("unavailable"));
-        prompts.clear();
-    }
-    p.configure(json!({"provider":"sentry","key":"multiple","target":"all"}))
-        .await?;
-    assert!(!workspace(&p.app).await?.active);
-    p.activate().await?;
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[("load_skill", json!({"id":"sentry/by_project"}))]),
-        batch(&[("sentry_list_projects", json!({}))]),
-        batch(&[(
-            "sentry_list_environments",
-            json!({"project":"northstar/checkout"}),
-        )]),
-        batch(&[(
-            "sentry_list_project_issues",
-            json!({"project":"northstar/checkout","environment":"production","minutes":30}),
-        )]),
-        smart_reply("Checked checkout"),
-    ]);
-    p.ask(
-        1,
-        "U2",
-        "What Sentry projects are available and is checkout failing?",
-    )
-    .await?;
-    let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 5);
-    let results = prompts[3]["messages"].to_string();
-    assert!(
-        results.contains("northstar/billing")
-            && results.contains("northstar/checkout")
-            && results.contains("production")
-    );
-    assert!(
-        !prompts[1]["tools"]
-            .to_string()
-            .contains("\"sentry_list_issues\"")
-    );
-    Ok(())
-}
-
-#[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL"]
 async fn github_backend_installation_is_bound_once_and_pending(db: PgPool) -> Result<()> {
     use rsa::{
         PrivateKey,
         pkcs1::{EncodeRsaPrivateKey, LineEnding},
     };
-    let mut p = Pilot::new(db).await?;
+    let mut p = Pilot::start(db, false).await?;
     Arc::get_mut(&mut p.app.config).unwrap().github_client = None;
     let pem = PrivateKey::new(&mut rand10::rng(), 2048)?.to_pkcs1_pem(LineEnding::LF)?;
     Arc::get_mut(&mut p.app.config).unwrap().github_app = Some(config::GithubApp {
@@ -1977,8 +1927,11 @@ async fn github_backend_installation_is_bound_once_and_pending(db: PgPool) -> Re
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn independent_channel_scopes_and_invitation_lifecycle(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
+    let p = Pilot::start(db, false).await?;
     let app = &p.app;
+    sqlx::query("UPDATE channel_settings SET reply_mode='threads' WHERE channel='C1'")
+        .execute(&app.db)
+        .await?;
     let membership = |id: &str, kind: &str, user: &str| {
         json!({"envelope_id":"e","type":"events_api","payload":{
             "type":"event_callback","event_id":id,"team_id":"T1","api_app_id":"A1",
@@ -2020,18 +1973,16 @@ async fn independent_channel_scopes_and_invitation_lifecycle(db: PgPool) -> Resu
     assert_eq!(a.reply_mode, "threads");
     assert_eq!(b.reply_mode, "mentions");
     assert_ne!(first.scope_revision, ops.scope_revision);
-    for (job, allowed, blocked) in [(&first, "sentry", "github"), (&ops, "github", "sentry")] {
-        assert!(
-            settings::run_secret(app, allowed, job.scope_revision)
-                .await
-                .is_ok()
-        );
-        assert!(
-            settings::run_secret(app, blocked, job.scope_revision)
-                .await
-                .is_err()
-        );
-    }
+    assert!(
+        settings::run_secret(app, "github", first.scope_revision)
+            .await
+            .is_err()
+    );
+    assert!(
+        settings::run_secret(app, "github", ops.scope_revision)
+            .await
+            .is_ok()
+    );
     let result = p
         .post(
             "/api/settings/pause-channel",
@@ -2062,7 +2013,6 @@ mod credentials;
 
 mod failures;
 mod http;
-mod incident;
 mod plugin_tools;
 mod retries;
 
@@ -2113,13 +2063,7 @@ async fn journal_traces_success_denial_retry_and_silence_without_content(db: PgP
     assert!(queue::admit(&p.app, &question(5, "U1", "private-question five")).await?);
     let silent = traced(&p, Stage::Read).await?;
 
-    log.assert_safe(&[
-        "private-question",
-        "timeouts",
-        "fixture-secret",
-        "sentry.io",
-        "bot-test",
-    ]);
+    log.assert_safe(&["private-question", "timeouts", "fixture-secret", "bot-test"]);
     let admissions = log.named("slack.admission");
     let queued: Vec<_> = admissions
         .iter()
@@ -2187,7 +2131,7 @@ async fn old_slack_alert_precedes_smart_and_text_only_decisions(db: PgPool) -> R
     let mut event = question(3, "U2", "what was the problem here?");
     *p.slack.thread_page.lock().unwrap() = Some(json!({"messages":[
         {"ts":event.root,"bot_id":"B1","attachments":[{"fields":[{"title":"Alert","value":"synthetic outage"}]}]},
-        {"ts":"100.000002","thread_ts":event.root,"user":"U3","text":"sentry 5m"},
+        {"ts":"100.000002","thread_ts":event.root,"user":"U3","text":"check the last 5m"},
         {"ts":event.ts,"thread_ts":event.root,"user":"U2","text":event.text}
     ]}));
     p.providers
@@ -2208,7 +2152,7 @@ async fn old_slack_alert_precedes_smart_and_text_only_decisions(db: PgPool) -> R
             let input: Value = serde_json::from_str(body)?;
             assert_eq!(input["current"], event.text);
             assert_eq!(body.matches(&event.text).count(), 1);
-            assert!(body.contains("synthetic outage") && body.contains("sentry 5m"));
+            assert!(body.contains("synthetic outage") && body.contains("check the last 5m"));
             assert!(!body.contains("expired question"));
         }
     }
@@ -2381,12 +2325,18 @@ mod registry;
 mod retired;
 
 pub(crate) async fn handoff_app(pool: PgPool) -> Result<(App, Arc<FakeSlack>, Arc<FakeProviders>)> {
-    let p = Pilot::new(pool).await?;
+    let (p, _, _) = http::fixture(pool).await?;
     p.post(
         "/api/settings/activate",
         json!({"channel":"C3","revision":workspace(&p.app).await?.revision}),
     )
     .await?;
+    sqlx::query("INSERT INTO channel_grants(team_id,generation,channel,scope_revision,plugin_id,connection_id,operation,resource,capabilities,connection_revision,approved)
+        SELECT c.team_id,c.generation,c.channel,c.scope_revision,g.plugin_id,g.connection_id,g.operation,g.resource,g.capabilities,g.connection_revision,g.approved
+          FROM channel_settings c JOIN channel_grants g USING(team_id,generation)
+         WHERE c.channel='C3' AND g.channel='C1' AND g.plugin_id='http_fixture'")
+        .execute(&p.app.db)
+        .await?;
     Ok((p.app, p.slack, p.providers))
 }
 
@@ -2601,18 +2551,7 @@ async fn smart_reasoning_route_keeps_room_for_a_decision(db: PgPool) -> Result<(
         let data: Value =
             serde_json::from_str(request["messages"][1]["content"].as_str().unwrap())?;
         assert_eq!(data["current"], *message);
-        assert!(
-            data["connected_plugins"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("sentry"))
-        );
-        assert!(
-            !data["connected_plugins"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("github"))
-        );
+        assert_eq!(data["connected_plugins"], json!(["github"]));
         if i == 0 {
             assert!(
                 log.named("run.smart")

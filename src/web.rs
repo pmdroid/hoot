@@ -167,7 +167,6 @@ async fn asset(Path(name): Path<String>) -> Response {
         "forest.png" => serve!("image/png", "forest.png"),
         "slack.png" => serve!("image/png", "slack.png"),
         "openrouter.png" => serve!("image/png", "openrouter.png"),
-        "sentry.png" => serve!("image/png", "sentry.png"),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -184,6 +183,7 @@ async fn guide(Path(name): Path<String>) -> Response {
         "linear" => include_str!(concat!(env!("OUT_DIR"), "/linear.html")),
         // Datadog connects as a native MCP server, not a bundled plugin.
         "datadog" => include_str!(concat!(env!("OUT_DIR"), "/datadog.html")),
+        "sentry" => include_str!(concat!(env!("OUT_DIR"), "/sentry.html")),
         _ => {
             const GUIDES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/guides.rs"));
             let Some((_, page)) = GUIDES.iter().find(|(id, _)| *id == name) else {

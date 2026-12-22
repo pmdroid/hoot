@@ -88,29 +88,6 @@ test("every bundled example and alias agrees with the public catalog", async () 
 
 const conversations = [
   {
-    plugin: "sentry",
-    grants: ["sentry", "sentry_fixed"],
-    turns: [
-      ["Any errors here?", "fixed", ["sentry_list_issues", "minutes 30 alone"]],
-      [
-        "When did this group start?",
-        "sentry",
-        ["first seen", "sentry_search_events", "sentry_get_stack_trace", "sentry_list_releases"],
-      ],
-    ],
-  },
-  {
-    plugin: "sentry",
-    grants: ["sentry", "sentry_all"],
-    turns: [
-      [
-        "Any API errors in production?",
-        "by_project",
-        ["sentry_list_projects", "sentry_list_environments", "sentry_list_project_issues"],
-      ],
-    ],
-  },
-  {
     plugin: "github",
     grants: ["github"],
     turns: [
@@ -141,10 +118,6 @@ for (const { plugin, grants, turns } of conversations) {
       if (tool.capabilities.every((c: string) => capabilities.has(c))) offered.add(tool.name);
     const bundle = buildSkills(source, root);
     const catalog = eligibleSkills(bundle, offered);
-    if (plugin === "sentry")
-      expect(catalog.filter((s) => !s.default).map((s) => s.name)).toEqual([
-        capabilities.has("sentry_fixed") ? "fixed" : "by_project",
-      ]);
     const transcript: string[] = [];
     for (const [question, selection, steps] of turns) {
       transcript.push(question);

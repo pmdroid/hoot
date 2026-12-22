@@ -12,13 +12,11 @@ const models: Model[] = [
   { id: "openai/text-embedding-3-small", name: "Text Embedding", chat: false, tools: false },
   { id: "example/untrusted", name: "<img src=x onerror=alert(1)>", chat: true, tools: false },
 ];
-const source = { org: "northstar", project: "checkout-api", environment: "production" };
 const channel = { id: "C123", name: "engineering" };
 const empty: Settings = {
   revision: 1,
   active: false,
   openrouter: null,
-  sentry: null,
   channel: null,
 };
 const configured: Settings = {
@@ -26,7 +24,7 @@ const configured: Settings = {
   ...empty,
   revision: 3,
   openrouter: { model: flash.id, tools: true },
-  sentry: source,
+  github: "acme",
 };
 const live = { ...configured, revision: 4, channel: channel.id, active: true };
 
@@ -36,6 +34,7 @@ type Api = {
   queue: object;
   extraAdmin?: boolean;
   serveModelCatalog?: boolean;
+  reverifyChannel?: boolean;
   expectPost: (path: string, body: object | null, response: object | null, status?: number) => void;
 };
 
@@ -81,7 +80,7 @@ const test = base.extend<{ api: Api }>({
         return route.abort();
       };
       if (url.origin !== origin) return reject();
-      if (/^\/docs\/(installation|slack|openrouter|sentry|linear|datadog|github)$/.test(path)) {
+      if (/^\/docs\/(installation|slack|openrouter|linear|datadog|github)$/.test(path)) {
         return route.fulfill({ path: resolve(process.cwd(), "dist", path.slice(6) + ".html") });
       }
       if (path === "/" || /^\/assets\/[\w-]+\.(css|png|js)$/.test(path)) {
@@ -127,6 +126,12 @@ const test = base.extend<{ api: Api }>({
           expect.soft(req.headers().origin).toBe(origin);
           expect.soft(req.postDataJSON()).toEqual({});
           return route.fulfill({ json: { models } });
+        }
+        if (path === "/api/channel" && api.reverifyChannel && writes.length === 0) {
+          expect.soft(req.headers()["x-csrf-token"]).toBe("test-csrf");
+          expect.soft(req.headers().origin).toBe(origin);
+          expect.soft(req.postDataJSON()).toEqual({ channel: channel.id });
+          return route.fulfill({ json: channel });
         }
         const next = writes.shift();
         if (!next || next.path !== path) return reject();
@@ -282,7 +287,7 @@ test("catalog retry, model search and single-use credential verification", async
   expect(storage).not.toContain(key);
 });
 
-test("a saved Sentry project stays paused until a verified channel is activated", async ({
+test("a saved data source stays paused until a verified channel is activated", async ({
   page,
   api,
 }) => {
@@ -344,14 +349,14 @@ test("sign-in and Apps link to the embedded guides", async ({ page, api }) => {
   api.role = "admin";
   await page.reload();
   await page.getByRole("link", { name: "Connections" }).click();
-  for (const provider of ["Slack", "OpenRouter", "Sentry"]) {
+  for (const provider of ["Slack", "OpenRouter"]) {
     const link = page.getByRole("link", { name: new RegExp(provider + " setup guide") });
     await expect(link).toHaveAttribute("href", "/docs/" + provider.toLowerCase());
     await expect(link).toHaveAttribute("target", "_blank");
   }
   await page.setViewportSize({ width: 375, height: 812 });
   await page.goto("/docs/installation");
-  for (const name of ["Installation", "Slack", "OpenRouter", "Sentry", "Linear", "Datadog"]) {
+  for (const name of ["Installation", "Slack", "OpenRouter", "Linear", "Datadog"]) {
     await page.getByRole("navigation").getByRole("link", { name }).click();
     await expect(page.getByRole("heading", { level: 1 })).toContainText(
       name === "Installation" ? "Install Hoot" : name,
@@ -485,7 +490,7 @@ test("an invitation preselects a second channel for explicit source approval", a
   api.expectPost("channel", { channel: ops.id }, ops);
   api.expectPost(
     "settings/activate",
-    { channel: ops.id, revision: 4, sources: ["sentry"] },
+    { channel: ops.id, revision: 4, sources: [] },
     {
       ...api.settings,
       channel: ops.id,
@@ -532,7 +537,7 @@ test("activate a channel with just installed plugins and explicit access", async
   api,
 }) => {
   const second = { ...installed, plugin: "queue", name: "Queue", writes: false, oauth: false };
-  api.settings = { ...configured, sentry: null, plugins: [installed, second] };
+  api.settings = { ...configured, github: null, plugins: [installed, second] };
   api.expectPost("channel", { channel: channel.id }, channel);
   api.expectPost(
     "settings/activate",
@@ -550,7 +555,7 @@ test("activate a channel with just installed plugins and explicit access", async
   await page.goto("/?setup_channel=C123");
   const share = page.getByRole("group", { name: "Share with this channel" });
   await expect(share.getByLabel("Sample access")).toHaveValue("disabled");
-  await expect(button(page, /Activate Hoot →/)).toBeDisabled();
+  await expect(button(page, /Activate Hoot →/)).toBeEnabled();
   await share.getByLabel("Sample access").selectOption("write");
   await expect(share.getByText(/Authorize writes in Apps/)).toBeVisible();
   await expect(share.getByLabel("Queue access").locator("option")).toHaveCount(2);
@@ -572,7 +577,7 @@ test("change installed plugin grants on an active channel", async ({ page, api }
     },
     { ...api.settings, plugins: [{ ...shared, write_channels: [] }], revision: 5 },
   );
-  api.expectPost("channel", { channel: channel.id }, channel);
+  api.reverifyChannel = true;
   await page.goto("/?setup_channel=C123");
   await expect(page.getByLabel("Sample access")).toHaveValue("write");
   await page.getByLabel("Sample access").selectOption("read");
@@ -1208,7 +1213,7 @@ test("independent reviewer is off by default", async ({ page, api }) => {
       default_model: null,
     },
   };
-  api.expectPost("models", {}, { models });
+  api.serveModelCatalog = true;
   await page.goto("/?settings=intelligence");
   const review = page.getByRole("region", { name: "Independent review" });
   await expect(review.getByText("Currently off.", { exact: true })).toBeVisible();

@@ -21,13 +21,13 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 
    | Mode | Behavior in Slack |
    | --- | --- |
-   | **Tool calls** | A question like `@Hoot which errors appeared in the last 30 minutes?` can trigger one approved Sentry lookup. Configured [GitHub](github.md), [Linear](linear.md) and [Datadog](datadog.md) tools are also available in this mode. The investigation limits below apply across all tools. Try asking Hoot to compare errors, trace metadata and related issues. |
-   | **Text only** | Use `@Hoot sentry 30m` or `@Hoot datadog`. Hoot reads the connected source and passes a summary to the model. These shortcuts support text-only models. |
+   | **Tool calls** | A question like `@Hoot which errors appeared in the last 30 minutes?` can trigger an approved lookup. Configured [GitHub](github.md), [Linear](linear.md) and [Datadog](datadog.md) tools and approved native MCP reads, such as [Sentry](https://github.com/pmdroid/hoot/blob/main/docs/sentry.md), are available in this mode. The investigation limits below apply across all tools. Try asking Hoot to compare errors, trace metadata and related issues. |
+   | **Text only** | Use `@Hoot linear ENG-42` or `@Hoot datadog`. Hoot reads the connected source and passes a summary to the model. These shortcuts support text-only models. Use `@Hoot linear projects` or `@Hoot linear teams` for direct directory results. |
    | **No text chat** | Disabled. Hoot requires text input and output through Chat Completions. |
 
 4. Select **Test model**. Hoot checks a synthetic conversation. For tool-capable models it also tests a tool call and sends a fictional result back to the model. Hoot also checks that the model can answer a synthetic Smart mode request. A Smart warning lets you save the model for mentions. These tests use no customer data.
 5. Verify the ID and mode, then select **Save model** in the same session within five minutes. Saving repeats the test and encrypts the key in PostgreSQL. Hoot cannot display the saved value. Editing the selection or restarting Hoot requires a new test.
-6. Connect at least one of [GitHub](github.md), [Sentry](sentry.md), [Linear](linear.md) or a native MCP server such as [Datadog](datadog.md), then open **Apps → Review activation**. Select an internal public channel the bot has joined or enter its ID and select **Verify channel**. Review the audience and choose **Activate Hoot**. Try the explicit lookup in that channel.
+6. Connect at least one of [GitHub](github.md), [Linear](linear.md) or a native MCP server such as [Datadog](datadog.md), then open **Apps → Review activation**. Select an internal public channel the bot has joined or enter its ID and select **Verify channel**. Review the audience and choose **Activate Hoot**. Try the explicit lookup in that channel.
 
 ## Control costs and change settings
 

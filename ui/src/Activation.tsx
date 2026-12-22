@@ -1,16 +1,6 @@
 import { ChannelActions } from "./ChannelActions";
 import { useEffect, useState, type FormEvent } from "react";
-import {
-  names,
-  Badge,
-  Guide,
-  Mark,
-  PluginMark,
-  Notice,
-  Preview,
-  sourceName,
-  useDashboard,
-} from "./shared";
+import { names, Badge, Guide, Mark, PluginMark, Notice, Preview, useDashboard } from "./shared";
 import type { Channel, ChannelPlugin, Provider, Settings } from "./types";
 
 type Access = "disabled" | "read" | "write";
@@ -86,11 +76,11 @@ export function Activation() {
 
 function ChannelEditor({ channel }: { channel: string }) {
   const { settings, request, signal, write, navigate, pause, busy } = useDashboard();
-  const { revision, sentry, openrouter } = settings;
+  const { revision, openrouter } = settings;
   const [verified, setVerified] = useState<Channel | null>(null);
   const selected = settings.channels?.find((c) => c.id === (verified?.id ?? channel));
   const active = selected?.active ?? (settings.active && channel === settings.channel);
-  const sources = (["sentry", "github"] as const).filter((p) => settings[p]);
+  const sources = (["github"] as const).filter((p) => settings[p]);
   const plugins = settings.plugins ?? [];
   const [changes, setChanges] = useState<Record<string, Access>>({});
   const accessFor = (item: ChannelPlugin): Access =>
@@ -235,8 +225,7 @@ function ChannelEditor({ channel }: { channel: string }) {
   const manual = !channels.length || !choice;
   const pending = active ? (selected?.pending_sources ?? settings.pending_sources ?? []) : [];
   const hasSource = sources.length || plugins.some((p) => p.connection);
-  const ready =
-    (sources.some((p) => !excluded.includes(p)) || selectedPlugins.length > 0) && openrouter;
+  const ready = openrouter;
   return (
     <div className="grid">
       <section className="panel pad stack">
@@ -428,9 +417,6 @@ function ChannelEditor({ channel }: { channel: string }) {
         {active && verified && (
           <ChannelActions key={verified.id + ":" + revision} channel={verified} />
         )}
-        {sentry && !pending.includes("sentry") && (
-          <ConnectionSummary provider="sentry" value={sourceName(sentry)} />
-        )}
         {!hasSource && !plugins.length && (
           <button type="button" className="button" onClick={() => navigate("apps")}>
             Choose a data source
@@ -446,7 +432,7 @@ function ChannelEditor({ channel }: { channel: string }) {
         {pending.map((provider) => (
           <div key={provider} className="stack selection">
             <strong>{names[provider]} · Not shared</strong>
-            <small>{provider === "sentry" && sentry ? sourceName(sentry) : settings.github}</small>
+            <small>{settings.github}</small>
             <small>
               Adding this source keeps the channel active and starts fresh thread context. Pending
               replies and proposals expire.
@@ -465,8 +451,11 @@ function ChannelEditor({ channel }: { channel: string }) {
           <button className="button pause" disabled={busy} onClick={pauseChannel}>
             Pause this channel
           </button>
-        ) : !hasSource || !openrouter ? (
-          <small>Connect OpenRouter and at least one data source before activating.</small>
+        ) : !openrouter ? (
+          <small>
+            Connect OpenRouter before activating. You can share a native MCP connection after
+            activation.
+          </small>
         ) : null}
         <Notice
           error={error}

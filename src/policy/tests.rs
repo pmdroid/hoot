@@ -231,14 +231,15 @@ fn stale_jobs_and_missing_snapshots_are_denied() {
         "stale_scope"
     );
 
-    // A channel left without any approved grant serves nothing.
+    // An active channel without a plugin still supports host operations.
     let mut none = w.clone();
     none.grants.0.iter_mut().for_each(|g| g.approved = false);
     let job = run(&none);
     assert_eq!(
         reason(&none, &Request::job(&job, Operation::Deliver)),
-        "target"
+        "shared_channel"
     );
+    assert_eq!(read(&none, &job, "github"), "target");
 }
 
 #[test]
@@ -263,7 +264,7 @@ fn legacy_columns_are_visible_only_with_an_approved_grant() {
     let mut w = channel("C1", 1);
     w.linear_writes = true;
     w.github_owner = "acme".into();
-    w.pending_sources = vec!["github".into(), "sentry".into()];
+    w.pending_sources = vec!["github".into()];
     let w = granted(w).for_channel();
     assert!(w.github_owner.is_empty() && w.project_id.is_empty() && w.org.is_empty());
     // No provider uses the legacy paired Linear slot any more, so its

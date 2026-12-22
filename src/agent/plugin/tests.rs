@@ -875,7 +875,6 @@ async fn repeated_memory_schema_errors_still_answer_the_question() {
 }
 
 mod parity;
-mod sentry;
 
 /// The production catalog as compiled into the binary.
 fn bundled() -> Arc<Catalog> {

@@ -98,13 +98,7 @@ export function Dashboard({
   const signal = controller.signal;
   const request = useMemo(() => client(signal, session.csrf), [signal, session.csrf]);
   const selected =
-    page === "plugins" ||
-    page === "github" ||
-    page === "openrouter" ||
-    page === "sentry" ||
-    appId(page)
-      ? "apps"
-      : page;
+    page === "plugins" || page === "github" || page === "openrouter" || appId(page) ? "apps" : page;
   const headings: Record<Exclude<Page, AppPage>, [string, string]> = {
     home: active
       ? ["Hoot is live", "Your team can ask @Hoot in Slack."]
@@ -122,7 +116,6 @@ export function Dashboard({
     advanced: ["Advanced", session.team + " · Operational controls"],
     openrouter: ["OpenRouter", session.team + " · Chat model"],
     github: ["GitHub", session.team + " · Repository access"],
-    sentry: ["Sentry", session.team + " · Issue summaries"],
   };
   const [heading, subtitle] = appId(page)
     ? ["App setup", session.team + " · Shared workspace connection"]

@@ -518,7 +518,7 @@ async fn dashboard_install(db: PgPool) -> Result<()> {
     .await?;
     let shared = p.post("/api/settings/activate", activation.clone()).await?;
     assert_eq!(shared["plugins"][0]["channels"], json!(["C1"]));
-    assert_eq!(shared["pending_sources"], json!(["sentry"]));
+    assert_eq!(shared["pending_sources"], json!(["github"]));
     dashboard(
         &other,
         &p.headers,
@@ -854,46 +854,6 @@ async fn release_failover(db: PgPool) -> Result<()> {
         digest(FIRST)
     );
     server.abort();
-    Ok(())
-}
-
-#[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL"]
-async fn embedded_read_upgrade_keeps_grants_and_secrets(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db.clone()).await?;
-    let grants = "SELECT jsonb_agg(to_jsonb(g)-'updated_at' ORDER BY plugin_id,operation) FROM channel_grants g";
-    let keys = "SELECT jsonb_agg(to_jsonb(c) ORDER BY provider) FROM connection_credentials c";
-    let before: Value = sqlx::query_scalar(grants).fetch_one(&db).await?;
-    let encrypted: Value = sqlx::query_scalar(keys).fetch_one(&db).await?;
-    rebuild_registry(&db).await?;
-    let payload = include_bytes!("../../tests/fixtures/sentry-8ed7874.json").as_slice();
-    let old = digest(payload);
-    sqlx::query("INSERT INTO plugin_versions VALUES ('T1','sentry',$1,$2,'embedded',$1,'embedded',true,'null')").bind(&old).bind(payload).execute(&db).await?;
-    sqlx::query("INSERT INTO plugin_installations VALUES ('T1','sentry',$1,1,1,'enabled')")
-        .bind(&old)
-        .execute(&db)
-        .await?;
-    initialize(&p.app).await?;
-    initialize(&p.app).await?;
-    let (version, revision, epoch, state): (String, i64, i64, String) = sqlx::query_as(
-        "SELECT digest,revision,epoch,state FROM plugin_installations WHERE plugin_id='sentry'",
-    )
-    .fetch_one(&db)
-    .await?;
-    assert_ne!(version, old);
-    assert_eq!((revision, epoch, state.as_str()), (2, 2, "enabled"));
-    assert_eq!(
-        before,
-        sqlx::query_scalar::<_, Value>(grants)
-            .fetch_one(&db)
-            .await?
-    );
-    assert_eq!(
-        encrypted,
-        sqlx::query_scalar::<_, Value>(keys).fetch_one(&db).await?
-    );
-    p.ask(1, "U1", "sentry 5m").await?;
-    assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
     Ok(())
 }
 
@@ -1492,12 +1452,12 @@ async fn embedded_upgrade_rejects_unknown_planner_atomically(db: PgPool) -> Resu
 
     // Keep the entire reviewed manifest, changing only planner bytes.
     let mut old: Value =
-        serde_json::from_slice(include_bytes!("../../tests/fixtures/sentry-8ed7874.json"))?;
+        serde_json::from_slice(include_bytes!("../../tests/fixtures/github-8ed7874.json"))?;
     old["plugin.js"] = json!("/* unknown build */");
     let payload = serde_json::to_vec(&old)?;
     let previous = digest(&payload);
     sqlx::query("INSERT INTO plugin_versions(team_id,plugin_id,digest,payload,publisher,release,source,reviewed,approval)
-        VALUES ($1,'sentry',$2,$3,'embedded',$2,'embedded',true,'null')")
+        VALUES ($1,'github',$2,$3,'embedded',$2,'embedded',true,'null')")
         .bind(team).bind(&previous).bind(payload).execute(&db).await?;
     sqlx::query("INSERT INTO plugin_installations SELECT team_id,plugin_id,digest,1,1,'enabled' FROM plugin_versions")
         .execute(&db).await?;
@@ -1529,36 +1489,36 @@ async fn embedded_upgrade_leaves_a_disabled_unknown_planner_disabled(db: PgPool)
         .execute(&db)
         .await?;
     let mut newer: Value =
-        serde_json::from_slice(include_bytes!("../../tests/fixtures/sentry-8ed7874.json"))?;
+        serde_json::from_slice(include_bytes!("../../tests/fixtures/github-8ed7874.json"))?;
     newer["plugin.js"] = json!("/* a build this binary does not know */");
     let payload = serde_json::to_vec(&newer)?;
     let unknown = digest(&payload);
     sqlx::query("INSERT INTO plugin_versions(team_id,plugin_id,digest,payload,publisher,release,source,reviewed,approval)
-        VALUES ($1,'sentry',$2,$3,'embedded',$2,'embedded',true,'null')")
+        VALUES ($1,'github',$2,$3,'embedded',$2,'embedded',true,'null')")
         .bind(team).bind(&unknown).bind(payload).execute(&db).await?;
     sqlx::query("INSERT INTO plugin_installations SELECT team_id,plugin_id,digest,1,1,'disabled' FROM plugin_versions")
         .execute(&db).await?;
 
     initialize(&app).await?;
-    let sentry = "SELECT digest,revision,state FROM plugin_installations WHERE plugin_id='sentry'";
-    let installed: (String, i64, String) = sqlx::query_as(sentry).fetch_one(&db).await?;
+    let github = "SELECT digest,revision,state FROM plugin_installations WHERE plugin_id='github'";
+    let installed: (String, i64, String) = sqlx::query_as(github).fetch_one(&db).await?;
     assert_eq!(installed, (unknown.clone(), 1, "disabled".into()));
     let error = crate::registry::apply(
         &app,
-        &json!({"plugin":"sentry","action":"enable","expected":1,"actor":"admin"}).to_string(),
+        &json!({"plugin":"github","action":"enable","expected":1,"actor":"admin"}).to_string(),
     )
     .await
     .unwrap_err()
     .to_string();
     assert!(error.contains("incompatible embedded version"), "{error}");
-    let installed: (String, i64, String) = sqlx::query_as(sentry).fetch_one(&db).await?;
+    let installed: (String, i64, String) = sqlx::query_as(github).fetch_one(&db).await?;
     assert_eq!(installed, (unknown, 1, "disabled".into()));
     assert!(
         crate::registry::load(&app, None)
             .await?
             .tools
             .registry
-            .get("sentry")
+            .get("github")
             .is_err()
     );
     Ok(())
@@ -2131,7 +2091,7 @@ async fn retired_embedded_bundle_is_skipped_and_its_rows_kept(db: PgPool) -> Res
     let view = load(&p.app, None).await?;
     assert!(view.setup.entry("linear").is_none());
     assert!(!view.skills.contains_key("linear"));
-    assert!(view.setup.entry("sentry").is_some());
+    assert!(view.setup.entry("sentry").is_none());
     // The question still runs with the remaining bundles.
     p.providers
         .choices

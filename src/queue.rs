@@ -1296,13 +1296,13 @@ mod tests {
     async fn active(pool: PgPool) -> Result<App> {
         let app = crate::fixtures::app(pool).await;
         sqlx::query(
-            "UPDATE workspace SET active=true, reply_mode='threads', channel='C1', org='northstar',
-                project='checkout', project_id='42', environment='production',sentry_key_revision=1,
+            "UPDATE workspace SET active=true, reply_mode='threads', channel='C1',
+                linear_scope='workspace', linear_key_revision=1,
                 model='google/flash', tools=true WHERE team_id='T1'",
         )
         .execute(&app.db)
         .await?;
-        crate::settings::fixture_connection(&app, "sentry").await?;
+        crate::settings::fixture_connection(&app, "linear").await?;
         crate::fixtures::activate_channel(&app).await;
         Ok(app)
     }

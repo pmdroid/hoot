@@ -1,10 +1,8 @@
 {
   "github": {
-    "current": "6fca5dcf1fbe189c013adb1b0306959f635d424decd987639f649f0e0e06b511",
-    "from": []
-  },
-  "sentry": {
-    "current": "a05dc81d73306780873f8478e016b34e3edb96efbe7b24bfce8ca832263cf354",
-    "from": []
+    "current": "4659f2e22bd0d3f1725856c0dbd353cbb9d15fcb8669a6634d4b2356fcd3de05",
+    "from": [
+      "6fca5dcf1fbe189c013adb1b0306959f635d424decd987639f649f0e0e06b511"
+    ]
   }
 }

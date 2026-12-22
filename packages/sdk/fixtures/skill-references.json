@@ -82,43 +82,5 @@
         "github_compare_commits"
       ]
     }
-  ],
-  "sentry": [
-    {
-      "name": "sentry",
-      "instructions": "./SKILL.md",
-      "tools": [
-        "sentry_list_projects",
-        "sentry_list_environments",
-        "sentry_get_release",
-        "sentry_list_deploys",
-        "sentry_get_issue",
-        "sentry_search_events",
-        "sentry_get_stack_trace",
-        "sentry_list_releases",
-        "sentry_list_releases_range",
-        "sentry_search_events_range"
-      ]
-    },
-    {
-      "name": "fixed",
-      "instructions": "./skills/fixed.md",
-      "tools": [
-        "sentry_list_issues",
-        "sentry_list_releases_range",
-        "sentry_search_events_range"
-      ]
-    },
-    {
-      "name": "by_project",
-      "instructions": "./skills/by-project.md",
-      "tools": [
-        "sentry_list_projects",
-        "sentry_list_environments",
-        "sentry_list_project_issues",
-        "sentry_list_releases_range",
-        "sentry_search_events_range"
-      ]
-    }
   ]
 }

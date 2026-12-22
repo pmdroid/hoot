@@ -8,7 +8,6 @@ use super::{
     *,
 };
 use crate::{
-    Source,
     providers::connection as paired,
     settings::{self, Selection, Target, credentials, oauth},
     workspace,
@@ -20,7 +19,7 @@ use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 pub(super) fn bundled(entry: &Entry) -> bool {
-    entry.id == paired::id() || matches!(entry.id.as_str(), "github" | "sentry")
+    entry.id == paired::id() || matches!(entry.id.as_str(), "github")
 }
 
 pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<Saved> {
@@ -43,10 +42,6 @@ pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<S
             w.linear_scope,
             if w.linear_oauth { "OAuth" } else { "API key" }
         ),
-        "sentry" if w.project_id == Source::ALL => "All accessible projects".into(),
-        "sentry" if !w.project_id.is_empty() => {
-            format!("{}/{} · {}", w.org, w.project, w.environment)
-        }
         _ => String::new(),
     };
     saved
@@ -100,20 +95,6 @@ pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<S
                 .ok_or_else(|| anyhow::anyhow!("missing API key form"))?
                 .id
                 .as_str()
-        }
-        "sentry" => {
-            fields.insert("api_key".into(), bytes(&raw));
-            if w.project_id == Source::ALL {
-                saved.values.insert("scope".into(), json!("all"));
-            } else {
-                saved.values.insert("scope".into(), json!("one"));
-                saved.values.insert("organization".into(), json!(w.org));
-                saved.values.insert("project".into(), json!(w.project));
-                saved
-                    .values
-                    .insert("environment".into(), json!(w.environment));
-            }
-            "sentry_token"
         }
         _ => anyhow::bail!("unknown plugin"),
     };
@@ -193,7 +174,6 @@ pub(super) async fn commit(
     let plugin = entry.id.as_str();
     let Change::Save {
         choice,
-        values,
         private,
         credential,
         consume,
@@ -222,13 +202,6 @@ pub(super) async fn commit(
             .map_err(|_| Refused::Invalid)?
             .to_owned(),
     );
-    let value = |name: &str| {
-        values
-            .get(name)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or(Refused::Invalid)
-    };
     let selection = match plugin {
         p if p == paired::id() => {
             if key.as_str() == "oauth" {
@@ -239,24 +212,6 @@ pub(super) async fn commit(
                 key.push_str(field(&private, "writeKey").map_err(|_| Refused::Invalid)?);
             }
             Selection::App(Target::Shared(paired::scope()?))
-        }
-        "sentry" => {
-            let mut source = if value("scope")? == "all" {
-                Source::all_projects()
-            } else {
-                Source {
-                    org: value("organization")?,
-                    project: value("project")?,
-                    environment: value("environment")?,
-                    project_id: String::new(),
-                }
-            };
-            if source.project_id.is_empty() {
-                source.project_id = settings::verify_source(app, &key, &source)
-                    .await
-                    .map_err(refused)?;
-            }
-            Selection::Source(source)
         }
         _ => return Err(Refused::Invalid),
     };

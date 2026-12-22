@@ -6,13 +6,13 @@ The SDK has its own version. Hoot builds its bundled plugins from reviewed local
 
 Configure the GitHub environment `npm` on `pmdroid/hoot` to allow deployments only from `main`. Add release reviewers where available. In the npm package settings for `@pmdroid/hoot`, add a [trusted publisher](https://docs.npmjs.com/trusted-publishers/) for GitHub Actions with these exact values.
 
-| Setting | Value |
-| --- | --- |
-| Owner | pmdroid |
-| Repository | hoot |
-| Workflow filename | publish-sdk.yml |
-| Environment | npm |
-| Allowed actions | Staged publishing, plus direct publishing only if required |
+| Setting           | Value                                                      |
+| ----------------- | ---------------------------------------------------------- |
+| Owner             | pmdroid                                                    |
+| Repository        | hoot                                                       |
+| Workflow filename | publish-sdk.yml                                            |
+| Environment       | npm                                                        |
+| Allowed actions   | Staged publishing, plus direct publishing only if required |
 
 If the package does not exist and npm requires an initial publication to expose these settings, a scope maintainer must bootstrap it before configuring trust. Reserve a separate initial version for that step. Do not store an npm token in GitHub. The publish job uses GitHub-hosted runners, Node 24 and npm 11.5.1 or newer. npm supplies provenance automatically for eligible public repositories and packages.
 

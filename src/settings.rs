@@ -19,7 +19,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::{ApiError, App, Config, Source, Workspace, audit, auth, policy, workspace};
+use crate::{ApiError, App, Config, Workspace, audit, auth, policy, workspace};
 
 pub(crate) mod approvals;
 mod apps;
@@ -382,11 +382,6 @@ async fn response(app: &App, w: &Workspace) -> Response {
         "github_oauth_available": configured("github_oauth"),
         "github":(!w.github_owner.is_empty()).then_some(&w.github_owner),
         "reply_mode":w.reply_mode,
-        "sentry": (!w.project_id.is_empty()).then(|| json!({
-            "org": w.org,
-            "project": w.project,
-            "environment": w.environment,
-        })),
     })))
 }
 
@@ -399,7 +394,6 @@ async fn settings(State(app): State<App>, headers: HeaderMap) -> Response {
 #[serde(try_from = "String")]
 enum Provider {
     OpenRouter,
-    Sentry,
     Shared,
     Github,
 }
@@ -407,7 +401,7 @@ enum Provider {
 impl TryFrom<String> for Provider {
     type Error = &'static str;
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        [Self::OpenRouter, Self::Sentry, Self::Shared, Self::Github]
+        [Self::OpenRouter, Self::Shared, Self::Github]
             .into_iter()
             .find(|p| p.name() == value && !value.is_empty())
             .ok_or("unknown provider")
@@ -418,7 +412,6 @@ impl Provider {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::OpenRouter => "openrouter",
-            Self::Sentry => "sentry",
             Self::Shared => connection::id(),
             Self::Github => "github",
         }
@@ -617,7 +610,6 @@ async fn credential_bundle(
                           = (s.team_id,s.generation,s.channel,s.scope_revision)
                         AND g.plugin_id=c.provider)))))
             AND c.revision = CASE c.provider WHEN 'openrouter' THEN w.openrouter_key_revision
-                                            WHEN 'sentry' THEN w.sentry_key_revision
                     WHEN 'github' THEN w.github_key_revision WHEN $5 THEN w.linear_key_revision END",
     )
     .bind(&app.config.team_id)
@@ -638,7 +630,6 @@ pub async fn check(app: &App) -> anyhow::Result<()> {
     let w = workspace(app).await?;
     for (provider, configured) in [
         ("openrouter", !w.model.is_empty()),
-        ("sentry", !w.project_id.is_empty()),
         (connection::id(), !w.linear_scope.is_empty()),
         ("github", !w.github_owner.is_empty()),
     ]
@@ -716,15 +707,11 @@ struct TestRequest {
     provider: Provider,
     key: Option<String>,
     model: Option<String>,
-    org: Option<String>,
-    project: Option<String>,
-    environment: Option<String>,
     target: Option<String>,
 }
 
 enum Selection {
     Model { id: String, tools: bool },
-    Source(Source),
     App(Target),
 }
 
@@ -732,7 +719,6 @@ impl Selection {
     fn provider(&self) -> Provider {
         match self {
             Self::Model { .. } => Provider::OpenRouter,
-            Self::Source(_) => Provider::Sentry,
             Self::App(Target::Shared(_)) => Provider::Shared,
             Self::App(Target::Github(_)) => Provider::Github,
         }
@@ -763,7 +749,6 @@ impl Selection {
                 true
             }
             Self::Model { id, tools } => verify_model(app, key, id).await?.tools == *tools,
-            Self::Source(source) => verify_source(app, key, source).await? == source.project_id,
         };
         if !matches {
             return Err(stale());
@@ -789,39 +774,6 @@ async fn verify_model(app: &App, key: &str, model_id: &str) -> Result<crate::Mod
         )
     })?;
     Ok(model)
-}
-
-// Compatibility bridge for the old Apps form until generated setup is active.
-async fn candidate_read(
-    app: &App,
-    provider: &str,
-    key: &str,
-    operation: &str,
-    args: Value,
-) -> anyhow::Result<Value> {
-    let broker = crate::broker::Broker::new(
-        app.tools.registry.clone(),
-        std::sync::Arc::new(grants::PgStore(app.clone())),
-        app.egress.clone(),
-    );
-    #[cfg(test)]
-    let broker = match &app.tools.endpoint {
-        Some(url) => broker.with_rewrite(url),
-        None => broker,
-    };
-    Ok(broker
-        .scoped_read(provider, operation, args, None, key)
-        .await?
-        .data)
-}
-
-async fn verify_source(app: &App, key: &str, source: &Source) -> Result<String, ApiError> {
-    let result = candidate_read(app, Provider::Sentry.name(), key, "verify", json!(source))
-        .await
-        .map_err(|_| {
-            ApiError::bad("Cannot verify issue access. Check the saved connection and scope.")
-        })?;
-    field(result["project_id"].as_str().map(str::to_owned))
 }
 
 const TEST_TTL: Duration = Duration::from_secs(300);
@@ -939,28 +891,12 @@ async fn test_connection(app: &App, session: auth::Session, req: TestRequest) ->
                 tools: model.tools,
             }
         }
-        Provider::Sentry => {
-            let args = json!({"target":req.target,"org":req.org,"project":req.project,"environment":req.environment});
-            let result=candidate_read(&app,req.provider.name(),&key,"configure",args).await
-                .map_err(|_|ApiError::bad("Cannot verify Sentry access. Check the token, organization, project and environment."))?;
-            if result.get("choose").is_some() {
-                return Ok(Json(result));
-            }
-            Selection::Source(
-                serde_json::from_value(result)
-                    .map_err(|_| ApiError::bad("Invalid connection scope."))?,
-            )
-        }
     };
     let id = Uuid::new_v4();
     let mut reply = json!({"test_id":id, "expires_in":TEST_TTL.as_secs()});
     if let Selection::Model { tools, .. } = &selection {
         reply["tools"] = json!(tools);
         reply["smart"] = json!(smart);
-    }
-    if let Selection::Source(source) = &selection {
-        reply["source"] =
-            json!({"org":source.org,"project":source.project,"environment":source.environment});
     }
     let candidate = Candidate {
         session_id: session.id,
@@ -1059,12 +995,6 @@ async fn persist_checked(
     // The legacy grant trigger approves every non-pending source, including
     // on paused channels. Stage new or expanded scopes before committing.
     let stage = match &candidate.selection {
-        Selection::Source(s) => {
-            s.project_id != w.project_id
-                || s.environment != w.environment
-                || s.org != w.org
-                || s.project != w.project
-        }
         Selection::App(Target::Github(owner)) => owner != &w.github_owner,
         Selection::App(Target::Shared(scope)) => {
             scope != &w.linear_scope || (writes && !w.linear_writes)
@@ -1108,24 +1038,6 @@ async fn persist_checked(
             .bind(id)
             .bind(tools)
             .bind(candidate.supplied)
-            .fetch_optional(&mut *tx)
-            .await?
-        }
-        Selection::Source(source) => {
-            sqlx::query_as::<_, Workspace>(
-                "UPDATE workspace
-                SET org=$4, project=$5, project_id=$6, environment=$7,
-                    sentry_key_revision=revision+1, revision=revision+1,
-                    active=$8, pending_sources=$9, scope_revision=scope_revision+(NOT $8)::int
-              WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *",
-            )
-            .bind(&w.team_id)
-            .bind(w.generation)
-            .bind(w.revision)
-            .bind(&source.org)
-            .bind(&source.project)
-            .bind(&source.project_id)
-            .bind(&source.environment).bind(w.active && !pause).bind(&pending)
             .fetch_optional(&mut *tx)
             .await?
         }
@@ -1209,12 +1121,6 @@ struct Activation {
 fn without_pending(mut w: Workspace) -> Workspace {
     for provider in &w.pending_sources {
         match provider.as_str() {
-            "sentry" => {
-                w.org.clear();
-                w.project.clear();
-                w.project_id.clear();
-                w.environment.clear();
-            }
             "github" => w.github_owner.clear(),
             id if id == connection::id() => {
                 w.linear_scope.clear();
@@ -1274,7 +1180,6 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         w.pending_sources.clear();
         if let Some(selected) = req.sources.or_else(|| (!plugins.is_empty()).then(Vec::new)) {
             for (provider, connected) in [
-                (Provider::Sentry, !w.project_id.is_empty()),
                 (Provider::Shared, !w.linear_scope.is_empty()),
                 (Provider::Github, !w.github_owner.is_empty()),
             ] {
@@ -1285,14 +1190,9 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
             w = without_pending(w);
         }
     }
-    if w.model.is_empty()
-        || (plugins.is_empty()
-            && w.project_id.is_empty()
-            && w.linear_scope.is_empty()
-            && w.github_owner.is_empty())
-    {
+    if w.model.is_empty() {
         return Err(ApiError::bad(
-            "Set up OpenRouter and at least one data source first.",
+            "Set up OpenRouter before activating a channel.",
         ));
     }
 
@@ -1319,14 +1219,6 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         tools: w.tools,
     };
     let mut connections = vec![model];
-    if !w.project_id.is_empty() {
-        connections.push(Selection::Source(Source {
-            org: w.org,
-            project: w.project,
-            project_id: w.project_id,
-            environment: w.environment,
-        }));
-    }
     if !w.github_owner.is_empty() {
         connections.push(Selection::App(Target::Github(w.github_owner)));
     }
@@ -1408,10 +1300,7 @@ async fn disconnect(
 ) -> Response {
     let admin = auth::require(&app, &headers, true).await?;
     let req = parse(body)?;
-    if !matches!(
-        req.provider,
-        Provider::Shared | Provider::Sentry | Provider::Github
-    ) {
+    if !matches!(req.provider, Provider::Shared | Provider::Github) {
         return Err(ApiError::bad("Only optional connections can be removed."));
     }
     let provider = req.provider.name();
@@ -1528,7 +1417,7 @@ pub(crate) async fn remove_connection(
     revision: i64,
     provider: &str,
 ) -> Result<Workspace, ApiError> {
-    if provider != connection::id() && !matches!(provider, "sentry" | "github") {
+    if provider != connection::id() && !matches!(provider, "github") {
         return Err(stale());
     }
     let saved = sqlx::query_as::<_, Workspace>(
@@ -1580,12 +1469,6 @@ pub(crate) async fn test_saved(app: &App, w: &Workspace, provider: &str) -> bool
             id: w.model.clone(),
             tools: w.tools,
         },
-        "sentry" => Selection::Source(Source {
-            org: w.org.clone(),
-            project: w.project.clone(),
-            project_id: w.project_id.clone(),
-            environment: w.environment.clone(),
-        }),
         "github" => Selection::App(Target::Github(w.github_owner.clone())),
         id if id == connection::id() => Selection::App(Target::Shared(w.linear_scope.clone())),
         _ => return false,

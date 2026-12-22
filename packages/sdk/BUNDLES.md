@@ -16,15 +16,15 @@ Commit the lockfile. On other builders use `npm ci --ignore-scripts`.
 The scaffold pins the SDK as a development dependency. Replace the example
 origin and adapt the files below. The example uses fixture responses only.
 
-| File | Contract |
-| --- | --- |
-| index.ts | Default `defineHttpPlugin` planner and response projections. Use only the SDK root and relative TypeScript modules under the plugin. |
-| access.ts | Default `defineAccess` with HTTPS origins, credential placement and read/write operations. OAuth endpoints, PKCE and scopes live here. |
-| setup.ts | Default `defineSetup` with matching credential fields, plain setup instructions and read-only tests and option sources. |
-| tools.ts | Default `definePlugin` containing `defineTools`, input and output schemas, examples, capabilities, instructions and explicit `defineSkill` declarations. |
-| SKILL.md and skills/*.md | One required default and optional specialists. Each names a subset of the plugin's tools. |
-| responses.json | Array of operation, args, response and expected output. Test runs the bundled planner twice per case and checks the schemas and projection. |
-| icon.rgba | Optional 64 × 64 raw RGBA8 pixels in row order, with no headers, metadata or scripts. The dashboard uses these pixels when setup.ts omits its inline icon. |
+| File                     | Contract                                                                                                                                                   |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| index.ts                 | Default `defineHttpPlugin` planner and response projections. Use only the SDK root and relative TypeScript modules under the plugin.                       |
+| access.ts                | Default `defineAccess` with HTTPS origins, credential placement and read/write operations. OAuth endpoints, PKCE and scopes live here.                     |
+| setup.ts                 | Default `defineSetup` with matching credential fields, plain setup instructions and read-only tests and option sources.                                    |
+| tools.ts                 | Default `definePlugin` containing `defineTools`, input and output schemas, examples, capabilities, instructions and explicit `defineSkill` declarations.   |
+| SKILL.md and skills/*.md | One required default and optional specialists. Each names a subset of the plugin's tools.                                                                  |
+| responses.json           | Array of operation, args, response and expected output. Test runs the bundled planner twice per case and checks the schemas and projection.                |
+| icon.rgba                | Optional 64 × 64 raw RGBA8 pixels in row order, with no headers, metadata or scripts. The dashboard uses these pixels when setup.ts omits its inline icon. |
 
 Keep secrets, filesystem reads, timestamps, random values and environment
 variables out of declarations, source, examples and Markdown. The CLI
@@ -41,7 +41,7 @@ trailing newline, recursively sorted object keys and declared array order.
 Use ASCII identifiers and numbers that round-trip identically through
 JavaScript and serde_json. The native reader rejects noncanonical encodings.
 
-* `manifest.json` is an object containing format 1, plugin id, numeric
+- `manifest.json` is an object containing format 1, plugin id, numeric
   major.minor.patch package version, entry `plugin.js`, runtime ABI range
   `>=1 <2`, exact sdk version, hashes, tools, setup, access and skills.
   The latter four are the single-provider toolManifest v2, setupManifest v1,
@@ -49,8 +49,8 @@ JavaScript and serde_json. The native reader rejects noncanonical encodings.
   Markdown bodies and per-guide hashes. The tool revision uses the SDK's
   pretty JSON with a final newline. The skill revision uses the original
   buildSkills metadata field order.
-* `plugin.js` is the minified self-contained QuickJS script as a string.
-* Optional `icon.rgba` is standard padded base64. The hashes map covers
+- `plugin.js` is the minified self-contained QuickJS script as a string.
+- Optional `icon.rgba` is standard padded base64. The hashes map covers
   the UTF-8 script and decoded icon by filename using lowercase SHA-256.
 
 Pin SHA-256 of **all archive bytes**, including the setup and skill revisions.
@@ -182,13 +182,13 @@ set one of them up exits before it reads input:
 
 These apply wherever the host offers them, and are set up before the filter:
 
-| Layer | Needs | What it adds |
-| --- | --- | --- |
-| `landlock` | [Landlock](https://docs.kernel.org/userspace-api/landlock.html), Linux 5.13 | Denies every file and directory access. From Landlock ABI 4 (Linux 6.7) it also denies TCP bind and connect, and from ABI 6 (Linux 6.12) abstract Unix sockets and signals that leave the child. |
-| `user_namespace` | Unprivileged [user namespaces](https://man7.org/linux/man-pages/man7/user_namespaces.7.html) | The child is in its own user namespace with no user or group mapped. Privileges count per user namespace, so nothing the child could hold there applies to the host. |
-| `network_namespace` | A user namespace, or a privileged service | The child's only network interface is a loopback that is down. |
-| `ipc_namespace`, `uts_namespace` | A user namespace, or a privileged service | The child shares no System V IPC, POSIX message queues or host name with the host. |
-| `exec_lock` | Linux 6.3 | The kernel itself refuses memory that is both writable and executable, and refuses to make existing memory executable. It cannot be switched off again. |
+| Layer                            | Needs                                                                                        | What it adds                                                                                                                                                                                     |
+| -------------------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `landlock`                       | [Landlock](https://docs.kernel.org/userspace-api/landlock.html), Linux 5.13                  | Denies every file and directory access. From Landlock ABI 4 (Linux 6.7) it also denies TCP bind and connect, and from ABI 6 (Linux 6.12) abstract Unix sockets and signals that leave the child. |
+| `user_namespace`                 | Unprivileged [user namespaces](https://man7.org/linux/man-pages/man7/user_namespaces.7.html) | The child is in its own user namespace with no user or group mapped. Privileges count per user namespace, so nothing the child could hold there applies to the host.                             |
+| `network_namespace`              | A user namespace, or a privileged service                                                    | The child's only network interface is a loopback that is down.                                                                                                                                   |
+| `ipc_namespace`, `uts_namespace` | A user namespace, or a privileged service                                                    | The child shares no System V IPC, POSIX message queues or host name with the host.                                                                                                               |
+| `exec_lock`                      | Linux 6.3                                                                                    | The kernel itself refuses memory that is both writable and executable, and refuses to make existing memory executable. It cannot be switched off again.                                          |
 
 A layer is left out only when the host says that it does not offer it: the
 kernel was built without it or is too old, Landlock is switched off at boot,
@@ -322,8 +322,8 @@ when both revisions are advertised. It uses `result.supportedVersions`
 or the supported list in a version error (`-32022`). A server with no
 compatible revision cannot run tools.
 
-* **2026-07-28** uses per-request metadata and routing headers.
-* **2025-11-25** requires `initialize` and `notifications/initialized`.
+- **2026-07-28** uses per-request metadata and routing headers.
+- **2025-11-25** requires `initialize` and `notifications/initialized`.
   Hoot also tries this handshake when discovery is unavailable on an older
   server. It checks the returned version before sending a tool request.
   Each operation gets an isolated session with best-effort cleanup.
@@ -361,12 +361,12 @@ registration: {
 
 ### Authoring rules
 
-* Use `publicClient: true` in both `auth.oauth2` and `credential.oauth2`. Only the client ID is collected. Confidential clients still use their secret. OAuth over MCP requires PKCE.
-* Declare `routeFields: ["gateway"]` in `defineAccess`. Each bound field must be a required, unconditional, single-line, public text setting. The host accepts 1–128 ASCII letters, digits, underscores or hyphens. Every operation must bind exactly those whole path segments. Leave planner `params` empty. For a fixed endpoint remove the setting and `routeFields`, and use a literal HTTPS origin and path.
-* The optional OAuth `resource` equals the API origin plus the route template for every operation. The broker expands it from approved settings for authorization, exchange and refresh. Use a separate plugin for a different resource.
-* For each additional remote tool, review its behavior and map a fixed remote name to an explicit Hoot operation with a schema, capabilities, a projection, a skill and response fixtures. An unbound read can only send `tools/list`. For a reviewed read, declare `http.mcp("read", api, route, { mcpTool: "lookup_ticket" })`. The broker checks the name before sending. The planner can return `mcp.callTool("lookup_ticket", { id: args.id })`. Validate and project only the fields needed from `mcp.result(reply)`. For a generic dispatcher such as `sample_call_tool`, use `http.mcp("write", api, route)` and a write tool. Dynamic calls require confirmation by default. Operators can enable [trusted MCP reads](#trusted-mcp-reads) and admins can review channel exceptions. Set `mcpTool` on writes to narrow the allowed name.
-* If the provider genuinely uses the same scopes for reads and writes, a declaration containing a write can opt in with `allowWriteWithoutScope: true` on `credential.oauth2`. Leave `writeScopes` empty. Explicit write consent, a write grant and confirmation are still required. In Apps, select **Authorize writes with OAuth** for the installed plugin and finish consent. Reauthorizing can change accounts, so you must reapprove this connection in each channel.
-* Enter the Slack channel ID and select **Read and write** to allow members to propose actions. Slack asks the requester to confirm each write. **Read only** is the default and removes any existing write grant. **Disabled** revokes both grants for that plugin in the selected channel. Other plugins and channels retain their grants.
+- Use `publicClient: true` in both `auth.oauth2` and `credential.oauth2`. Only the client ID is collected. Confidential clients still use their secret. OAuth over MCP requires PKCE.
+- Declare `routeFields: ["gateway"]` in `defineAccess`. Each bound field must be a required, unconditional, single-line, public text setting. The host accepts 1–128 ASCII letters, digits, underscores or hyphens. Every operation must bind exactly those whole path segments. Leave planner `params` empty. For a fixed endpoint remove the setting and `routeFields`, and use a literal HTTPS origin and path.
+- The optional OAuth `resource` equals the API origin plus the route template for every operation. The broker expands it from approved settings for authorization, exchange and refresh. Use a separate plugin for a different resource.
+- For each additional remote tool, review its behavior and map a fixed remote name to an explicit Hoot operation with a schema, capabilities, a projection, a skill and response fixtures. An unbound read can only send `tools/list`. For a reviewed read, declare `http.mcp("read", api, route, { mcpTool: "lookup_ticket" })`. The broker checks the name before sending. The planner can return `mcp.callTool("lookup_ticket", { id: args.id })`. Validate and project only the fields needed from `mcp.result(reply)`. For a generic dispatcher such as `sample_call_tool`, use `http.mcp("write", api, route)` and a write tool. Dynamic calls require confirmation by default. Operators can enable [trusted MCP reads](#trusted-mcp-reads) and admins can review channel exceptions. Set `mcpTool` on writes to narrow the allowed name.
+- If the provider genuinely uses the same scopes for reads and writes, a declaration containing a write can opt in with `allowWriteWithoutScope: true` on `credential.oauth2`. Leave `writeScopes` empty. Explicit write consent, a write grant and confirmation are still required. In Apps, select **Authorize writes with OAuth** for the installed plugin and finish consent. Reauthorizing can change accounts, so you must reapprove this connection in each channel.
+- Enter the Slack channel ID and select **Read and write** to allow members to propose actions. Slack asks the requester to confirm each write. **Read only** is the default and removes any existing write grant. **Disabled** revokes both grants for that plugin in the selected channel. Other plugins and channels retain their grants.
 
 ### Optional OAuth client registration
 

@@ -40,29 +40,29 @@ fn config() -> Config {
 #[test]
 fn credentials_are_bound_to_connection_and_key_version() {
     let mut cfg = config();
-    let seal = || Bundle::seal(&cfg, "sentry", 5, "active", "private-fixture").unwrap();
+    let seal = || Bundle::seal(&cfg, "linear", 5, "active", "private-fixture").unwrap();
     let mut b = seal();
     assert_ne!(b.nonce, seal().nonce);
-    assert_eq!(b.open(&cfg, "sentry", "active").unwrap(), "private-fixture");
+    assert_eq!(b.open(&cfg, "linear", "active").unwrap(), "private-fixture");
     assert!(b.open(&cfg, "openrouter", "active").is_err());
-    assert!(b.open(&cfg, "sentry", "candidate").is_err());
+    assert!(b.open(&cfg, "linear", "candidate").is_err());
     cfg.team_id.push('2');
-    assert!(b.open(&cfg, "sentry", "active").is_err());
+    assert!(b.open(&cfg, "linear", "active").is_err());
     cfg = config();
     cfg.key[0] ^= 1;
-    assert!(b.open(&cfg, "sentry", "active").is_err());
+    assert!(b.open(&cfg, "linear", "active").is_err());
     cfg = config();
     cfg.key_id = "new".into();
-    assert!(b.open(&cfg, "sentry", "active").is_err());
+    assert!(b.open(&cfg, "linear", "active").is_err());
     b.key_id = "new".into();
-    assert!(b.open(&cfg, "sentry", "active").is_err());
+    assert!(b.open(&cfg, "linear", "active").is_err());
     b.key_id = "demo".into();
     cfg = config();
     b.revision += 1;
-    assert!(b.open(&cfg, "sentry", "active").is_err());
+    assert!(b.open(&cfg, "linear", "active").is_err());
     b.revision -= 1;
     b.ciphertext[0] ^= 1;
-    assert!(b.open(&cfg, "sentry", "active").is_err());
+    assert!(b.open(&cfg, "linear", "active").is_err());
 }
 
 #[tokio::test]
@@ -167,10 +167,7 @@ async fn credential_rotation_and_concurrent_edits(db: PgPool) {
     );
 
     let save = start(&app, &h, revision + 1, "private-fixture2").await;
-    let source = json!({"provider":"sentry","revision":revision+1,"org":"northstar","project":"checkout","environment":"production","key":"private-fixture3"});
-    let (status, test) = post_json(&app, &h, "test", source).await;
-    assert_eq!(status, StatusCode::OK, "{test}");
-    let second = json!({"test_id":test["test_id"]});
+    let second = start(&app, &h, revision + 1, "private-fixture3").await;
     let ((a, _), (b, _)) = tokio::join!(
         post_json(&app, &h, "save", save),
         post_json(&app, &h, "save", second)
@@ -186,10 +183,9 @@ async fn credential_rotation_and_concurrent_edits(db: PgPool) {
         if a == StatusCode::OK {
             "private-fixture2"
         } else {
-            "private-fixture1"
+            "private-fixture3"
         }
     );
-    assert_eq!(secret(&app, "sentry").await.is_ok(), b == StatusCode::OK);
     let next = start(&app, &h, current.revision, "private-fixture4").await;
     assert_eq!(post_json(&app, &h, "save", next).await.0, StatusCode::OK);
     assert_eq!(
@@ -284,15 +280,7 @@ async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPoo
     let (status, _) = post_json(&app, &h, "save", first).await;
     assert_eq!(status, StatusCode::OK);
 
-    let source = json!({"provider":"sentry","revision":revision+1,"org":"northstar",
-        "project":"checkout","environment":"production","key":"private-fixture-token"});
-    let (status, proof) = post_json(&app, &h, "test", source).await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, _) = post_json(&app, &h, "save", json!({"test_id":proof["test_id"]})).await;
-    assert_eq!(status, StatusCode::OK);
     let w = workspace(&app).await.unwrap();
-    assert!(run_secret(&app, "sentry", w.scope_revision).await.is_err());
-
     let bad_channel = json!({"channel":"C2", "revision": w.revision});
     assert_eq!(
         post_json(&app, &h, "activate", bad_channel).await.0,
@@ -318,10 +306,10 @@ async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPoo
     let active = workspace(&app).await.unwrap();
     assert!(active.active);
     assert_eq!(
-        *run_secret(&app, "sentry", active.scope_revision)
+        *run_secret(&app, "openrouter", active.scope_revision)
             .await
             .unwrap(),
-        "private-fixture-token"
+        "private-fixture-key"
     );
 
     let model = json!({"provider":"openrouter","revision":active.revision,"model":"other/chat"});
@@ -356,10 +344,13 @@ async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPoo
     assert!(!workspace(&app).await.unwrap().active);
 
     // A valid ciphertext copied from another row cannot be opened here.
+    let revision = workspace(&app).await.unwrap().revision;
+    let other = Bundle::seal(&app.config, "fixture_peer", revision, "active", "other-key").unwrap();
     sqlx::query(
-        "UPDATE connection_credentials c SET nonce=s.nonce,ciphertext=s.ciphertext
-        FROM connection_credentials s WHERE c.provider='openrouter' AND s.provider='sentry'",
+        "UPDATE connection_credentials SET nonce=$1,ciphertext=$2 WHERE provider='openrouter'",
     )
+    .bind(other.nonce)
+    .bind(other.ciphertext)
     .execute(&app.db)
     .await
     .unwrap();
@@ -433,52 +424,6 @@ async fn mentions_default_preserves_installed_channel_modes(db: PgPool) -> anyho
             .await?;
     assert_eq!(modes, ["mentions", "threads", "all", "mentions"]);
     Ok(())
-}
-
-#[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL"]
-async fn sentry_discovery_proves_only_a_verified_target(db: PgPool) {
-    let app = fixtures::app(db).await;
-    let h = auth::admin_headers(&app).await;
-    let revision = workspace(&app).await.unwrap().revision;
-    let mut req = json!({"provider":"sentry","revision":revision,"key":"multiple"});
-    let (status, choices) = post_json(&app, &h, "test", req.clone()).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        choices,
-        json!({"choose":"project","scope":{"org":"northstar"},"options":["billing","checkout"]})
-    );
-    assert!(secret(&app, "sentry").await.is_err());
-    req["org"] = json!("northstar");
-    req["project"] = json!("checkout");
-    let (status, proof) = post_json(&app, &h, "test", req).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        proof["source"],
-        json!({"org":"northstar","project":"checkout","environment":"production"})
-    );
-    for key in ["bad", "empty"] {
-        let (status, data) = post_json(
-            &app,
-            &h,
-            "test",
-            json!({"provider":"sentry","revision":revision,"key":key}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(data.get("test_id").is_none());
-    }
-    let (status, saved) = post_json(&app, &h, "save", json!({"test_id":proof["test_id"]})).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(saved["sentry"], proof["source"]);
-    let (_, again) = post_json(
-        &app,
-        &h,
-        "test",
-        json!({"provider":"sentry","revision":saved["revision"]}),
-    )
-    .await;
-    assert_eq!(again, choices);
 }
 
 #[sqlx::test(migrations = false)]

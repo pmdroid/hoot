@@ -213,6 +213,16 @@ start with an empty `from` list. Changes requiring broader grants need a
 separate authorization migration before approval. CI verifies the built
 digests, the upgrade path from the previous build and PostgreSQL fixtures.
 
+Sentry is no longer a bundled plugin. Connect it as a native MCP connection
+instead, as described in the [Sentry guide](https://github.com/pmdroid/hoot/blob/main/docs/sentry.md). An upgraded
+installation keeps the old Sentry token, scope and channel grants in the
+database, but no tool uses them. Disconnecting the old connection deletes the
+stored token.
+
+The GitHub upgrade preserves installation state, saved credentials and channel
+approvals. Jobs pinned to the previous release lose access and need a new
+request.
+
 This release no longer accepts earlier builds of the bundled Datadog, GitHub,
 Linear and Sentry plugins: every `from` list in `src/registry/upgrades.json`
 is empty. If an enabled bundled plugin is still on an earlier build, startup
@@ -395,7 +405,7 @@ and proposals in that channel.
 
 ## 5. Verify and operate
 
-Use `@Hoot sentry 30m` or `@Hoot datadog` for a connected source in the selected channel. Check for an addressed reply under that message. Have a teammate ask a follow-up in the same thread. Each thread has its own context. Shared replies are visible to everyone who can read channel history. Avoid posting credentials or private data.
+Ask `@Hoot which issues are open?` for a connected source in the selected channel. Check for an addressed reply under that message. Have a teammate ask a follow-up in the same thread. Each thread has its own context. Shared replies are visible to everyone who can read channel history. Avoid posting credentials or private data.
 
 **Pause Hoot** stops questions and blocks pending answers everywhere. **Pause this channel** affects one channel. Setup links can still be sent on invitation. It cannot recall posts already sent to Slack. A model change applies to new questions. Replacing a credential or changing the source requires another activation. Changing startup environment variables requires restarting the process.
 
@@ -404,7 +414,7 @@ Use `@Hoot sentry 30m` or `@Hoot datadog` for a connected source in the selected
 | Migration or permission error | Compare the database names in both URLs. Run migrations with the migration role, apply grants in the correct database and verify the binary matches the schema. |
 | Service refuses to start | Check missing variables, both TLS paths or a loopback bind, key length and key ID. Ensure the migration URL is absent. |
 | Login fails or the channel is missing | Check [Slack setup](slack.md), the callback origin, app invitation and bot scopes. |
-| Provider test fails | Follow the troubleshooting steps for [OpenRouter](openrouter.md) or [Sentry](sentry.md). Failed replacements keep the previous configuration. |
+| Provider test fails | Follow the troubleshooting steps for [OpenRouter](openrouter.md) or the guide of the connected app. Failed replacements keep the previous configuration. |
 
 ## 6. Read the logs
 

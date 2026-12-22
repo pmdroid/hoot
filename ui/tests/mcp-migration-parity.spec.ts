@@ -1,6 +1,5 @@
 import { expect, test } from "@playwright/test";
 import github from "../../plugins/github/access";
-import sentry from "../../plugins/sentry/access";
 import starters from "../../src/settings/mcp-starters.json" with { type: "json" };
 
 type Declaration = {
@@ -18,9 +17,6 @@ const transports = (declaration: Declaration) =>
   new Set(Object.values(declaration.operations).map((op) => (op.mcp ? "mcp" : "http")));
 
 test("MCP presets are separate from the scoped bundled integrations", () => {
-  for (const declaration of [sentry])
-    expect(transports(declaration)).toEqual(new Set(["mcp", "http"]));
-
   expect(starter("linear").endpoints[0]?.url).toBe("https://mcp.linear.app/mcp");
   // A Linear API key goes in the Authorization header as a bearer token.
   expect(starter("linear").auth[0]).toMatchObject({
@@ -43,13 +39,8 @@ test("MCP presets are separate from the scoped bundled integrations", () => {
   });
   expect(github.operations.jobs.route).toContain("/actions/runs/");
 
+  // Sentry has no bundled integration: the native connection is the only path.
   expect(starter("sentry").endpoints[0]?.url).toBe("https://mcp.sentry.dev/mcp");
-  expect(sentry.operations.projects).toMatchObject({
-    mcp_tool: "find_projects",
-    credential_prefix: "Sentry-Bearer ",
-  });
-  expect(sentry.operations.issues.query).toContain("environment");
-  expect(sentry.operations.environment.origin).toBe("https://sentry.io");
 
   expect(starter("datadog").endpoints.find(({ label }) => label === "EU1")?.url).toBe(
     "https://mcp.datadoghq.eu/v1/mcp",

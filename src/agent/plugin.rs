@@ -2,8 +2,8 @@
 //! catalog seeds first-party defaults and supports offline probes.
 //!
 //! A declaration runs in one of two ways. Providers that predate the generic
-//! path still bind to a reviewed host operation in `extra.rs` or
-//! `sentry.rs` until their migrations remove it. Every other declaration is
+//! path still bind to a reviewed host operation in `extra.rs` until their
+//! migrations remove it. Every other declaration is
 //! dispatched generically: the host builds a versioned [`Invocation`], checks
 //! it against the manifest, runs the plugin's bundle in QuickJS and checks
 //! the result against the declared output schema. Tools are offered only

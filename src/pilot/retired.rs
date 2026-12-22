@@ -144,7 +144,7 @@ async fn retired_bundle_upgrades_cleanly_and_uninstalls_on_request(db: PgPool) -
     let job = p.take(Stage::Read).await?;
     let live = queue::live_workspace(&p.app, &job).await?;
     assert!(live.approved().all(|g| g.plugin != ID));
-    assert!(live.approved().any(|g| g.plugin == "sentry"));
+    assert!(live.approved().any(|g| g.plugin == "github"));
     worker::process(&p.app, &job).await?;
     let stage: String = sqlx::query_scalar("SELECT stage::text FROM queue_runs WHERE id=$1")
         .bind(job.id)
@@ -261,7 +261,7 @@ async fn retired_bundle_upgrades_cleanly_and_uninstalls_on_request(db: PgPool) -
     let (status, _) = send(
         &p,
         "/api/apps/retired",
-        Some(json!({"plugin":"sentry","revision":1})),
+        Some(json!({"plugin":"github","revision":1})),
     )
     .await?;
     assert_eq!(status, StatusCode::CONFLICT);

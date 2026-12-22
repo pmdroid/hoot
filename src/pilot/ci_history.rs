@@ -419,20 +419,6 @@ async fn fixture(db: PgPool, case: Case, day: NaiveDate) -> Result<(Pilot, Reque
     // Rebuild any snapshot cached before replacing the fixture endpoint.
     p.app.registry = Arc::default();
     tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
-    let start = p
-        .post(
-            "/api/github/authorize",
-            json!({"revision":workspace(&p.app).await?.revision,"owner":"acme"}),
-        )
-        .await?;
-    let url = url::Url::parse(start["url"].as_str().unwrap())?;
-    let state = url.query_pairs().find(|(k, _)| k == "state").unwrap().1;
-    let callback = Request::get(format!("/auth/github/callback?code=good&state={state}"))
-        .header(header::COOKIE, &p.headers[header::COOKIE])
-        .body(Body::empty())?;
-    let response = web::router(p.app.clone()).oneshot(callback).await?;
-    assert_eq!(response.headers()[header::LOCATION], "/?github=connected");
-    p.share("github").await?;
     log.lock().unwrap().clear();
     Ok((p, log))
 }

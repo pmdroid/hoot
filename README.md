@@ -1,6 +1,6 @@
 # Hoot
 
-Hoot investigates GitHub repositories, Sentry issues, Linear tickets and Datadog telemetry in shared threads across approved Slack channels. One Rust executable serves the dashboard, connects to Slack over Socket Mode or signed HTTP, and runs four PostgreSQL-backed workers. The React dashboard, setup guides, owl artwork and SQLx migrations are embedded. There is no separate frontend server or Redis. An admin can also connect [hosted MCP servers](docs/installation.md#connect-a-hosted-mcp-server). Two optional sign-ins use a person's own vendor account: [GitHub user OAuth](docs/github.md#optional-user-oauth) for an installed GitHub App, and a member's [personal Linear connection](docs/personal-linear-handoff-staging.md), which an operator enables with environment variables.
+Hoot investigates GitHub repositories, Linear tickets and approved native MCP sources in shared threads across approved Slack channels. One Rust executable serves the dashboard, connects to Slack over Socket Mode or signed HTTP, and runs four PostgreSQL-backed workers. The React dashboard, setup guides, owl artwork and SQLx migrations are embedded. There is no separate frontend server or Redis. An admin can also connect [hosted MCP servers](docs/installation.md#connect-a-hosted-mcp-server). Two optional sign-ins use a person's own vendor account: [GitHub user OAuth](docs/github.md#optional-user-oauth) for an installed GitHub App, and a member's [personal Linear connection](docs/personal-linear-handoff-staging.md), which an operator enables with environment variables.
 
 Plugin execution requires Linux x86-64 or arm64 with seccomp and Linux 5.9 or later. Landlock, namespaces and the kernel's lock against executable memory are added where the host offers them, and `hoot check` prints which apply. Check the [worker requirements and threat model](packages/sdk/BUNDLES.md#running-isolated-plugins) on every replica before deployment.
 
@@ -13,7 +13,7 @@ Start with installation, then connect Slack, OpenRouter and at least one of GitH
 | [Installation](docs/installation.md) | PostgreSQL roles and grants, migrations, HTTPS, encryption and first start |
 | [Slack](docs/slack.md) | App creation, bot scopes, Socket Mode, signed HTTP, sign-in, the first owner and channel activation |
 | [OpenRouter](docs/openrouter.md) | Workspace key, cost and privacy limits, model selection, verification and rotation |
-| [Sentry](docs/sentry.md) | Project-scoped service account, read permissions, environment, verification and rotation |
+| [Sentry](docs/sentry.md) | Native MCP connection as a shared service account, scoping with the connection policy |
 | [GitHub](docs/github.md) | GitHub App installation, optional user OAuth, selected repositories and read-only tools |
 | [Linear](docs/linear.md) | Native MCP connection as a system account, plus personal handoff to Paws |
 | [Datadog](docs/datadog.md) | Monitor discovery, logs, metrics and APM |
@@ -63,7 +63,7 @@ make test-ui
 CHROMIUM_PATH=/usr/bin/chromium make test-ui
 ```
 
-The PostgreSQL suite includes the [end-to-end pilot](src/pilot.rs). It exercises claim, setup, activation, concurrent questions, an out-of-order reply, history, a live model change, a worker restart, ambiguous delivery, pause and revocation. Slack, Sentry, Linear, Datadog and OpenRouter responses are synthetic. The Socket Mode tests use a local WebSocket. No workspace messages are sent by the tests.
+The PostgreSQL suite includes the [end-to-end pilot](src/pilot.rs). It exercises claim, setup, activation, concurrent questions, an out-of-order reply, history, a live model change, a worker restart, ambiguous delivery, pause and revocation. Slack, Linear, Datadog and OpenRouter responses are synthetic. The Socket Mode tests use a local WebSocket. No workspace messages are sent by the tests.
 
 ## Connect the pilot
 
@@ -82,7 +82,7 @@ Choose an OpenRouter model with tool calling. Ask in your own words and follow u
 
 | Slack message | What Hoot can do |
 | --- | --- |
-| `@Hoot what broke in checkout over the last 30 minutes?` | Compare Sentry issues with telemetry from a connected MCP server. |
+| `@Hoot what broke in checkout over the last 30 minutes?` | Compare telemetry with approved native MCP reads such as Sentry issues. |
 | `@Hoot which teams and projects can you see in Linear?` | Discover each independently. |
 | `@Hoot what’s still open for PAS?` | List open Linear issues, including work outside projects. |
 | `Can you draft a test ticket for that team?` | Use the thread context to propose a team issue. By default, the requester confirms before creation. |
@@ -92,16 +92,15 @@ A text-only model can discuss shared evidence. It cannot initiate service reads.
 
 ### Agent loop and sessions
 
-Each question gets a fresh [Rig](https://github.com/0xPlaygrounds/rig) agent. Hoot registers only connected sources as typed Rig tools for models that support them. Rig builds the OpenRouter messages, dispatches the requested tool and sends its result back to the model. Datadog and Linear tools come from their native MCP connections. The model chooses a quick answer (10 calls in 60 seconds), investigation (25 in 180 seconds) or deep dive (50 in 480 seconds) from the request. These are ceilings. Rig can answer immediately, run a batch serially or follow earlier results. See [OpenRouter limits](docs/openrouter.md) for operator settings, context checks and retry accounting. An explicit `@Hoot sentry 30m` uses the same read directly and asks the model for a summary with tools disabled. The OpenRouter setup test uses the same agent with synthetic evidence and an empty history.
+Each question gets a fresh [Rig](https://github.com/0xPlaygrounds/rig) agent. Hoot registers only connected sources as typed Rig tools for models that support them. Rig builds the OpenRouter messages, dispatches the requested tool and sends its result back to the model. With a tool-capable model, connected Datadog sites also enable `datadog_list_alerting_monitors`. Linear tools come from the native Linear MCP connection. The model chooses a quick answer (10 calls in 60 seconds), investigation (25 in 180 seconds) or deep dive (50 in 480 seconds) from the request. These are ceilings. Rig can answer immediately, run a batch serially or follow earlier results. See [OpenRouter limits](docs/openrouter.md) for operator settings, context checks and retry accounting. An explicit `@Hoot sentry 30m` uses the same read directly and asks the model for a summary with tools disabled. The OpenRouter setup test uses the same agent with synthetic evidence and an empty history.
 
 Slack replies omit source lists by default. Ask for a specific link, such as `@Hoot link me to PR 42 in hoot`. For requested links and material references, the model selects an evidence ID from the current investigation. Hoot inserts the verified link inline. Earlier replies and model-written URLs cannot authorize links. Useful time windows and gaps that affect the conclusion belong in the answer. A failed lookup alone does not establish an outage. If Hoot cannot finish a request, it repeats temporary failures that are safe to repeat and otherwise posts a short notice with a run reference. A requester whose access can no longer be verified gets no reply.
 
-Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare Sentry errors with recent deploys and find related Linear issues.`
+Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare traces with related Linear issues.`
 
 | Capability | Rig tools |
 | --- | --- |
 | GitHub | `github_list_repositories`, `github_search_code`, `github_read_file`, `github_list_commits`, `github_get_commit`, `github_compare_commits`, `github_list_commit_pull_requests`, `github_list_commit_statuses`, `github_list_issues`, `github_get_issue`, `github_search_issues`, `github_list_issue_comments`, `github_list_labels`, `github_list_milestones`, `github_list_pull_requests`, `github_get_pull_request`, `github_search_pull_requests`, `github_list_pull_request_files`, `github_list_pull_request_reviews`, `github_list_review_threads`, `github_list_checks`, `github_list_check_annotations`, `github_list_workflows`, `github_list_workflow_runs`, `github_get_workflow_run`, `github_get_workflow_run_attempt`, `github_list_workflow_jobs`, `github_get_workflow_job`, `github_list_releases`, `github_get_release`, `github_resolve_tag`, `github_list_environments`, `github_list_deployments`, `github_list_deployment_statuses` |
-| Sentry | `sentry_list_projects`, `sentry_list_environments`, `sentry_list_issues` (fixed scope) or `sentry_list_project_issues` (all projects), `sentry_get_issue`, `sentry_search_events`, `sentry_get_stack_trace`, `sentry_list_releases`, `sentry_get_release`, `sentry_list_deploys`, and `sentry_search_events_range` and `sentry_list_releases_range` for a past window |
 | Installed plugins and hosted MCP | The tools each installed plugin declares, and the tools an admin reviewed for each [hosted MCP connection](docs/installation.md#connect-a-hosted-mcp-server) enabled in the channel |
 | Slack | `slack_read_channel`, `slack_read_thread`, `slack_search_messages`, `slack_set_response_mode` |
 | Memory | `memory_read`. A request to change `MEMORY.md` runs with `memory_write`, `memory_append` and `memory_edit` and no other tools |
@@ -114,7 +113,7 @@ Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare Sentr
 
 Requested mockups and diagrams are posted as images in the thread without a preview, with **Download HTML** and **Regenerate** buttons for the requester. Hoot previews one action per investigation in a private Slack message visible only to the requester. The requester uses the action or **Cancel** button in the Slack preview within ten minutes. Hoot consumes each proposal once and rechecks access before applying it. If a write times out, verify the result before making a new request. Proposals and follow-up state share the PostgreSQL queue's 24-hour retention. See [Slack setup](docs/slack.md) for response modes, channel search, connection management, mockups, diagrams and generated images.
 
-Hoot owns permissions, sessions and delivery. The worker loads confirmed turns from PostgreSQL for the current Slack thread and rechecks the caller, audience and job scope before each model request, provider read and Slack reply. Hoot supplies the approved project, environment and service credentials. Revoking access stops the run and suppresses delivery. Rig's temporary messages and tool results are discarded when the question ends.
+Hoot owns permissions, sessions and delivery. The worker loads confirmed turns from PostgreSQL for the current Slack thread and rechecks the caller, audience and job scope before each model request, provider read and Slack reply. Hoot supplies the approved scope and service credentials. Revoking access stops the run and suppresses delivery. Rig's temporary messages and tool results are discarded when the question ends.
 
 Each channel has one [`MEMORY.md`](docs/slack.md#channel-and-private-memory) that Hoot can update on request, after you approve the exact change it shows you. Read the plain Markdown and its recent changes in **Memory**. A private DM has its own separate document.
 

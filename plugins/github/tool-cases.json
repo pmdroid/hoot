@@ -3,12 +3,40 @@
   "cases": [
     { "tool": "github_get_commit", "args": { "repo": "api", "sha": "main" }, "valid": false },
     { "tool": "github_get_commit", "args": { "repo": "api", "sha": "abc1234" }, "valid": true },
-    { "tool": "github_compare_commits", "args": { "repo": "api", "base": "../x", "head": "abc1234" }, "valid": false },
-    { "tool": "github_compare_commits", "args": { "repo": "api", "base": "abc1234", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, "valid": false },
-    { "tool": "github_compare_commits", "args": { "repo": "api", "base": "abc1234", "head": "def5678" }, "valid": true },
-    { "tool": "github_read_file", "args": { "repo": "api", "path": "docs/.EnV.local" }, "valid": false },
-    { "tool": "github_read_file", "args": { "repo": "api", "path": "docs/.github/workflows/test.yml" }, "valid": true },
-    { "tool": "github_read_file", "args": { "repo": "api", "path": "docs/KEY.PEM/info" }, "valid": false },
+    {
+      "tool": "github_compare_commits",
+      "args": { "repo": "api", "base": "../x", "head": "abc1234" },
+      "valid": false
+    },
+    {
+      "tool": "github_compare_commits",
+      "args": {
+        "repo": "api",
+        "base": "abc1234",
+        "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "valid": false
+    },
+    {
+      "tool": "github_compare_commits",
+      "args": { "repo": "api", "base": "abc1234", "head": "def5678" },
+      "valid": true
+    },
+    {
+      "tool": "github_read_file",
+      "args": { "repo": "api", "path": "docs/.EnV.local" },
+      "valid": false
+    },
+    {
+      "tool": "github_read_file",
+      "args": { "repo": "api", "path": "docs/.github/workflows/test.yml" },
+      "valid": true
+    },
+    {
+      "tool": "github_read_file",
+      "args": { "repo": "api", "path": "docs/KEY.PEM/info" },
+      "valid": false
+    },
     { "tool": "github_list_repositories", "args": {}, "valid": true },
     { "tool": "github_list_repositories", "args": { "page": 10 }, "valid": true },
     { "tool": "github_list_repositories", "args": { "page": 11 }, "valid": false },
@@ -18,114 +46,493 @@
     { "tool": "github_search_code", "args": { "repo": "hoot", "query": "fn main" }, "valid": true },
     { "tool": "github_search_code", "args": { "repo": "hoot", "query": "   " }, "valid": false },
     { "tool": "github_search_code", "args": { "repo": "hoot", "query": "" }, "valid": false },
-    { "tool": "github_search_code", "args": { "repo": "hoot", "query": "x repo:other/private" }, "valid": false },
+    {
+      "tool": "github_search_code",
+      "args": { "repo": "hoot", "query": "x repo:other/private" },
+      "valid": false
+    },
     { "tool": "github_search_code", "args": { "repo": "acme/hoot", "query": "x" }, "valid": false },
     { "tool": "github_search_code", "args": { "repo": "..", "query": "x" }, "valid": false },
     { "tool": "github_search_code", "args": { "repo": "hoot" }, "valid": false },
-    { "tool": "github_read_file", "args": { "repo": "hoot", "path": "src/main.rs" }, "valid": true },
-    { "tool": "github_read_file", "args": { "repo": "hoot", "path": "src/main.rs", "start_line": 121, "git_ref": "feature/x" }, "valid": true },
-    { "tool": "github_read_file", "args": { "repo": "hoot", "path": "README.md", "git_ref": "4f0c2a1d9e8b7a6c5d4e3f2a1b0c9d8e7f6a5b4c" }, "valid": true },
-    { "tool": "github_read_file", "args": { "repo": "hoot", "path": "src/main.rs", "start_line": 0 }, "valid": false },
-    { "tool": "github_read_file", "args": { "repo": "hoot", "path": "src/main.rs", "git_ref": "../main" }, "valid": false },
-    { "tool": "github_read_file", "args": { "repo": "hoot", "path": "src/main.rs", "git_ref": "" }, "valid": false },
+    {
+      "tool": "github_read_file",
+      "args": { "repo": "hoot", "path": "src/main.rs" },
+      "valid": true
+    },
+    {
+      "tool": "github_read_file",
+      "args": { "repo": "hoot", "path": "src/main.rs", "start_line": 121, "git_ref": "feature/x" },
+      "valid": true
+    },
+    {
+      "tool": "github_read_file",
+      "args": {
+        "repo": "hoot",
+        "path": "README.md",
+        "git_ref": "4f0c2a1d9e8b7a6c5d4e3f2a1b0c9d8e7f6a5b4c"
+      },
+      "valid": true
+    },
+    {
+      "tool": "github_read_file",
+      "args": { "repo": "hoot", "path": "src/main.rs", "start_line": 0 },
+      "valid": false
+    },
+    {
+      "tool": "github_read_file",
+      "args": { "repo": "hoot", "path": "src/main.rs", "git_ref": "../main" },
+      "valid": false
+    },
+    {
+      "tool": "github_read_file",
+      "args": { "repo": "hoot", "path": "src/main.rs", "git_ref": "" },
+      "valid": false
+    },
     { "tool": "github_read_file", "args": { "repo": "hoot", "path": "../.env" }, "valid": false },
-    { "tool": "github_read_file", "args": { "repo": "hoot", "path": "deploy/.env.production" }, "valid": false },
-    { "tool": "github_read_file", "args": { "repo": "hoot", "path": "certs/server.pem" }, "valid": false },
-    { "tool": "github_read_file", "args": { "repo": "hoot", "path": "/etc/passwd" }, "valid": false },
+    {
+      "tool": "github_read_file",
+      "args": { "repo": "hoot", "path": "deploy/.env.production" },
+      "valid": false
+    },
+    {
+      "tool": "github_read_file",
+      "args": { "repo": "hoot", "path": "certs/server.pem" },
+      "valid": false
+    },
+    {
+      "tool": "github_read_file",
+      "args": { "repo": "hoot", "path": "/etc/passwd" },
+      "valid": false
+    },
     { "tool": "github_read_file", "args": { "repo": "hoot", "path": "" }, "valid": false },
     { "tool": "github_list_commits", "args": { "repo": "hoot", "git_ref": "main" }, "valid": true },
-    { "tool": "github_list_commits", "args": { "repo": "hoot", "git_ref": "4f0c2a1d9e8b7a6c5d4e3f2a1b0c9d8e7f6a5b4c", "since": "2026-12-10T00:00:00Z", "until": "2026-12-17T00:00:00Z", "path": "src/main.rs", "page": 2 }, "valid": true },
-    { "tool": "github_list_commits", "args": { "repo": "hoot", "git_ref": "main", "path": "deploy/.env.production" }, "valid": false },
-    { "tool": "github_list_commits", "args": { "repo": "hoot", "git_ref": "main", "page": 21 }, "valid": false },
-    { "tool": "github_list_commits", "args": { "repo": "hoot", "git_ref": "main", "since": "2026-12-10T00:00:00" }, "valid": false },
+    {
+      "tool": "github_list_commits",
+      "args": {
+        "repo": "hoot",
+        "git_ref": "4f0c2a1d9e8b7a6c5d4e3f2a1b0c9d8e7f6a5b4c",
+        "since": "2026-12-10T00:00:00Z",
+        "until": "2026-12-17T00:00:00Z",
+        "path": "src/main.rs",
+        "page": 2
+      },
+      "valid": true
+    },
+    {
+      "tool": "github_list_commits",
+      "args": { "repo": "hoot", "git_ref": "main", "path": "deploy/.env.production" },
+      "valid": false
+    },
+    {
+      "tool": "github_list_commits",
+      "args": { "repo": "hoot", "git_ref": "main", "page": 21 },
+      "valid": false
+    },
+    {
+      "tool": "github_list_commits",
+      "args": { "repo": "hoot", "git_ref": "main", "since": "2026-12-10T00:00:00" },
+      "valid": false
+    },
     { "tool": "github_list_commits", "args": { "repo": "hoot" }, "valid": false },
-    { "tool": "github_list_commit_pull_requests", "args": { "repo": "hoot", "sha": "2a7ab781b9522664a6bb128f790195b14409b44b" }, "valid": true },
-    { "tool": "github_list_commit_pull_requests", "args": { "repo": "hoot", "sha": "abcdef1" }, "valid": true },
-    { "tool": "github_list_commit_pull_requests", "args": { "repo": "hoot", "sha": "main" }, "valid": false },
-    { "tool": "github_list_commit_pull_requests", "args": { "repo": "hoot", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, "valid": false },
-    { "tool": "github_list_check_annotations", "args": { "repo": "hoot", "check_run_id": "151260277575", "page": 2 }, "valid": true },
-    { "tool": "github_list_check_annotations", "args": { "repo": "hoot", "check_run_id": "abc" }, "valid": false },
-    { "tool": "github_list_check_annotations", "args": { "repo": "hoot", "check_run_id": "https://github.com/pmdroid/hoot/actions/runs/1/job/2" }, "valid": false },
-    { "tool": "github_list_check_annotations", "args": { "repo": "hoot", "check_run_id": "151260277575", "page": 6 }, "valid": false },
-    { "tool": "github_list_commit_statuses", "args": { "repo": "hoot", "sha": "2a7ab781b9522664a6bb128f790195b14409b44b", "page": 2 }, "valid": true },
-    { "tool": "github_list_commit_statuses", "args": { "repo": "hoot", "sha": "abcdef1" }, "valid": true },
-    { "tool": "github_list_commit_statuses", "args": { "repo": "hoot", "sha": "main" }, "valid": false },
-    { "tool": "github_list_commit_statuses", "args": { "repo": "hoot", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, "valid": false },
-    { "tool": "github_list_commit_statuses", "args": { "repo": "hoot", "sha": "abcdef1", "page": 6 }, "valid": false },
-    { "tool": "github_search_pull_requests", "args": { "repo": "hoot", "kind": "pr", "text": "fix", "base": "main", "head": "feature/x", "state": "merged", "author": "octo", "review_requested": "octo", "reviewed_by": "octo", "labels": "bug, help wanted", "time_field": "merged", "start": "2026-12-01T00:00:00Z", "end": "2026-12-15T00:00:00Z", "page": 2 }, "valid": true },
-    { "tool": "github_search_pull_requests", "args": { "repo": "hoot", "state": "merged", "time_field": "merged" }, "valid": false },
-    { "tool": "github_search_pull_requests", "args": { "repo": "hoot", "kind": "pr", "base": "../main" }, "valid": false },
-    { "tool": "github_search_pull_requests", "args": { "repo": "hoot", "kind": "pr", "review_requested": "bad login" }, "valid": false },
-    { "tool": "github_list_pull_request_reviews", "args": { "repo": "hoot", "number": 42, "page": 2 }, "valid": true },
-    { "tool": "github_list_pull_request_reviews", "args": { "repo": "hoot", "number": 42, "page": 21 }, "valid": false },
-    { "tool": "github_list_review_threads", "args": { "repo": "hoot", "number": 42, "page": 5 }, "valid": true },
-    { "tool": "github_list_review_threads", "args": { "repo": "hoot", "number": 42, "page": 6 }, "valid": false },
+    {
+      "tool": "github_list_commit_pull_requests",
+      "args": { "repo": "hoot", "sha": "2a7ab781b9522664a6bb128f790195b14409b44b" },
+      "valid": true
+    },
+    {
+      "tool": "github_list_commit_pull_requests",
+      "args": { "repo": "hoot", "sha": "abcdef1" },
+      "valid": true
+    },
+    {
+      "tool": "github_list_commit_pull_requests",
+      "args": { "repo": "hoot", "sha": "main" },
+      "valid": false
+    },
+    {
+      "tool": "github_list_commit_pull_requests",
+      "args": { "repo": "hoot", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+      "valid": false
+    },
+    {
+      "tool": "github_list_check_annotations",
+      "args": { "repo": "hoot", "check_run_id": "151260277575", "page": 2 },
+      "valid": true
+    },
+    {
+      "tool": "github_list_check_annotations",
+      "args": { "repo": "hoot", "check_run_id": "abc" },
+      "valid": false
+    },
+    {
+      "tool": "github_list_check_annotations",
+      "args": {
+        "repo": "hoot",
+        "check_run_id": "https://github.com/pmdroid/hoot/actions/runs/1/job/2"
+      },
+      "valid": false
+    },
+    {
+      "tool": "github_list_check_annotations",
+      "args": { "repo": "hoot", "check_run_id": "151260277575", "page": 6 },
+      "valid": false
+    },
+    {
+      "tool": "github_list_commit_statuses",
+      "args": { "repo": "hoot", "sha": "2a7ab781b9522664a6bb128f790195b14409b44b", "page": 2 },
+      "valid": true
+    },
+    {
+      "tool": "github_list_commit_statuses",
+      "args": { "repo": "hoot", "sha": "abcdef1" },
+      "valid": true
+    },
+    {
+      "tool": "github_list_commit_statuses",
+      "args": { "repo": "hoot", "sha": "main" },
+      "valid": false
+    },
+    {
+      "tool": "github_list_commit_statuses",
+      "args": { "repo": "hoot", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+      "valid": false
+    },
+    {
+      "tool": "github_list_commit_statuses",
+      "args": { "repo": "hoot", "sha": "abcdef1", "page": 6 },
+      "valid": false
+    },
+    {
+      "tool": "github_search_pull_requests",
+      "args": {
+        "repo": "hoot",
+        "kind": "pr",
+        "text": "fix",
+        "base": "main",
+        "head": "feature/x",
+        "state": "merged",
+        "author": "octo",
+        "review_requested": "octo",
+        "reviewed_by": "octo",
+        "labels": "bug, help wanted",
+        "time_field": "merged",
+        "start": "2026-12-01T00:00:00Z",
+        "end": "2026-12-15T00:00:00Z",
+        "page": 2
+      },
+      "valid": true
+    },
+    {
+      "tool": "github_search_pull_requests",
+      "args": { "repo": "hoot", "state": "merged", "time_field": "merged" },
+      "valid": false
+    },
+    {
+      "tool": "github_search_pull_requests",
+      "args": { "repo": "hoot", "kind": "pr", "base": "../main" },
+      "valid": false
+    },
+    {
+      "tool": "github_search_pull_requests",
+      "args": { "repo": "hoot", "kind": "pr", "review_requested": "bad login" },
+      "valid": false
+    },
+    {
+      "tool": "github_list_pull_request_reviews",
+      "args": { "repo": "hoot", "number": 42, "page": 2 },
+      "valid": true
+    },
+    {
+      "tool": "github_list_pull_request_reviews",
+      "args": { "repo": "hoot", "number": 42, "page": 21 },
+      "valid": false
+    },
+    {
+      "tool": "github_list_review_threads",
+      "args": { "repo": "hoot", "number": 42, "page": 5 },
+      "valid": true
+    },
+    {
+      "tool": "github_list_review_threads",
+      "args": { "repo": "hoot", "number": 42, "page": 6 },
+      "valid": false
+    },
     { "tool": "github_list_releases", "args": { "repo": "hoot", "page": 2 }, "valid": true },
     { "tool": "github_list_releases", "args": { "repo": "hoot", "page": 11 }, "valid": false },
     { "tool": "github_get_release", "args": { "repo": "hoot", "tag": "v1.2.0" }, "valid": true },
-    { "tool": "github_get_release", "args": { "repo": "hoot", "tag": "release/v1.2.0" }, "valid": false },
+    {
+      "tool": "github_get_release",
+      "args": { "repo": "hoot", "tag": "release/v1.2.0" },
+      "valid": false
+    },
     { "tool": "github_get_release", "args": { "repo": "hoot", "tag": "v1..2" }, "valid": false },
     { "tool": "github_resolve_tag", "args": { "repo": "hoot", "tag": "v1.2.0" }, "valid": true },
     { "tool": "github_resolve_tag", "args": { "repo": "hoot", "tag": "../main" }, "valid": false },
     { "tool": "github_resolve_tag", "args": { "repo": "hoot", "tag": "v1..2" }, "valid": false },
     { "tool": "github_list_environments", "args": { "repo": "hoot" }, "valid": true },
-    { "tool": "github_list_environments", "args": { "repo": "hoot", "protection_rules": true }, "valid": false },
-    { "tool": "github_list_deployments", "args": { "repo": "hoot", "environment": "staging", "sha": "abcdef1", "page": 2 }, "valid": true },
-    { "tool": "github_list_deployments", "args": { "repo": "hoot", "sha": "main" }, "valid": false },
+    {
+      "tool": "github_list_environments",
+      "args": { "repo": "hoot", "protection_rules": true },
+      "valid": false
+    },
+    {
+      "tool": "github_list_deployments",
+      "args": { "repo": "hoot", "environment": "staging", "sha": "abcdef1", "page": 2 },
+      "valid": true
+    },
+    {
+      "tool": "github_list_deployments",
+      "args": { "repo": "hoot", "sha": "main" },
+      "valid": false
+    },
     { "tool": "github_list_deployments", "args": { "repo": "hoot", "page": 21 }, "valid": false },
-    { "tool": "github_list_deployment_statuses", "args": { "repo": "hoot", "deployment_id": "123456789" }, "valid": true },
-    { "tool": "github_list_deployment_statuses", "args": { "repo": "hoot", "deployment_id": "https://github.com/acme/hoot/deployments/1" }, "valid": false },
-    { "tool": "github_list_deployment_statuses", "args": { "repo": "hoot", "deployment_id": 123 }, "valid": false },
+    {
+      "tool": "github_list_deployment_statuses",
+      "args": { "repo": "hoot", "deployment_id": "123456789" },
+      "valid": true
+    },
+    {
+      "tool": "github_list_deployment_statuses",
+      "args": { "repo": "hoot", "deployment_id": "https://github.com/acme/hoot/deployments/1" },
+      "valid": false
+    },
+    {
+      "tool": "github_list_deployment_statuses",
+      "args": { "repo": "hoot", "deployment_id": 123 },
+      "valid": false
+    },
     { "tool": "github_list_pull_requests", "args": { "repo": "hoot" }, "valid": true },
-    { "tool": "github_list_pull_requests", "args": { "repo": "hoot", "state": "closed" }, "valid": true },
-    { "tool": "github_list_pull_requests", "args": { "repo": "hoot", "state": "merged" }, "valid": false },
+    {
+      "tool": "github_list_pull_requests",
+      "args": { "repo": "hoot", "state": "closed" },
+      "valid": true
+    },
+    {
+      "tool": "github_list_pull_requests",
+      "args": { "repo": "hoot", "state": "merged" },
+      "valid": false
+    },
     { "tool": "github_get_pull_request", "args": { "repo": "hoot", "number": 42 }, "valid": true },
     { "tool": "github_get_pull_request", "args": { "repo": "hoot", "number": 0 }, "valid": false },
-    { "tool": "github_get_pull_request", "args": { "repo": "hoot", "number": "42" }, "valid": false },
-    { "tool": "github_get_pull_request", "args": { "repo": "hoot", "number": 4.5 }, "valid": false },
-    { "tool": "github_list_pull_request_files", "args": { "repo": "hoot", "number": 42 }, "valid": true },
-    { "tool": "github_list_pull_request_files", "args": { "repo": "hoot", "number": -1 }, "valid": false },
-    { "tool": "github_list_checks", "args": { "repo": "hoot", "git_ref": "abcdef1" }, "valid": true },
-    { "tool": "github_list_checks", "args": { "repo": "hoot", "git_ref": "release/v1.2" }, "valid": true },
-    { "tool": "github_list_checks", "args": { "repo": "hoot", "git_ref": "4f0c2a1d9e8b7a6c5d4e3f2a1b0c9d8e7f6a5b4c", "page": 2, "filter": "all" }, "valid": true },
-    { "tool": "github_list_checks", "args": { "repo": "hoot", "git_ref": "main", "filter": "latest" }, "valid": true },
+    {
+      "tool": "github_get_pull_request",
+      "args": { "repo": "hoot", "number": "42" },
+      "valid": false
+    },
+    {
+      "tool": "github_get_pull_request",
+      "args": { "repo": "hoot", "number": 4.5 },
+      "valid": false
+    },
+    {
+      "tool": "github_list_pull_request_files",
+      "args": { "repo": "hoot", "number": 42 },
+      "valid": true
+    },
+    {
+      "tool": "github_list_pull_request_files",
+      "args": { "repo": "hoot", "number": -1 },
+      "valid": false
+    },
+    {
+      "tool": "github_list_checks",
+      "args": { "repo": "hoot", "git_ref": "abcdef1" },
+      "valid": true
+    },
+    {
+      "tool": "github_list_checks",
+      "args": { "repo": "hoot", "git_ref": "release/v1.2" },
+      "valid": true
+    },
+    {
+      "tool": "github_list_checks",
+      "args": {
+        "repo": "hoot",
+        "git_ref": "4f0c2a1d9e8b7a6c5d4e3f2a1b0c9d8e7f6a5b4c",
+        "page": 2,
+        "filter": "all"
+      },
+      "valid": true
+    },
+    {
+      "tool": "github_list_checks",
+      "args": { "repo": "hoot", "git_ref": "main", "filter": "latest" },
+      "valid": true
+    },
     { "tool": "github_list_checks", "args": { "repo": "hoot" }, "valid": false },
-    { "tool": "github_list_checks", "args": { "repo": "hoot", "git_ref": "main/../x" }, "valid": false },
-    { "tool": "github_list_checks", "args": { "repo": "hoot", "git_ref": "refs/pull/42 head" }, "valid": false },
-    { "tool": "github_list_checks", "args": { "repo": "hoot", "git_ref": "main", "page": 0 }, "valid": false },
-    { "tool": "github_list_checks", "args": { "repo": "hoot", "git_ref": "main", "page": 11 }, "valid": false },
-    { "tool": "github_list_checks", "args": { "repo": "hoot", "git_ref": "main", "filter": "failed" }, "valid": false },
+    {
+      "tool": "github_list_checks",
+      "args": { "repo": "hoot", "git_ref": "main/../x" },
+      "valid": false
+    },
+    {
+      "tool": "github_list_checks",
+      "args": { "repo": "hoot", "git_ref": "refs/pull/42 head" },
+      "valid": false
+    },
+    {
+      "tool": "github_list_checks",
+      "args": { "repo": "hoot", "git_ref": "main", "page": 0 },
+      "valid": false
+    },
+    {
+      "tool": "github_list_checks",
+      "args": { "repo": "hoot", "git_ref": "main", "page": 11 },
+      "valid": false
+    },
+    {
+      "tool": "github_list_checks",
+      "args": { "repo": "hoot", "git_ref": "main", "filter": "failed" },
+      "valid": false
+    },
     { "tool": "github_list_workflows", "args": { "repo": "hoot" }, "valid": true },
     { "tool": "github_list_workflows", "args": { "repo": "hoot", "page": 11 }, "valid": false },
-    { "tool": "github_list_workflow_runs", "args": { "repo": "hoot", "start": "2026-12-10T00:00:00Z", "end": "2026-12-10T23:59:59Z", "branch": "release/v1.2" }, "valid": true },
-    { "tool": "github_list_workflow_runs", "args": { "repo": "hoot", "start": "2026-12-10T00:00:00", "end": "2026-12-10T23:59:59Z" }, "valid": false },
-    { "tool": "github_list_workflow_runs", "args": { "repo": "hoot", "start": "2026-12-10T00:00:00Z" }, "valid": false },
-    { "tool": "github_list_workflow_runs", "args": { "repo": "hoot", "start": "2026-12-10T00:00:00Z", "end": "2026-12-10T23:59:59Z", "page": 21 }, "valid": false },
-    { "tool": "github_get_workflow_run", "args": { "repo": "hoot", "run_id": "49616421435" }, "valid": true },
-    { "tool": "github_get_workflow_run", "args": { "repo": "hoot", "run_id": "https://github.com/pmdroid/hoot/actions/runs/49616421435" }, "valid": false },
-    { "tool": "github_get_workflow_run_attempt", "args": { "repo": "hoot", "run_id": "49170469580", "attempt": 1 }, "valid": true },
-    { "tool": "github_get_workflow_run_attempt", "args": { "repo": "hoot", "run_id": "49170469580", "attempt": 0 }, "valid": false },
-    { "tool": "github_get_workflow_run_attempt", "args": { "repo": "hoot", "run_id": "49170469580", "attempt": 51 }, "valid": false },
-    { "tool": "github_get_workflow_run_attempt", "args": { "repo": "hoot", "run_id": "abc", "attempt": 1 }, "valid": false },
-    { "tool": "github_list_workflow_jobs", "args": { "repo": "hoot", "run_id": "49170469580", "attempt": 2, "page": 2 }, "valid": true },
-    { "tool": "github_list_workflow_jobs", "args": { "repo": "hoot", "run_id": "49170469580", "attempt": 1, "page": 21 }, "valid": false },
-    { "tool": "github_get_workflow_job", "args": { "repo": "hoot", "job_id": "151260277575" }, "valid": true },
-    { "tool": "github_get_workflow_job", "args": { "repo": "hoot", "job_id": "https://github.com/pmdroid/hoot/actions/runs/49170469580/job/151260277575" }, "valid": false },
-    { "tool": "github_search_issues", "args": { "repo": "hoot", "text": "TypeError: x is not a function", "in": "body", "state": "closed", "author": "octo", "assignee": "octo", "labels": "bug, help wanted", "milestone": "v1.0", "time_field": "updated", "start": "2026-12-01T00:00:00Z", "end": "2026-12-15T00:00:00Z", "page": 2 }, "valid": true },
+    {
+      "tool": "github_list_workflow_runs",
+      "args": {
+        "repo": "hoot",
+        "start": "2026-12-10T00:00:00Z",
+        "end": "2026-12-10T23:59:59Z",
+        "branch": "release/v1.2"
+      },
+      "valid": true
+    },
+    {
+      "tool": "github_list_workflow_runs",
+      "args": { "repo": "hoot", "start": "2026-12-10T00:00:00", "end": "2026-12-10T23:59:59Z" },
+      "valid": false
+    },
+    {
+      "tool": "github_list_workflow_runs",
+      "args": { "repo": "hoot", "start": "2026-12-10T00:00:00Z" },
+      "valid": false
+    },
+    {
+      "tool": "github_list_workflow_runs",
+      "args": {
+        "repo": "hoot",
+        "start": "2026-12-10T00:00:00Z",
+        "end": "2026-12-10T23:59:59Z",
+        "page": 21
+      },
+      "valid": false
+    },
+    {
+      "tool": "github_get_workflow_run",
+      "args": { "repo": "hoot", "run_id": "49616421435" },
+      "valid": true
+    },
+    {
+      "tool": "github_get_workflow_run",
+      "args": {
+        "repo": "hoot",
+        "run_id": "https://github.com/pmdroid/hoot/actions/runs/49616421435"
+      },
+      "valid": false
+    },
+    {
+      "tool": "github_get_workflow_run_attempt",
+      "args": { "repo": "hoot", "run_id": "49170469580", "attempt": 1 },
+      "valid": true
+    },
+    {
+      "tool": "github_get_workflow_run_attempt",
+      "args": { "repo": "hoot", "run_id": "49170469580", "attempt": 0 },
+      "valid": false
+    },
+    {
+      "tool": "github_get_workflow_run_attempt",
+      "args": { "repo": "hoot", "run_id": "49170469580", "attempt": 51 },
+      "valid": false
+    },
+    {
+      "tool": "github_get_workflow_run_attempt",
+      "args": { "repo": "hoot", "run_id": "abc", "attempt": 1 },
+      "valid": false
+    },
+    {
+      "tool": "github_list_workflow_jobs",
+      "args": { "repo": "hoot", "run_id": "49170469580", "attempt": 2, "page": 2 },
+      "valid": true
+    },
+    {
+      "tool": "github_list_workflow_jobs",
+      "args": { "repo": "hoot", "run_id": "49170469580", "attempt": 1, "page": 21 },
+      "valid": false
+    },
+    {
+      "tool": "github_get_workflow_job",
+      "args": { "repo": "hoot", "job_id": "151260277575" },
+      "valid": true
+    },
+    {
+      "tool": "github_get_workflow_job",
+      "args": {
+        "repo": "hoot",
+        "job_id": "https://github.com/pmdroid/hoot/actions/runs/49170469580/job/151260277575"
+      },
+      "valid": false
+    },
+    {
+      "tool": "github_search_issues",
+      "args": {
+        "repo": "hoot",
+        "text": "TypeError: x is not a function",
+        "in": "body",
+        "state": "closed",
+        "author": "octo",
+        "assignee": "octo",
+        "labels": "bug, help wanted",
+        "milestone": "v1.0",
+        "time_field": "updated",
+        "start": "2026-12-01T00:00:00Z",
+        "end": "2026-12-15T00:00:00Z",
+        "page": 2
+      },
+      "valid": true
+    },
     { "tool": "github_search_issues", "args": { "repo": "hoot", "labels": 123 }, "valid": false },
-    { "tool": "github_search_issues", "args": { "repo": "hoot", "state": "merged" }, "valid": false },
-    { "tool": "github_search_issues", "args": { "repo": "hoot", "time_field": "merged" }, "valid": false },
+    {
+      "tool": "github_search_issues",
+      "args": { "repo": "hoot", "state": "merged" },
+      "valid": false
+    },
+    {
+      "tool": "github_search_issues",
+      "args": { "repo": "hoot", "time_field": "merged" },
+      "valid": false
+    },
     { "tool": "github_search_issues", "args": { "repo": "hoot", "page": 51 }, "valid": false },
-    { "tool": "github_list_issue_comments", "args": { "repo": "hoot", "number": 17, "page": 2 }, "valid": true },
-    { "tool": "github_list_issue_comments", "args": { "repo": "hoot", "number": 0 }, "valid": false },
-    { "tool": "github_list_issue_comments", "args": { "repo": "hoot", "number": 17, "page": 21 }, "valid": false },
+    {
+      "tool": "github_list_issue_comments",
+      "args": { "repo": "hoot", "number": 17, "page": 2 },
+      "valid": true
+    },
+    {
+      "tool": "github_list_issue_comments",
+      "args": { "repo": "hoot", "number": 0 },
+      "valid": false
+    },
+    {
+      "tool": "github_list_issue_comments",
+      "args": { "repo": "hoot", "number": 17, "page": 21 },
+      "valid": false
+    },
     { "tool": "github_list_labels", "args": { "repo": "hoot", "page": 2 }, "valid": true },
     { "tool": "github_list_labels", "args": { "repo": "hoot", "page": 11 }, "valid": false },
     { "tool": "github_list_milestones", "args": { "repo": "hoot", "state": "all" }, "valid": true },
-    { "tool": "github_list_milestones", "args": { "repo": "hoot", "state": "merged" }, "valid": false },
+    {
+      "tool": "github_list_milestones",
+      "args": { "repo": "hoot", "state": "merged" },
+      "valid": false
+    },
     { "tool": "github_list_issues", "args": { "repo": "hoot", "state": "all" }, "valid": true },
     { "tool": "github_list_issues", "args": { "repo": "hoot", "state": "Open" }, "valid": false },
     { "tool": "github_get_issue", "args": { "repo": "hoot", "number": 17 }, "valid": true },
-    { "tool": "github_get_issue", "args": { "repo": "hoot", "identifier": "ENG-17" }, "valid": false }
+    {
+      "tool": "github_get_issue",
+      "args": { "repo": "hoot", "identifier": "ENG-17" },
+      "valid": false
+    }
   ]
 }
