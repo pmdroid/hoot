@@ -463,7 +463,6 @@ const PUBLIC: &[&str] = &[
 /// matched in [`public_route`].
 pub(crate) const CALLBACKS: &[&str] = &[
     "/auth/slack/callback",
-    "/auth/paws/callback",
     "/auth/github/callback",
     "/auth/me/plugins/{provider}/callback",
     "/auth/plugins/{plugin}/callback",
