@@ -1044,7 +1044,7 @@ impl Pilot {
 
     async fn connected(&self) -> Result<()> {
         let w = workspace(&self.app).await?;
-        ensure!(!w.github_owner.is_empty(), "missing GitHub fixture");
+        anyhow::ensure!(!w.github_owner.is_empty(), "missing GitHub fixture");
         Ok(())
     }
 
