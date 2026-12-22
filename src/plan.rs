@@ -13,7 +13,7 @@ use tokio::task::yield_now;
 use uuid::Uuid;
 
 const FIELD: &str = "plan_snapshot";
-const GATE: Duration = Duration::from_millis(500);
+pub(crate) const GATE: Duration = Duration::from_millis(500);
 const EDIT_GAP_SECS: u64 = 2;
 const CLAIM_SECS: i64 = 15;
 

@@ -212,7 +212,7 @@ pub(crate) fn citation(url: &str, source: &[crate::Grant]) -> Option<String> {
     {
         return Some(link);
     }
-    let label = crate::plugins::citation(url, source)?;
+    let label = crate::broker::scoped::citation(url, source)?;
     Some(format!("<{}|{label}>", url.replace('&', "&amp;")))
 }
 

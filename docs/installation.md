@@ -385,11 +385,13 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 | `slack.ack` | Acknowledgement time in `elapsed_ms` by `transport` and HTTP `status` when applicable. |
 | `slack.reaction` | The worker reports `added`, `already_reacted` or `failed` for the owl reaction. |
 | `slack.socket` | `connected`, `disconnected` (`refresh_requested`, `slack_warning`, `closed`), `failed` with `attempt` and `delay_ms`, `recovered`, `waiting` (`workspace_not_claimed`). |
-| `slack.admission` | `enqueued` with the new `run_id` (`mention`, `follow_up`, `ambient`, `button`). `ignored`: `channel_not_active`, `mentions_only`, `not_in_thread`, `thread_inactive`, `duplicate`, `policy_denied`, `other_workspace`. `failed`: Slack redelivers the event. |
-| `queue.claim` | `claimed` by a worker. A failed claim names the database `reason`. |
+| `slack.admission` | `enqueued` with the new `run_id` (`mention`, `follow_up`, `ambient`, `button`). `ignored`: `channel_not_active`, `mentions_only`, `not_in_thread`, `thread_inactive`, `duplicate`, `policy_denied`, `other_workspace`. `refused`: `actor_budget` or `channel_budget`, see Queue budgets and fair sharing below. `failed`: Slack redelivers the event. |
+| `slack.notice` | The requester-only note after a refused message: `sent`, `skipped` (`audience_unverified`, `channel_not_active`) or `failed` (`timeout`, `slack_error`). |
+| `queue.claim` | `claimed` by a worker, with the `claim_source` that woke it (`notified`, `due`, `poll`, `busy`, `startup`, `recovery`). A failed claim names the database `reason`. |
+| `queue.listen` | `listening` (`connected`, `reconnected`) when queue notifications wake this process's workers. `polling` (`connect_failed`, `listen_failed`, `disconnected`, `probe_timeout`) when they do not and workers poll every 400 ms. Logged when the state changes. See **Queue wake-ups**. |
 | `run.smart` | Smart mode: `engage`, `clarify` or `silent` (`smart_declined`, `smart_unavailable`, `smart_timeout`). |
 | `policy.deny` | The `operation` or `reason` (`audience_unverified`) that stopped the run. |
-| `run.read` | `answered` with `chars`, or `cancelled` with a `reason`. |
+| `run.read` | `answered` with `chars`. `failed` with a `reason` when the read could not finish and a short notice with the run reference is queued for the requester. `cancelled` with a `reason` when the run ends without a reply, for example `policy_denied`, `authorization_lost`, `audience_unverified` or `lease_or_scope_lost`. |
 | `run.investigate` | `failed` or `partial` with a fixed reason listed below. Failure replies end with `Reference: <first 8 characters of run_id>`. |
 | `run.confirm` | `confirmed`, `cancelled` or `ignored` for a proposal button or command. |
 | `check.run` | A quick check finished `ok` or was `refused` with a fixed `reason` such as `timeout`, `exception`, `busy` or `result_too_large`, and `elapsed_ms`. `unavailable` (`jail_unavailable`) means this host cannot isolate scripts, so the tool is not offered. The script and its result are never logged. |
@@ -398,7 +400,7 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 | `agent.wait` | A pause inside a run finished `ok` with `elapsed_ms`, or was `refused` (`too_close_to_time_limit`, `wait_limit_reached`, `waiting_budget_spent`, `too_many_runs_waiting`, `invalid_seconds`). |
 | `slack.reply` | `sent`, `retry` (`rate_limited`), `rejected` (`slack_error` with Slack's `code`, `reply_too_long`, `stale_installation`) or `uncertain`. A truncated reply has `reason="truncated"`. |
 | `slack.receipt` | The reply was `confirmed` by the API `response` or the Slack `echo`. |
-| `queue.retry` | `scheduled` with `delay_ms`, or `waiting` for a Slack receipt. Hoot never posts the same reply twice. |
+| `queue.retry` | `scheduled` with `delay_ms` and a `reason`: a reply waits out a Slack rate limit, or a read is repeated after a temporary failure. `waiting` for a Slack receipt. Hoot never posts the same reply twice. |
 | `queue.lease`, `run.interrupted` | A worker stopped after a lost claim or changed scope (`lease_or_scope_lost`), a deadline (`lease_deadline`), or a database failure (`renew_database`, `renew_timeout`). |
 | `run.finish` | Terminal state: `sent`, `silent`, `cancelled`, `failed`, `exhausted`, `unconfirmed` or `expired` (after 24 hours). |
 | `startup`, `startup.migrate`, `shutdown` | Process start, migration result, listening address and failures with `reason` and `cause`. |
@@ -476,7 +478,8 @@ Read the `run.investigate` reason before changing settings.
 | `access_denied`, `connection_missing` | Check permissions or connect the missing app. If channel authorization changes, expect cancellation without a reply. |
 | `provider_failed` | Check the affected operation in `tool.call`. Other reads can still provide evidence. |
 | `empty_result` | A successful lookup returned zero items. Check filters and time bounds. An empty page alone cannot establish service health. |
-| `upstream_unavailable` | The answer service reported a temporary failure. Check retry events and try later. |
+| `upstream_unavailable`, `provider_timeout`, `model_temporary` | The answer service reported a temporary failure or timed out. Check `provider.retry` and `queue.retry` events and try later. |
+| `read_timeout`, `attempts_exhausted` and database or network reasons on a failed `run.read` | The run could not finish and the requester received a short notice. Use the run reference to inspect preceding events. `attempts_exhausted` means no worker finished any of the five attempts, for example after repeated restarts. |
 | `model_configuration` | The configured model identifier failed validation. Check the model in **Apps**. |
 | `investigation_failed` | No more specific cause was confirmed. Use the run reference to inspect preceding events. |
 
@@ -549,13 +552,14 @@ WARN …:agent: provider request event="provider.request" provider="datadog" ope
 WARN …:agent: tool call event="tool.call" tool="datadog_search_logs" turn=1 outcome="unavailable" reason="provider_failed" elapsed_ms=37020
 ```
 
-**Example: the model failed.** Temporary failures are retried, then the run ends:
+**Example: the model failed.** Temporary failures are retried within the attempt. If no tool has run yet, the queue then schedules the whole read again. The last attempt ends the run with a notice:
 
 ```text
 WARN …:agent: model call event="model.call" model="google/flash" turn=1 attempt=1 outcome="error" reason="model_temporary" tools_offered=24 elapsed_ms=30012
 INFO …:agent: retrying temporary provider failure event="provider.retry" provider="openrouter" operation="chat" attempt=1 decision="retry" reason="upstream_unavailable" delay_ms=240
 WARN …:agent: giving up on temporary provider failure event="provider.retry" provider="openrouter" operation="chat" attempt=3 decision="give_up" reason="upstream_unavailable" limit="attempts"
 WARN …:agent: investigation finished event="agent.run" model="google/flash" outcome="failed" reason="model_temporary" tools_offered=24 tool_calls=0 rounds=1 elapsed_ms=91530
+INFO …: read scheduled for another attempt event="queue.retry" outcome="scheduled" reason="upstream_unavailable" delay_ms=2310 elapsed_ms=91544
 ```
 
 **Example of a batch exceeding the call limit**
@@ -709,6 +713,31 @@ Stop all workers, back up PostgreSQL, apply migrations 0034 and 0035 with `hoot 
 
 For rollback, drain pending answers, stop replicas and run `psql -v ON_ERROR_STOP=1 -1 -f migrations/rollback/0035_thread_compaction.sql` to remove maintenance claims and delivery fences. This preserves encrypted history. To also roll back thread storage run `psql -v ON_ERROR_STOP=1 -1 -f migrations/rollback/0034_thread_history.sql` as the migration role before starting the previous release. The script refuses to lose longer-lived turns or checkpoints or expose forgotten queue rows. If blocked, let the newer release drain and purge the affected data first. To retire indefinite storage, restart with a finite policy. The rollback leaves repaired job deadlines in place.
 
+## Queue budgets and fair sharing
+
+Hoot limits how many requests one member and one channel can have open at the same time, so a busy thread or a single person cannot occupy every worker. A request is open from the moment Hoot accepts the Slack message until its answer is sent, it is stopped or it expires. Both limits are counted in PostgreSQL inside the admission transaction, so they hold across replicas.
+
+Set the same environment on every replica and restart them together. Omitted values use the defaults below. Empty, signed, nonnumeric or out-of-range values fail startup, and the channel limit cannot be below the member limit.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `HOOT_MEMBER_OPEN_RUNS` | `8` | Open requests one member may have across the workspace (1–1000). |
+| `HOOT_CHANNEL_OPEN_RUNS` | `24` | Open requests one channel may have across all its members (1–1000). |
+
+A mention, a reply in a project thread, a follow-up in a live thread, an ambient message that Hoot picks up in All or Smart mode and a retry button each count as one request for the member who sent it. A message over either limit is acknowledged to Slack and dropped. It is not queued for later. `slack.admission` reports `refused` with `actor_budget` or `channel_budget`.
+
+These always get through and are never counted: Stop as text, Slack's native stop, a "stop reading" request, approval and download buttons, scheduled wake-ups, watches, edits of an earlier message and expiry notices. Because every member can still stop their own requests, a full budget never leaves someone unable to free it.
+
+When the refused message was addressed to Hoot (a mention, a project reply or a follow-up in a live thread), the sender gets one short note that only they can see, at most once per channel every ten minutes. Hoot sends it only after confirming with Slack that the sender is still an eligible member of the channel. If that cannot be confirmed, Hoot sends nothing. Unaddressed ambient messages are dropped silently. `slack.notice` reports the outcome.
+
+Workers share capacity instead of serving strictly oldest first. Answers that are ready to post go first. Among requests waiting to be read, a worker prefers the channel with the fewest requests in progress, then the channel served least recently, and applies the same two rules to the member. Order inside one thread is unchanged. A deep backlog in one channel therefore delays that channel and not the others. Capacity is not reserved: when every worker is busy, a new request still waits for one to finish.
+
+Workspace admins can read the current queue at `GET /api/workspace/queue` and under Settings, Advanced in the dashboard. It lists each open request with its channel, the member who asked, stage, state, kind, attempts and age, together with per-channel counts and how many messages were refused in the last hour. It never includes message text or answers.
+
+### Upgrade (0094)
+
+Apply migration 0094 with `hoot migrate` before starting the new release. It adds columns to `queue_runs` and `queue_inbox` and two partial indexes, and needs no new runtime grants. Requests accepted before the upgrade are not counted against either limit and finish normally.
+
 ## Project threads
 
 Migration 0036 uses the existing runtime grants on `queue_threads` and `queue_runs`. No new Slack scopes are requested. See [Slack setup](slack.md) for event coverage and examples.
@@ -771,7 +800,7 @@ For diagnostics, `plugin.discovery` reports failures to read or save metadata. `
 
 Apply migration 0041 and reapply the runtime grants in **Prepare PostgreSQL**. Upgrade all workers together before creating schedules so every worker enforces read-only turns.
 
-Workers poll PostgreSQL alongside the normal queue. No cron process or new Slack scope is required. The pending prompt is encrypted with the workspace key. Proposals and active runs follow the regular queue retention rules. A due prompt becomes a normal queued turn in the same transaction that consumes the schedule. If Hoot is offline, a wake can catch up for up to 24 hours. Check `schedule.wake` for the queued count. Zero means the scheduled turn was no longer eligible.
+Workers pick up due schedules alongside the normal queue. No cron process or new Slack scope is required. The pending prompt is encrypted with the workspace key. Proposals and active runs follow the regular queue retention rules. A due prompt becomes a normal queued turn in the same transaction that consumes the schedule. If Hoot is offline, a wake can catch up for up to 24 hours. Check `schedule.wake` for the queued count. Zero means the scheduled turn was no longer eligible.
 
 Drain pending schedules and scheduled deliveries before running `migrations/rollback/0041_thread_wakes.sql` in a transaction.
 
@@ -814,6 +843,18 @@ It needs no new runtime table grants. Interactive choices use the same Slack DM 
 Stop newer replicas before `migrations/rollback/0061_structured_plugin_choices.sql`; the
 rollback cancels pending choices and preserves ordinary URL sign-in continuations.
 
+
+### Queue wake-ups (0095)
+
+Apply migration 0095 before starting this build. It needs no new runtime grants. Triggers on `queue_runs`, `queue_plans` and `thread_wakes` notify the PostgreSQL channel `hoot_queue` when work appears, and each process that runs workers listens on it. The payload is the workspace ID and its generation, never message content. Any role that can connect to the database can listen on or notify this channel, so a notification only prompts the normal claim and authorizes nothing.
+
+A listening worker wakes on a notification, at the time delayed work becomes due (a retry, a scheduled reply, an expired lease or proposal, a paced plan update) and every 5 seconds as a fallback. Idle workers no longer query PostgreSQL every 400 ms.
+
+The listener keeps one PostgreSQL connection per process, outside the pool of at most 12. Allow 13 connections for each process that runs workers. `HOOT_ROLE=scheduler` runs no workers and uses the pool alone.
+
+Notifications need a session-level connection. A transaction-pooling proxy, such as PgBouncer in transaction mode, accepts `LISTEN` and then delivers nothing. Every 30 seconds Hoot sends a notification through the pool and expects it at the listener within 5 seconds. Until the first one arrives, and whenever the listener is disconnected or stops hearing them, workers poll every 400 ms as before and the listener reconnects with a backoff of up to 30 seconds. After reconnecting, one claim pass covers the notifications it missed. Check `queue.listen` in the logs: `outcome="listening"` means wake-ups work, and a lasting `outcome="polling" reason="probe_timeout"` means `DATABASE_URL` goes through a proxy that cannot deliver them.
+
+To roll back, stop every replica of the newer build. Then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0095_queue_notify.sql) with `psql -1` as the migration role before you start the older binary. Older binaries poll and never listen.
 
 ### Native MCP follow-up tool suggestions
 

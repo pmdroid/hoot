@@ -2,6 +2,7 @@
 //! effective access read model and read-only channel tabs.
 pub(crate) mod images;
 pub(crate) mod mockups;
+mod queue;
 pub(crate) mod quick_checks;
 mod request_limits;
 use crate::{ApiError, App, Job, audit, auth};
@@ -29,6 +30,7 @@ pub(crate) fn routes() -> Router<App> {
             "/api/workspace/request-limits",
             get(request_limits::get_limits).post(request_limits::save_limits),
         )
+        .route("/api/workspace/queue", get(queue::overview))
         .route(
             "/api/channels/workspace-guidance",
             get(get_workspace_guidance).post(update_workspace_guidance),

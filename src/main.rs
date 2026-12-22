@@ -127,6 +127,8 @@ async fn serve(app: App, tls: Option<RustlsConfig>, schedule: bool) -> Result<()
                         }
                     }
                 }
+                // Reads whose attempts ran out unowned get one notice.
+                worker::report_exhausted(&cleanup).await;
                 sleep(Duration::from_secs(60)).await;
             }
         }
@@ -141,6 +143,8 @@ async fn serve(app: App, tls: Option<RustlsConfig>, schedule: bool) -> Result<()
     for _ in 0..WORKERS {
         workers.spawn(worker::run(app.clone(), drain.subscribe()).in_current_span());
     }
+    // One listener wakes this process's workers when queue work is announced.
+    workers.spawn(hoot::queue::events::listen(app.clone(), drain.subscribe()).in_current_span());
     let server_handle = handle.clone();
     let server = async move {
         if let Some(tls) = tls {
@@ -302,7 +306,7 @@ async fn service() -> ExitCode {
                 },
                 _ => return ExitCode::FAILURE,
             };
-            match check(file.as_ref(), trust) {
+            match check(file.as_ref(), trust).await {
                 Ok(hash) => println!("{hash}"),
                 Err(_) => {
                     eprintln!("Bundle rejected");

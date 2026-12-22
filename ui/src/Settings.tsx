@@ -3,6 +3,7 @@ import { Admins } from "./Admins";
 import { WorkspaceGuidance } from "./Channels";
 import { WorkspaceNetwork } from "./WorkspaceNetwork";
 import { OpenRouter } from "./OpenRouter";
+import { Queue } from "./Queue";
 import { SaveBar, SelectRow, StatusPill, useDraft } from "./controls";
 import { Heading, Notice, useDashboard } from "./shared";
 import { workspaceUrl } from "./routes";
@@ -203,6 +204,7 @@ function AdvancedSettings() {
           . Secrets and raw environment values are never shown here.
         </p>
       </section>
+      <Queue />
       <section className="panel pad stack" aria-label="Workspace availability">
         <div className="between">
           <h2>Workspace availability</h2>

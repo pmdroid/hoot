@@ -7,7 +7,7 @@ use manifest::{Connection, Credential};
 impl Connection {
     pub(super) fn matches(&self, key: &str, value: &str) -> bool {
         self.patterns.get(key).is_some_and(|pattern| {
-            crate::plugins::whole_matches(pattern, &[value]).is_some_and(|v| v == [true])
+            crate::plugins::whole_matches_blocking(pattern, &[value]).is_some_and(|v| v == [true])
         })
     }
     pub(super) fn citation(&self, url: &str) -> Option<String> {

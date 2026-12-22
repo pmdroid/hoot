@@ -6,10 +6,43 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+use rquickjs::{Context, Function, Runtime};
+
 const VERSION: u8 = 1;
 const RUN: u8 = 1;
 const REGISTER: u8 = 2;
 const WALL: Duration = Duration::from_secs(3);
+const HEAP: usize = 32 * 1024 * 1024;
+const MAX_OUTPUT: usize = 256 * 1024;
+const LIMIT: Duration = Duration::from_secs(1);
+
+// The JavaScript engine. `serve` is the only caller and jails the process
+// first, so the engine never runs in the service process itself.
+fn with_planner<T>(
+    source: &str,
+    f: impl for<'js> FnOnce(rquickjs::Ctx<'js>, Function<'js>) -> rquickjs::Result<T>,
+) -> rquickjs::Result<T> {
+    let deadline = Instant::now() + LIMIT;
+    let runtime = Runtime::new()?;
+    runtime.set_memory_limit(HEAP);
+    runtime.set_max_stack_size(512 * 1024);
+    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+    let context = Context::full(&runtime)?;
+    context.with(|ctx| {
+        ctx.eval::<(), _>(source)?;
+        let run: Function = ctx.globals().get("hootRun")?;
+        f(ctx, run)
+    })
+}
+
+// No JavaScript exception, input or source text may enter host diagnostics.
+fn execute(source: &str, input: Vec<u8>) -> rquickjs::Result<Option<String>> {
+    with_planner(source, |ctx, run| {
+        let result: rquickjs::Value = run.call((ctx.json_parse(input)?,))?;
+        let json = ctx.json_stringify(result)?;
+        json.map(|s| s.to_string()).transpose()
+    })
+}
 
 fn serve(parent: u32) -> Option<()> {
     sandbox::restrict(parent).ok()?;
@@ -255,8 +288,8 @@ async fn kernel_denials_and_worker_failure_leave_host_available() {
         );
         log.assert_safe(&["private-input", "private-source"]);
     }
-    assert!(check_registration("while(true){}").is_err());
-    assert!(check_registration("globalThis.hootRun=x=>x").is_ok());
+    assert!(check_registration("while(true){}").await.is_err());
+    assert!(check_registration("globalThis.hootRun=x=>x").await.is_ok());
     assert_eq!(
         Planner::new("fixture", "probe")
             .run(Value::Null)
@@ -266,8 +299,8 @@ async fn kernel_denials_and_worker_failure_leave_host_available() {
     );
 }
 
-#[test]
-fn wall_deadline_kills_and_reaps_even_without_a_js_interrupt() {
+#[tokio::test]
+async fn wall_deadline_kills_and_reaps_even_without_a_js_interrupt() {
     let timer = Deadline {
         end: Instant::now() + Duration::from_millis(150),
         cancelled: &AtomicBool::new(false),
@@ -276,5 +309,5 @@ fn wall_deadline_kills_and_reaps_even_without_a_js_interrupt() {
         timer.exchange("hang", Some(b"null")).unwrap_err().kind(),
         io::ErrorKind::TimedOut
     );
-    assert!(check_registration("globalThis.hootRun=x=>x").is_ok());
+    assert!(check_registration("globalThis.hootRun=x=>x").await.is_ok());
 }

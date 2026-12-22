@@ -12,6 +12,14 @@ pub(super) async fn check(
     event.mention = true;
     event.root = event.ts.clone();
     assert!(queue::admit(&p.app, &event).await?);
+    if reason == "upstream_unavailable" {
+        // Earlier attempts are repeated. The last one reports the failure.
+        sqlx::query("UPDATE queue_runs SET attempts=$1 WHERE ts=$2")
+            .bind(queue::MAX_ATTEMPTS - 1)
+            .bind(&event.ts)
+            .execute(&p.app.db)
+            .await?;
+    }
     let job = p.take(Stage::Read).await?;
     let before = p.slack.sent.lock().unwrap().len();
     let (log, _guard) = telemetry::capture::Capture::start();

@@ -21,6 +21,7 @@ mod mcp_reads;
 mod plans;
 mod privileges;
 mod projects;
+mod queue_budgets;
 mod reviews;
 mod scenario;
 mod signals;
@@ -2650,6 +2651,7 @@ mod failures;
 mod http;
 mod incident;
 mod plugin_tools;
+mod retries;
 
 // An operator can follow each request from admission to its terminal state
 // by run_id. Success, denial, retry and Smart silence log no content.

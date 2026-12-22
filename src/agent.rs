@@ -275,6 +275,28 @@ impl AgentHook for StopOnToolFailure {
     }
 }
 
+/// Marks the attempt before a tool runs, including one that later fails or
+/// is cut off. The queue reads the mark to decide whether the attempt can be
+/// repeated without repeating a write, a prompt or a saved note. Loading a
+/// guide only adds text to the conversation, so it leaves no mark.
+struct Acted(Arc<std::sync::atomic::AtomicBool>);
+
+impl AgentHook for Acted {
+    async fn on_dispatch(
+        &self,
+        _: &HookContext,
+        event: rig::agent::DispatchEvent<'_>,
+    ) -> rig::agent::DispatchAction {
+        if event
+            .tool_name()
+            .is_some_and(|name| name != LOAD_SKILL && name != plugin::LOAD_IMPORTED_SKILL)
+        {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+        rig::agent::DispatchAction::Proceed
+    }
+}
+
 pub(crate) async fn run<M, T>(
     input: Input<'_>,
     scope: Option<Arc<(crate::App, crate::Job)>>,
@@ -572,6 +594,10 @@ where
         None => None,
     };
     let owner = scope.clone();
+    let acted = scope
+        .as_ref()
+        .map(|scope| scope.1.acted.clone())
+        .unwrap_or_default();
     let budget = Arc::new(budget);
     let complete = Arc::new(complete);
     let send = complete.clone();
@@ -670,6 +696,7 @@ where
         started: Default::default(),
     })
     .add_hook(StopOnToolFailure(budget.clone(), notes.clone()))
+    .add_hook(Acted(acted))
     .max_turns(if tools { input.limits.attempts } else { 1 })
     .tool_concurrency(1)
     .max_invalid_tool_call_retries(0)
