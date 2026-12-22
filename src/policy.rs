@@ -96,8 +96,8 @@ impl AccessPolicy for TeamPolicy {
     }
 }
 
-/// A channel needs at least one approved grant. Every grant a run was
-/// admitted with must still be live and identical, so revocation, a changed
+/// Every grant a run was admitted with must still be live and identical,
+/// so revocation, a changed
 /// resource or a rotated credential stops the run. A plugin call also needs
 /// the live grant for its operation to be one the run was admitted with, so
 /// nothing approved later widens an older run.
@@ -105,7 +105,7 @@ fn grants(w: &Workspace, r: &Request<'_>) -> Option<&'static str> {
     let Some(pinned) = r.pinned else {
         return Some("stale_scope");
     };
-    if w.approved().next().is_none() || !pinned.iter().all(|p| w.approved().any(|g| g == p)) {
+    if !pinned.iter().all(|p| w.approved().any(|g| g == p)) {
         return Some("target");
     }
     let access = r.operation.access()?;
