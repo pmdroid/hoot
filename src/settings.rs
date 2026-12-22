@@ -1190,11 +1190,9 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
             w = without_pending(w);
         }
     }
-    if w.model.is_empty()
-        || (plugins.is_empty() && w.linear_scope.is_empty() && w.github_owner.is_empty())
-    {
+    if w.model.is_empty() {
         return Err(ApiError::bad(
-            "Set up OpenRouter and at least one data source first.",
+            "Set up OpenRouter before activating a channel.",
         ));
     }
 

@@ -225,8 +225,7 @@ function ChannelEditor({ channel }: { channel: string }) {
   const manual = !channels.length || !choice;
   const pending = active ? (selected?.pending_sources ?? settings.pending_sources ?? []) : [];
   const hasSource = sources.length || plugins.some((p) => p.connection);
-  const ready =
-    (sources.some((p) => !excluded.includes(p)) || selectedPlugins.length > 0) && openrouter;
+  const ready = openrouter;
   return (
     <div className="grid">
       <section className="panel pad stack">
@@ -453,7 +452,10 @@ function ChannelEditor({ channel }: { channel: string }) {
             Pause this channel
           </button>
         ) : !hasSource || !openrouter ? (
-          <small>Connect OpenRouter and at least one data source before activating.</small>
+          <small>
+            Connect OpenRouter before activating. You can share a native MCP connection after
+            activation.
+          </small>
         ) : null}
         <Notice
           error={error}

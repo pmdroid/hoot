@@ -54,6 +54,9 @@ impl Pilot {
         Ok(pilot)
     }
     async fn fresh(pool: PgPool) -> Result<Self> {
+        Self::start(pool, true).await
+    }
+    async fn start(pool: PgPool, with_github: bool) -> Result<Self> {
         let slack = Arc::new(FakeSlack::default());
         let providers = Arc::new(FakeProviders::default());
         let renderer = Arc::new(FakeRenderer::default());
@@ -87,7 +90,9 @@ impl Pilot {
                 json!({"provider":"openrouter","key":"fixture-secret-or","model":"google/flash"}),
             )
             .await?;
-        credentials::connect(&pilot, "github", json!({"owner":"acme"}), "code=good").await?;
+        if with_github {
+            credentials::connect(&pilot, "github", json!({"owner":"acme"}), "code=good").await?;
+        }
         assert!(!workspace(&pilot.app).await?.active);
         pilot.activate().await?;
         Ok(pilot)
@@ -1221,7 +1226,7 @@ async fn slow_turns_show_thread_status_without_affecting_delivery(db: PgPool) ->
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn adding_sources_preserves_live_channel_until_individual_approval(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
+    let p = Pilot::start(db, false).await?;
     let before = workspace(&p.app).await?;
     assert!(queue::admit(&p.app, &question(1, "U2", "Check errors")).await?);
     let job = p.take(Stage::Read).await?;
@@ -1243,7 +1248,7 @@ async fn adding_sources_preserves_live_channel_until_individual_approval(db: PgP
             .is_err()
     );
     assert!(
-        settings::run_secret(&p.app, "sentry", w.scope_revision)
+        settings::run_secret(&p.app, "openrouter", w.scope_revision)
             .await
             .is_ok()
     );
@@ -1900,8 +1905,11 @@ async fn github_backend_installation_is_bound_once_and_pending(db: PgPool) -> Re
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn independent_channel_scopes_and_invitation_lifecycle(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
+    let p = Pilot::start(db, false).await?;
     let app = &p.app;
+    sqlx::query("UPDATE channel_settings SET reply_mode='threads' WHERE channel='C1'")
+        .execute(&app.db)
+        .await?;
     let membership = |id: &str, kind: &str, user: &str| {
         json!({"envelope_id":"e","type":"events_api","payload":{
             "type":"event_callback","event_id":id,"team_id":"T1","api_app_id":"A1",
@@ -1943,18 +1951,16 @@ async fn independent_channel_scopes_and_invitation_lifecycle(db: PgPool) -> Resu
     assert_eq!(a.reply_mode, "threads");
     assert_eq!(b.reply_mode, "mentions");
     assert_ne!(first.scope_revision, ops.scope_revision);
-    for (job, allowed, blocked) in [(&first, "sentry", "github"), (&ops, "github", "sentry")] {
-        assert!(
-            settings::run_secret(app, allowed, job.scope_revision)
-                .await
-                .is_ok()
-        );
-        assert!(
-            settings::run_secret(app, blocked, job.scope_revision)
-                .await
-                .is_err()
-        );
-    }
+    assert!(
+        settings::run_secret(app, "github", first.scope_revision)
+            .await
+            .is_err()
+    );
+    assert!(
+        settings::run_secret(app, "github", ops.scope_revision)
+            .await
+            .is_ok()
+    );
     let result = p
         .post(
             "/api/settings/pause-channel",

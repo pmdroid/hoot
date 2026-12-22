@@ -1229,9 +1229,7 @@ mod pg {
             .execute(&db)
             .await?;
         fixtures::activate_channel(&a).await;
-        for (plugin, choice, values, private) in [
-            ("github", "github_app", json!({}), json!({})),
-        ] {
+        for (plugin, choice, values, private) in [("github", "github_app", json!({}), json!({}))] {
             let path = format!("/api/apps/setup/{plugin}");
             let schema = &a.setup.registry.entry(plugin).unwrap().revision;
             let mut test = json!({"auth":choice,"schema_revision":schema});
