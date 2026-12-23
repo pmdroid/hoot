@@ -17,8 +17,10 @@ const HELP: &str = concat!(
 
 Usage: hoot [COMMAND]
 
-  init [--out PATH] [--force]
-                   Set up a new installation step by step and write hoot.env
+  init [--out PATH] [--answers FILE] [--team ID]
+                   Set up one new installation and write hoot.env
+  init --manifest HTTPS_ORIGIN
+                   Print the Slack manifest as JSON without network or database access
   check-bundle FILE SHA256 | FILE PUBLIC.der SIGNATURE    Load a reviewed plugin offline
   plugins          Apply a reviewed registry change from stdin
   migrate          Apply embedded PostgreSQL migrations with MIGRATION_DATABASE_URL

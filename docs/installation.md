@@ -4,7 +4,7 @@ Hoot runs as one process for one Slack workspace. You need PostgreSQL, a browser
 
 ## Quick start with `hoot init`
 
-For a small installation, `hoot init` walks through the steps below in the terminal. You need the executable, a PostgreSQL database with one role that owns it, and an HTTPS address for the dashboard, from a reverse proxy, a tunnel or your own certificate.
+For a fresh installation, `hoot init` needs an empty PostgreSQL database, a database role that owns it, and an HTTPS origin your browser can reach. Set up your reverse proxy or tunnel to `127.0.0.1:3000` first, or give Hoot the PEM certificate and key for HTTPS on port 443. The setup listener is temporary and serves only `/auth/slack/install/callback`. Do not log that route's query string at the proxy or expose an alternate untrusted HTTP route.
 
 ```sh
 hoot init
@@ -13,9 +13,22 @@ hoot check
 hoot serve
 ```
 
-The wizard applies the migrations with that one role, generates the encryption key, and prints a link that creates the Slack app from a ready manifest with the redirect URL, Socket Mode, bot scopes, events and interactivity set. It asks for the bot token, the app-level token and the client ID and secret, looks up the workspace, bot user and app IDs with `auth.test` and `bots.info`, and writes `hoot.env` readable only by your user. It never overwrites an existing file unless you pass `--force`; `--out PATH` writes elsewhere, for example for a systemd `EnvironmentFile=`. Back up `HOOT_ENCRYPTION_KEY` apart from the database.
+1. At [Slack Your Apps](https://api.slack.com/apps), generate a temporary **App Configuration access token** for the intended workspace. Copy the access token (not the refresh token).
+2. Give it to the hidden prompt in `hoot init`. Hoot validates and creates an internal Slack app with the correct native agent settings and Socket Mode. Hoot receives the app's client credentials and app-level token directly from Slack.
+3. Open the printed Slack authorization link, verify the workspace, then approve the installation. If Slack requires an admin's approval, that user must grant it. Hoot receives a one-time code on the temporary callback, exchanges it for the bot token, and checks app, bot, workspace and granted scopes before using it. No app configuration token or refresh token is saved.
+4. The wizard initializes the fresh database and atomically publishes a private `hoot.env` (mode 0600) with just the runtime credentials and installation key. Back up `HOOT_ENCRYPTION_KEY` and its key ID separately from database backups. Then start Hoot as shown above and sign in to claim the workspace.
 
-One role is simpler but gives the running service the right to change the schema. For a hardened installation, use the separate roles and grants in section 2 instead.
+For stricter workspace selection, supply `--team T123...` with the exact Slack workspace ID. If omitted, the non-distributed app is created in the configuration token's workspace and you confirm the workspace on Slack's authorization screen. When installed, Hoot checks the returned bot token belongs to the created app and that installation's exact workspace.
+
+If you cannot generate a configuration token, answer **no** to automatic app creation. The wizard prints a link with the same manifest prefilled in Slack. Create/install the app there and supply its bot token, app-level token, client ID and client secret using the hidden local prompts. The resulting runtime is identical.
+
+**Existing installations:** `hoot init` refuses existing configuration files, configured encryption keys, or nonempty databases; it is not an upgrade command. Keep the existing environment and encryption key and follow the Upgrading Hoot section below. There is no force option.
+
+If Slack creation or authorization is interrupted, the wizard leaves `hoot.env.slack-setup` (no secrets, only the app ID if Slack returned one) to prevent duplicate app creation. Inspect the existing app in Your Apps, then use the manual credentials path with that exact app ID; do not retry automatic app creation blindly. If Slack confirms no app was created, the operator can remove the marker before retrying. If `hoot.env.pending` exists, it contains the one private, already generated key and runtime configuration. Preserve it: inspect migration completion using the documented migration/check commands before moving that file into place without overwriting any existing configuration. Never rerun init, drop the database, or generate a new key to recover a partially initialized installation.
+
+Use `hoot init --manifest https://hoot.example.com` for a JSON manifest without contacting Slack or the database. Agents can follow the repository's AGENTS.md runbook for a protected answers file and stdin-based credentials. No separate Slack client app or permanent provisioning service is required.
+
+One database role is simpler but gives the running service the right to change the schema. For a hardened installation, use the separate roles and grants in section 2 instead.
 
 ## 1. Get the executable
 

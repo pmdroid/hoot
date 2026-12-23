@@ -1,13 +1,10 @@
 //! `hoot init`: an interactive first-run setup in the terminal.
 //!
-//! It asks for the public HTTPS address and the database, applies the
-//! migrations with that one role, generates the encryption key, prints a
-//! Slack link that creates the app from a ready manifest, reads the four
-//! Slack credentials, looks up the workspace, bot and app IDs with them and
-//! writes an environment file that `hoot check` and `hoot serve` can use.
-//! Nothing is sent anywhere except Slack's `auth.test` and `bots.info` and
-//! the database the operator names.
-use anyhow::{Context, Result, anyhow, bail, ensure};
+//! Creates one Slack app from a manifest, completes its first authorized
+//! installation and writes a new private environment file. Fresh databases only;
+//! upgrading Hoot never invokes this wizard.
+mod slack_setup;
+use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rand::RngCore;
 use serde_json::{Value, json};
@@ -19,9 +16,9 @@ const SLACK_API: &str = "https://slack.com/api";
 const DEFAULT_OUT: &str = "hoot.env";
 const DEFAULT_DATABASE: &str = "postgresql://hoot@localhost/hoot";
 
-/// Bot scopes in the generated manifest: the six that docs/slack.md lists as
-/// required, plus `im:write` for durable approval cards in direct messages.
-pub const BOT_SCOPES: [&str; 7] = [
+/// Required channel tools, native agent status, visuals and private approval delivery.
+/// Private DM memory remains opt-in; no `im:history` or `message.im` subscription.
+pub const BOT_SCOPES: [&str; 9] = [
     "app_mentions:read",
     "channels:history",
     "channels:read",
@@ -29,40 +26,74 @@ pub const BOT_SCOPES: [&str; 7] = [
     "chat:write",
     "reactions:write",
     "im:write",
+    "assistant:write",
+    "files:write",
 ];
-pub const BOT_EVENTS: [&str; 4] = [
+pub const BOT_EVENTS: [&str; 5] = [
     "app_mention",
     "message.channels",
     "member_joined_channel",
     "member_left_channel",
+    "agent_session_stopped",
 ];
 
-/// Options from the command line: `hoot init [--out PATH] [--force]`.
+/// Options for interactive or agent-assisted fresh setup and offline manifest export.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Options {
     pub out: PathBuf,
-    pub force: bool,
+    pub answers: Option<PathBuf>,
+    pub manifest_origin: Option<String>,
+    pub team: Option<String>,
 }
 
 impl Options {
     pub fn parse<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Result<Self> {
         let mut options = Self {
             out: PathBuf::from(DEFAULT_OUT),
-            force: false,
+            answers: None,
+            manifest_origin: None,
+            team: None,
         };
         let mut args = args.iter().map(AsRef::as_ref);
         while let Some(arg) = args.next() {
-            if arg == "--force" {
-                options.force = true;
-            } else if arg == "--out" {
-                let path = args.next().context("--out needs a file path")?;
-                options.out = PathBuf::from(path);
+            if arg == "--out" {
+                options.out = PathBuf::from(args.next().context("--out needs a file path")?);
+            } else if arg == "--answers" {
+                options.answers = Some(PathBuf::from(
+                    args.next().context("--answers needs a file path")?,
+                ));
+            } else if arg == "--manifest" {
+                let value = args
+                    .next()
+                    .and_then(|v| v.to_str())
+                    .context("--manifest needs an HTTPS origin")?;
+                options.manifest_origin = Some(crate::config::origin(value)?);
+            } else if arg == "--team" {
+                let value = args
+                    .next()
+                    .and_then(|v| v.to_str())
+                    .context("--team needs a workspace ID")?;
+                options.team = Some(
+                    id_like(&json!(value), "T")
+                        .context("--team needs a Slack workspace ID beginning with T")?,
+                );
+            } else if arg == "--force" {
+                bail!(
+                    "Fresh setup never replaces an encryption key or configuration. Use the documented upgrade procedure."
+                );
             } else {
                 bail!(
-                    "Unsupported argument {:?}. Usage: hoot init [--out PATH] [--force]",
-                    arg
+                    "Unsupported init argument. Usage: hoot init [--out PATH] [--answers FILE] [--team ID] | --manifest HTTPS_ORIGIN"
                 );
             }
+        }
+        if options.manifest_origin.is_some() {
+            ensure!(
+                options.answers.is_none()
+                    && options.team.is_none()
+                    && options.out == Path::new(DEFAULT_OUT),
+                "--manifest is an offline export and cannot be combined with setup options"
+            );
         }
         Ok(options)
     }
@@ -77,9 +108,11 @@ pub fn manifest(public_url: &str) -> Value {
         },
         "features": {
             "bot_user": { "display_name": "Hoot", "always_online": true },
+            "agent_view": { "agent_description": "Shared team investigations in Slack threads" },
+            "app_home": { "messages_tab_enabled": true, "messages_tab_read_only_enabled": true, "agent_tasks_enabled": false },
         },
         "oauth_config": {
-            "redirect_urls": [format!("{public_url}/auth/slack/callback")],
+            "redirect_urls": [format!("{public_url}/auth/slack/callback"), format!("{public_url}{}", slack_setup::CALLBACK)],
             "scopes": { "bot": BOT_SCOPES },
         },
         "settings": {
@@ -142,9 +175,9 @@ pub fn parse_bot(data: &Value, bot_id: &str, bot_user_id: &str) -> Result<String
     id_like(&bot["app_id"], "A").context("bots.info returned no app ID")
 }
 
-async fn slack_ids(http: &reqwest::Client, bot_token: &str) -> Result<SlackIds> {
+async fn slack_ids(http: &reqwest::Client, api: &str, bot_token: &str) -> Result<SlackIds> {
     let auth: Value = http
-        .post(format!("{SLACK_API}/auth.test"))
+        .post(format!("{api}/auth.test"))
         .bearer_auth(bot_token)
         .send()
         .await
@@ -154,7 +187,7 @@ async fn slack_ids(http: &reqwest::Client, bot_token: &str) -> Result<SlackIds> 
         .context("Unexpected answer from Slack")?;
     let (team, team_id, bot_user_id, bot_id) = parse_auth(&auth)?;
     let info: Value = http
-        .get(format!("{SLACK_API}/bots.info"))
+        .get(format!("{api}/bots.info"))
         .query(&[("bot", bot_id.as_str())])
         .bearer_auth(bot_token)
         .send()
@@ -273,11 +306,11 @@ impl<R: BufRead> Prompt<R> {
         }
     }
 
-    fn secret(&mut self, question: &str) -> Result<String> {
+    fn secret_with_default(&mut self, question: &str, default: Option<&str>) -> Result<String> {
         loop {
             print!("{question} (hidden): ");
             io::stdout().flush()?;
-            let echo = Echo::off();
+            let echo = Echo::off()?;
             let answer = self.line();
             drop(echo);
             println!();
@@ -285,8 +318,15 @@ impl<R: BufRead> Prompt<R> {
             if !answer.is_empty() {
                 return Ok(answer);
             }
+            if let Some(default) = default {
+                return Ok(default.to_owned());
+            }
             println!("  An answer is needed.");
         }
+    }
+
+    fn secret(&mut self, question: &str) -> Result<String> {
+        self.secret_with_default(question, None)
     }
 
     fn yes(&mut self, question: &str) -> Result<bool> {
@@ -303,23 +343,30 @@ struct Echo {
 
 impl Echo {
     #[cfg(unix)]
-    fn off() -> Self {
+    fn off() -> Result<Self> {
         // SAFETY: tcgetattr and tcsetattr only read and write the termios
-        // struct for standard input; a failure leaves echo as it was.
+        // struct for standard input. Fail instead of risking echoing a secret.
         unsafe {
             let mut t: libc::termios = std::mem::zeroed();
-            if libc::isatty(0) != 1 || libc::tcgetattr(0, &mut t) != 0 {
-                return Self { saved: None };
+            if libc::isatty(0) != 1 {
+                return Ok(Self { saved: None });
             }
+            ensure!(
+                libc::tcgetattr(0, &mut t) == 0,
+                "Cannot disable terminal echo; use protected stdin instead"
+            );
             let saved = t;
             t.c_lflag &= !libc::ECHO;
-            libc::tcsetattr(0, libc::TCSANOW, &t);
-            Self { saved: Some(saved) }
+            ensure!(
+                libc::tcsetattr(0, libc::TCSANOW, &t) == 0,
+                "Cannot disable terminal echo; use protected stdin instead"
+            );
+            Ok(Self { saved: Some(saved) })
         }
     }
     #[cfg(not(unix))]
-    fn off() -> Self {
-        Self {}
+    fn off() -> Result<Self> {
+        Ok(Self {})
     }
 }
 
@@ -335,61 +382,157 @@ impl Drop for Echo {
 
 fn token(value: String, prefix: &str, what: &str) -> Result<String> {
     ensure!(
-        value.starts_with(prefix),
+        value.starts_with(prefix)
+            && value.len() > prefix.len()
+            && value.len() <= 4096
+            && value.bytes().all(|b| b.is_ascii_graphic() && b != b'\''),
         "The {what} starts with {prefix}. Check that you copied the right value"
     );
     Ok(value)
 }
 
-fn write_private(path: &Path, contents: &str, force: bool) -> Result<()> {
+fn create_private(path: &Path) -> Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true);
-    if force {
-        options.create(true).truncate(true);
-    } else {
-        options.create_new(true);
-    }
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path).with_context(|| {
-        if path.exists() {
-            format!(
-                "{} already exists. Use --force to replace it",
-                path.display()
-            )
-        } else {
-            format!("Cannot write {}", path.display())
-        }
-    })?;
+    options.open(path).with_context(|| {
+        format!(
+            "Cannot create {}; existing files are never replaced",
+            path.display()
+        )
+    })
+}
+
+fn sync_parent(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::File::open(dir)?.sync_all()?;
     }
-    file.write_all(contents.as_bytes())?;
-    file.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
-/// Run the wizard on standard input and output.
-pub async fn run(options: Options) -> Result<()> {
-    if options.out.exists() && !options.force {
-        bail!(
-            "{} already exists. Use --force to replace it, or --out for another file",
-            options.out.display()
+fn write_private(path: &Path, contents: &str) -> Result<()> {
+    let mut file = create_private(path)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
+    sync_parent(path)?;
+    Ok(())
+}
+
+fn protected_answers(path: &Path) -> Result<impl BufRead> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .context("Cannot open protected answers file")?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= 16 * 1024,
+        "Use a regular answers file no larger than 16 KiB"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid reads the effective user ID and has no side effects.
+        ensure!(
+            metadata.mode() & 0o077 == 0 && metadata.uid() == unsafe { libc::geteuid() },
+            "Answers file must be owned by this user and not accessible to others (chmod 600)"
         );
     }
-    let stdin = io::stdin();
-    let mut p = Prompt {
-        input: stdin.lock(),
+    Ok(io::BufReader::new(file))
+}
+
+// Recover only the nonsecret ID recorded by a prior create call. If Slack's
+// create outcome was uncertain, the operator must first reconcile Your Apps.
+fn recover_app(marker: &Path) -> Result<Option<String>> {
+    match std::fs::symlink_metadata(marker) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("Cannot inspect the earlier Slack setup marker"),
+        Ok(_) => {
+            let mut file = protected_answers(marker)?;
+            let mut line = String::new();
+            file.read_line(&mut line)?;
+            if line.trim().is_empty() {
+                println!(
+                    "Earlier Slack app creation had an uncertain result. Check Your Apps before creating or selecting an app."
+                );
+                Ok(None)
+            } else {
+                Ok(Some(
+                    id_like(&json!(line.trim()), "A")
+                        .context("Invalid app ID in earlier setup marker")?,
+                ))
+            }
+        }
+    }
+}
+
+async fn ensure_fresh(conn: &mut sqlx::PgConnection) -> Result<()> {
+    let has_objects: bool = sqlx::query_scalar(
+        "SELECT pg_catalog.current_schema() IS DISTINCT FROM 'public' OR EXISTS(SELECT 1 \
+         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON c.relnamespace=n.oid \
+         WHERE pg_catalog.left(n.nspname, 3) <> 'pg_' AND n.nspname <> 'information_schema' \
+         AND c.relkind IN ('r','p','v','m','f','S'))",
+    )
+    .fetch_one(conn)
+    .await
+    .context("Cannot verify that the database is empty")?;
+    ensure!(
+        !has_objects,
+        "hoot init requires a fresh, dedicated empty database. Do not initialize or migrate an existing installation with this command."
+    );
+    Ok(())
+}
+
+/// Run the wizard. A protected answers file may drive the noncredential input;
+/// temporary Slack configuration and manual runtime credentials go via stdin.
+pub async fn run(options: Options) -> Result<()> {
+    if let Some(origin) = options.manifest_origin {
+        println!("{}", serde_json::to_string_pretty(&manifest(&origin))?);
+        return Ok(());
+    }
+    ensure!(
+        std::fs::symlink_metadata(&options.out)
+            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound),
+        "Output file already exists or is inaccessible; init never replaces an existing configuration"
+    );
+    ensure!(
+        std::env::var_os("HOOT_ENCRYPTION_KEY").is_none()
+            && std::env::var_os("HOOT_ENCRYPTION_KEY_ID").is_none(),
+        "Existing Hoot key settings detected. Use the documented upgrade procedure in a separate environment."
+    );
+    let mut pending_name = options.out.as_os_str().to_owned();
+    pending_name.push(".pending");
+    let pending = PathBuf::from(pending_name);
+    ensure!(
+        std::fs::symlink_metadata(&pending).is_err_and(|err| err.kind() == io::ErrorKind::NotFound),
+        "An interrupted setup left a private pending configuration at {}. Recover it using the installation guide; do not initialize again.",
+        pending.display()
+    );
+    let input: Box<dyn BufRead> = match &options.answers {
+        Some(path) => Box::new(protected_answers(path)?),
+        None => Box::new(io::BufReader::new(io::stdin())),
     };
-    println!("Hoot setup\n");
+    let mut p = Prompt { input };
+    println!("Hoot setup — fresh installation only\n");
     println!("Hoot needs an HTTPS address that your browser can open, for Slack sign-in.");
     println!(
-        "Slack itself connects over Socket Mode, so nothing has to reach Hoot from outside.\n"
+        "Socket Mode needs no public events endpoint; automatic setup uses one temporary HTTPS OAuth callback.\n"
     );
 
     let public_url = loop {
@@ -399,6 +542,7 @@ pub async fn run(options: Options) -> Result<()> {
         )?;
         match crate::config::origin(&answer) {
             Ok(url) => break url,
+            Err(e) if options.answers.is_some() => return Err(e),
             Err(e) => println!("  {e}"),
         }
     };
@@ -413,37 +557,163 @@ pub async fn run(options: Options) -> Result<()> {
 
     println!("\nPostgreSQL. One role that owns the database is enough for a small setup.");
     println!("Separate migration and service roles are described in docs/installation.md.");
-    let database_url = loop {
-        let url = p.ask("Database URL", Some(DEFAULT_DATABASE))?;
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .acquire_timeout(Duration::from_secs(5))
-            .connect(&url)
-            .await;
-        match pool {
-            Ok(pool) => {
-                if p.yes("Apply the database migrations now with this role?")? {
-                    crate::MIGRATIONS
-                        .run(&pool)
-                        .await
-                        .context("Migration failed")?;
-                    println!("  Migrations are current.");
-                }
-                pool.close().await;
-                break url;
+    let (database_url, mut db) = loop {
+        let url = p.secret_with_default(
+            "Database URL (blank uses the local hoot database)",
+            Some(DEFAULT_DATABASE),
+        )?;
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            <sqlx::PgConnection as sqlx::Connection>::connect(&url),
+        )
+        .await
+        {
+            Ok(Ok(mut conn)) => {
+                // Session lock serializes concurrent init attempts on this database.
+                let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(721548663, 1)")
+                    .fetch_one(&mut conn)
+                    .await
+                    .context("Cannot reserve the database for setup")?;
+                ensure!(locked, "Another setup is already running for this database");
+                ensure_fresh(&mut conn).await?;
+                break (url, conn);
             }
-            Err(_) => {
+            _ if options.answers.is_some() => bail!(
+                "Cannot connect with the protected database URL. Check the server, role and password."
+            ),
+            _ => {
                 println!("  Cannot connect with that URL. Check the server, role and password.")
             }
         }
     };
+    ensure!(
+        p.yes("Initialize this fresh database after Slack installation succeeds?")?,
+        "No changes made. Use the separate-role installation guide instead."
+    );
 
-    let link = manifest_link(&manifest(&public_url));
+    let mut marker_name = options.out.as_os_str().to_owned();
+    marker_name.push(".slack-setup");
+    let marker = PathBuf::from(marker_name);
+    let automatic =
+        p.yes("Create the Slack app automatically using a temporary configuration token?")?;
+    let recovering_attempt = std::fs::symlink_metadata(&marker).is_ok();
+    if automatic {
+        ensure!(
+            std::fs::symlink_metadata(&marker)
+                .is_err_and(|err| err.kind() == io::ErrorKind::NotFound),
+            "Earlier Slack setup attempt recorded at {}. Reconcile it in Slack Your Apps and choose manual setup to recover; do not create another app.",
+            marker.display()
+        );
+    }
+    // A separate protected answers file is for the non-Slack input only.
+    // Read temporary configuration/runtime credentials from standard input.
+    let mut p = if options.answers.is_some() {
+        Prompt {
+            input: Box::new(io::BufReader::new(io::stdin())) as Box<dyn BufRead>,
+        }
+    } else {
+        p
+    };
+    let installed = if automatic {
+        println!(
+            "Generate an App Configuration access token for the intended workspace at https://api.slack.com/apps (not its refresh token)."
+        );
+        let config_token =
+            zeroize::Zeroizing::new(p.secret("Temporary Slack App Configuration access token")?);
+        slack_setup::install(
+            config_token,
+            &public_url,
+            tls.as_ref(),
+            options.team.as_deref(),
+            &manifest(&public_url),
+            &marker,
+        )
+        .await?
+    } else {
+        let recover = recover_app(&marker)?;
+        if let Some(app) = &recover {
+            println!("Recover existing Slack app {app} in Your Apps.");
+        }
+        manual_slack(
+            &mut p,
+            &public_url,
+            options.team.as_deref(),
+            recover.as_deref(),
+            recovering_attempt,
+        )
+        .await?
+    };
+    println!(
+        "Verified Slack workspace {}, app {}, bot user {}.",
+        installed.ids.team_id, installed.ids.app_id, installed.ids.bot_user_id
+    );
+
+    ensure_fresh(&mut db).await?;
+    let answers = Answers {
+        public_url,
+        database_url,
+        tls,
+        bot_token: installed.bot_token,
+        app_token: installed.app_token,
+        client_id: installed.client_id,
+        client_secret: installed.client_secret,
+        ids: installed.ids,
+        key: new_key(),
+    };
+    let contents = zeroize::Zeroizing::new(env_file(&answers)?);
+    // Keep one recoverable private copy of the new installation key and credentials
+    // before changing the database. Publish the final file without overwrite only
+    // after migration succeeds. An interrupted attempt cannot regenerate a key.
+    write_private(&pending, &contents)
+        .context("Cannot stage the private configuration; the database was not migrated")?;
+    crate::MIGRATIONS
+        .run(&mut db)
+        .await
+        .with_context(|| format!("Fresh database migrations failed. Preserve {} and this Slack app; review the installation recovery instructions", pending.display()))?;
+    std::fs::hard_link(&pending, &options.out).with_context(|| format!("Fresh database was migrated. Recover the private configuration at {}; never rerun init or generate another key", pending.display()))?;
+    sync_parent(&options.out).context(
+        "Cannot make the final configuration durable; preserve the private pending file",
+    )?;
+    let _ = std::fs::remove_file(&pending);
+    if automatic || recovering_attempt {
+        let _ = std::fs::remove_file(&marker);
+    }
+    drop(db);
+
+    let file = options.out.display();
+    println!("\nWrote {file}. Only your user can read it.");
+    println!("Back up HOOT_ENCRYPTION_KEY somewhere other than the database backups.\n");
+    println!("Next: load that private environment file in your service or shell, then run:");
+    println!("  hoot check");
+    println!("  hoot serve");
+    println!(
+        "Then open {} and sign in with Slack as a workspace owner or admin to claim Hoot.",
+        answers.public_url
+    );
+    println!("The dashboard checklist walks you through OpenRouter, a data source and a channel.");
+    Ok(())
+}
+
+async fn manual_slack<R: BufRead>(
+    p: &mut Prompt<R>,
+    public_url: &str,
+    expected_team: Option<&str>,
+    expected_app: Option<&str>,
+    recovering_attempt: bool,
+) -> Result<slack_setup::Installed> {
     println!("\nSlack app");
-    println!("1. Open this link while signed in to your Slack workspace. It creates the app");
-    println!("   with the redirect URL, Socket Mode, scopes and events already set:\n");
-    println!("{link}\n");
-    println!("2. Choose the workspace, review and select Create.");
+    if recovering_attempt {
+        println!(
+            "1. Recover the app for the earlier creation attempt in https://api.slack.com/apps. Do not create a duplicate."
+        );
+        println!("2. Review the app manifest against the offline output of hoot init --manifest.");
+    } else {
+        let link = manifest_link(&manifest(public_url));
+        println!("1. Open this link while signed in to the intended workspace. It creates the app");
+        println!("   with the redirect URL, Socket Mode, scopes and events already set:\n");
+        println!("{link}\n");
+        println!("2. Choose the workspace, review and select Create.");
+    }
     println!("3. Under Install App, select Install to Workspace and allow it.");
     println!("4. Under Basic Information, App-Level Tokens, generate a token with the");
     println!("   connections:write scope.\n");
@@ -461,17 +731,20 @@ pub async fn run(options: Options) -> Result<()> {
                 continue;
             }
         };
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()?;
-        match slack_ids(&http, &bot).await {
+        let http = slack_setup::client()?;
+        match slack_ids(&http, SLACK_API, &bot).await {
             Ok(ids) => {
+                ensure!(
+                    expected_team.is_none_or(|team| team == ids.team_id),
+                    "Slack bot belongs to an unexpected workspace"
+                );
+                ensure!(
+                    expected_app.is_none_or(|app| app == ids.app_id),
+                    "Slack bot belongs to a different app than the earlier setup attempt"
+                );
                 println!(
-                    "  Workspace {} ({}), app {}, bot user {}.",
-                    if ids.team.is_empty() { "?" } else { &ids.team },
-                    ids.team_id,
-                    ids.app_id,
-                    ids.bot_user_id
+                    "  Workspace {}, app {}, bot user {}.",
+                    ids.team_id, ids.app_id, ids.bot_user_id
                 );
                 if p.yes("Is this the right workspace?")? {
                     break (bot, ids);
@@ -494,33 +767,13 @@ pub async fn run(options: Options) -> Result<()> {
     let client_id = p.ask("Client ID", None)?;
     let client_secret = p.secret("Client Secret")?;
 
-    let answers = Answers {
-        public_url,
-        database_url,
-        tls,
+    Ok(slack_setup::Installed {
         bot_token,
         app_token,
         client_id,
         client_secret,
         ids,
-        key: new_key(),
-    };
-    let contents = env_file(&answers).map_err(|e| anyhow!("{e}"))?;
-    write_private(&options.out, &contents, options.force)?;
-
-    let file = options.out.display();
-    println!("\nWrote {file}. Only your user can read it.");
-    println!("Back up HOOT_ENCRYPTION_KEY somewhere other than the database backups.\n");
-    println!("Next:");
-    println!("  set -a; . ./{file}; set +a");
-    println!("  hoot check");
-    println!("  hoot serve");
-    println!(
-        "Then open {} and sign in with Slack as a workspace owner or admin to claim Hoot.",
-        answers.public_url
-    );
-    println!("The dashboard checklist walks you through OpenRouter, a data source and a channel.");
-    Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -530,21 +783,35 @@ mod tests {
     #[test]
     fn options_parse() {
         assert_eq!(
-            Options::parse::<&str>(&[]).unwrap(),
-            Options {
-                out: PathBuf::from("hoot.env"),
-                force: false
-            }
+            Options::parse::<&str>(&[]).unwrap().out,
+            Path::new("hoot.env")
         );
+        let options = Options::parse(&[
+            "--out",
+            "/etc/hoot/hoot.env",
+            "--answers",
+            "/secret/inputs",
+            "--team",
+            "T123",
+        ])
+        .unwrap();
+        assert_eq!(options.out, Path::new("/etc/hoot/hoot.env"));
         assert_eq!(
-            Options::parse(&["--out", "/etc/hoot/hoot.env", "--force"]).unwrap(),
-            Options {
-                out: PathBuf::from("/etc/hoot/hoot.env"),
-                force: true
-            }
+            options.answers.as_deref(),
+            Some(Path::new("/secret/inputs"))
+        );
+        assert_eq!(options.team.as_deref(), Some("T123"));
+        assert_eq!(
+            Options::parse(&["--manifest", "https://hoot.example.com"])
+                .unwrap()
+                .manifest_origin
+                .as_deref(),
+            Some("https://hoot.example.com")
         );
         assert!(Options::parse(&["--out"]).is_err());
         assert!(Options::parse(&["--yes"]).is_err());
+        assert!(Options::parse(&["--force"]).is_err());
+        assert!(Options::parse(&["--team", "E123"]).is_err());
     }
 
     #[test]
@@ -564,6 +831,9 @@ mod tests {
             "users:read",
             "chat:write",
             "reactions:write",
+            "assistant:write",
+            "files:write",
+            "im:write",
         ] {
             assert!(scopes.iter().any(|s| s == required), "{required}");
         }
@@ -572,8 +842,15 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            4
+            5
         );
+        assert_eq!(
+            m["oauth_config"]["redirect_urls"][1],
+            "https://hoot.example.com/auth/slack/install/callback"
+        );
+        assert!(m["features"]["agent_view"]["agent_description"].is_string());
+        assert!(!BOT_SCOPES.contains(&"im:history"));
+        assert!(!BOT_EVENTS.contains(&"message.im"));
         let link = manifest_link(&m);
         assert!(link.starts_with("https://api.slack.com/apps?new_app=1&manifest_json=%7B"));
         assert!(!link.contains(' ') && !link.contains('"'));
@@ -656,14 +933,13 @@ mod tests {
     }
 
     #[test]
-    fn existing_files_are_kept_without_force() {
+    fn existing_files_are_never_replaced() {
         let dir = std::env::temp_dir().join(format!("hoot-init-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("hoot.env");
-        write_private(&path, "A='1'\n", false).unwrap();
-        assert!(write_private(&path, "A='2'\n", false).is_err());
-        write_private(&path, "A='3'\n", true).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "A='3'\n");
+        write_private(&path, "A='1'\n").unwrap();
+        assert!(write_private(&path, "A='2'\n").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "A='1'\n");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -671,5 +947,39 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn fresh_database_gate_rejects_existing_objects(pool: sqlx::PgPool) {
+        let mut conn = pool.acquire().await.unwrap();
+        ensure_fresh(&mut conn).await.unwrap();
+        sqlx::query("CREATE TABLE existing_hoot_data (id integer)")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        assert!(ensure_fresh(&mut conn).await.is_err());
+        let exists: bool =
+            sqlx::query_scalar("SELECT to_regclass('existing_hoot_data') IS NOT NULL")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        assert!(exists);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_answers_reject_public_file_and_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("hoot-answers-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("answers");
+        write_private(&path, "https://hoot.example.com\n").unwrap();
+        assert!(protected_answers(&path).is_ok());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(protected_answers(&path).is_err());
+        let link = dir.join("link");
+        symlink(&path, &link).unwrap();
+        assert!(protected_answers(&link).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
