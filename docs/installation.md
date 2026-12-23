@@ -12,7 +12,7 @@ curl -fsSL https://raw.githubusercontent.com/pmdroid/hoot/main/install.sh | sh
 
 For a **fresh installation**, run `hoot init` after installing. If the installer reports that its directory is not on your `PATH`, use the printed path instead. The wizard is only for a fresh database.
 
-For an **upgrade**, do not run the wizard. Keep the existing environment/configuration file and encryption key, and follow [Upgrading Hoot](#upgrading-hoot). The installer is always binary-only; `HOOT_NO_INIT=1` is still accepted for explicit binary-only upgrades.
+For an **upgrade**, do not run the wizard. Keep the existing environment/configuration file and encryption key, and follow the Upgrading Hoot steps in section 2 below. The installer is always binary-only; `HOOT_NO_INIT=1` is still accepted for explicit binary-only upgrades.
 
 Set `HOOT_VERSION` to an existing published release tag to pin the version, and `HOOT_INSTALL_DIR` to choose the directory. There is no Windows release.
 
