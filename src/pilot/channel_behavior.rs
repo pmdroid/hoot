@@ -1016,3 +1016,71 @@ async fn network_restrictions_channel_modes_preview_save_and_restart(db: PgPool)
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn github_cache_repository_is_admin_managed_and_live_on_each_replica(
+    db: PgPool,
+) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let admin = auth::test_headers(&p.app, "U1").await;
+    let member = auth::test_headers(&p.app, "U2").await;
+    let path = "/api/channels/C1/github-cache";
+    let read = "/api/channels/C1/access";
+    let (_, initial, _) = call(&p.app, &admin, Method::GET, read, None).await;
+    let revision = initial["github_cache"]["revision"].as_i64().unwrap();
+    let assignment = json!({"revision":revision,"repository":"Owner/Private"});
+    let (status, _, _) = call(
+        &p.app,
+        &member,
+        Method::POST,
+        path,
+        Some(assignment.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, saved, _) =
+        call(&p.app, &admin, Method::POST, path, Some(assignment.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["repository"], "owner/private");
+
+    let replica = App::new(p.app.db.clone(), fixtures::config())?;
+    let mut job = fixtures::job("100.000001");
+    let offered = crate::channels::github_cache::offered(&replica, &job)
+        .await
+        .unwrap();
+    assert_eq!(offered.name, "owner/private");
+    job.scheduled = true;
+    assert!(
+        crate::channels::github_cache::offered(&replica, &job)
+            .await
+            .is_none()
+    );
+    job.scheduled = false;
+    job.channel = "C2".into();
+    assert!(
+        crate::channels::github_cache::offered(&replica, &job)
+            .await
+            .is_none()
+    );
+    job.channel = "C1".into();
+
+    let (status, _, _) = call(&p.app, &admin, Method::POST, path, Some(assignment)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, removed, _) = call(
+        &p.app,
+        &admin,
+        Method::POST,
+        path,
+        Some(json!({"revision":offered.revision,"repository":null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    assert_eq!(removed["repository"], Value::Null);
+    assert!(
+        crate::channels::github_cache::offered(&replica, &job)
+            .await
+            .is_none()
+    );
+    Ok(())
+}

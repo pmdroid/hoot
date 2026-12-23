@@ -26,6 +26,24 @@ macro_rules! args {
     }
 }
 args!(Empty {});
+args!(RepoSearch {
+    #[schemars(length(min = 1, max = 160))]
+    query: String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[schemars(length(min = 1, max = 384))]
+    path_prefix: Option<String>
+});
+args!(RepoFile {
+    #[schemars(length(min = 1, max = 384))]
+    path: String,
+    #[serde(default = "first_line")]
+    #[schemars(range(min = 1, max = 131072))]
+    start_line: u32
+});
+
+fn first_line() -> u32 {
+    1
+}
 args!(Schedule {
     /// Seconds after approval, from 1 to 2592000. Omit for absolute time.
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -398,6 +416,8 @@ pub enum Action {
     /// A Linear issue the requester's own linked account creates and
     /// delegates to Paws in the administrator-configured destination.
     Handoff(Handoff),
+    RepoSearch(RepoSearch),
+    RepoFile(RepoFile),
 }
 impl Action {
     pub fn provider(&self) -> &'static str {
@@ -422,6 +442,7 @@ impl Action {
             Self::Plugin(_) => "plugin",
             Self::Native(_) => "native_mcp",
             Self::Handoff(_) => "linear_handoff",
+            Self::RepoSearch(_) | Self::RepoFile(_) => "github_cache",
         }
     }
     pub fn preview(&self) -> bool {
@@ -469,6 +490,17 @@ impl Action {
             Self::Plugin(i) => i.valid(),
             Self::Native(w) => w.valid(),
             Self::Handoff(h) => h.valid(),
+            Self::RepoSearch(s) => {
+                !s.query.trim().is_empty()
+                    && s.query.len() <= 160
+                    && !s.query.chars().any(char::is_control)
+                    && s.path_prefix.as_deref().is_none_or(|path| {
+                        crate::github_cache::valid_path(path.strip_suffix('/').unwrap_or(path))
+                    })
+            }
+            Self::RepoFile(f) => {
+                crate::github_cache::valid_path(&f.path) && (1..=131072).contains(&f.start_line)
+            }
         }
     }
 }

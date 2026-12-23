@@ -1,5 +1,6 @@
 //! Membership-scoped Slack channel directory, versioned behavior service,
 //! effective access read model and read-only channel tabs.
+pub(crate) mod github_cache;
 pub(crate) mod images;
 pub(crate) mod mockups;
 mod queue;
@@ -49,6 +50,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/channels/{id}/participation", post(update_behavior))
         .route("/api/channels/{id}/locks", post(update_behavior))
         .route("/api/channels/{id}/access", get(access))
+        .route("/api/channels/{id}/github-cache", post(github_cache::save))
         .route("/api/channels/{id}/quick-checks", post(quick_checks::save))
         .route("/api/channels/{id}/mockups", post(mockups::save))
         .route("/api/channels/{id}/image-generation", post(images::save))
@@ -1187,6 +1189,7 @@ async fn access(
     links.dedup_by(|a, b| {
         a["responsible_plugin"] == b["responsible_plugin"] && a["template"] == b["template"]
     });
+    let github_cache = github_cache::state(&app, &id).await?;
     let quick_checks = quick_checks::state(&app, &id).await?;
     let mockups = mockups::state(&app, &id).await?;
     let image_generation = images::state(&app, &id).await?;
@@ -1194,6 +1197,7 @@ async fn access(
         "channel": id,
         "behavior_revision": channel.behavior_revision,
         "access_revision": channel.scope_revision,
+        "github_cache": github_cache,
         "quick_checks": quick_checks,
         "mockups": mockups,
         "image_generation": image_generation,
@@ -2162,6 +2166,10 @@ pub(crate) fn canonical_network_origin(raw: &str) -> Option<String> {
 
 fn declared_network_origins(app: &App) -> BTreeSet<String> {
     let mut origins = BTreeSet::new();
+    origins.extend([
+        crate::github_cache::API.into(),
+        crate::github_cache::ARCHIVES.into(),
+    ]);
     for declaration in app.tools.registry.declarations() {
         for operation in declaration.operations.values() {
             if let Some(origin) = canonical_network_origin(&operation.origin) {
