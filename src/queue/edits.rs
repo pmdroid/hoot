@@ -176,8 +176,9 @@ pub(crate) async fn deliver(app: &App, job: &Job) -> Result<()> {
 /// Persist the verified result and release the read lease in one transition.
 /// The Slack delivery worker can only read this receipt.
 pub(crate) async fn finish(app: &App, job: &Job, outcome: Outcome) -> Result<()> {
+    let exchange = history::seal_exchange(app, job)?;
     let result = sqlx::query(
-        "UPDATE queue_runs r SET edit_version=2,edit_outcome=$3,stage='send',
+        "UPDATE queue_runs r SET edit_version=2,edit_outcome=$3,exchange=$4,stage='send',
             proposal=CASE WHEN r.proposal IS NOT NULL THEN r.proposal ||
                 jsonb_strip_nulls(jsonb_build_object('approval_dm', (
                     SELECT p.proposal->>'approval_dm' FROM queue_runs p WHERE p.id=r.edit_of
@@ -187,7 +188,7 @@ pub(crate) async fn finish(app: &App, job: &Job, outcome: Outcome) -> Result<()>
            AND r.edit_version=1 AND r.lease_until>clock_timestamp() AND r.expires_at>clock_timestamp()
            AND w.active AND (w.team_id,w.generation,w.channel,w.scope_revision)
                =(r.team_id,r.generation,r.channel,r.scope_revision)",
-    ).bind(job.id).bind(job.token).bind(Json(outcome)).execute(&app.db).await?;
+    ).bind(job.id).bind(job.token).bind(Json(outcome)).bind(exchange).execute(&app.db).await?;
     ensure!(result.rows_affected() == 1, "edit lease lost");
     Ok(())
 }

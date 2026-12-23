@@ -2,7 +2,7 @@
 //! thread and scoped callbacks. Neither credentials nor routing come from the model.
 mod apps;
 pub(crate) mod exchange;
-mod extra;
+pub(crate) mod extra;
 mod gap;
 #[rustfmt::skip]
 mod memory;
@@ -20,12 +20,14 @@ use std::{collections::BTreeMap, sync::Mutex};
 pub(crate) use trace::Stats;
 #[derive(Default)]
 pub(crate) struct Notes {
-    pending: Option<(rig_agent::AgentRun, pause::Binding)>,
+    /// The call that waits for approval, and the conversation Rig returned.
+    pending: Option<String>,
+    stopped: Vec<rig_agent::completion::Message>,
     spare_time: Option<std::time::Duration>,
     pub checkpoint: Option<String>,
     reads: crate::broker::mcp::reads::Reads,
     allowed: Vec<crate::tools::Invocation>,
-    completed: Vec<crate::tools::Invocation>,
+    completed: Vec<crate::tools::Action>,
     /// Only successful authorized reads populate this run’s ID-to-URL map.
     pub links: std::collections::BTreeMap<String, String>,
     review_sources: BTreeMap<String, Value>,
@@ -490,10 +492,7 @@ where
             "channel tool gates"
         );
     }
-    if tools
-        && !resuming
-        && let Some(run) = scope.as_ref()
-    {
+    if tools && let Some(run) = scope.as_ref() {
         offer.load_native(run.clone()).await;
     }
     if tools && let Some(run) = scope.as_ref() {
@@ -528,7 +527,9 @@ where
             if resuming
                 && (extra::host_owned(name)
                     || (effect == Effect::Draft
-                        && (declined || offer.dispatcher(name, raw).is_none())))
+                        && (declined
+                            || !(offer.native_tool(name)
+                                || offer.dispatcher(name, raw).is_some()))))
             {
                 return None;
             }
@@ -667,12 +668,16 @@ where
         })
         .unwrap_or_default();
     let prompt = match saved {
-        Some(run) => agent.resume(run),
+        // The last message holds the results the model has not seen yet.
+        Some(mut messages) => {
+            let results = messages.pop().ok_or(Failure::Model)?;
+            agent.prompt(results).history(messages)
+        }
         None => agent.prompt(question.clone()).history(past),
     }
     .add_hook(remote)
     .add_hook(
-        pause::Pause::new(notes.clone(), input.limits.attempts, select)
+        pause::Pause::new(notes.clone(), select)
             .guard_imports(offer.clone(), remote_dispatch.clone()),
     )
     .add_hook(trace::Trace {
@@ -696,6 +701,12 @@ where
     let paused = notes.lock().unwrap().pending.is_some();
     if let Some(error @ (Failure::Connection { .. } | Failure::Revoked)) = failure.get() {
         return Err(*error);
+    }
+    if paused
+        && let Ok(Err(rig_agent::completion::PromptError::Cancelled { chat_history, .. })) =
+            &response
+    {
+        notes.lock().unwrap().stopped.clone_from(chat_history);
     }
     let text = match response {
         _ if paused && failure.get().is_none() => String::new(),

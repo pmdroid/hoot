@@ -627,6 +627,57 @@ async fn cancellation_resumes_with_decline(db: PgPool) -> Result<()> {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn the_thread_remembers_what_was_approved_and_cancelled(db: PgPool) -> Result<()> {
+    let (p, log) = writer(db).await?;
+    let reply = |text: &str| {
+        p.providers
+            .choices
+            .lock()
+            .unwrap()
+            .push_back(smart_reply(text))
+    };
+    let id = proposal(&p, 1).await?;
+    reply("Filed. The owner is still open.");
+    p.ask(2, "U2", &format!("confirm {id}")).await?;
+    assert_eq!(writes(&log), 1);
+    let sealed: Vec<u8> = sqlx::query_scalar("SELECT sealed FROM thread_turns")
+        .fetch_one(&p.app.db)
+        .await?;
+    assert!(!String::from_utf8_lossy(&sealed).contains("Confidential"));
+
+    // Everyone in the thread gets the fact and the result. Only the person
+    // who approved gets the text that Hoot wrote under their private card.
+    for (n, actor, private) in [(3, "U1", false), (4, "U2", true)] {
+        reply("Yes.");
+        p.ask(n, actor, "Did you create it?").await?;
+        let wire = p.providers.prompts.lock().unwrap().last().unwrap().clone();
+        let texts = super::earlier(&wire);
+        assert_eq!(texts[0], "U2 at 100.000001: Create a test issue");
+        assert!(texts[1].starts_with(&format!(
+            "U2 approved `{CREATE}` “Confidential title” and it ran."
+        )));
+        assert_eq!(texts[1].contains("The owner is still open."), private);
+        let messages = wire["messages"].to_string();
+        assert!(messages.contains("Executed after approval"), "{messages}");
+    }
+
+    let id = proposal(&p, 5).await?;
+    reply("No issue was created.");
+    p.ask(6, "U2", &format!("cancel {id}")).await?;
+    reply("No.");
+    p.ask(7, "U1", "And the second one?").await?;
+    let wire = p.providers.prompts.lock().unwrap().last().unwrap().clone();
+    assert!(
+        super::earlier(&wire)
+            .iter()
+            .any(|text| text.starts_with(&format!("U2 cancelled `{CREATE}`")))
+    );
+    assert_eq!(writes(&log), 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn successive_plugin_writes_get_distinct_private_approvals(db: PgPool) -> Result<()> {
     let (p, log) = writer(db).await?;
     let id = proposal(&p, 1).await?;

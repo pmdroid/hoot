@@ -11,7 +11,7 @@
 //! confirmation are enforced by the host, never the plugin, and are checked
 //! again at every call, replay and confirmation.
 mod imports;
-mod native;
+pub(super) mod native;
 pub(crate) use native::native_evidence;
 pub(super) mod remote;
 pub(crate) mod skills;

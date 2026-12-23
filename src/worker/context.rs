@@ -327,6 +327,7 @@ mod tests {
                 question: format!("question[{i}] {}", "🦉".repeat(400)),
                 answer: format!("answer[{i}] {}", "語".repeat(400)),
                 tools: Vec::new(),
+                private: None,
             })
             .collect();
         for thread in [
@@ -398,6 +399,7 @@ mod tests {
                     question: format!("question[{i}]"),
                     answer: format!("answer[{i}]"),
                     tools: Vec::new(),
+                    private: None,
                 })
                 .collect(),
             tools: (0..6).map(read).collect(),

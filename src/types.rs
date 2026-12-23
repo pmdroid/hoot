@@ -285,6 +285,22 @@ pub struct Turn {
     /// What the turn read from connected apps, as Rig messages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) tools: Vec<rig_agent::completion::Message>,
+    /// What only `actor` saw, such as the follow-up under an approval card.
+    /// It joins the answer when they ask again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) private: Option<String>,
+}
+
+impl Turn {
+    pub(crate) fn seen_by(mut self, actor: Option<&str>) -> Self {
+        if let Some(text) = self.private.take()
+            && actor == Some(self.actor.as_str())
+        {
+            self.answer.push('\n');
+            self.answer.push_str(&text);
+        }
+        self
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Model {

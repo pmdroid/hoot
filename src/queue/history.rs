@@ -179,6 +179,64 @@ fn open_exchange(
         })
 }
 
+/// An approved or cancelled action as a turn of its thread: the question that
+/// led to it, what the run read, and the host's own record of the outcome.
+/// What Hoot wrote under the private card comes back apart.
+async fn decided(
+    app: &App,
+    db: &mut PgConnection,
+    id: Uuid,
+) -> Result<Option<(Source, Option<String>)>> {
+    #[derive(FromRow)]
+    struct Decided {
+        #[sqlx(flatten)]
+        source: Source,
+        #[sqlx(json)]
+        outcome: crate::actions::Outcome,
+        action: Value,
+        continuation_reply: Option<Vec<u8>>,
+    }
+    // A later card of the same question keeps its own time, so both fit.
+    let row = sqlx::query_as::<_, Decided>(authorized!(
+        "SELECT r.id,r.team_id,r.generation,r.channel,r.root,r.scope_revision,r.access_scope,
+                r.reply_seq,o.actor,CASE WHEN o.id=r.edit_of THEN o.ts ELSE r.edit_ts END AS ts,
+                r.reply_ts,o.text,'' AS answer,o.recalled||r.recalled AS recalled,r.exchange,
+                r.expires_at,r.edit_outcome AS outcome,p.proposal->'action' AS action,
+                r.continuation_reply
+         FROM authorized_thread_runs r
+         JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
+         JOIN queue_runs p ON p.id=r.edit_of
+         JOIN LATERAL (WITH RECURSIVE chain AS (
+              SELECT q.* FROM queue_runs q WHERE q.id=p.id
+              UNION ALL SELECT q.* FROM queue_runs q JOIN chain c ON q.id=c.edit_of
+            ) SELECT * FROM chain WHERE edit_of IS NULL) o ON true
+         WHERE r.id=$1 AND r.team_id=$2 AND r.generation=$3 AND r.stage='sent'
+           AND r.edit_outcome IS NOT NULL AND r.actor=o.actor
+           AND o.cutoff>t.forgotten_through AND r.cutoff>t.forgotten_through
+           AND o.admitted AND o.watch_parent IS NULL AND NOT o.scheduled
+           AND r.expires_at>clock_timestamp()
+         FOR UPDATE OF t"
+    ))
+    .bind(id)
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some(mut row) = row else { return Ok(None) };
+    let Some(answer) = crate::actions::remembered(&row.action, &row.outcome, &row.source.actor)
+    else {
+        return Ok(None);
+    };
+    row.source.answer = answer;
+    let private = row
+        .continuation_reply
+        .and_then(|sealed| {
+            crate::visuals::open_unlabelled(&app.config, id, "approved_reply", &sealed).ok()
+        })
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    Ok(Some((row.source, private)))
+}
+
 pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result<()> {
     let source = sqlx::query_as::<_, Source>(authorized!(
         "SELECT r.id,r.team_id,r.generation,r.channel,r.root,r.scope_revision,r.access_scope,
@@ -195,7 +253,13 @@ pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result
         .bind(&app.config.team_id)
         .bind(app.config.generation)
         .fetch_optional(&mut *db).await?;
-    let Some(mut row) = source else { return Ok(()) };
+    let (mut row, private) = match source {
+        Some(row) => (row, None),
+        None => match decided(app, &mut *db, id).await? {
+            Some(decided) => decided,
+            None => return Ok(()),
+        },
+    };
     // Unknown, mixed and private pins keep the requester boundary.
     let unpinned = row.scope.channel_pins(app, &row.recalled);
     if !unpinned {
@@ -208,8 +272,10 @@ pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result
         question: row.text,
         answer: row.answer,
         tools: open_exchange(app, id, row.exchange.as_deref()),
+        private,
     };
-    let aad = row.scope.aad(app, ("turn", id, row.reply_seq, &turn.ts))?;
+    let ts = turn.ts.clone();
+    let aad = row.scope.aad(app, ("turn", id, row.reply_seq, &ts))?;
     let payload = if unpinned {
         serde_json::to_vec(&turn)?
     } else {
@@ -219,7 +285,7 @@ pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result
     sqlx::query(
         "INSERT INTO thread_turns(team_id,generation,channel,root,scope_revision,
           seq,run_id,ts,access_scope,received_at,expires_at,legacy,sealed)
-        SELECT team_id,generation,channel,root,scope_revision,reply_seq,id,ts,$2,received_at,
+        SELECT team_id,generation,channel,root,scope_revision,reply_seq,id,$5,$2,received_at,
           CASE WHEN legacy_history_until IS NOT NULL THEN legacy_history_until
                WHEN $3=1 THEN expires_at
                ELSE received_at+nullif($3,0)*interval '24 hours' END,
@@ -230,6 +296,7 @@ pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result
     .bind(row.scope.access_scope)
     .bind(app.config.threads.days)
     .bind(sealed)
+    .bind(&ts)
     .execute(&mut *db)
     .await?;
     sqlx::query("UPDATE queue_runs SET exchange=NULL WHERE id=$1 AND exchange IS NOT NULL")
@@ -602,7 +669,8 @@ pub async fn read(
         };
         let bytes = scope.open(app, ("turn", row.run_id, row.seq, row.ts), &row.sealed)?;
         if scope.access_scope == s.access_scope {
-            return Ok(Some(serde_json::from_slice(&bytes)?));
+            let turn: Turn = serde_json::from_slice(&bytes)?;
+            return Ok(Some(turn.seen_by((!background).then_some(&job.actor))));
         }
         let (turn, pins): (Turn, Vec<(Uuid, i64)>) = serde_json::from_slice(&bytes)?;
         let channel_turn = Some(&scope.access_scope) == channel_memory.as_ref();
@@ -610,7 +678,7 @@ pub async fn read(
         if !channel_turn && (turn.actor != job.actor || pins.is_empty() || !inherit(pins)) {
             return Ok(None);
         }
-        Ok(Some(turn))
+        Ok(Some(turn.seen_by((!background).then_some(&job.actor))))
     };
     let root = root.map(decode).transpose()?.flatten();
     if !background {
@@ -637,6 +705,7 @@ pub async fn read(
                 question: row.text,
                 answer: row.answer,
                 tools: open_exchange(app, row.id, row.exchange.as_deref()),
+                private: None,
             },
         ));
         if turns.len() > limit as usize {

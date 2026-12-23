@@ -102,6 +102,7 @@ pub(crate) async fn continuation(app: &App, job: &Job) -> Result<Option<crate::T
         reply_ts,
         answer: decode(app, id, &draft)?,
         tools: Vec::new(),
+        private: None,
     }))
 }
 

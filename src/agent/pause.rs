@@ -1,40 +1,31 @@
-//! Rig's high-level runner exposes canonical turns through hooks. Mirror the
-//! current turn in its serializable state machine and leave the draft unanswered.
+//! A write that needs approval stops the Rig run. Rig hands back the
+//! conversation, and the approval continues it with the write's result.
 use super::*;
 use crate::{App, Job, limits::Limits, tools::Action};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rig_agent::{
-    AgentRun,
-    agent::{
-        AgentRunStep, CompletionCallAction, CompletionCallEvent, ModelTurn, ModelTurnAction,
-        ModelTurnFinished, PendingToolCall, RequestPatch,
+    agent::{CompletionCallAction, CompletionCallEvent, RequestPatch},
+    completion::{
+        Message,
+        message::{ToolResultContent, UserContent},
     },
-    completion::message::AssistantContent,
-    run::TurnPolicy,
-    tool::{ToolOutput, ToolResult, server::ToolServerHandle},
+    tool::server::ToolServerHandle,
 };
 use tokio::time::Instant;
 
 #[derive(serde::Serialize, Deserialize)]
-pub(super) struct Binding {
-    id: String,
-    name: String,
-    invocation: crate::tools::Invocation,
-}
-
-#[derive(serde::Serialize, Deserialize)]
 pub(crate) struct Saved {
-    #[serde(default)]
-    binding: Option<Binding>,
-    run: AgentRun,
-    completed: Vec<crate::tools::Invocation>,
+    /// Everything up to the write, ending with the results of its batch.
+    messages: Vec<Message>,
+    /// The call that waits, as the model named it.
+    call: String,
+    action: Action,
+    completed: Vec<Action>,
     pub(super) declined: bool,
     budget: Value,
-    #[serde(default)]
     reads: Value,
     discovery: Value,
     limits: Limits,
-    #[serde(default)]
     spare_time: std::time::Duration,
     question: String,
     model: String,
@@ -58,7 +49,7 @@ impl Saved {
         notes: &Shared,
         offer: &Offer,
         policy: &crate::broker::mcp::reads::Policy,
-    ) -> Option<AgentRun> {
+    ) -> Option<Vec<Message>> {
         budget.restore(self.budget)?;
         offer.restore_discovery(self.discovery)?;
         let mut notes = notes.lock().ok()?;
@@ -66,28 +57,20 @@ impl Saved {
         notes.spare_time = Some(self.spare_time);
         notes.links = self.links;
         notes.completed = self.completed;
-        Some(self.run)
+        Some(self.messages)
     }
 }
 
 pub(super) struct Pause {
-    run: Mutex<Option<AgentRun>>,
     notes: Shared,
-    attempts: usize,
     /// The live registrations and the run's offer that select each round's tools.
     select: Option<(ToolServerHandle, Arc<Offer>)>,
     imports: Option<(Arc<Offer>, plugin::Dispatch)>,
 }
 impl Pause {
-    pub(super) fn new(
-        notes: Shared,
-        attempts: usize,
-        select: Option<(ToolServerHandle, Arc<Offer>)>,
-    ) -> Self {
+    pub(super) fn new(notes: Shared, select: Option<(ToolServerHandle, Arc<Offer>)>) -> Self {
         Self {
-            run: Mutex::new(None),
             notes,
-            attempts,
             select,
             imports: None,
         }
@@ -135,12 +118,6 @@ impl AgentHook for Pause {
             .cloned()
             .chain([Arc::new(event.prompt.clone())])
             .collect();
-        let mut run = AgentRun::new(event.prompt.clone())
-            .with_history(event.history.iter().cloned())
-            .max_turns(self.attempts);
-        if matches!(run.next_step(), Ok(AgentRunStep::CallModel { .. })) {
-            *self.run.lock().unwrap() = Some(run);
-        }
         let query = self.select.as_ref().and_then(|(server, _)| {
             if server.retrieval_keys().is_empty() {
                 return None;
@@ -159,89 +136,41 @@ impl AgentHook for Pause {
             Some(Err(())) => CompletionCallAction::stop("Tool selection unavailable"),
         }
     }
-    async fn on_model_turn_finished(
-        &self,
-        _: &HookContext,
-        event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
-        let names = event
-            .content
-            .iter()
-            .filter_map(|c| match c {
-                AssistantContent::ToolCall(c) => Some(c.function.name.to_string()),
-                _ => None,
-            })
-            .collect();
-        let mut slot = self.run.lock().unwrap();
-        if let Some(run) = slot.as_mut()
-            && let Ok(policy) = TurnPolicy::new(names, None, None)
-        {
-            let turn = ModelTurn::new(
-                Default::default(),
-                event.content.clone(),
-                event.usage,
-                policy,
-                Value::Null,
-            );
-            if run.model_response(turn).is_err() {
-                *slot = None
-            }
-        }
-        ModelTurnAction::Continue
-    }
     async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        if let (Some(name), Some(result)) = (event.tool_name(), event.tool_result()) {
-            let mut slot = self.run.lock().unwrap();
-            let mut notes = self.notes.lock().unwrap();
-            // Rig executes sequentially. Earlier siblings have already been
-            // answered by ID. A remote alias can differ from its dispatcher.
-            let id = event.call_id.map(|v| v.wire());
-            if let Some((Action::Plugin(invocation), _)) = &notes.draft {
-                if let (Some(run), Some(id)) = (slot.take(), id) {
-                    let binding = Binding {
-                        id: id.into_owned(),
-                        name: name.into(),
-                        invocation: invocation.clone(),
-                    };
-                    notes.pending = Some((run, binding));
-                }
-                return OutcomeAction::stop("Awaiting confirmation");
-            }
-            if let Some(run) = slot.as_mut()
-                && answer(run, id.as_deref(), name, result.output().render()).is_err()
-            {
-                *slot = None;
-            }
+        let mut notes = self.notes.lock().unwrap();
+        // Rig runs calls one after another, so this is the call that drafted.
+        if let Some((Action::Plugin(_) | Action::Native(_), _)) = &notes.draft {
+            notes.pending = event.call_id.map(|id| id.wire().into_owned());
+            return OutcomeAction::stop("Awaiting confirmation");
         }
         OutcomeAction::proceed()
     }
 }
 
-fn answer(
-    run: &mut AgentRun,
-    id: Option<&str>,
-    name: &str,
-    result: String,
-) -> Result<(), &'static str> {
-    let AgentRunStep::CallTools { calls } = run.next_step().map_err(|_| "invalid_call")? else {
-        return Err("invalid_call");
+/// Give the waiting call its result. The later calls of its batch never ran,
+/// and a stale batch is not dispatched on resume.
+fn settle(messages: &mut [Message], call: &str, result: &str) -> Option<()> {
+    let Some(Message::User { content }) = messages.last_mut() else {
+        return None;
     };
-    // Pre-upgrade checkpoints have no binding. Accept only an unambiguous
-    // name match there, never guess among multiple dispatcher calls.
-    let mut matches = calls.into_iter().filter_map(|c| match c {
-        PendingToolCall::Execute(call)
-            if id.map_or_else(|| call.name().as_str() == name, |i| call.id().wire() == i) =>
-        {
-            Some(call)
-        }
-        _ => None,
-    });
-    let call = matches.next().ok_or("tool_mismatch")?;
-    if matches.next().is_some() || call.name().as_str() != name {
-        return Err("tool_mismatch");
+    let mut found = false;
+    for part in content {
+        let UserContent::ToolResult(part) = part else {
+            continue;
+        };
+        let text = match (part.call.wire() == call, found) {
+            (true, true) => return None,
+            (true, false) => {
+                found = true;
+                part.is_error = false;
+                result
+            }
+            (false, true) => "Deferred. This did not run. Request separately if needed.",
+            (false, false) => continue,
+        };
+        part.content = vec![ToolResultContent::text(text)];
     }
-    run.answer(call.answer(ToolResult::success(ToolOutput::text(result))))
-        .map_err(|_| "invalid_call")
+    found.then_some(())
 }
 
 pub(super) fn seal(
@@ -258,10 +187,11 @@ pub(super) fn seal(
     }
     let mut limits = input.limits;
     limits.duration = input.deadline.saturating_duration_since(Instant::now());
-    let (run, binding) = notes.pending.take()?;
+    let (action, _) = notes.draft.as_ref()?;
     let saved = Saved {
-        run,
-        binding: Some(binding),
+        call: notes.pending.take()?,
+        messages: std::mem::take(&mut notes.stopped),
+        action: action.clone(),
         completed: notes.completed.clone(),
         declined: false,
         budget: budget.snapshot()?,
@@ -313,39 +243,34 @@ pub(crate) async fn resume(
     if saved.model != j.model {
         return Err("model_changed");
     }
-    let invocation: crate::tools::Invocation =
-        serde_json::from_value(p["action"]["Plugin"].clone()).map_err(|_| "invalid_call")?;
-    let (call_id, name) = match saved.binding.take() {
-        Some(b) if b.invocation == invocation => (Some(b.id), b.name),
-        Some(_) => return Err("tool_mismatch"),
-        None => (None, invocation.tool.clone()),
+    if json!(saved.action) != p["action"] {
+        return Err("tool_mismatch");
+    }
+    let tool = match &saved.action {
+        Action::Plugin(call) => call.tool.clone(),
+        Action::Native(call) => plugin::native::native_alias(call.connection, &call.tool),
+        _ => return Err("invalid_call"),
     };
     saved.declined = data.is_none();
-    saved.completed.push(invocation);
+    saved.completed.push(saved.action.clone());
     let result = match data {
         Some(value) => json!({"status":"executed","truncated":value["truncated"]==true,"result":value,"note":"Executed after approval. Use this data. Do not repeat this action."}),
         None => json!({"status":"declined","note":"Declined by requester. Do not retry or propose this change again."}),
     }.to_string();
-    answer(&mut saved.run, call_id.as_deref(), &name, result.clone())?;
-    // Other calls submitted after the pause were never executed. Answer
-    // explicitly rather than silently dispatching a stale batch on resume.
-    if let AgentRunStep::CallTools { calls } = saved.run.next_step().map_err(|_| "invalid_call")? {
-        for c in calls {
-            let PendingToolCall::Execute(call) = c else {
-                return Err("invalid_call");
-            };
-            saved
-                .run
-                .answer(call.answer(ToolResult::success(ToolOutput::text(
-                    "Deferred. This did not run. Request separately if needed.",
-                ))))
-                .map_err(|_| "invalid_call")?;
-        }
-    }
+    settle(&mut saved.messages, &saved.call, &result).ok_or("tool_mismatch")?;
     saved.budget["results"]
         .as_array_mut()
         .ok_or("missing_evidence")?
-        .push(json!([name, result]));
+        .push(json!([tool, result]));
+    // The thread remembers the write even if the model cannot continue.
+    *j.exchange.lock().unwrap() = exchange::capture(
+        &saved
+            .messages
+            .iter()
+            .cloned()
+            .map(Arc::new)
+            .collect::<Vec<_>>(),
+    );
     let question = saved.question.clone();
     let mut job = j.clone();
     job.text = question.clone();
@@ -406,7 +331,9 @@ pub(crate) async fn resume(
         .await
         .map_err(|_| "delivery_denied")?;
     let text = if let Some((action, target)) = answer.notes.draft {
-        if !matches!(action, Action::Plugin(_)) || answer.notes.checkpoint.is_none() {
+        if !matches!(action, Action::Plugin(_) | Action::Native(_))
+            || answer.notes.checkpoint.is_none()
+        {
             return Err("unsupported_continuation");
         }
         crate::actions::stage_run(app, j, action, target, answer.notes.checkpoint)
@@ -437,42 +364,30 @@ pub(crate) async fn store_reply(app: &App, j: &Job, text: &str) -> anyhow::Resul
 }
 
 #[test]
-fn same_dispatcher_answers_only_the_bound_id() {
+fn only_the_waiting_call_gets_the_result() {
     use rig_agent::completion::message::{ToolCall, ToolFunction, ToolName};
-    let mut run = AgentRun::new("Read and write").max_turns(3);
-    assert!(matches!(
-        run.next_step(),
-        Ok(AgentRunStep::CallModel { .. })
-    ));
-    let calls = ["read", "write"]
-        .into_iter()
-        .map(|id| {
-            AssistantContent::ToolCall(ToolCall::from_wire(
-                id,
-                ToolFunction::new(ToolName::new("dispatch").unwrap(), json!({"name":id})),
-            ))
-        })
-        .collect();
-    let policy = TurnPolicy::new(["dispatch".into()].into_iter().collect(), None, None).unwrap();
-    run.model_response(ModelTurn::new(
-        Default::default(),
-        calls,
-        Default::default(),
-        policy,
-        Value::Null,
-    ))
-    .unwrap();
-    assert_eq!(
-        answer(&mut run, None, "dispatch", "ambiguous".into()),
-        Err("tool_mismatch")
-    );
-    assert_eq!(
-        answer(&mut run, Some("unknown"), "dispatch", "wrong".into()),
-        Err("tool_mismatch")
-    );
-    answer(&mut run, Some("write"), "dispatch", "approved".into()).unwrap();
-    let AgentRunStep::CallTools { calls } = run.next_step().unwrap() else {
-        panic!("missing read")
+    let call = |id: &str| {
+        let name = ToolName::new("dispatch").unwrap();
+        ToolCall::from_wire(id, ToolFunction::new(name, json!({"name":id})))
     };
-    assert!(matches!(calls.as_slice(), [PendingToolCall::Execute(c)] if c.id().wire()=="read"));
+    let batch = |ids: &[&str]| {
+        let results = ids
+            .iter()
+            .map(|id| call(id).result(vec![ToolResultContent::text("not run")]))
+            .collect();
+        vec![
+            Message::user("Read and write"),
+            Message::tool_results(results),
+        ]
+    };
+    let mut messages = batch(&["read", "write", "later"]);
+    settle(&mut messages, "write", "approved").unwrap();
+    let results: Vec<_> = messages[1]
+        .results()
+        .map(|r| r.content[0].to_text(""))
+        .collect();
+    assert_eq!(results[..2], ["not run", "approved"]);
+    assert!(results[2].starts_with("Deferred"));
+    assert!(settle(&mut messages, "unknown", "approved").is_none());
+    assert!(settle(&mut batch(&["same", "same"]), "same", "approved").is_none());
 }
