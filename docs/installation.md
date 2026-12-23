@@ -4,7 +4,15 @@ Hoot runs as one process for one Slack workspace. You need PostgreSQL, a browser
 
 ## 1. Get the executable
 
-Use the release executable for your platform, or build from the repository with stable Rust, a C toolchain, Make, Bun 1.3.14, Node.js 22.12 or later and npm. Use that exact Bun version, because the reviewed plugin bundle digests depend on it. Install system CA certificates for outbound HTTPS.
+On Linux or macOS with an x86_64 or arm64 processor, the install script downloads the release executable, checks its SHA-256, puts it in `/usr/local/bin` (or `~/.local/bin` when that isn't writable) and starts `hoot init`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/pmdroid/hoot/main/install.sh | sh
+```
+
+Set `HOOT_VERSION=v0.2.0` to pin a release, `HOOT_INSTALL_DIR` to choose the directory, or `HOOT_NO_INIT=1` to install without starting the wizard. There is no Windows release.
+
+Otherwise, use the release executable for your platform, or build from the repository with stable Rust, a C toolchain, Make, Bun 1.3.14, Node.js 22.12 or later and npm. Use that exact Bun version, because the reviewed plugin bundle digests depend on it. Install system CA certificates for outbound HTTPS.
 
 ```sh
 make bootstrap
