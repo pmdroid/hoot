@@ -101,6 +101,7 @@ pub(crate) async fn continuation(app: &App, job: &Job) -> Result<Option<crate::T
         ts: job.root.clone(),
         reply_ts,
         answer: decode(app, id, &draft)?,
+        tools: Vec::new(),
     }))
 }
 

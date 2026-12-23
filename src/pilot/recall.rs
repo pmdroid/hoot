@@ -63,7 +63,7 @@ fn plain_memory_tool_arguments_have_no_address_or_entry_fields() {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn plain_memory_job_tools_save_only_in_explicit_channel_turns(db: PgPool) -> Result<()> {
+async fn plain_memory_job_tools_save_only_what_the_requester_approves(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     p.connected().await?;
     seed(&p, "# Checkout\nUses Redis.").await?;
@@ -84,12 +84,6 @@ async fn plain_memory_job_tools_save_only_in_explicit_channel_turns(db: PgPool) 
         for request in prompts.iter().take(2) {
             let tools = request["tools"].as_array().unwrap();
             assert!(tools.iter().any(|t| t["function"]["name"] == "memory_edit"));
-            assert!(tools.iter().all(|t| {
-                t["function"]["name"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("memory_")
-            }));
         }
         assert!(prompts[1].to_string().contains("Uses Redis."));
         assert!(prompts[1].to_string().contains(crate::recall::QUOTED));
@@ -161,16 +155,6 @@ async fn plain_memory_job_tools_save_only_in_explicit_channel_turns(db: PgPool) 
         })
         .unwrap();
     assert_eq!(wire["markdown"], doc.markdown);
-    assert!(
-        prompt["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|t| !matches!(
-                t["function"]["name"].as_str(),
-                Some("memory_write" | "memory_edit" | "memory_append")
-            ))
-    );
     Ok(())
 }
 
@@ -312,9 +296,9 @@ async fn smart_clarification_and_short_reply(db: PgPool) -> Result<()> {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn channel_memory_turns_follow_the_thread_and_document_revision(db: PgPool) -> Result<()> {
+async fn channel_memory_turns_stay_in_the_thread_after_an_edit(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
-    let pin = seed(&p, "Checkout is in EU West.").await?;
+    seed(&p, "Checkout is in EU West.").await?;
     p.providers
         .choices
         .lock()
@@ -329,19 +313,17 @@ async fn channel_memory_turns_follow_the_thread_and_document_revision(db: PgPool
     p.ask(2, "U2", "What did they ask?").await?;
     {
         let prompts = p.providers.prompts.lock().unwrap();
-        let input: Value = serde_json::from_str(
-            prompts.last().unwrap()["messages"]
-                .as_array()
-                .unwrap()
-                .last()
-                .unwrap()["content"]
-                .as_str()
-                .unwrap(),
-        )?;
+        let request = prompts.last().unwrap();
+        let input = super::asked(request);
         assert_eq!(input["current_speaker"], "U2");
-        let thread = &input["untrusted_slack_thread"];
-        assert_eq!(thread["root"]["author"], "U1");
-        assert_eq!(thread["replies"][0]["text"], "First confirmed answer.");
+        assert_eq!(input["untrusted_slack_thread"]["root"]["author"], "U1");
+        assert_eq!(
+            super::earlier(request),
+            [
+                "U1 at 100.000001: Where is checkout?",
+                "First confirmed answer."
+            ]
+        );
     }
     let mut next = question(3, "U3", "What happened?");
     next.mention = true;
@@ -351,10 +333,117 @@ async fn channel_memory_turns_follow_the_thread_and_document_revision(db: PgPool
     let page = queue::history::read(&p.app, &job, None, 1, Some(1)).await?;
     assert_eq!(page.root.unwrap().actor, "U1");
     assert_eq!(page.turns.last().unwrap().1.actor, "U2");
-    assert_eq!(*job.recalled.lock().unwrap(), vec![pin]);
     seed(&p, "Checkout moved.").await?;
-    assert!(crate::recall::recheck(&p.app, &job).await.is_err());
-    assert!(queue::history(&p.app, &job).await?.is_empty());
+    assert_eq!(queue::history(&p.app, &job).await?.len(), 2);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn the_thread_keeps_what_a_turn_read_until_someone_asks_to_forget(db: PgPool) -> Result<()> {
+    let (p, _, requests) = super::http::fixture(db).await?;
+    seed(&p, "# Team\nDeploys on Tuesdays.\nUses Redis.").await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("http_fixture_detail", json!({"project":"p1","id":"r1"}))]),
+        smart_reply("I checked the record."),
+    ]);
+    p.ask(1, "U1", "Check record r1").await?;
+    let reads = requests.lock().unwrap().len();
+    let (kept, waiting): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM thread_turns),
+                (SELECT count(*) FROM queue_runs WHERE exchange IS NOT NULL)",
+    )
+    .fetch_one(&p.app.db)
+    .await?;
+    assert_eq!((kept, waiting), (1, 0));
+
+    // Another person follows up. The model sees the call and its result, and
+    // an ordinary phrase is enough to draft a memory change from the thread.
+    let last = || p.providers.prompts.lock().unwrap().last().unwrap().clone();
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("memory_read", json!({}))]),
+        batch(&[(
+            "memory_edit",
+            json!({"revision":1,"old":"Uses Redis.","new":"Record r1 is checked."}),
+        )]),
+        smart_reply("Please approve the change."),
+    ]);
+    let draft = p.ask(2, "U2", "save what we found above to memory").await?;
+    let wire = last();
+    let messages = wire["messages"].as_array().unwrap();
+    let call = messages
+        .iter()
+        .find(|m| m["tool_calls"][0]["id"] == "past_0_0")
+        .unwrap();
+    assert_eq!(
+        call["tool_calls"][0]["function"]["name"],
+        "http_fixture_detail"
+    );
+    assert!(messages.iter().any(|m| m["tool_call_id"] == "past_0_0"));
+    assert_eq!(requests.lock().unwrap().len(), reads);
+    let card = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
+    assert!(card.contains("+ Record r1 is checked.") && !card.contains("also clears"));
+    p.ask(3, "U2", &format!("confirm {draft}")).await?;
+
+    // The edit is saved and the thread is still there.
+    let reply = |text: &str| {
+        p.providers
+            .choices
+            .lock()
+            .unwrap()
+            .push_back(smart_reply(text))
+    };
+    reply("Still here.");
+    p.ask(4, "U1", "What did we check?").await?;
+    let wire = last();
+    assert!(wire.to_string().contains("Record r1 is checked."));
+    let texts = super::earlier(&wire);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.starts_with("I checked the record.")),
+        "{texts:?}"
+    );
+
+    // A thread that uses MEMORY.md is summarized like any other.
+    let summarized: bool =
+        sqlx::query_scalar("SELECT bool_or(summary_run IS NOT NULL) FROM queue_threads")
+            .fetch_one(&p.app.db)
+            .await?;
+    assert!(summarized);
+
+    // Forgetting says so on the card and clears every thread of the channel.
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("memory_read", json!({}))]),
+        batch(&[(
+            "memory_edit",
+            json!({"revision":2,"old":"Deploys on Tuesdays.\n","new":"","forget":true}),
+        )]),
+        smart_reply("Please approve the change."),
+    ]);
+    let draft = p.ask(5, "U1", "Forget when we deploy.").await?;
+    let card = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
+    assert!(
+        card.contains("Approving also clears what Hoot remembers of the threads"),
+        "{card}"
+    );
+    p.ask(6, "U1", &format!("confirm {draft}")).await?;
+    let updated = p.slack.updates.lock().unwrap().last().unwrap()["text"].clone();
+    assert!(
+        updated
+            .as_str()
+            .unwrap()
+            .starts_with("✅ MEMORY.md updated"),
+        "{updated}"
+    );
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM thread_turns")
+        .fetch_one(&p.app.db)
+        .await?;
+    assert_eq!(left, 0);
+    reply("I don't know.");
+    p.ask(7, "U1", "What did we check?").await?;
+    let wire = last().to_string();
+    assert!(!wire.contains("I checked the record.") && !wire.contains("Tuesdays"));
     Ok(())
 }
 
@@ -420,7 +509,7 @@ async fn a_drafted_memory_change_is_refused_once_the_document_moved_on(db: PgPoo
         assert!(!crate::notes::can_write_job(&job));
         let change = Change::Append("Every write is approved.");
         assert!(matches!(
-            crate::notes::draft::preview(&p.app, &job, 2, change).await,
+            crate::notes::draft::preview(&p.app, &job, 2, change, false).await,
             Err(crate::notes::Error::Denied)
         ));
         let target: Value =

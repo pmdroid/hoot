@@ -43,17 +43,8 @@ impl Scope {
         Ok(scope)
     }
 
-    fn recall_audience(&self, app: &App, actor: &str, pins: &[(Uuid, i64)]) -> Result<Value> {
-        // Unknown, mixed and private pins retain the requester boundary.
-        if crate::notes::Scope::channel(app, &self.channel)
-            .is_ok_and(|doc| !pins.is_empty() && pins.iter().all(|pin| doc.pin(pin.1) == *pin))
-        {
-            self.channel_memory()
-        } else {
-            self.requester(app, actor)
-        }
-    }
-
+    /// The audience of turns saved before 0102 that used MEMORY.md. New turns
+    /// need no separate audience. Remove it with the last such turn.
     fn channel_memory(&self) -> Result<Value> {
         self.restricted("channel-memory-v1")
     }
@@ -66,6 +57,13 @@ impl Scope {
         let mut mac = index.mac();
         mac.update(&self.aad_for(index.id(), ("requester", actor))?);
         self.restricted(&format!("{:x}", mac.finalize().into_bytes()))
+    }
+
+    /// Every pin names this channel's own MEMORY.md. Anyone who can read the
+    /// thread can read that document too.
+    fn channel_pins(&self, app: &App, pins: &[(Uuid, i64)]) -> bool {
+        crate::notes::Scope::channel(app, &self.channel)
+            .is_ok_and(|doc| pins.iter().all(|pin| doc.pin(pin.1) == *pin))
     }
 
     /// Associated data for a value sealed under the current key.
@@ -137,6 +135,7 @@ fn open_with<'a>(
 
 #[derive(FromRow)]
 struct Source {
+    id: Uuid,
     #[sqlx(flatten)]
     scope: Scope,
     reply_seq: i64,
@@ -147,13 +146,43 @@ struct Source {
     answer: String,
     #[sqlx(json)]
     recalled: Vec<(Uuid, i64)>,
+    exchange: Option<Vec<u8>>,
     expires_at: DateTime<Utc>,
+}
+
+/// What the attempt read from connected apps, sealed until Slack confirms
+/// the answer. Without a confirmation it is never read again.
+pub(super) fn seal_exchange(app: &App, job: &Job) -> Result<Option<Vec<u8>>> {
+    let exchange = job.exchange.lock().unwrap();
+    if exchange.is_empty() {
+        return Ok(None);
+    }
+    let bytes = Zeroizing::new(serde_json::to_vec(&*exchange)?);
+    crate::visuals::seal(&app.config, job.id, "thread_exchange", &bytes).map(Some)
+}
+
+fn open_exchange(
+    app: &App,
+    id: Uuid,
+    sealed: Option<&[u8]>,
+) -> Vec<rig_agent::completion::Message> {
+    let Some(sealed) = sealed else {
+        return Vec::new();
+    };
+    // The answer stands without it, so a lost copy never blocks the turn.
+    crate::visuals::open_unlabelled(&app.config, id, "thread_exchange", sealed)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&Zeroizing::new(bytes)).ok())
+        .unwrap_or_else(|| {
+            tracing::warn!(event = "thread.exchange", outcome = "unreadable");
+            Vec::new()
+        })
 }
 
 pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result<()> {
     let source = sqlx::query_as::<_, Source>(authorized!(
-        "SELECT r.team_id,r.generation,r.channel,r.root,r.scope_revision,r.access_scope,
-                r.reply_seq,r.actor,r.ts,r.reply_ts,r.text,r.answer,r.recalled,r.expires_at
+        "SELECT r.id,r.team_id,r.generation,r.channel,r.root,r.scope_revision,r.access_scope,
+                r.reply_seq,r.actor,r.ts,r.reply_ts,r.text,r.answer,r.recalled,r.exchange,r.expires_at
          FROM authorized_thread_runs r
          JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
          WHERE r.id=$1 AND r.team_id=$2 AND r.generation=$3 AND r.stage='sent'
@@ -167,9 +196,10 @@ pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result
         .bind(app.config.generation)
         .fetch_optional(&mut *db).await?;
     let Some(mut row) = source else { return Ok(()) };
-    let unpinned = row.recalled.is_empty();
+    // Unknown, mixed and private pins keep the requester boundary.
+    let unpinned = row.scope.channel_pins(app, &row.recalled);
     if !unpinned {
-        row.scope.access_scope = row.scope.recall_audience(app, &row.actor, &row.recalled)?;
+        row.scope.access_scope = row.scope.requester(app, &row.actor)?;
     }
     let turn = Turn {
         ts: row.ts,
@@ -177,6 +207,7 @@ pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result
         actor: row.actor,
         question: row.text,
         answer: row.answer,
+        tools: open_exchange(app, id, row.exchange.as_deref()),
     };
     let aad = row.scope.aad(app, ("turn", id, row.reply_seq, &turn.ts))?;
     let payload = if unpinned {
@@ -201,6 +232,10 @@ pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result
     .bind(sealed)
     .execute(&mut *db)
     .await?;
+    sqlx::query("UPDATE queue_runs SET exchange=NULL WHERE id=$1 AND exchange IS NOT NULL")
+        .bind(id)
+        .execute(&mut *db)
+        .await?;
     if !unpinned {
         return Ok(());
     }
@@ -490,8 +525,8 @@ pub async fn read(
     // bot text. Never revive an expired turn or cross a forget boundary.
     let fallback = if prompt && before.is_none() && !forgotten && job.ts != job.root {
         sqlx::query_as::<_, Source>(authorized!(
-            "SELECT r.team_id,r.generation,r.channel,r.root,r.scope_revision,r.access_scope,
-                r.reply_seq,r.actor,r.ts,r.reply_ts,r.text,r.answer,r.recalled,r.expires_at
+            "SELECT r.id,r.team_id,r.generation,r.channel,r.root,r.scope_revision,r.access_scope,
+                r.reply_seq,r.actor,r.ts,r.reply_ts,r.text,r.answer,r.recalled,r.exchange,r.expires_at
              FROM authorized_thread_runs r
              WHERE (r.team_id,r.generation,r.channel,r.root,r.scope_revision)=($1,$2,$3,$4,$5)
              AND r.reply_seq<$6 AND r.reply_seq>$7 AND r.actor=$8 AND r.stage='sent'
@@ -571,7 +606,8 @@ pub async fn read(
         }
         let (turn, pins): (Turn, Vec<(Uuid, i64)>) = serde_json::from_slice(&bytes)?;
         let channel_turn = Some(&scope.access_scope) == channel_memory.as_ref();
-        if (!channel_turn && turn.actor != job.actor) || pins.is_empty() || !inherit(pins) {
+        // An ordinary edit of MEMORY.md keeps the thread.
+        if !channel_turn && (turn.actor != job.actor || pins.is_empty() || !inherit(pins)) {
             return Ok(None);
         }
         Ok(Some(turn))
@@ -590,7 +626,7 @@ pub async fn read(
         }
     }
     if let Some(row) = fallback
-        && inherit(row.recalled)
+        && (s.channel_pins(app, &row.recalled) || inherit(row.recalled))
     {
         turns.push((
             row.reply_seq,
@@ -600,6 +636,7 @@ pub async fn read(
                 actor: row.actor,
                 question: row.text,
                 answer: row.answer,
+                tools: open_exchange(app, row.id, row.exchange.as_deref()),
             },
         ));
         if turns.len() > limit as usize {
@@ -680,20 +717,38 @@ pub async fn publish(
 pub async fn forget(app: &App, job: &Job) -> Result<()> {
     let mut tx = app.db.begin().await?;
     let state = live(app, job, &mut tx).await?;
-    erase(&mut tx, &state.scope).await?;
+    let s = &state.scope;
+    erase(&mut tx, s, Some((&s.root, s.scope_revision))).await?;
     tx.commit().await?;
     Ok(())
 }
 
-async fn erase(db: &mut PgConnection, s: &Scope) -> Result<()> {
+/// Forget every thread of a channel, because an earlier answer or tool
+/// result could repeat what was just removed from its MEMORY.md.
+pub(crate) async fn forget_channel(app: &App, db: &mut PgConnection, channel: &str) -> Result<()> {
+    let scope = Scope {
+        team_id: app.config.team_id.clone(),
+        generation: app.config.generation,
+        channel: channel.into(),
+        root: String::new(),
+        scope_revision: 0,
+        access_scope: Value::Null,
+    };
+    erase(db, &scope, None).await
+}
+
+/// One thread, or every thread of the channel.
+async fn erase(db: &mut PgConnection, s: &Scope, thread: Option<(&str, i64)>) -> Result<()> {
+    let (root, revision) = thread.unzip();
     for stmt in ["UPDATE queue_threads SET forgotten_through=seq,history_version=gen_random_uuid(),
         checkpoint=NULL,checkpoint_seq=NULL,checkpoint_scope=NULL,checkpoint_format=NULL,checkpoint_until=NULL,
         summary_run=NULL,project_version=gen_random_uuid(),project_data=NULL,project_state=NULL,
         project_scope=NULL,project_until=NULL,project_started=NULL,active_until='-infinity'
-        WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5",
-        "DELETE FROM mcp_context c USING queue_runs r WHERE c.run_id=r.id AND r.team_id=$1 AND r.generation=$2 AND r.channel=$3 AND r.root=$4 AND r.scope_revision=$5",
-        "DELETE FROM thread_turns WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5"]{
-        sqlx::query(stmt).bind(&s.team_id).bind(s.generation).bind(&s.channel).bind(&s.root).bind(s.scope_revision)
+        WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision)",
+        "UPDATE queue_runs SET exchange=NULL WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision) AND exchange IS NOT NULL",
+        "DELETE FROM mcp_context c USING queue_runs r WHERE c.run_id=r.id AND r.team_id=$1 AND r.generation=$2 AND r.channel=$3 AND r.root=coalesce($4,r.root) AND r.scope_revision=coalesce($5,r.scope_revision)",
+        "DELETE FROM thread_turns WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision)"]{
+        sqlx::query(stmt).bind(&s.team_id).bind(s.generation).bind(&s.channel).bind(root).bind(revision)
         .execute(&mut *db).await?;
     }
     Ok(())
@@ -775,7 +830,7 @@ mod audience_tests {
     use super::*;
 
     #[tokio::test]
-    async fn only_channel_pins_can_cross_requesters() -> Result<()> {
+    async fn only_channel_pins_are_shared_with_the_thread() -> Result<()> {
         let app = crate::fixtures::offline_app();
         let scope = Scope {
             team_id: app.config.team_id.clone(),
@@ -787,17 +842,15 @@ mod audience_tests {
         };
         let channel = crate::notes::Scope::channel(&app, "C1").unwrap().pin(1);
         let foreign = crate::notes::Scope::channel(&app, "C2").unwrap().pin(1);
-        let audience = |actor, pins: &[_]| scope.recall_audience(&app, actor, pins);
-        assert_eq!(audience("U1", &[channel])?, audience("U2", &[channel])?);
-        assert_ne!(audience("U1", &[channel])?, scope.access_scope);
+        assert!(scope.channel_pins(&app, &[]) && scope.channel_pins(&app, &[channel]));
         for pins in [
             vec![foreign],
             vec![channel, foreign],
             vec![(Uuid::nil(), 1)],
         ] {
-            assert_eq!(audience("U1", &pins)?, scope.requester(&app, "U1")?);
-            assert_ne!(audience("U1", &pins)?, audience("U2", &pins)?);
+            assert!(!scope.channel_pins(&app, &pins));
         }
+        assert_ne!(scope.requester(&app, "U1")?, scope.requester(&app, "U2")?);
         Ok(())
     }
 }

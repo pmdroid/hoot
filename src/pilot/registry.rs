@@ -1628,9 +1628,8 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
         );
         prompts.len()
     };
-    // Notes are saved only on an explicit request that opens the message, and
-    // that turn works on the channel document alone: a note that mentions an
-    // agent link offers no Cursor tool and starts no agent.
+    // A note that mentions an agent link is only text. It starts no agent and
+    // waits for approval like any other memory change.
     p.providers.choices.lock().unwrap().extend([
         batch(&[("memory_read", json!({}))]),
         batch(&[(
@@ -1683,10 +1682,6 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
             .map(|tool| tool["function"]["name"].as_str().unwrap())
             .collect();
         assert!(names.contains(&"memory_write"), "{names:?}");
-        assert!(
-            names.iter().all(|name| name.starts_with("memory_")),
-            "{names:?}"
-        );
     }
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret-cursor"));
     server.abort();

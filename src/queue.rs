@@ -675,7 +675,11 @@ pub(crate) async fn retained(app: &App, job: &Job, limit: i64) -> Result<Vec<Tur
     Ok(history::recent(app, job, limit)
         .await?
         .into_iter()
-        .map(|(_, turn)| turn)
+        .map(|(_, mut turn)| {
+            // Callers quote questions and answers, never what a turn read.
+            turn.tools.clear();
+            turn
+        })
         .collect())
 }
 
@@ -746,11 +750,12 @@ pub(crate) async fn complete_turn(
     );
     let parts = crate::slack::multipart(job, answer, &app.config.public_url).map(sqlx::types::Json);
     let recalled = job.recalled.lock().unwrap().clone();
+    let exchange = history::seal_exchange(app, job)?;
     let updated = sqlx::query(
         "WITH owned AS MATERIALIZED (
             SELECT id,lease_until FROM queue_runs WHERE id=$1 AND token=$2 FOR UPDATE
          )
-         UPDATE queue_runs r SET stage='send', slack_parts=CASE WHEN r.proposal IS NULL THEN $6::jsonb END, answer=$3, handoff_evidence=$4, recalled=$5, token=NULL, lease_until=NULL,
+         UPDATE queue_runs r SET stage='send', slack_parts=CASE WHEN r.proposal IS NULL THEN $6::jsonb END, answer=$3, handoff_evidence=$4, recalled=$5, exchange=$7, token=NULL, lease_until=NULL,
             attempts=0, ready_at=now()
          FROM owned, channel_workspace w WHERE r.id=owned.id AND r.token=$2 AND r.stage='read'
             AND owned.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
@@ -763,6 +768,7 @@ pub(crate) async fn complete_turn(
     .bind(eligible)
     .bind(sqlx::types::Json(recalled))
     .bind(parts)
+    .bind(exchange)
     .execute(&app.db)
     .await?;
     ensure!(updated.rows_affected() == 1, "read lease or scope lost");

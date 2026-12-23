@@ -21,7 +21,13 @@ struct Sealed {
     markdown: String,
     card: String,
     kind: String,
+    /// The person asked Hoot to forget something, so the approval also
+    /// clears the history of this channel's threads.
+    #[serde(default)]
+    forget: bool,
 }
+
+const FORGET: &str = "Approving also clears what Hoot remembers of the threads in this channel.";
 
 pub(crate) enum Preview {
     /// The proposal target for the confirmation card.
@@ -129,12 +135,13 @@ async fn lock_run(app: &App, db: &mut PgConnection, job: &Job) -> Result<()> {
 }
 
 /// Check a change the model asked for exactly as a save would, without
-/// writing. Only a run that a person's own memory request started gets here.
+/// writing. Only a run that a person started gets here.
 pub(crate) async fn preview(
     app: &App,
     job: &Job,
     revision: i64,
     change: Change<'_>,
+    forget: bool,
 ) -> Result<(Scope, Preview)> {
     if !can_write_job(job) {
         return Err(Error::Denied);
@@ -152,13 +159,19 @@ pub(crate) async fn preview(
     if markdown == current.markdown {
         return Ok((scope, Preview::Unchanged));
     }
-    let Some(card) = card(&current.markdown, &markdown) else {
+    let Some(mut card) = card(&current.markdown, &markdown) else {
         return Ok((scope, Preview::TooLarge));
     };
+    let forget = forget || markdown.trim().is_empty();
+    if forget {
+        card.push('\n');
+        card.push_str(FORGET);
+    }
     let draft = Sealed {
         markdown,
         card,
         kind: kind.into(),
+        forget,
     };
     let bytes = serde_json::to_vec(&draft).map_err(|_| Error::Storage)?;
     let sealed = scope.seal_as(app, "draft", revision, &bytes)?;
@@ -203,6 +216,11 @@ pub(crate) async fn confirm(app: &App, job: &Job, target: &Value) -> Result<Docu
     let document = scope
         .change_by(app, &mut tx, revision, change, Some(author))
         .await?;
+    if draft.forget {
+        crate::queue::history::forget_channel(app, &mut tx, &job.channel)
+            .await
+            .map_err(|_| Error::Storage)?;
+    }
     tx.commit().await?;
     Ok(document)
 }

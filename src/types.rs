@@ -234,6 +234,9 @@ pub struct Job {
     pub slack_parts: Option<sqlx::types::Json<Vec<Vec<String>>>>,
     #[sqlx(json)]
     pub recalled: std::sync::Arc<std::sync::Mutex<Vec<(uuid::Uuid, i64)>>>,
+    /// What this attempt read from connected apps, saved with its answer.
+    #[sqlx(skip)]
+    pub(crate) exchange: std::sync::Arc<std::sync::Mutex<Vec<rig_agent::completion::Message>>>,
     pub deadline: chrono::DateTime<chrono::Utc>,
     pub mention: bool,
     pub watch_parent: Option<uuid::Uuid>,
@@ -279,6 +282,9 @@ pub struct Turn {
     pub actor: String,
     pub question: String,
     pub answer: String,
+    /// What the turn read from connected apps, as Rig messages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) tools: Vec<rig_agent::completion::Message>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Model {
