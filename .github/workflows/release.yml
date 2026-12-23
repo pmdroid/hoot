@@ -3,10 +3,10 @@ name: Release
 # version tag, attaches the archives to a GitHub release that install.sh
 # downloads from.
 #
-# - A pull request that changes this file only builds, so the change is
-#   proven on every platform before it merges.
+# - Pull requests that change the release or installer build on every
+#   platform and verify the exact asset contract, without publishing.
 # - Run it by hand (workflow_dispatch) to build without releasing.
-# - Push a tag such as v0.2.0 to build and publish the release. The tag has
+# - Push a v-prefixed version tag to build and publish the release. The tag has
 #   to match the version in Cargo.toml.
 #
 # Windows is not built: src/artifacts/browser.rs uses Unix process groups,
@@ -19,6 +19,10 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - scripts/release-assets.sh
+      - tests/check-release-assets.sh
+      - tests/check-installer.sh
+      - install.sh
   push:
     tags: ["v*"]
   workflow_dispatch:
@@ -110,23 +114,46 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  verify:
+    name: Verify release assets
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          pattern: hoot-*
+          merge-multiple: true
+      - name: Verify the four archive and checksum pairs
+        run: sh scripts/release-assets.sh verify dist
+      - name: Exercise the exact publication asset set (offline)
+        run: sh tests/check-release-assets.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: verified-release-assets
+          path: dist/*
+          if-no-files-found: error
+
   publish:
     name: Publish the release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
+          name: verified-release-assets
           path: dist
-          merge-multiple: true
-      - name: Write SHA256SUMS
-        working-directory: dist
-        run: cat *.sha256 > SHA256SUMS && cat SHA256SUMS
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes dist/*.tar.gz dist/SHA256SUMS
+        run: sh scripts/release-assets.sh publish dist "$GITHUB_REF_NAME"
