@@ -19,12 +19,12 @@ VALUES ('NativeCatalogFixture',1,'44444444-4444-4444-8444-444444444444',2,
 -- Receipt data is synthetic; app tests separately cover plan/approval sealing.
 INSERT INTO native_mcp_catalog_approvals (
     id,team_id,generation,connection_id,revision,endpoint,credential_instance,fingerprint,
-    tool_count,read_count,actor,key_id,snapshot
+    tool_count,read_count,actor,key_id,snapshot,preview_actor
 )
 SELECT CASE c.revision WHEN 1 THEN '22222222-2222-4222-8222-222222222222'
                        ELSE '55555555-5555-4555-8555-555555555555' END::uuid,
        c.team_id,c.generation,c.id,c.revision,c.endpoint,c.credential_instance,repeat('a',64),
-       2,1,'fixture-admin','test-key',decode(repeat('ab',50),'hex')
+       2,1,'fixture-admin','test-key',decode(repeat('ab',50),'hex'),coalesce(c.oauth_actor,'')
 FROM native_mcp_catalog_current_connections c WHERE c.team_id='NativeCatalogFixture';
 
 DO $checks$

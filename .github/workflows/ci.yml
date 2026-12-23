@@ -211,42 +211,6 @@ jobs:
         run: make test
       - name: Render mockups with the real browser
         run: HOOT_TEST_RENDER=1 cargo test --locked --all-features --lib -- --exact artifacts::tests::screenshot --nocapture
-      - name: Check native MCP recent reads in SQL, with rollback and re-apply
-        run: |
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_recent'
-          db="${DATABASE_URL%/*}/hoot_native_recent"
-          for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
-          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-recent-reads.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0082_native_mcp_recent_reads.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0082_native_mcp_recent_reads.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-recent-reads.sql
-      - name: Roll back and re-apply quick checks, the Mockups permission and image generation
-        run: |
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_quick_checks'
-          db="${DATABASE_URL%/*}/hoot_quick_checks"
-          for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
-          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0086_quick_checks.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0086_quick_checks.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0087_mockups_permission.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0087_mockups_permission.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0089_image_generation.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0089_image_generation.sql
-      - name: Roll back and re-apply the queue wake-up triggers
-        run: |
-          db="${DATABASE_URL%/*}/hoot_quick_checks"
-          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0095_queue_notify.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0095_queue_notify.sql
-      - name: Check the old memory schema removal, its rollback and reapply
-        run: |
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_memory_drop'
-          db="${DATABASE_URL%/*}/hoot_memory_drop"
-          MIGRATION_DATABASE_URL="$db" cargo run --locked --all-features --bin hoot -- migrate
-          gone="SELECT to_regclass('note_files') IS NULL AND NOT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public' AND column_name IN ('learn_pending','workspace_memory'))"
-          test "$(psql "$db" -v ON_ERROR_STOP=1 -tAc "$gone")" = t
-          psql "$db" -v ON_ERROR_STOP=1 -1 -f migrations/rollback/0098_drop_unused_memory_schema.sql
-          test "$(psql "$db" -v ON_ERROR_STOP=1 -tAc "$gone")" = f
-          MIGRATION_DATABASE_URL="$db" cargo run --locked --all-features --bin hoot -- migrate
-          test "$(psql "$db" -v ON_ERROR_STOP=1 -tAc "$gone")" = t
       - name: Verify the documented PostgreSQL runtime role grants
         # With pipefail, a failed assertion in the Python driver fails the
         # step. The default shell would only report psql's exit status.
@@ -283,53 +247,16 @@ jobs:
         run: |
           db="${DATABASE_URL%/*}/hoot"
           psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-preview-actors.sql
-      - name: Check native MCP catalog approvals in SQL, with rollback and re-apply
+      - name: Check approvals, grants and reads in SQL
+        # Each file rolls its own rows back.
         run: |
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_catalog'
-          db="${DATABASE_URL%/*}/hoot_native_catalog"
-          for migration in migrations/*.sql; do
-            psql "$db" -v ON_ERROR_STOP=1 -f "$migration"
-            if [ "$migration" = migrations/0072_native_mcp_catalog_approvals.sql ]; then break; fi
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_sql'
+          db="${DATABASE_URL%/*}/hoot_sql"
+          for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
+          for check in mcp-skill-approval mcp-tool-catalog-approval native-mcp-catalog-approvals \
+              native-mcp-channel-connections native-mcp-channel-reads native-mcp-recent-reads; do
+            psql "$db" -v ON_ERROR_STOP=1 -f "tests/$check.sql"
           done
-          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-catalog-approvals.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0072_native_mcp_catalog_approvals.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0072_native_mcp_catalog_approvals.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-catalog-approvals.sql
-      - name: Check native MCP channel reads in SQL, with rollback and re-apply
-        run: |
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_channel_runtime'
-          db="${DATABASE_URL%/*}/hoot_native_channel_runtime"
-          for migration in migrations/*.sql; do
-            psql "$db" -v ON_ERROR_STOP=1 -f "$migration"
-            if [ "$migration" = migrations/0078_native_mcp_channel_reads.sql ]; then break; fi
-          done
-          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-reads.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0078_native_mcp_channel_reads.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0078_native_mcp_channel_reads.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-reads.sql
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_channel_connections'
-          db="${DATABASE_URL%/*}/hoot_native_channel_connections"
-          for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
-          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-connections.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0100_native_mcp_channel_connections.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0100_native_mcp_channel_connections.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-connections.sql
-      - name: Check MCP tool catalog approval in SQL, with rollback and re-apply
-        run: |
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_mcp_tool_catalog'
-          db="${DATABASE_URL%/*}/hoot_mcp_tool_catalog"
-          for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
-          psql "$db" -v ON_ERROR_STOP=1 -f tests/mcp-tool-catalog-approval.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0066_mcp_tool_catalog_approvals.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0066_mcp_tool_catalog_approvals.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f tests/mcp-tool-catalog-approval.sql
-      - name: Check MCP skill approval in SQL, with rollback
-        run: |
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_mcp_approval'
-          db="${DATABASE_URL%/*}/hoot_mcp_approval"
-          for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
-          psql "$db" -v ON_ERROR_STOP=1 -f tests/mcp-skill-approval.sql
-          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0064_mcp_skill_snapshots.sql
 
   database:
     name: PostgreSQL suite

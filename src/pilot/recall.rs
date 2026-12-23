@@ -239,7 +239,7 @@ async fn smart_clarification_and_short_reply(db: PgPool) -> Result<()> {
     sqlx::query("UPDATE channel_settings SET reply_mode='smart'")
         .execute(&p.app.db)
         .await?;
-    for (n, simulate_old_worker) in [(1, false), (3, true), (5, false), (7, true)] {
+    for n in [1, 5] {
         if n == 5 {
             seed(&p, "Goembed lives in sample-api.").await?;
         }
@@ -266,12 +266,6 @@ async fn smart_clarification_and_short_reply(db: PgPool) -> Result<()> {
         .fetch_one(&p.app.db)
         .await?;
         assert_eq!(row, (false, 1, n >= 5));
-        if simulate_old_worker {
-            sqlx::query("DELETE FROM thread_turns WHERE root=$1")
-                .bind(&event.root)
-                .execute(&p.app.db)
-                .await?;
-        }
         let mut follow = question(n + 1, "U2", "you do it");
         follow.root = event.root;
         follow.ts = format!("300.{n:06}");

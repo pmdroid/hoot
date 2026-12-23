@@ -202,7 +202,6 @@ impl Store for PgStore {
         struct Row {
             connection_id: String,
             writes: bool,
-            verifier: Option<String>,
             verifier_key_id: Option<String>,
             verifier_nonce: Option<Vec<u8>>,
             verifier_ciphertext: Option<Vec<u8>>,
@@ -212,7 +211,7 @@ impl Store for PgStore {
             "DELETE FROM plugin_oauth_state
              WHERE state_digest=$1 AND team_id=$2 AND generation=$3 AND plugin_id=$4
                AND session_id=$5 AND expires_at>now()
-             RETURNING connection_id,writes,verifier,verifier_key_id,verifier_nonce,
+             RETURNING connection_id,writes,verifier_key_id,verifier_nonce,
                verifier_ciphertext,extract(epoch from expires_at)::bigint AS expires",
         )
         .bind(digest)
@@ -243,7 +242,7 @@ impl Store for PgStore {
                     &verifier_purpose(digest, &row.connection_id, session)?,
                 )?,
             )),
-            _ => row.verifier.map(Zeroizing::new),
+            _ => None,
         };
         Ok(Some(Pending {
             plugin: plugin.into(),
@@ -535,15 +534,13 @@ mod tests {
 
         let first = "a".repeat(64);
         store.put_state(&first, pending(Some(verifier))).await?;
-        let (plain, key_id, nonce, sealed): (Option<String>, String, Vec<u8>, Vec<u8>) =
-            sqlx::query_as(
-                "SELECT verifier,verifier_key_id,verifier_nonce,verifier_ciphertext
+        let (key_id, nonce, sealed): (String, Vec<u8>, Vec<u8>) = sqlx::query_as(
+            "SELECT verifier_key_id,verifier_nonce,verifier_ciphertext
                  FROM plugin_oauth_state WHERE state_digest=$1",
-            )
-            .bind(&first)
-            .fetch_one(&db)
-            .await?;
-        assert_eq!(plain, None);
+        )
+        .bind(&first)
+        .fetch_one(&db)
+        .await?;
         assert_eq!(key_id, store.0.config.key_id);
         assert_eq!(nonce.len(), 24);
         assert!(
@@ -588,11 +585,10 @@ mod tests {
                 .is_err()
         );
 
-        // A sign-in without PKCE stores nothing, and one started before the
-        // sealed columns existed still finishes.
+        // A sign-in without PKCE stores nothing.
         store.put_state(&first, pending(None)).await?;
         let stored: i64 = sqlx::query_scalar(
-            "SELECT num_nonnulls(verifier,verifier_key_id,verifier_nonce,verifier_ciphertext)::bigint
+            "SELECT num_nonnulls(verifier_key_id,verifier_nonce,verifier_ciphertext)::bigint
              FROM plugin_oauth_state WHERE state_digest=$1",
         )
         .bind(&first)
@@ -604,48 +600,6 @@ mod tests {
             .await?
             .unwrap();
         assert!(taken.verifier.is_none());
-        sqlx::query(
-            "INSERT INTO plugin_oauth_state
-             (state_digest,team_id,generation,plugin_id,connection_id,session_id,writes,verifier,expires_at)
-             VALUES ($1,'T1',1,'http_fixture','shared','s1',false,'earlier',now()+interval '5 minutes')",
-        )
-        .bind(&second)
-        .execute(&db)
-        .await?;
-        let taken = store
-            .take_state(&second, "http_fixture", "s1", 0)
-            .await?
-            .unwrap();
-        assert_eq!(taken.verifier.unwrap().as_str(), "earlier");
-
-        // The rollback drops sign-ins the older binary could not finish,
-        // keeps the others, and lets `hoot migrate` apply 0091 again.
-        store.put_state(&first, pending(Some(verifier))).await?;
-        store.put_state(&second, pending(None)).await?;
-        sqlx::raw_sql(include_str!(
-            "../../migrations/rollback/0091_plugin_oauth_state_sealed_verifier.sql"
-        ))
-        .execute(&db)
-        .await?;
-        let left: Vec<String> =
-            sqlx::query_scalar("SELECT state_digest FROM plugin_oauth_state ORDER BY 1")
-                .fetch_all(&db)
-                .await?;
-        assert_eq!(left, std::slice::from_ref(&second));
-        let columns: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM information_schema.columns
-             WHERE table_name='plugin_oauth_state' AND column_name IN ('verifier_key_id','verifier_nonce','verifier_ciphertext')",
-        )
-        .fetch_one(&db)
-        .await?;
-        assert_eq!(columns, 0);
-        crate::MIGRATIONS.run(&db).await?;
-        store.put_state(&first, pending(Some(verifier))).await?;
-        let taken = store
-            .take_state(&first, "http_fixture", "s1", 0)
-            .await?
-            .unwrap();
-        assert_eq!(taken.verifier.unwrap().as_str(), verifier);
         Ok(())
     }
 
