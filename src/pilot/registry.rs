@@ -1231,7 +1231,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
         .bind(job.id)
         .fetch_all(&db)
         .await?;
-    assert_eq!(blobs.len(), 3);
+    assert_eq!(blobs.len(), 1);
     assert!(
         blobs
             .iter()
@@ -1279,7 +1279,11 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
                 known
             );
         }
-        assert_eq!(input.contains("example_call → search"), same_thread);
+        // The thread's own conversation shows what ran before.
+        assert_eq!(
+            prompt["messages"].to_string().matches(&search).count() > 0,
+            same_thread && known
+        );
         assert!(!input.contains("sensitive-marker"));
         let send = queue::claim(&worker).await?.unwrap();
         spawned(&worker, &send).await?;

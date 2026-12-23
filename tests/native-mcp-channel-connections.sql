@@ -48,11 +48,10 @@ BEGIN
     ASSERT (SELECT count(*) FROM hoot_native_mcp_live_read('33333333-3333-4333-8333-333333333331','44444444-4444-4444-8444-444444444444','read','55555555-5555-4555-8555-555555555551',true)
             WHERE grant_id='55555555-5555-4555-8555-555555555551' AND credential_ciphertext IS NOT NULL)=1;
     ASSERT hoot_native_mcp_record_read('33333333-3333-4333-8333-333333333331','44444444-4444-4444-8444-444444444444','55555555-5555-4555-8555-555555555551');
-    ASSERT hoot_native_mcp_record_tool('33333333-3333-4333-8333-333333333331','44444444-4444-4444-8444-444444444444','55555555-5555-4555-8555-555555555551',repeat('1',64));
     ASSERT hoot_native_mcp_record_read('33333333-3333-4333-8333-333333333331','44444444-4444-4444-8444-444444444444','55555555-5555-4555-8555-555555555552');
-    -- Recording a grant again keeps its tool hashes.
+    -- Recording a grant again keeps one receipt.
     ASSERT hoot_native_mcp_record_read('33333333-3333-4333-8333-333333333331','44444444-4444-4444-8444-444444444444','55555555-5555-4555-8555-555555555551');
-    ASSERT (SELECT tool_hashes FROM native_mcp_delivery_reads WHERE grant_id='55555555-5555-4555-8555-555555555551')=ARRAY[repeat('1',64)];
+    ASSERT (SELECT count(*) FROM native_mcp_delivery_reads WHERE run_id='33333333-3333-4333-8333-333333333331')=2;
 END;
 $verify$;
 -- Revoking one grant leaves the other live for the same run.

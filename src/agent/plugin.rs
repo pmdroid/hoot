@@ -1112,8 +1112,8 @@ pub(crate) struct Offer {
     skills: skills::Run,
     remote: Mutex<HashMap<String, Arc<remote::Route>>>,
     remote_selected: Mutex<HashSet<String>>,
-    /// Host-recorded (plugin, route) pairs used earlier in the thread.
-    remote_recent: Mutex<Vec<(String, String)>>,
+    /// Names of tools that ran in the thread or this run, newest first.
+    remote_recent: Mutex<Vec<String>>,
     native: Mutex<HashMap<String, Arc<native::Native>>>,
     native_used: std::sync::atomic::AtomicBool,
     native_activity: Mutex<native::Activity>,

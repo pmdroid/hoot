@@ -279,17 +279,34 @@ async fn hosted_mcp_lists_sorts_and_calls_only_reads_of_a_shared_connection(
 
     // A second advertised provider tool is independently usable, routed
     // through the same generic code rather than an provider-specific wrapper.
+    // The question shares no words with it, so the model searches first.
+    let before = p.providers.prompts.lock().unwrap().len();
+    let step = |id: &str, name: &str, args: Value| {
+        let mut step = batch(&[(name, args)]);
+        step["message"]["tool_calls"][0]["id"] = json!(id);
+        step
+    };
     p.providers.choices.lock().unwrap().extend([
-        batch(&[(&fetch, json!({"url":SITE}))]),
+        step("s1", "hoot_find_mcp_tools", json!({"query":"kalender"})),
+        step("s2", "hoot_find_mcp_tools", json!({"query":"web fetch"})),
+        step("s3", &fetch, json!({"url":SITE})),
         smart_reply("The synthetic document confirms the focus behavior."),
     ]);
-    let fetch_run = p
-        .ask(
-            3,
-            "U1",
-            "Use fixture_web_fetch to fetch https://public.example.org/focus.",
-        )
-        .await?;
+    let fetch_run = p.ask(3, "U1", "Und was steht dort genau?").await?;
+    {
+        let requests = p.providers.prompts.lock().unwrap();
+        let requests: Vec<_> = requests[before..]
+            .iter()
+            .filter(|request| request["tools"].is_array())
+            .collect();
+        let offers = |n: usize, name: &str| requests[n]["tools"].to_string().contains(name);
+        // The tool this thread used stays offered. The other one does not.
+        assert!(offers(0, &search) && !offers(0, &fetch));
+        // A search without a match names what can be searched.
+        let empty = requests[1]["messages"].to_string();
+        assert!(empty.contains("searchable_apps") && empty.contains("Fixture Search"));
+        assert!(!offers(1, &fetch) && offers(2, &fetch));
+    }
     {
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 2);

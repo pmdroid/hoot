@@ -670,7 +670,7 @@ where
             .history
             .map(|h| h.remote.as_slice())
             .unwrap_or_default(),
-        input.history.map(|h| h.used.as_slice()).unwrap_or_default(),
+        input.history.map(|h| h.recent_tools()).unwrap_or_default(),
     );
     let past = input
         .history

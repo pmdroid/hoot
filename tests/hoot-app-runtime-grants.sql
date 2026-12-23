@@ -109,18 +109,6 @@ BEGIN
         RAISE EXCEPTION 'only the first DCR attempt may claim the resource';
     END IF;
 
-    IF hoot_native_mcp_record_tool(
-        '00000000-0000-4000-8000-000000000001',
-        '00000000-0000-4000-8000-000000000002',
-        '00000000-0000-4000-8000-000000000003', repeat('f', 64)
-    ) IS DISTINCT FROM false OR cardinality(hoot_native_mcp_recent_tools(
-        '00000000-0000-4000-8000-000000000001',
-        '00000000-0000-4000-8000-000000000002',
-        '00000000-0000-4000-8000-000000000003'
-    )) IS DISTINCT FROM 0 THEN
-        RAISE EXCEPTION 'a missing lease cannot record or retrieve prior tools';
-    END IF;
-
     IF NOT has_column_privilege(current_user,'channel_workspace','scope_revision','UPDATE')
         OR has_column_privilege(current_user,'channel_workspace','channel','UPDATE') THEN
         RAISE EXCEPTION 'the channel workspace row-lock grant has the wrong scope';

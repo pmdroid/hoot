@@ -574,9 +574,6 @@ async fn planned(
     let link = plan.source_link();
     let digest = plan.digest().to_owned();
     let origin = plan.mcp_origin();
-    let route = origin
-        .as_ref()
-        .and_then(|_| super::discovery::route(&call.tool, &plan.preview()["body"]));
     super::resume::attach(&mut plan, call, job).map_err(|_| Failure::Revoked)?;
     let mut data = match broker
         .execute_observed(
@@ -633,21 +630,12 @@ async fn planned(
     let live = recheck(app, job, call, &data, Check::Http).await?;
     if origin.is_some() && data["isError"] != true && data["is_error"] != true {
         let catalog = reads.and_then(|r| r.take_metadata(&call.plugin));
-        for (kind, value) in [("catalog", catalog), ("route", route.map(Value::String))] {
-            if let Some(value) = value
-                && super::discovery::remember(
-                    app,
-                    job,
-                    &call.plugin,
-                    principal.connection(),
-                    kind,
-                    &value,
-                )
+        if let Some(catalog) = catalog
+            && super::discovery::remember(app, job, &call.plugin, principal.connection(), &catalog)
                 .await
                 .is_err()
-            {
-                tracing::warn!(event = "plugin.discovery", reason = "save_failed", kind);
-            }
+        {
+            tracing::warn!(event = "plugin.discovery", reason = "save_failed");
         }
     }
     app.tools.flag_output_limit(call, &live, &mut data);
