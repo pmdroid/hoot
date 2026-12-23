@@ -2,6 +2,21 @@
 
 Hoot runs as one process for one Slack workspace. You need PostgreSQL, a browser-accessible HTTPS origin, and permission to install an internal Slack app. Choose a public internal channel whose readers may see the same provider summaries. You can connect OpenRouter and your first data source after the first login.
 
+## Quick start with `hoot init`
+
+For a small installation, `hoot init` walks through the steps below in the terminal. You need the executable, a PostgreSQL database with one role that owns it, and an HTTPS address for the dashboard, from a reverse proxy, a tunnel or your own certificate.
+
+```sh
+hoot init
+set -a; . ./hoot.env; set +a
+hoot check
+hoot serve
+```
+
+The wizard applies the migrations with that one role, generates the encryption key, and prints a link that creates the Slack app from a ready manifest with the redirect URL, Socket Mode, bot scopes, events and interactivity set. It asks for the bot token, the app-level token and the client ID and secret, looks up the workspace, bot user and app IDs with `auth.test` and `bots.info`, and writes `hoot.env` readable only by your user. It never overwrites an existing file unless you pass `--force`; `--out PATH` writes elsewhere, for example for a systemd `EnvironmentFile=`. Back up `HOOT_ENCRYPTION_KEY` apart from the database.
+
+One role is simpler but gives the running service the right to change the schema. For a hardened installation, use the separate roles and grants in section 2 instead.
+
 ## 1. Get the executable
 
 Use the release executable for your platform, or build from the repository with stable Rust, a C toolchain, Make, Bun 1.3.14, Node.js 22.12 or later and npm. Use that exact Bun version, because the reviewed plugin bundle digests depend on it. Install system CA certificates for outbound HTTPS.
