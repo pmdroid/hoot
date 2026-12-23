@@ -114,9 +114,6 @@ GRANT EXECUTE ON FUNCTION mcp_skill_snapshots_current(), mcp_tool_catalog_approv
     hoot_native_mcp_record_read(uuid, uuid, uuid),
     hoot_native_mcp_delivery_read(uuid, uuid),
     hoot_configured_mcp_origins(text, bigint) TO hoot_app;
--- Optional: keep one previously used, still-authorized tool in discovery.
-GRANT EXECUTE ON FUNCTION hoot_native_mcp_record_tool(uuid, uuid, uuid, text),
-    hoot_native_mcp_recent_tools(uuid, uuid, uuid) TO hoot_app;
 ```
 
 Keep the runtime role separate from the schema owner. Do not give `hoot_app` direct access to `native_mcp_run_reads` or `native_mcp_delivery_reads`: host functions enforce the current run and lease before reading or recording those receipts.
@@ -890,20 +887,17 @@ The listener keeps one PostgreSQL connection per process, outside the pool of at
 
 Notifications need a session-level connection. A transaction-pooling proxy, such as PgBouncer in transaction mode, accepts `LISTEN` and then delivers nothing. Every 30 seconds Hoot sends a notification through the pool and expects it at the listener within 5 seconds. Until the first one arrives, and whenever the listener is disconnected or stops hearing them, workers poll every 400 ms as before and the listener reconnects with a backoff of up to 30 seconds. After reconnecting, one claim pass covers the notifications it missed. Check `queue.listen` in the logs: `outcome="listening"` means wake-ups work, and a lasting `outcome="polling" reason="probe_timeout"` means `DATABASE_URL` goes through a proxy that cannot deliver them.
 
-## Native MCP follow-up tool suggestions
+## How Hoot picks MCP tools
 
-Hoot keeps up to three hashes of tools used per authorized native read
-run. A follow-up keeps up to four slots inside the existing discovery limit for
-prior tools: native reads from the same requester and exact reviewed connection,
-and installed MCP routes that the host recorded in the same thread. Hoot only
-uses a confirmed, retained turn; forgetting it, revoking its grant, changing the
-scope, or rotating the connection removes the suggestion. The tool still has to
-pass the current run's full read checks. The hint cannot execute the tool by itself.
+A request carries at most eight tools of connected MCP servers. Hoot fills these
+places in this order: tools the model found with `hoot_find_mcp_tools`, up to
+four tools that already ran in the thread or the current run, and then tools
+whose name or description shares words with the question. The search covers every
+server the channel shares, installed or hosted.
 
-The runtime grant block above includes the two optional function privileges for
-this hint. Omit or revoke those two privileges on the runtime role to keep
-ordinary BM25 discovery only. Do not grant additional direct table access for this
-feature.
+The names of earlier tools come from the thread's stored conversation, so they
+disappear with it. A tool must still be offered in the current run and pass its
+full checks.
 
 ## Native MCP channel writes
 

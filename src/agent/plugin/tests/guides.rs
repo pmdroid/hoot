@@ -546,16 +546,11 @@ async fn cached_schemas_require_the_same_connection_and_dispatcher_grant() -> Re
             )
             .run();
         let host = Host::new(live);
-        // A route that ran earlier in the thread, as the host recorded it.
-        let used = [
-            (
-                "other".to_owned(),
-                "example_call → Gmail.SendEmail".to_owned(),
-            ),
-            (
-                "example".to_owned(),
-                "example_call → Gmail.SendEmail".to_owned(),
-            ),
+        // The thread's stored calls name the tool, and one this run never had.
+        let digest = format!("{:x}", Sha256::digest("example/Gmail.SendEmail"));
+        let used = vec![
+            "mcp_other_gmail_sendemail".to_owned(),
+            format!("mcp_example_gmail_sendemail_{}", &digest[..10]),
         ];
         let _refresh = remote::Refresh::new(
             server.clone(),
@@ -563,7 +558,7 @@ async fn cached_schemas_require_the_same_connection_and_dispatcher_grant() -> Re
             Some(Dispatch::Fake(host.clone())),
             Default::default(),
             &cached,
-            &used,
+            used,
         );
         assert!(server.tool_defs(None).await.unwrap().is_empty());
         // The follow-up shares no words with the tool, yet keeps it offered.
@@ -706,7 +701,7 @@ async fn rig_retrieves_bounded_matches_from_all_pages() -> Result<()> {
         Some(dispatch),
         reads,
         &[],
-        &[],
+        Vec::new(),
     );
     let count = server
         .toolset()

@@ -13,8 +13,6 @@ pub(crate) struct Initial {
     project: Option<Value>,
     discovery: Option<Value>,
     pub(crate) remote: Vec<(String, String, Value)>,
-    /// Host-recorded MCP routes that ran earlier in this thread.
-    pub(crate) used: Vec<(String, String)>,
     gap: bool,
     pub(super) missing: bool,
     count: usize,
@@ -30,14 +28,13 @@ pub(super) async fn initial(app: &App, job: &Job) -> Result<Arc<Initial>> {
     }
     let page = queue::history::read(app, job, None, 50, Some(summary::FORMAT)).await?;
     context.project = page.project;
-    context.discovery =
-        match discovery::context(app, job, &mut context.remote, &mut context.used).await {
-            Ok(data) => data,
-            Err(_) => {
-                tracing::warn!(event = "plugin.discovery", reason = "cache_unavailable");
-                None
-            }
-        };
+    context.discovery = match discovery::context(app, job, &mut context.remote).await {
+        Ok(data) => data,
+        Err(_) => {
+            tracing::warn!(event = "plugin.discovery", reason = "cache_unavailable");
+            None
+        }
+    };
     let mut root = page.root;
     let mut through = 0;
     context.gap = page.gap;
@@ -132,6 +129,22 @@ impl Initial {
         let messages: Vec<_> = self.history[first..].iter().flat_map(pair).collect();
         let boundaries: Vec<_> = (0..=n - first).map(|i| 2 * i).collect();
         first + history::recent_start(&messages, &boundaries, self.count, tokens)
+    }
+
+    /// Names of the tools the thread's stored calls used, newest first.
+    pub(crate) fn recent_tools(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for message in self.tools.iter().rev().flat_map(|turn| turn.iter().rev()) {
+            if let Message::Assistant(turn) = message {
+                for call in turn.tool_calls() {
+                    let name = call.function.name.as_str();
+                    if !names.iter().any(|known| known == name) {
+                        names.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        names
     }
 
     /// Earlier turns as one Rig conversation. Questions and answers come

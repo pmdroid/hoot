@@ -9,7 +9,6 @@ use crate::{
 pub(super) struct Native {
     pub(super) display: String,
     pub(super) name: String,
-    pub(super) recent_priority: Option<usize>,
     pub(super) document: remote::rank::Document,
     shape: schema::Shape,
     parameters: Value,
@@ -22,12 +21,11 @@ pub(super) struct Native {
 
 #[cfg(test)]
 impl Native {
-    pub(super) fn fixture(display: &str, name: &str, recent_priority: Option<usize>) -> Self {
+    pub(super) fn fixture(display: &str, name: &str) -> Self {
         let parameters = json!({"type":"object","properties":{},"additionalProperties":false});
         Self {
             display: display.into(),
             name: name.into(),
-            recent_priority,
             document: remote::rank::Document::new(display, name, "Search the web"),
             shape: schema::Shape::compile(&parameters).unwrap(),
             parameters,
@@ -108,15 +106,10 @@ impl Offer {
         else {
             return;
         };
-        let mut connections = Vec::with_capacity(offered.len());
-        for offered in offered {
-            let recent = native_mcp_channel::recent_tools(&run.0, &run.1, &offered.scope).await;
-            connections.push((offered, recent));
-        }
         let Ok(mut native) = self.native.lock() else {
             return;
         };
-        for (offered, recent) in connections {
+        for offered in offered {
             let native_mcp_channel::Offered {
                 scope,
                 display,
@@ -149,13 +142,11 @@ impl Offer {
                     );
                     continue;
                 }
-                let hint = native_mcp_channel::tool_hint(&tool.name);
                 let document = remote::rank::Document::new(&display, &tool.name, &tool.description);
                 native.insert(
                     key,
                     Arc::new(Native {
                         display: display.clone(),
-                        recent_priority: recent.iter().position(|candidate| candidate == &hint),
                         pin: tool.pin(),
                         name: tool.name,
                         document,
@@ -260,10 +251,6 @@ impl Offer {
                         )
                         .await
                         .ok();
-                        if result.is_some() {
-                            native_mcp_channel::record_tool_hint(&run, &route.scope, &route.name)
-                                .await;
-                        }
                         let evidence = native_evidence(result);
                         if let Ok(mut activity) = offer.native_activity.lock() {
                             activity.record(&route.name, &evidence);
