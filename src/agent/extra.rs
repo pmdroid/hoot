@@ -78,24 +78,24 @@ impl Context {
         }
         if let Action::RepoSearch(query) = action {
             return Ok(ToolOutput::text(
-                github_cache::run(
+                Box::pin(github_cache::run(
                     app,
                     job,
                     self.github_repository.as_ref(),
                     github_cache::Read::Search(query),
-                )
+                ))
                 .await
                 .to_string(),
             ));
         }
         if let Action::RepoFile(query) = action {
             return Ok(ToolOutput::text(
-                github_cache::run(
+                Box::pin(github_cache::run(
                     app,
                     job,
                     self.github_repository.as_ref(),
                     github_cache::Read::File(query),
-                )
+                ))
                 .await
                 .to_string(),
             ));
