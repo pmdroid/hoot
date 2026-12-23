@@ -443,11 +443,15 @@ impl Budget {
         } else {
             ArtifactStep::Create
         };
-        for message in current_turn(&body["messages"]) {
+        let turn = current_turn(&body["messages"]);
+        for message in turn {
             if message["role"] != "assistant" {
                 continue;
             }
             for call in message["tool_calls"].as_array().into_iter().flatten() {
+                if repair::skipped(turn, &call["id"]) {
+                    continue;
+                }
                 match call["function"]["name"].as_str() {
                     Some(ARTIFACT_REVISE) => next = ArtifactStep::Create,
                     Some(ARTIFACT_CREATE) => next = ArtifactStep::Render,
@@ -472,6 +476,11 @@ impl Budget {
             ARTIFACT_RENDER => Some(ArtifactStep::Render),
             _ => None,
         }
+    }
+
+    /// The host's answer to a call of a refused batch, which must not run.
+    pub(crate) fn refusal(&self, id: &str) -> Option<String> {
+        self.state.lock().unwrap().ledger.refusal(id)
     }
 
     pub fn record(&self, name: &str, result: String) {
@@ -808,16 +817,6 @@ impl Budget {
         F: Fn(Value) -> M,
         M: Future<Output = Result<Value, Failure>>,
     {
-        if !final_round
-            && !self
-                .state
-                .lock()
-                .unwrap()
-                .ledger
-                .matches_history(&body["messages"])
-        {
-            return Err(Failure::Model);
-        }
         let targets = self.targets();
         let answer = final_round || !self.tools;
         let cap = self
@@ -883,7 +882,7 @@ impl Budget {
         }
 
         let stats = &self.stats;
-        let mut turn = None;
+        let turn = stats.round(&offered);
         let mut attempt = 1;
         let mut retrying_timeout = false;
         let mut length_retry: Option<LengthRetry> = None;
@@ -943,7 +942,7 @@ impl Budget {
                 })?;
             let call = Call {
                 model: model.clone(),
-                turn: *turn.get_or_insert_with(|| stats.round(&offered)),
+                turn,
                 offered: if answer_retry { 0 } else { offered.len() },
                 phase,
                 output_cap: grant.output,
@@ -1034,14 +1033,15 @@ impl Budget {
                     else {
                         return Ok(repair::Decision::Dispatch);
                     };
-                    let decision = state.ledger.prepare(
-                        batch,
-                        &offered,
-                        check,
-                        &mut body["messages"],
-                        self.limits,
-                    )?;
+                    let decision = state.ledger.prepare(batch, &offered, check, self.limits)?;
                     state.batches += 1;
+                    if matches!(decision, repair::Decision::Refuse(_)) {
+                        // Assistant prose, reasoning and provider metadata can
+                        // repeat the refused arguments. Rig gets the calls only.
+                        let calls = data["choices"][0]["message"]["tool_calls"].take();
+                        data["choices"][0]["message"] =
+                            json!({"role":"assistant","content":null,"tool_calls":calls});
+                    }
                     Ok(decision)
                 }) {
                     Ok(repair::Decision::Dispatch) => {
@@ -1051,34 +1051,25 @@ impl Budget {
                         }
                         return Ok(data);
                     }
-                    Ok(repair::Decision::Reuse) => {
-                        call.log(
-                            attempt,
-                            start,
-                            "skipped",
-                            Some("repeated_read"),
-                            Some(&data),
-                            (None, None),
-                        );
-                        turn = None;
-                        attempt = 1;
-                        length_retry = None;
-                        continue;
+                    // Rig answers each call with the host's reason instead of
+                    // running it, and asks the model again.
+                    Ok(repair::Decision::Refuse(None)) => {
+                        let reason = Some("repeated_read");
+                        call.log(attempt, start, "skipped", reason, Some(&data), (None, None));
+                        return Ok(data);
                     }
-                    Ok(repair::Decision::Retry(r)) => {
+                    Ok(repair::Decision::Refuse(Some(r))) => {
+                        let tool = (r.tool.as_deref(), r.cause);
                         call.log(
                             attempt,
                             start,
                             "rejected",
                             Some(r.reason),
                             Some(&data),
-                            (r.tool.as_deref(), r.cause),
+                            tool,
                         );
                         stats.invalid();
-                        turn = None;
-                        attempt = 1;
-                        length_retry = None;
-                        continue;
+                        return Ok(data);
                     }
                     Err(r) => {
                         let tool = r
@@ -1747,10 +1738,7 @@ fn replayed(limits: Limits, body: &Value) -> Budget {
             let effect = |_: &str, _: &str| Some(agent::Effect::Read);
             let mut batch = batch.clone();
             let offered = ["ci_read_job"];
-            let decision =
-                state
-                    .ledger
-                    .prepare(&mut batch, &offered, &effect, &mut json!([]), limits);
+            let decision = state.ledger.prepare(&mut batch, &offered, &effect, limits);
             assert!(matches!(decision, Ok(repair::Decision::Dispatch)));
         }
     }
@@ -1798,42 +1786,6 @@ async fn token_pressure_below_the_byte_ceiling_compacts_before_transmission() {
     for kept in ["job-0", "src/budget.rs:311", "2 of 3 shards", "[truncated]"] {
         assert!(text.contains(kept), "{kept}");
     }
-    // Rig's history and the ledger are untouched by wire compaction.
-    assert!(
-        budget
-            .state
-            .lock()
-            .unwrap()
-            .ledger
-            .matches_history(&body["messages"])
-    );
-    assert!(
-        budget
-            .state
-            .lock()
-            .unwrap()
-            .ledger
-            .matches_history(&sent["messages"])
-    );
-
-    // Fabricated or reordered results fail ledger validation unsent.
-    let mut forged = body.clone();
-    let messages = forged["messages"].as_array_mut().unwrap();
-    let mut fake = messages[2].clone();
-    fake["tool_calls"][0]["id"] = json!("call-forged");
-    messages.insert(4, fake);
-    messages.insert(
-        5,
-        json!({"role":"tool","tool_call_id":"call-forged","content":"{}"}),
-    );
-    let mut reordered = body.clone();
-    reordered["messages"].as_array_mut().unwrap()[2..6].rotate_left(2);
-    for bad in [forged, reordered] {
-        let budget = replayed(limits, &body);
-        let (sent, result) = wire(&budget, bad, false, usage.clone(), "stop").await;
-        assert!(sent.is_none() && result.is_err());
-    }
-
     // When compaction cannot fit, the turn ends in synthesis without a
     // request and without spending one.
     let budget = replayed(limits, &body);
@@ -1852,14 +1804,13 @@ async fn resumed_runs_cannot_replay_writes_and_revoked_evidence_is_never_summari
         vec![json!({"id":id,"type":"function","function":{"name":"write","arguments":"{}"}})]
     };
     let stage = |_: &str, _: &str| Some(agent::Effect::Stage);
-    let mut history = json!([]);
-    let mut prepare = |budget: &Budget, id| {
+    let prepare = |budget: &Budget, id| {
         budget
             .state
             .lock()
             .unwrap()
             .ledger
-            .prepare(&mut write(id), &["write"], &stage, &mut history, quick)
+            .prepare(&mut write(id), &["write"], &stage, quick)
             .map(|_| ())
             .map_err(|r| r.reason)
     };

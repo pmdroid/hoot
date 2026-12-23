@@ -1,27 +1,13 @@
 use super::*;
 use agent::Effect;
-use sha2::{Digest, Sha256};
-use std::collections::HashSet;
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Turn {
-    offered: HashSet<String>,
-    calls: Vec<[u8; 32]>,
-}
-
-fn fingerprint(call: &Value) -> Option<[u8; 32]> {
-    let f = &call["function"];
-    let args: Value = serde_json::from_str(f["arguments"].as_str()?).ok()?;
-    let fields = (&call["id"], &call["type"], &f["name"], args);
-    Some(Sha256::digest(serde_json::to_vec(&fields).ok()?).into())
-}
+use std::collections::{HashMap, HashSet};
 
 pub(super) const MAX_REPAIRS: usize = 2;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Ledger {
     pub(super) calls: usize,
-    bounded: std::collections::HashMap<String, usize>,
+    bounded: HashMap<String, usize>,
     ids: HashSet<String>,
     reads: HashSet<(String, Value)>,
     effects: HashSet<Effect>,
@@ -30,13 +16,16 @@ pub(super) struct Ledger {
     repairs: usize,
     pub provider_reads: usize,
     pub local_calls: usize,
-    turns: Vec<Turn>,
+    /// What Rig tells the model for each call of a refused batch.
+    #[serde(skip)]
+    refused: HashMap<String, String>,
 }
 
 pub(super) enum Decision {
     Dispatch,
-    Retry(Rejection),
-    Reuse,
+    /// Nothing runs. The model corrects the batch when there is a rejection,
+    /// and otherwise already has every result.
+    Refuse(Option<Rejection>),
 }
 
 impl Ledger {
@@ -49,30 +38,9 @@ impl Ledger {
         (self.provider_reads + self.local_calls, search)
     }
 
-    // Only dispatched batches enter Rig history. Repair feedback and reuse
-    // are local to one exchange and their IDs remain spent.
-    pub(super) fn matches_history(&self, messages: &Value) -> bool {
-        let mut turns = self.turns.iter();
-        for message in super::budget::current_turn(messages) {
-            let Some(batch) = message["tool_calls"].as_array().filter(|b| !b.is_empty()) else {
-                continue;
-            };
-            let Some(turn) = turns.next() else {
-                return false;
-            };
-            if message["role"] != "assistant"
-                || batch.len() != turn.calls.len()
-                || !batch.iter().zip(&turn.calls).all(|(call, digest)| {
-                    call["function"]["name"]
-                        .as_str()
-                        .is_some_and(|n| turn.offered.contains(n))
-                        && fingerprint(call).as_ref() == Some(digest)
-                })
-            {
-                return false;
-            }
-        }
-        turns.next().is_none()
+    /// The host's answer to a call that must not run.
+    pub(super) fn refusal(&mut self, id: &str) -> Option<String> {
+        self.refused.remove(id)
     }
 
     // IDs and call slots are spent even when nothing runs. Only a wholly
@@ -82,7 +50,6 @@ impl Ledger {
         batch: &mut Vec<Value>,
         offered: &[&str],
         check: &dyn Fn(&str, &str) -> Option<Effect>,
-        messages: &mut Value,
         limits: Limits,
     ) -> Result<Decision, Rejection> {
         // A model must receive the advisory review before it can propose
@@ -212,14 +179,14 @@ impl Ledger {
                 return Err(rejection);
             }
             self.repairs += 1;
-            feedback(messages, batch, causes)?;
-            return Ok(Decision::Retry(rejection));
+            self.refuse(batch, causes);
+            return Ok(Decision::Refuse(Some(rejection)));
         }
         // Rig already carries completed results. Never send a cached result
         // through a separate path that could bypass the live scope check.
         if fresh.is_empty() {
-            feedback(messages, batch, causes)?;
-            return Ok(Decision::Reuse);
+            self.refuse(batch, causes);
+            return Ok(Decision::Refuse(None));
         }
         for (name, used, max) in [
             ("provider_reads", provider_reads, limits.reads),
@@ -233,55 +200,47 @@ impl Ledger {
         self.provider_reads = provider_reads;
         self.local_calls = local_calls;
         self.unclassified_local_effect = unclassified_local_effect;
-        self.turns.push(Turn {
-            offered: offered.iter().map(|n| (*n).to_owned()).collect(),
-            calls: fresh
-                .iter()
-                .map(fingerprint)
-                .collect::<Option<_>>()
-                .ok_or_else(|| refuse("malformed_call"))?,
-        });
         self.reads.extend(reads);
         self.effects.extend(effects);
         *batch = fresh;
         Ok(Decision::Dispatch)
     }
+
+    /// Keep the host's answers for Rig, and strip the arguments, so neither
+    /// the conversation nor a later request repeats what was refused.
+    fn refuse(&mut self, batch: &mut [Value], causes: Vec<Option<&'static str>>) {
+        let reuse = causes.iter().all(Option::is_none);
+        for (call, cause) in batch.iter_mut().zip(causes) {
+            let id = call["id"].as_str().unwrap_or_default().to_owned();
+            let name = call["function"]["name"].take();
+            let answer = match cause {
+                Some(code) => {
+                    json!({"error":"invalid_arguments","tool":name,"reason":code,"hint":agent::argument_hint(code),
+                    "batch_skipped":true,"retry":"Correct the batch with new call IDs. Nothing ran."})
+                }
+                None if reuse => {
+                    json!({"status":"already_read","hint":"Use the earlier result in this conversation. No new lookup ran."})
+                }
+                None => {
+                    json!({"error":"batch_skipped","hint":"Nothing ran. Resubmit needed calls with new IDs."})
+                }
+            };
+            *call = json!({"type":"function","id":id,"function":{"name":name,"arguments":"{}"}});
+            self.refused.insert(id, answer.to_string());
+        }
+    }
 }
 
-fn feedback(
-    messages: &mut Value,
-    batch: &[Value],
-    causes: Vec<Option<&'static str>>,
-) -> Result<(), Rejection> {
-    let history = messages
-        .as_array_mut()
-        .ok_or_else(|| refuse("malformed_call"))?;
-    // Rebuild both sides from an allowlist. Even assistant prose, reasoning
-    // and provider metadata can contain the rejected arguments.
-    let reuse = causes.iter().all(Option::is_none);
-    let mut calls = Vec::new();
-    let mut results = Vec::new();
-    for (call, cause) in batch.iter().zip(causes) {
-        let id = &call["id"];
-        let name = &call["function"]["name"];
-        calls.push(json!({"type":"function","id":id,"function":{"name":name,"arguments":"{}"}}));
-        let content = match cause {
-            Some(code) => {
-                json!({"error":"invalid_arguments","tool":name,"reason":code,"hint":agent::argument_hint(code),
-                "batch_skipped":true,"retry":"Correct the batch with new call IDs. Nothing ran."})
-            }
-            None if reuse => {
-                json!({"status":"already_read","hint":"Use the earlier result in this conversation. No new lookup ran."})
-            }
-            None => {
-                json!({"error":"batch_skipped","hint":"Nothing ran. Resubmit needed calls with new IDs."})
-            }
-        };
-        results.push(json!({"role":"tool","tool_call_id":id,"content":content.to_string()}));
-    }
-    history.push(json!({"role":"assistant","content":null,"tool_calls":calls}));
-    history.extend(results);
-    Ok(())
+/// Calls of a skipped batch stay in the conversation but never ran.
+pub(super) fn skipped(messages: &[Value], id: &Value) -> bool {
+    messages.iter().any(|m| {
+        m["role"] == "tool"
+            && &m["tool_call_id"] == id
+            && m["content"]
+                .as_str()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .is_some_and(|v| v["batch_skipped"] == true || v["error"] == "batch_skipped")
+    })
 }
 
 #[cfg(test)]
@@ -289,42 +248,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn history_is_bound_to_the_original_batch_even_after_the_offer_changes() {
+    fn a_refused_batch_loses_its_arguments_and_answers_each_call_once() {
         let mut ledger = Ledger::default();
-        let mut messages = json!([]);
-        let check = |_: &str, _: &str| Some(Effect::Read);
+        let check = |name: &str, _: &str| (name == "good").then_some(Effect::Read);
         let limits = crate::limits::Policy::default().resolve("quick");
-        for (id, name) in [("a", agent::LOAD_SKILL), ("b", "selected")] {
-            let mut batch =
-                vec![json!({"id":id,"type":"function","function":{"name":name,"arguments":"{}"}})];
-            assert!(matches!(
-                ledger.prepare(&mut batch, &[name], &check, &mut messages, limits),
-                Ok(Decision::Dispatch)
-            ));
-            messages
-                .as_array_mut()
-                .unwrap()
-                .push(json!({"role":"assistant","tool_calls":batch}));
-            assert!(ledger.matches_history(&messages));
+        let call = |id: &str, name: &str| json!({"id":id,"type":"function","extra_content":"PLANTED","function":{"name":name,"arguments":r#"{"a":"PLANTED"}"#}});
+        let mut batch = vec![call("a", "good"), call("b", "bad")];
+        assert!(matches!(
+            ledger.prepare(&mut batch, &["good", "bad"], &check, limits),
+            Ok(Decision::Refuse(Some(_)))
+        ));
+        assert!(!json!(batch).to_string().contains("PLANTED"));
+        assert_eq!(batch[1]["function"]["name"], "bad");
+        let answers = ["a", "b"].map(|id| ledger.refusal(id).unwrap());
+        assert!(answers[0].contains("batch_skipped"));
+        assert!(answers[1].contains("invalid_arguments"));
+        assert!(ledger.refusal("a").is_none());
+        for (id, answer) in ["a", "b"].iter().zip(answers) {
+            let messages = [json!({"role":"tool","tool_call_id":id,"content":answer})];
+            assert!(skipped(&messages, &json!(id)));
+            assert!(!skipped(&messages, &json!("c")));
         }
-        let mut stale = messages[0]["tool_calls"].as_array().unwrap().clone();
-        assert!(
-            ledger
-                .prepare(
-                    &mut stale,
-                    &[agent::LOAD_SKILL],
-                    &check,
-                    &mut messages,
-                    limits
-                )
-                .is_err()
-        );
-        for (key, value) in [("name", "selected"), ("arguments", r#"{"changed":true}"#)] {
-            let mut altered = messages.clone();
-            altered[0]["tool_calls"][0]["function"][key] = json!(value);
-            assert!(!ledger.matches_history(&altered));
-        }
-        assert!(!ledger.matches_history(&json!([messages[1]])));
+        assert_eq!(ledger.dispatched().0, 0);
     }
 
     #[test]
@@ -346,7 +291,6 @@ mod tests {
             ("memory_write", load),
         ] {
             let mut ledger = Ledger::default();
-            let mut messages = json!([]);
             let mut parallel = vec![call("a", first), call("b", second)];
             assert!(
                 ledger
@@ -354,7 +298,6 @@ mod tests {
                         &mut parallel,
                         &[load, write, "memory_write"],
                         &check,
-                        &mut messages,
                         limits
                     )
                     .is_err()
@@ -364,7 +307,6 @@ mod tests {
                     &mut vec![call("c", first)],
                     &[load, write, "memory_write"],
                     &check,
-                    &mut messages,
                     limits
                 ),
                 Ok(Decision::Dispatch)
@@ -375,7 +317,6 @@ mod tests {
                         &mut vec![call("d", second)],
                         &[load, write, "memory_write"],
                         &check,
-                        &mut messages,
                         limits
                     )
                     .is_err()
@@ -386,7 +327,6 @@ mod tests {
     #[test]
     fn repairs_and_repeats_charge_their_own_budget() {
         let mut ledger = Ledger::default();
-        let mut messages = json!([]);
         let call = |id: usize, name: &str| json!({"id":format!("call-{id}"),"type":"function","function":{"name":name,"arguments":"{}"}});
         let limits = crate::limits::Policy::default().resolve("quick");
         let offered = ["read", "guide"];
@@ -397,22 +337,18 @@ mod tests {
         };
         let mut invalid = vec![call(0, "read"), call(1, "guide")];
         assert!(matches!(
-            ledger.prepare(&mut invalid, &offered, &|_, _| None, &mut messages, limits),
-            Ok(Decision::Retry(_))
+            ledger.prepare(&mut invalid, &offered, &|_, _| None, limits),
+            Ok(Decision::Refuse(Some(_)))
         ));
         assert_eq!((ledger.calls, ledger.local_calls), (2, 0));
         let mut batch = vec![call(2, "guide"), call(3, "guide")];
         assert!(matches!(
-            ledger.prepare(&mut batch, &offered, &check, &mut messages, limits),
+            ledger.prepare(&mut batch, &offered, &check, limits),
             Ok(Decision::Dispatch)
         ));
         assert_eq!(batch.len(), 2);
         let mut over = vec![call(4, "read"), call(5, "guide")];
-        assert!(
-            ledger
-                .prepare(&mut over, &offered, &check, &mut messages, limits)
-                .is_err()
-        );
+        assert!(ledger.prepare(&mut over, &offered, &check, limits).is_err());
         assert_eq!(
             (ledger.calls, ledger.local_calls, ledger.provider_reads),
             (6, 2, 0)

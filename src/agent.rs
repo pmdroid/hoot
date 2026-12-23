@@ -112,7 +112,7 @@ use probe::Recent;
 use std::sync::{Arc, OnceLock};
 
 use rig_agent::{
-    agent::{AgentHook, HookContext, OutcomeAction, OutcomeEvent},
+    agent::{AgentHook, DispatchAction, DispatchEvent, HookContext, OutcomeAction, OutcomeEvent},
     completion::ToolAnnotations,
     tool::{Tool, ToolContext, ToolOutput},
 };
@@ -247,55 +247,69 @@ pub(crate) fn memory_write_tool(name: &str) -> bool {
     matches!(name, "memory_write" | "memory_append" | "memory_edit")
 }
 
-// Rig normally lets the model recover from tool errors. A failed or denied
-// read must end this investigation without sending the error back for repair.
-struct StopOnToolFailure(Arc<openrouter::Budget>, Shared);
+/// Answers each call of a refused batch with the host's reason instead of
+/// running it. Registered first, so that no other hook counts such a call.
+struct Refuse(Arc<openrouter::Budget>);
 
-impl AgentHook for StopOnToolFailure {
-    async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        if let Some(name) = event.tool_name() {
-            let Some(result) = event.tool_result().filter(|r| r.is_success()) else {
-                return OutcomeAction::stop("Tool unavailable");
-            };
-            if memory::owned(name) {
-                if memory_write_tool(name)
-                    && let Ok(v) = serde_json::from_str::<Value>(&result.output().render())
-                {
-                    let mut notes = self.1.lock().unwrap();
-                    if v["saved"] == true || v["deleted"] == true {
-                        notes.memory_saved = true;
-                    } else if v["status"] != "draft" {
-                        // A draft is neither: Hoot shows it for approval.
-                        notes.memory_failed = true;
-                    }
-                }
-            } else if name != LOAD_SKILL && name != plugin::LOAD_IMPORTED_SKILL {
-                self.0.record(name, result.output().render());
-            }
-        }
-        OutcomeAction::proceed()
+impl AgentHook for Refuse {
+    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
+        event
+            .call_id
+            .and_then(|id| self.0.refusal(&id.wire()))
+            .map_or_else(DispatchAction::proceed, DispatchAction::skip)
     }
 }
 
-/// Marks the attempt before a tool runs, including one that later fails or
-/// is cut off. The queue reads the mark to decide whether the attempt can be
-/// repeated without repeating a write, a prompt or a saved note. Loading a
-/// guide only adds text to the conversation, so it leaves no mark.
-struct Acted(Arc<std::sync::atomic::AtomicBool>);
+/// A read that failed or was denied ends the investigation: Rig would
+/// otherwise send the error back for repair. Registered last, because a stop
+/// hides the outcome from later hooks.
+struct Guard {
+    budget: Arc<openrouter::Budget>,
+    notes: Shared,
+    /// Marks the attempt before a tool runs, including one that later fails or
+    /// is cut off. The queue reads the mark to decide whether the attempt can
+    /// be repeated without repeating a write, a prompt or a saved note.
+    acted: Arc<std::sync::atomic::AtomicBool>,
+}
 
-impl AgentHook for Acted {
-    async fn on_dispatch(
-        &self,
-        _: &HookContext,
-        event: rig_agent::agent::DispatchEvent<'_>,
-    ) -> rig_agent::agent::DispatchAction {
-        if event
-            .tool_name()
-            .is_some_and(|name| name != LOAD_SKILL && name != plugin::LOAD_IMPORTED_SKILL)
-        {
-            self.0.store(true, std::sync::atomic::Ordering::Release);
+/// Loading a guide only adds text to the conversation.
+fn guide(name: &str) -> bool {
+    name == LOAD_SKILL || name == plugin::LOAD_IMPORTED_SKILL
+}
+
+impl AgentHook for Guard {
+    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
+        if event.tool_name().is_some_and(|name| !guide(name)) {
+            self.acted.store(true, std::sync::atomic::Ordering::Release);
         }
-        rig_agent::agent::DispatchAction::Proceed
+        DispatchAction::proceed()
+    }
+
+    async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
+        let Some(name) = event.tool_name() else {
+            return OutcomeAction::proceed();
+        };
+        let result = match event.tool_result() {
+            Some(result) if result.is_success() => result,
+            Some(result) if result.is_skipped() => return OutcomeAction::proceed(),
+            _ => return OutcomeAction::stop("Tool unavailable"),
+        };
+        if memory::owned(name) {
+            if memory_write_tool(name)
+                && let Ok(v) = serde_json::from_str::<Value>(&result.output().render())
+            {
+                let mut notes = self.notes.lock().unwrap();
+                if v["saved"] == true || v["deleted"] == true {
+                    notes.memory_saved = true;
+                } else if v["status"] != "draft" {
+                    // A draft is neither: Hoot shows it for approval.
+                    notes.memory_failed = true;
+                }
+            }
+        } else if !guide(name) {
+            self.budget.record(name, result.output().render());
+        }
+        OutcomeAction::proceed()
     }
 }
 
@@ -675,6 +689,7 @@ where
         }
         None => agent.prompt(question.clone()).history(past),
     }
+    .add_hook(Refuse(budget.clone()))
     .add_hook(remote)
     .add_hook(
         pause::Pause::new(notes.clone(), select)
@@ -685,8 +700,11 @@ where
         failure: failure.clone(),
         started: Default::default(),
     })
-    .add_hook(StopOnToolFailure(budget.clone(), notes.clone()))
-    .add_hook(Acted(acted))
+    .add_hook(Guard {
+        budget: budget.clone(),
+        notes: notes.clone(),
+        acted,
+    })
     .max_turns(if tools { input.limits.attempts } else { 1 })
     .tool_concurrency(1)
     .max_invalid_tool_call_retries(0)

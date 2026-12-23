@@ -627,7 +627,7 @@ journalctl -u hoot --since today -o cat --grep 'event="provider.request".*reason
 journalctl -u hoot --since today -o cat --grep 'event="(connection|oauth|credential)\.[a-z]+" outcome="error"'
 ```
 
-Hoot skips the entire batch if an offered tool has invalid arguments. It can ask for corrections twice per run within the existing request, time and cost limits. Each skipped call still consumes a call slot. The model receives fixed hints paired with the original call IDs and must use fresh IDs. A later `tool.correction` means the model returned an acceptable reply. Check `tool.call` to see which operations actually ran. After two unsuccessful repairs, `model.synthesis` reports `repair_limit` and Hoot asks for a text answer with tools disabled.
+Hoot skips the entire batch if an offered tool has invalid arguments. It can ask for corrections twice per run within the existing request, time and cost limits. Each skipped call still consumes a call slot. Rig answers each skipped call with a fixed hint in the normal conversation, without the refused arguments, and the model must use fresh IDs. A later `tool.correction` means the model returned an acceptable reply. Check `tool.call` to see which operations actually ran. After two unsuccessful repairs, `model.synthesis` reports `repair_limit` and Hoot asks for a text answer with tools disabled.
 
 Hoot uses existing evidence for identical reads and checks current access before sending it. Reused IDs and repeated draft attempts stop tool use. A correction cannot approve a draft. Authorization and provider failures never trigger argument repair.
 
