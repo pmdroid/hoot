@@ -308,9 +308,7 @@ async fn channel_memory_turns_stay_in_the_thread_after_an_edit(db: PgPool) -> Re
     {
         let prompts = p.providers.prompts.lock().unwrap();
         let request = prompts.last().unwrap();
-        let input = super::asked(request);
-        assert_eq!(input["current_speaker"], "U2");
-        assert_eq!(input["untrusted_slack_thread"]["root"]["author"], "U1");
+        assert!(super::asked(request).starts_with("U2 at "));
         assert_eq!(
             super::earlier(request),
             [

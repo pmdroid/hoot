@@ -1260,14 +1260,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             .push_back(smart_reply("Try the lookup."));
         spawned(&worker, &next).await?;
         let prompt = p.providers.prompts.lock().unwrap().last().unwrap().clone();
-        let input = prompt["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .rev()
-            .find(|m| m["role"] == "user")
-            .unwrap()["content"]
-            .to_string();
+        let input = prompt["messages"].to_string();
         assert_eq!(input.contains("known_tools"), known);
         for alias in [&lookup, &search] {
             assert_eq!(

@@ -378,8 +378,8 @@ fn follow_up(job: &Job) -> bool {
 }
 
 mod context;
-pub(crate) use context::Initial;
 use context::initial;
+pub(crate) use context::{Initial, shed};
 
 #[cfg(test)]
 pub(crate) async fn investigate(

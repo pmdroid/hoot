@@ -358,7 +358,6 @@ pub(crate) struct Budget {
     deadline: Instant,
     pub(super) tools: bool,
     stats: Arc<agent::Stats>,
-    pub(crate) history: Option<Arc<crate::worker::Initial>>,
     pub(crate) recall: Option<Arc<(crate::App, crate::Job)>>,
     /// The run's mark for content the requester did not type.
     pub(crate) behavior_guidance: Option<String>,
@@ -375,7 +374,6 @@ impl Budget {
         Self {
             limits,
             state: Mutex::default(),
-            history: None,
             recall: None,
             behavior_guidance: None,
             artifact_requested: false,
@@ -711,6 +709,7 @@ impl Budget {
             tokens: room.tokens.saturating_sub(tokens(note)),
         };
         if !answer_retry {
+            crate::worker::shed(body, wire_target);
             crate::recall::fit(
                 body,
                 limit
@@ -907,11 +906,15 @@ impl Budget {
             }
             route_prices(&mut body, rates);
         }
+        separate(&mut body);
         // A closing request already carries the run's memory and history.
         let attached_memory = if final_round {
             let mut state = self.state.lock().unwrap();
             state.last.take().and_then(|last| last.memory)
         } else if let Some(scope) = &self.recall {
+            // Channel memory comes before optional thread context.
+            let memory = crate::recall::Targets::bytes(targets.memory);
+            crate::worker::shed(&mut body, cap.saturating_sub(memory));
             if body.to_string().len() > cap
                 && let Some(tools) = body["tools"].as_array_mut()
             {
@@ -921,28 +924,12 @@ impl Budget {
                         .is_some_and(|s| s.starts_with("memory_"))
                 });
             }
-            crate::recall::attach(
-                &scope.0,
-                &scope.1,
-                &mut body,
-                cap,
-                crate::recall::Targets::bytes(targets.memory),
-            )
-            .await
-            .map(Arc::new)
+            crate::recall::attach(&scope.0, &scope.1, &mut body, cap, memory)
+                .await
+                .map(Arc::new)
         } else {
             None
         };
-        if !final_round && let (Some(initial), Some(scope)) = (&self.history, &self.recall) {
-            initial.attach_with(
-                &scope.1,
-                &mut body,
-                cap,
-                false,
-                Some(targets.history),
-                Some(self.window()),
-            );
-        }
         if !final_round {
             let mut state = self.state.lock().unwrap();
             let results = state.results.len();
@@ -1609,6 +1596,46 @@ fn add_late(body: &mut Value, results: &[(String, String)], room: usize) {
     {
         question["content"] = json!(format!("{text}{evidence}"));
     }
+}
+
+/// Rig's OpenRouter client joins neighbouring user messages as parts of one.
+/// Send them apart again: quoted text of other people must not share a message
+/// with the question, which is always the last one.
+fn separate(body: &mut Value) {
+    let Some(messages) = body["messages"].as_array_mut() else {
+        return;
+    };
+    *messages = std::mem::take(messages)
+        .into_iter()
+        .flat_map(|message| {
+            let parts: Option<Vec<Value>> = message["content"]
+                .as_array()
+                .filter(|parts| message["role"] == "user" && !parts.is_empty())
+                .and_then(|parts| {
+                    let text = |part: &Value| {
+                        (part["type"] == "text" && part["text"].is_string())
+                            .then(|| json!({"role":"user","content":part["text"]}))
+                    };
+                    parts.iter().map(text).collect()
+                });
+            parts.unwrap_or_else(|| vec![message])
+        })
+        .collect();
+}
+
+#[test]
+fn joined_user_messages_are_sent_apart() {
+    let text = |text: &str| json!({"type":"text","text":text});
+    let system = json!({"role":"system","content":[text("a"), text("b")]});
+    let picture = json!({"role":"user","content":[text("look"), {"type":"image_url"}]});
+    let mut body = json!({"messages":[system, picture,
+        {"role":"user","content":[text("quoted"), text("question")]}]});
+    separate(&mut body);
+    assert_eq!(
+        body["messages"],
+        json!([system, picture, {"role":"user","content":"quoted"},
+            {"role":"user","content":"question"}])
+    );
 }
 
 /// The question matters more than earlier turns of the thread.

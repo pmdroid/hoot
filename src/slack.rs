@@ -19,6 +19,7 @@ pub mod handoff;
 mod markdown;
 pub(crate) mod members;
 mod thread;
+pub(crate) use thread::Quoted;
 pub use thread::Thread;
 pub(crate) mod http;
 mod ingress;

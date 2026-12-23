@@ -626,7 +626,13 @@ async fn hosted_mcp_writes_run_as_the_shared_account_under_the_channel_setting(
     );
 
     // A write that needs confirmation waits for the requester, then runs once.
+    let live = r#"untrusted_slack_message from U3 at 100.000002: "The release is frozen.""#;
+    *p.slack.thread_page.lock().unwrap() = Some(json!({"messages":[
+        {"ts":"100.000001","user":"U1","text":"Root"},
+        {"ts":"100.000002","thread_ts":"100.000001","user":"U3","text":"The release is frozen."}
+    ]}));
     let first = ask_write(3, args.clone()).await?;
+    *p.slack.thread_page.lock().unwrap() = None;
     let stored = proposal(first).await?.expect("a pending native write");
     assert_eq!(stored["action"]["Native"]["tool"], NOTE);
     assert_eq!(stored["action"]["Native"]["args"], args);
@@ -643,6 +649,22 @@ async fn hosted_mcp_writes_run_as_the_shared_account_under_the_channel_setting(
     p.ask(4, "U1", &format!("confirm {first}")).await?;
     assert_eq!(*writes.lock().unwrap(), std::slice::from_ref(&args));
     assert_eq!(receipt(first).await?.as_deref(), Some("succeeded"));
+    {
+        // The approved run continues with the live messages it started with.
+        let prompts = p.providers.prompts.lock().unwrap();
+        let last = prompts.last().unwrap();
+        assert!(
+            last["messages"]
+                .to_string()
+                .contains("Executed after approval")
+        );
+        assert!(
+            super::context(last).contains(&live),
+            "{:?}",
+            super::context(last)
+        );
+        assert!(super::asked(last).starts_with("U1 at 300.000003: "));
+    }
     // The same approval can't run twice.
     p.ask(5, "U1", &format!("confirm {first}")).await?;
     assert_eq!(writes.lock().unwrap().len(), 1);
