@@ -11,7 +11,10 @@ pub struct Threads {
 
 impl Default for Threads {
     fn default() -> Self {
-        Self { days: 1, turns: 12 }
+        Self {
+            days: 30,
+            turns: 12,
+        }
     }
 }
 
@@ -220,7 +223,7 @@ mod tests {
     #[test]
     fn storage_days_and_prompt_turns_are_independent() {
         let defaults = Threads::parse(|_| None).unwrap();
-        assert_eq!((defaults.days, defaults.turns), (1, 12));
+        assert_eq!((defaults.days, defaults.turns), (30, 12));
         let parse = |days: &str, turns: &str| {
             Threads::parse(|key| {
                 Some(

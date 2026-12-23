@@ -151,11 +151,13 @@ export function NativeMcpChannelAccess({
   csrf,
   policy,
   onDenied,
+  onOpenConnections,
 }: {
   channel: string;
   csrf: string;
   policy?: Policy;
   onDenied: (error: unknown) => void;
+  onOpenConnections: () => void;
 }) {
   const path = "channels/" + encodeURIComponent(channel) + "/native-mcp";
   const [data, setData] = useState<Loaded>();
@@ -410,10 +412,15 @@ export function NativeMcpChannelAccess({
             <p>This channel shares the most MCP servers allowed. Remove one to share another.</p>
           ) : !available.length ? (
             !grants.length && (
-              <p>
-                No server to share. Add one under Connections that uses a header or no sign-in.
-                Personal OAuth sign-ins can’t be shared with a channel.
-              </p>
+              <div className="stack">
+                <p>
+                  In Connections, add a server that uses shared headers or no sign-in, then load its
+                  tools.
+                </p>
+                <button type="button" className="button mcp-back" onClick={onOpenConnections}>
+                  Open Connections
+                </button>
+              </div>
             )
           ) : (
             <>

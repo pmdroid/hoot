@@ -1251,6 +1251,19 @@ test("channel members see reference information without admin lock controls", as
 
 test.describe("native MCP channel grants", () => {
   test.use({ nativeMode: "available" });
+  test("links to Connections when no shareable server has loaded its tools", async ({ page }) => {
+    await page.route("**/api/apps/mcp-connections/*/tools", (route) =>
+      route.fulfill({ json: { list: null } }),
+    );
+    await page.goto("/?channel=C123&tab=access&test-mode=admin");
+    const native = page.getByRole("region", { name: "Hosted MCP servers" });
+    const connections = native.getByRole("button", { name: "Open Connections" });
+    await expect(connections).toBeVisible();
+    await expect(native.getByRole("radio")).toHaveCount(0);
+    await connections.click();
+    await expect(page).toHaveURL(/\?connections/);
+  });
+
   test("shares one server and removes it without editing network rules", async ({
     page,
     writes,
@@ -1428,7 +1441,15 @@ test("an admin turns quick checks on for one channel", async ({ page }) => {
   let state = { enabled: false, revision: 4, available: true };
   const saves: unknown[] = [];
   await page.route("**/api/channels/C123/access", (route) =>
-    route.fulfill({ json: { entries: [], admin: true, quick_checks: state } }),
+    route.fulfill({
+      json: {
+        entries: [],
+        admin: true,
+        quick_checks: state,
+        mockups: { enabled: false, revision: 4, available: true },
+        image_generation: { enabled: false, revision: 4, available: true },
+      },
+    }),
   );
   await page.route("**/api/channels/C123/quick-checks", (route) => {
     const body = route.request().postDataJSON() as { revision: number; enabled: boolean };
@@ -1453,6 +1474,13 @@ test("an admin turns quick checks on for one channel", async ({ page }) => {
   expect(saves).toEqual([{ revision: 4, enabled: true }]);
   await expect(checks.getByText("On", { exact: true })).toBeVisible();
   await expect(allow).toBeChecked();
+  for (const name of ["Quick checks", "Mockups"]) {
+    const section = page.getByRole("region", { name, exact: true });
+    await expect(section.getByRole("checkbox")).toHaveCount(1);
+    await expect(section.getByRole("button", { name: "Save " + name.toLowerCase() })).toHaveCount(
+      1,
+    );
+  }
 
   // A change made elsewhere is reported and nothing is overwritten.
   state = { ...state, revision: 9 };
