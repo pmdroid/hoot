@@ -10,8 +10,6 @@ use std::{
     time::Instant,
 };
 
-use rig_agent::agent::{AgentHook, DispatchAction, DispatchEvent, HookContext};
-
 use super::*;
 use crate::diag::{Shape, ms};
 
@@ -204,6 +202,9 @@ impl AgentHook for Trace {
         let Some(tool) = event.tool_name() else {
             return OutcomeAction::proceed();
         };
+        if event.tool_result().is_some_and(|r| r.is_skipped()) {
+            return OutcomeAction::proceed();
+        }
         let start = self.started.lock().unwrap().remove(&event.id);
         let elapsed_ms = start.map(ms);
         match event.tool_result().filter(|r| r.is_success()) {

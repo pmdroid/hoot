@@ -1187,7 +1187,6 @@ mod tests {
         let mut limits = input(true).limits;
         limits.local = 1;
         let mut ledger = repair::Ledger::default();
-        let mut history = json!([]);
         let mut calls = reads(1, 2)["choices"][0]["message"]["tool_calls"]
             .as_array()
             .unwrap()
@@ -1195,7 +1194,7 @@ mod tests {
         let offered = ["hoot_probe"];
         let local = |_: &str, _: &str| Some(agent::Effect::Local);
         assert!(matches!(
-            ledger.prepare(&mut calls, &offered, &local, &mut history, limits),
+            ledger.prepare(&mut calls, &offered, &local, limits),
             Err(Rejection {
                 reason: "tool_budget",
                 ..
@@ -1271,7 +1270,6 @@ mod tests {
     fn offered_fragment_returns_a_fixed_hint_before_dispatch() {
         let mut ledger = repair::Ledger::default();
         let name = "artifact_create_html";
-        let mut history = json!([]);
         let mut calls = vec![
             json!({"id":"first","type":"function","function":{"name":name,
             "arguments":r#"{"html":"<script>private</script>"}"#}}),
@@ -1279,33 +1277,21 @@ mod tests {
         let check = |name: &str, raw: &str| {
             agent::valid_arguments(name, raw).then_some(agent::Effect::Stage)
         };
-        let repair::Decision::Retry(error) = ledger
-            .prepare(
-                &mut calls,
-                &[name],
-                &check,
-                &mut history,
-                input(true).limits,
-            )
+        let repair::Decision::Refuse(Some(error)) = ledger
+            .prepare(&mut calls, &[name], &check, input(true).limits)
             .unwrap()
         else {
             panic!("expected correction")
         };
         let expected = crate::artifacts::normalize("<svg>").unwrap_err();
         assert_eq!(error.to_string(), expected);
-        assert!(history[1]["content"].as_str().unwrap().contains(expected));
-        assert!(!history.to_string().contains("private"));
+        assert!(ledger.refusal("first").unwrap().contains(expected));
+        assert!(!json!(calls).to_string().contains("private"));
         calls[0]["id"] = json!("second");
         calls[0]["function"]["arguments"] =
             json!(r#"{"html":"<div class='box'>Input → Check<br/>Done</div>"}"#);
         assert!(matches!(
-            ledger.prepare(
-                &mut calls,
-                &[name],
-                &check,
-                &mut history,
-                input(true).limits
-            ),
+            ledger.prepare(&mut calls, &[name], &check, input(true).limits),
             Ok(repair::Decision::Dispatch)
         ));
     }
