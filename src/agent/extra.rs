@@ -70,8 +70,7 @@ impl Context {
             return self.wait(wait).await;
         }
         if let Action::Native(call) = action {
-            // Without knowing what entered the run, always confirm.
-            return Ok(self.native_write(call, true).await);
+            return Ok(self.native_write(call).await);
         }
         if let Action::Handoff(call) = action {
             return Ok(self.handoff(call).await);
@@ -144,10 +143,13 @@ impl Context {
             && call.writes
             && summary.data.get("clarification").is_none()
         {
-            // Read before this call's own result can mark the run.
-            let outside = self.notes.lock().unwrap().outside.entered();
-            match crate::settings::approvals::reserve(app, job, call, &summary.data, outside).await
-            {
+            let destructive = self.notes.lock().unwrap().reads.destructive(app, call);
+            let rule = if destructive {
+                crate::settings::approvals::Rule::Ask
+            } else {
+                crate::settings::approvals::Rule::Channel
+            };
+            match crate::settings::approvals::reserve(app, job, call, rule).await {
                 Ok(Some(receipt)) => {
                     let row = worker::plugin(app, job, call, Some((&summary.data, receipt)))
                         .await
@@ -201,26 +203,19 @@ impl Context {
 }
 
 impl Context {
-    /// A native write proposed by the model. `after_read` says that native or
-    /// imported MCP content already entered this turn.
-    pub(super) async fn invoke_native(
-        &self,
-        call: NativeWrite,
-        after_read: bool,
-    ) -> Result<ToolOutput, Failure> {
+    /// A native write proposed by the model.
+    pub(super) async fn invoke_native(&self, call: NativeWrite) -> Result<ToolOutput, Failure> {
         if self.failure.get().is_some() || !call.valid() {
             return Err(Failure::Model);
         }
-        Ok(self.native_write(call, after_read).await)
+        Ok(self.native_write(call).await)
     }
 
-    /// An approved native MCP write, run as the connection's shared account.
-    /// The channel write policy decides, as for a plugin write, whether it
-    /// runs now or waits for the requester's confirmation on the exact
-    /// preview. After native or imported MCP content entered the turn, it
-    /// always waits, whatever the policy exempts. Every refusal is data for the model,
-    /// never a retry.
-    async fn native_write(&self, call: NativeWrite, after_read: bool) -> ToolOutput {
+    /// A native MCP write, run as the connection's shared account. The
+    /// channel's write setting and the tool's own rule decide whether it runs
+    /// now or waits for the requester's confirmation on the exact preview.
+    /// Every refusal is data for the model, never a retry.
+    async fn native_write(&self, call: NativeWrite) -> ToolOutput {
         use crate::settings::native_mcp_channel::{self as native, WriteRefusal, Written};
         let text = |status: &str, note: &str| {
             ToolOutput::text(json!({"status":status,"note":note}).to_string())
@@ -229,29 +224,23 @@ impl Context {
         if job.scheduled || job.watch_parent.is_some() {
             return text("unavailable", "Writes never run from scheduled work.");
         }
-        let target = match native::preview_write(app, job, &call).await {
-            Ok(target) => target,
-            Err(refusal) => {
-                native::log_write(&call, "denied", "none");
-                return text(
-                    "not_run",
-                    match refusal {
-                        WriteRefusal::Denied => {
-                            "The connection policy or the reviewed schema does not allow these arguments. Nothing was sent."
-                        }
-                        _ => "This write is no longer approved for this channel. Nothing was sent.",
-                    },
-                );
-            }
-        };
-        // Read before this call's own result can mark the run.
-        let outside = self.notes.lock().unwrap().outside.entered();
-        let reserved = if after_read {
-            // Content the model read may have shaped these arguments.
-            Ok(None)
-        } else {
-            crate::settings::approvals::reserve_native(app, job, &call, &target, outside).await
-        };
+        let crate::settings::native_mcp_channel::Previewed { target, rule } =
+            match native::preview_write(app, job, &call).await {
+                Ok(previewed) => previewed,
+                Err(refusal) => {
+                    native::log_write(&call, "denied", "none");
+                    return text(
+                        "not_run",
+                        match refusal {
+                            WriteRefusal::Denied => {
+                                "The connection policy or the tool's schema does not allow these arguments. Nothing was sent."
+                            }
+                            _ => "This write is not available in this channel. Nothing was sent.",
+                        },
+                    );
+                }
+            };
+        let reserved = crate::settings::approvals::reserve_native(app, job, &call, rule).await;
         match reserved {
             Ok(Some(receipt)) => {
                 native::log_write(&call, "approved", "channel");
@@ -274,10 +263,9 @@ impl Context {
                         "failed",
                         "The write did not run or the server rejected it. Tell the person; do not retry.",
                     ),
-                    Written::Changed => text(
-                        "not_run",
-                        "Access or the approved catalog changed. Nothing was sent.",
-                    ),
+                    Written::Changed => {
+                        text("not_run", "Access or the tool changed. Nothing was sent.")
+                    }
                     Written::Uncertain => text(
                         "uncertain",
                         "The write may or may not have happened. Do not retry. Ask the person to check before trying again.",

@@ -13,8 +13,9 @@ const saved = {
   status: "saved",
 };
 
-const approvalPath = path + "/" + id + "/approval";
+const toolsPath = path + "/" + id + "/tools";
 const approvalId = "89115c67-ecc6-4c04-9ad7-3cae62563459";
+const grantId = "89115c67-ecc6-4c04-9ad7-3cae6256345a";
 const previewHash = "a".repeat(64);
 
 async function dashboard(
@@ -41,13 +42,33 @@ async function dashboard(
     | undefined;
   let persisted: typeof nativeOAuth;
   let discoveryResult: "tools" | "empty" | "failed" = "tools";
-  let receipt: {
-    id: string;
-    revision: number;
-    fingerprint: string;
-    tool_count: number;
-    read_count: number;
-  } | null = null;
+  // The server's saved list. It exists after the first discovery.
+  let listed = false;
+  const settings: Record<string, string> = {};
+  let policy: object = { tools: {} };
+  let shared = false;
+  const unusable: string[] = [];
+  const toolList = () =>
+    listed
+      ? {
+          id: approvalId,
+          revision: 1,
+          policy,
+          tools: [
+            {
+              name: "search_docs",
+              description: "Search the synthetic documentation index.",
+              hint: "read_only",
+            },
+            { name: "lookup_page", description: "<script>do_not_run()</script>", hint: "none" },
+          ].map((tool) => ({
+            ...tool,
+            usable: !unusable.includes(tool.name),
+            setting: settings[tool.name] ?? null,
+            access: settings[tool.name] ?? (tool.hint === "read_only" ? "read" : "write"),
+          })),
+        }
+      : null;
   let conflict = catalog?.conflict;
   let dcrPosts = 0;
   const oauthPath = "/api/apps/mcp-oauth-apps";
@@ -101,6 +122,7 @@ async function dashboard(
           active: true,
           openrouter: null,
           channel: "C123",
+          channels: catalog ? [{ id: "C123", name: "engineering" }] : [],
         },
       });
     if (pathname === "/api/apps/installs")
@@ -190,36 +212,33 @@ async function dashboard(
           })
         : route.fulfill({ status: 404, json: { error: "Unavailable" } });
     }
-    if (pathname === approvalPath && request.method() === "GET")
-      return route.fulfill({ json: { approval: receipt } });
-    if (
-      catalog &&
-      request.method() === "POST" &&
-      (pathname === approvalPath || pathname === approvalPath + "/revoke")
-    ) {
+    if (pathname === "/api/channels/C123/native-mcp") {
+      if (request.method() === "POST") {
+        const body = request.postDataJSON();
+        writes.push({ path: pathname, body });
+        shared = body.approval !== null;
+      }
+      return route.fulfill({
+        json: {
+          scope_revision: 7,
+          grants: shared ? [{ id: grantId, approval: approvalId, connection: id }] : [],
+        },
+      });
+    }
+    if (pathname === toolsPath && request.method() === "GET")
+      return route.fulfill({ json: { list: toolList() } });
+    if (catalog && request.method() === "POST" && pathname === toolsPath) {
       const body = request.postDataJSON();
       writes.push({ path: pathname, body });
       expect.soft(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
-      if (pathname.endsWith("/revoke")) {
-        if (body.id !== receipt?.id)
-          return route.fulfill({ status: 409, json: { error: "Stale" } });
-        receipt = null;
-        return route.fulfill({ json: { revoked: true } });
-      }
-      if (conflict || receipt || body.revision !== 1 || body.fingerprint !== previewHash) {
+      if (conflict || body.id !== approvalId) {
         conflict = false;
-        return route.fulfill({ status: 409, json: { error: "Catalog changed" } });
+        return route.fulfill({ status: 409, json: { error: "Tools changed" } });
       }
-      receipt = {
-        id: approvalId,
-        revision: 1,
-        fingerprint: previewHash,
-        tool_count: body.selection.mode === "all" ? 2 : body.selection.names.length,
-        read_count: body.read_only.length,
-      };
-      return route.fulfill({
-        json: { approval: receipt, ...(body.policy ? { policy: body.policy } : {}) },
-      });
+      if (body.policy) policy = body.policy;
+      if (body.tool?.setting) settings[body.tool.name] = body.tool.setting;
+      else if (body.tool) delete settings[body.tool.name];
+      return route.fulfill({ json: { list: toolList() } });
     }
     if (withOAuth && pathname === path + "/" + id + "/oauth" && request.method() === "POST") {
       writes.push({ path: pathname, body: request.postDataJSON() });
@@ -242,6 +261,7 @@ async function dashboard(
       expect.soft(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
       if (pathname.endsWith("/discover")) {
         if (persisted) persisted.discovery = discoveryResult;
+        listed ||= discoveryResult === "tools";
         if (discoveryResult === "failed")
           return route.fulfill({ status: 400, json: { error: "Discovery failed" } });
         return route.fulfill({
@@ -295,6 +315,7 @@ async function dashboard(
   return {
     errors,
     writes,
+    unusable,
     setDiscovery: (outcome: typeof discoveryResult) => {
       discoveryResult = outcome;
     },
@@ -305,7 +326,7 @@ async function manageSaved(page: Page, name: string) {
   const card = page.getByRole("region", { name, exact: true });
   await expect(card).toHaveClass(/connection-row/);
   await card.getByRole("button", { name: "Manage", exact: true }).click();
-  return page.getByRole("dialog", { name: "Manage " + name }).getByRole("article", { name });
+  return page.getByRole("article", { name });
 }
 
 async function directory(page: Page) {
@@ -370,17 +391,10 @@ test("opens the Apps directory, reuses a starter, and saves without activating t
   await dialog.locator('input[type="password"]').fill("synthetic-key");
   await dialog.getByRole("button", { name: "Save server settings" }).click();
   await expect(dialog).toHaveCount(0);
-  await expect(page.getByRole("region", { name: "Example Queue", exact: true })).toHaveClass(
-    /connection-row/,
-  );
-  const row = page
-    .getByRole("dialog", { name: "Manage " + saved.display_name })
-    .getByRole("article", { name: saved.display_name });
+  const row = page.getByRole("article", { name: saved.display_name });
   await expect(row.getByText("Tools discovered", { exact: true })).toBeVisible();
   await expect(
-    row
-      .getByRole("region", { name: "Tools for this connection" })
-      .getByText("2 selected · 0 marked read-only"),
+    row.getByRole("region", { name: "Tools", exact: true }).getByText("1 read · 1 write"),
   ).toBeVisible();
   if (process.env.HOOT_AUTO_TOOLS_SHOT)
     await page.screenshot({ path: process.env.HOOT_AUTO_TOOLS_SHOT });
@@ -397,11 +411,9 @@ test("opens the Apps directory, reuses a starter, and saves without activating t
     },
     { path: path + "/" + id + "/discover", body: { revision: 1 } },
   ]);
-  await row.getByText("Tool descriptions", { exact: true }).click();
+  await row.getByText("Advanced", { exact: true }).click();
   const preview = row.getByRole("region", { name: "Discovered tool preview" });
   await expect(preview.getByText("2 tools discovered")).toBeVisible();
-  await expect(preview.getByText("Preview only")).toBeVisible();
-  await expect(preview.getByText("Not available in channels yet.", { exact: false })).toBeVisible();
   await expect(preview.locator("pre")).toContainText('"query"');
   if (process.env.HOOT_MCP_PREVIEW_SHOT)
     await page.screenshot({ path: process.env.HOOT_MCP_PREVIEW_SHOT });
@@ -425,7 +437,9 @@ test("discovery status survives reload and does not brand custom endpoints", asy
   await dialog.locator('input[type="password"]').fill("synthetic-key");
   await dialog.getByRole("button", { name: "Save server settings" }).click();
   const row = page.getByRole("region", { name: "Exa", exact: true });
-  await expect(row.getByText("Tools discovered", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("article", { name: "Exa" }).getByText("Tools discovered", { exact: true }),
+  ).toBeVisible();
   await page.goto("/?connections");
   await expect(row.getByText("Tools discovered", { exact: true })).toBeVisible();
   const exa = starters.find((starter) => starter.id === "exa");
@@ -435,14 +449,14 @@ test("discovery status survives reload and does not brand custom endpoints", asy
     await page.screenshot({ path: process.env.HOOT_MCP_DISCOVERY_SHOT });
 
   log.setDiscovery("empty");
-  await manageSaved(page, "Exa");
-  await expect(row.getByText("No tools found", { exact: true })).toBeVisible();
+  const empty = await manageSaved(page, "Exa");
+  await expect(empty.getByText("No tools found", { exact: true })).toBeVisible();
   await page.goto("/?connections");
   await expect(row.getByText("No tools found", { exact: true })).toBeVisible();
 
   log.setDiscovery("failed");
-  await manageSaved(page, "Exa");
-  await expect(row.getByText("Discovery failed", { exact: true })).toBeVisible();
+  const failed = await manageSaved(page, "Exa");
+  await expect(failed.getByText("Discovery failed", { exact: true })).toBeVisible();
   await page.goto("/?connections");
   await expect(row.getByText("Discovery failed", { exact: true })).toBeVisible();
 
@@ -496,7 +510,7 @@ test("custom setup sends only validated inputs and clears secrets if the destina
   }
   await dialog.getByRole("button", { name: "Save server settings" }).click();
   await expect(dialog).toHaveCount(0);
-  await expect(page.getByText("2 selected · 0 marked read-only")).toBeVisible();
+  await expect(page.getByText("1 read · 1 write")).toBeVisible();
   expect(log.writes).toEqual([
     {
       path,
@@ -545,7 +559,7 @@ test("regional Datadog and its two header presets stay distinct", async ({ page 
   await expect(dialog.locator('input[type="password"]')).toHaveCount(2);
   await dialog.getByRole("button", { name: "Save server settings" }).click();
   await expect(dialog).toHaveCount(0);
-  await expect(page.getByText("2 selected · 0 marked read-only")).toBeVisible();
+  await expect(page.getByText("1 read · 1 write")).toBeVisible();
   expect(log.writes).toEqual([
     {
       path,
@@ -830,111 +844,101 @@ test("distinguishes an internal preview failure from upstream rejection", async 
   await expect(page.getByText("synthetic private failure text")).toHaveCount(0);
 });
 
-test("explicitly reviews native tools, classifies one read and revokes without new discovery", async ({
-  page,
-}) => {
+test("tools are on by themselves and an admin changes only single ones", async ({ page }) => {
   const log = await dashboard(page, true, false, {});
   const row = await saveForReview(page);
-  const review = row.getByRole("region", { name: "Tools for this connection" });
-  await expect(review.getByText("2 selected · 0 marked read-only")).toBeVisible();
-  expect(log.writes.map((item) => item.path)).toEqual([path, path + "/" + id + "/discover"]);
-  await review.getByLabel("Mark search_docs read-only").check();
-  await expect(review.getByLabel("Mark lookup_page read-only")).not.toBeChecked();
-  await review.scrollIntoViewIfNeeded();
-  if (process.env.HOOT_MCP_REVIEW_SHOT)
-    await page.screenshot({ path: process.env.HOOT_MCP_REVIEW_SHOT });
-  await review.getByRole("button", { name: "Save tool access" }).click();
-  await expect(review.getByText("2 approved · 1 marked read-only")).toBeVisible();
-  await expect(review.getByText("Tool access saved", { exact: true })).toBeVisible();
-  await expect(
-    review.getByText("Saving a tool selection does not share", { exact: false }),
-  ).toBeVisible();
-  await review.scrollIntoViewIfNeeded();
-  if (process.env.HOOT_MCP_APPROVED_SHOT)
-    await page.screenshot({ path: process.env.HOOT_MCP_APPROVED_SHOT });
-  expect(log.writes[2]).toEqual({
-    path: approvalPath,
-    body: {
-      revision: 1,
-      fingerprint: previewHash,
-      selection: { mode: "all" },
-      read_only: ["search_docs"],
-    },
-  });
+  const tools = row.getByRole("region", { name: "Tools", exact: true });
+  await expect(tools.getByText("1 read · 1 write")).toBeVisible();
+  expect(log.writes.map((entry) => entry.path)).toEqual([path, path + "/" + id + "/discover"]);
+  const lookup = tools.getByLabel("Use of lookup_page");
+  await expect(lookup).toHaveValue("automatic");
+  await expect(lookup.locator("option:checked")).toHaveText("Automatic (write)");
+  await expect(tools.getByLabel("Use of search_docs").locator("option:checked")).toHaveText(
+    "Automatic (read)",
+  );
+  await lookup.selectOption("off");
+  await expect(tools.getByText("1 read · 0 write · 1 off")).toBeVisible();
+  await expect(tools.getByText("lookup_page saved.")).toBeVisible();
+  if (process.env.HOOT_MCP_TOOLS_SHOT)
+    await page.screenshot({ path: process.env.HOOT_MCP_TOOLS_SHOT });
   await page.reload();
-  await expect(review.getByText("2 approved · 1 marked read-only")).toBeVisible();
-  await expect(row.getByText("Tools discovered", { exact: true })).toBeVisible();
-  await review.getByRole("button", { name: "Revoke catalog approval" }).click();
-  expect(log.writes).toHaveLength(4);
-  await review.getByRole("button", { name: "Confirm revoke" }).click();
-  await expect(review.getByText("Catalog approval revoked.")).toBeVisible();
-  expect(log.writes[4]).toEqual({ path: approvalPath + "/revoke", body: { id: approvalId } });
-  expect(log.writes).toHaveLength(5);
+  await expect(tools.getByText("1 read · 0 write · 1 off")).toBeVisible();
+  await lookup.selectOption("automatic");
+  await expect(tools.getByText("1 read · 1 write")).toBeVisible();
+  expect(log.writes.filter((entry) => entry.path === toolsPath)).toEqual([
+    { path: toolsPath, body: { id: approvalId, tool: { name: "lookup_page", setting: "off" } } },
+    { path: toolsPath, body: { id: approvalId, tool: { name: "lookup_page", setting: null } } },
+  ]);
   expect(log.errors).toEqual([]);
 });
 
-test("sends an optional connection policy only when it parses as a JSON object", async ({
-  page,
-}) => {
+test("sends a connection policy only when it parses as a JSON object", async ({ page }) => {
   const log = await dashboard(page, true, false, {});
   const row = await saveForReview(page);
-  const review = row.getByRole("region", { name: "Tools for this connection" });
-  await review.getByLabel("Mark search_docs read-only").check();
-  const policy = review.getByLabel("Connection policy (JSON, optional)");
+  const tools = row.getByRole("region", { name: "Tools", exact: true });
+  await tools.getByText("Advanced", { exact: true }).click();
+  const policy = tools.getByLabel("Connection policy (JSON)");
   await policy.fill('{"tools": [');
-  await review.getByRole("button", { name: "Save tool access" }).click();
+  await tools.getByRole("button", { name: "Save connection policy" }).click();
   await expect(
-    review.getByText("Enter the connection policy as a JSON object, or leave it empty."),
+    tools.getByText("Enter the connection policy as a JSON object, or leave it empty."),
   ).toBeVisible();
   expect(log.writes).toHaveLength(2);
   const pinned = {
     tools: { search_docs: { arguments: [{ pointer: "/site", one_of: ["docs.example.test"] }] } },
   };
   await policy.fill(JSON.stringify(pinned));
-  await review.getByRole("button", { name: "Save tool access" }).click();
-  await expect(review.getByText("2 approved · 1 marked read-only")).toBeVisible();
-  await expect(
-    review.getByText("Tool access and a connection policy for 1 entry saved.", { exact: false }),
-  ).toBeVisible();
-  expect(log.writes[2]).toEqual({
-    path: approvalPath,
-    body: {
-      revision: 1,
-      fingerprint: previewHash,
-      selection: { mode: "all" },
-      read_only: ["search_docs"],
-      policy: pinned,
-    },
-  });
+  await tools.getByRole("button", { name: "Save connection policy" }).click();
+  await expect(tools.getByText("Connection policy saved.")).toBeVisible();
+  expect(log.writes[2]).toEqual({ path: toolsPath, body: { id: approvalId, policy: pinned } });
   expect(log.errors).toEqual([]);
 });
 
-test("requires fresh discovery before retrying a stale native catalog review", async ({ page }) => {
+test("a refused tool change shows the current tools again", async ({ page }) => {
   const log = await dashboard(page, true, false, { conflict: true });
   const row = await saveForReview(page);
-  const review = row.getByRole("region", { name: "Tools for this connection" });
-  await expect(review.getByLabel("Include search_docs")).toBeChecked();
-  await review.getByLabel("Include lookup_page").uncheck();
-  await expect(review.getByLabel("Mark lookup_page read-only")).toBeDisabled();
-  await review.getByLabel("Mark search_docs read-only").check();
-  await review.getByRole("button", { name: "Save tool access" }).click();
-  await expect(
-    review.getByText("The connection or catalog changed.", { exact: false }),
-  ).toBeVisible();
-  await expect(row.getByText("Preview only")).toHaveCount(0);
-  await expect(review.getByRole("button", { name: "Save tool access" })).toHaveCount(0);
-  expect(log.writes[2]).toEqual({
-    path: approvalPath,
-    body: {
-      revision: 1,
-      fingerprint: previewHash,
-      selection: { mode: "subset", names: ["search_docs"] },
-      read_only: ["search_docs"],
-    },
-  });
-  await review.getByRole("button", { name: "Refresh tools" }).click();
-  await expect(review.getByText("2 selected · 0 marked read-only")).toBeVisible();
-  await expect(review.getByRole("button", { name: "Save tool access" })).toBeEnabled();
-  expect(log.writes).toHaveLength(4);
+  const tools = row.getByRole("region", { name: "Tools", exact: true });
+  const lookup = tools.getByLabel("Use of lookup_page");
+  await lookup.selectOption("off");
+  await expect(tools.getByText("That change wasn’t saved.", { exact: false })).toBeVisible();
+  await expect(lookup).toHaveValue("automatic");
+  await lookup.selectOption("off");
+  await expect(tools.getByText("lookup_page saved.")).toBeVisible();
+  expect(log.errors).toEqual([]);
+});
+
+test("one switch shares a server with a channel from its own page", async ({ page }) => {
+  const log = await dashboard(page, true, false, {});
+  await saveForReview(page);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  const use = page.getByRole("switch", { name: "Use in #engineering" });
+  await expect(use).toBeEnabled();
+  await expect(use).not.toBeChecked();
+  await use.click();
+  await expect(page.getByText(/#engineering can use /)).toBeVisible();
+  await expect(use).toBeChecked();
+  if (process.env.HOOT_MCP_PAGE_SHOT)
+    await page.screenshot({ path: process.env.HOOT_MCP_PAGE_SHOT });
+  await use.click();
+  await expect(use).not.toBeChecked();
+  const share = "/api/channels/C123/native-mcp";
+  expect(log.writes.filter((entry) => entry.path === share).map((entry) => entry.body)).toEqual([
+    { expected_scope_revision: 7, expected_grant: null, approval: approvalId },
+    { expected_scope_revision: 7, expected_grant: grantId, approval: null },
+  ]);
+  await page.getByRole("button", { name: "← Connections" }).click();
+  await expect(page.getByRole("heading", { name: "Connections", exact: true })).toBeVisible();
+  await expect(page.locator("[data-connection^='mcp:']")).toBeFocused();
+  expect(log.errors).toEqual([]);
+});
+
+test("a tool Hoot cannot use says so and has no setting", async ({ page }) => {
+  const log = await dashboard(page, true, false, {});
+  log.unusable.push("lookup_page");
+  const row = await saveForReview(page);
+  const tools = row.getByRole("region", { name: "Tools", exact: true });
+  await expect(tools.getByText("Not supported by Hoot yet")).toBeVisible();
+  await expect(tools.getByLabel("Use of lookup_page")).toHaveCount(0);
+  await expect(tools.getByText("1 read · 0 write · 1 off")).toBeVisible();
   expect(log.errors).toEqual([]);
 });

@@ -15,7 +15,7 @@ type ReadRow = {
   name: string;
   hint: "read_only" | "not_read_only" | "destructive" | "none";
   read: boolean;
-  source?: "approval" | "operator";
+  source?: "server" | "approval" | "operator";
 };
 type Catalog = { tools: CatalogTool[]; fingerprint: string; read_list?: ReadRow[] };
 type Approval = {
@@ -38,9 +38,9 @@ function refuted(row?: ReadRow) {
 }
 
 function readStatus(row: ReadRow | undefined, marked: boolean) {
-  if (refuted(row)) return "Asks first, because the server reports it can change data";
-  if (row?.source === "operator") return "Runs without asking (operator read list)";
-  return marked || row?.read ? "Runs without asking" : "Asks first";
+  if (refuted(row)) return "Write, because the server says it can change data";
+  if (row?.source === "operator") return "Read, runs without asking (operator read list)";
+  return marked || row?.read ? "Read, runs without asking" : "Write, follows the channel";
 }
 
 function toggle(names: string[], name: string, checked: boolean) {
@@ -53,10 +53,7 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
   const [catalog, setCatalog] = useState<Catalog>();
   const [selected, setSelected] = useState("");
   const [approval, setApproval] = useState<Approval | null>();
-  const [mode, setMode] = useState<"subset" | "all">("subset");
-  const [chosen, setChosen] = useState<string[]>([]);
   const [reads, setReads] = useState<string[]>([]);
-  const [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState<unknown>();
   const [busy, setBusy] = useState(false);
   const base = "apps/setup/" + encodeURIComponent(plugin) + "/mcp-tools/";
@@ -75,20 +72,13 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
     };
   }, [base, request]);
 
-  function clearSelection() {
-    setChosen([]);
-    setReads([]);
-    setConfirmed(false);
-  }
-
   async function inspect() {
     active.current?.abort();
     const current = new AbortController();
     active.current = current;
     setCatalog(undefined);
     setSelected("");
-    setMode("subset");
-    clearSelection();
+    setReads([]);
     setError(undefined);
     setBusy(true);
     try {
@@ -108,13 +98,8 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
     }
   }
 
-  const count = mode === "all" ? (catalog?.tools.length ?? 0) : chosen.length;
-
   async function update(action: "approve" | "revoke") {
-    if (
-      busy ||
-      (action === "approve" ? !catalog || !confirmed || !count || approval !== null : !approval)
-    )
+    if (busy || (action === "approve" ? !catalog || !reads.length || approval !== null : !approval))
       return;
     active.current?.abort();
     const current = new AbortController();
@@ -128,7 +113,7 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
           ? {
               schema_revision: revision,
               fingerprint: catalog?.fingerprint,
-              selection: mode === "all" ? { mode: "all" } : { mode: "subset", names: chosen },
+              selection: { mode: "all" },
               read_only: reads,
             }
           : { id: approval?.id },
@@ -137,13 +122,13 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
       if (!current.signal.aborted) {
         setApproval(result.approval);
         setCatalog(undefined);
-        clearSelection();
+        setReads([]);
       }
     } catch (error) {
       if (!current.signal.aborted) {
         if (error instanceof ApiError && error.status === 409) {
           setCatalog(undefined);
-          clearSelection();
+          setReads([]);
         }
         setError(error);
       }
@@ -157,17 +142,16 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
   return (
     <section className="panel pad stack mcp-tool-catalog" aria-label="MCP tool catalog">
       <div className="row">
-        <h2>MCP tool catalog</h2>
-        <span className="badge">Read review</span>
+        <h2>MCP tools</h2>
       </div>
       <p className="muted">
-        Review what this connection advertises. Approving a catalog does not grant channel access.
-        Where a channel already allows this app, a tool you mark read-only runs without a
-        confirmation. Every other tool asks first, whatever the server hints.
+        Tools the server marks as read-only run without a question. Every other tool counts as a
+        write and follows the channel’s write setting. If the server left out a mark, you can mark
+        the tool as a read here.
       </p>
       <div className="row">
         <button className="button" disabled={busy} onClick={() => void inspect()}>
-          {busy ? "Discovering tools…" : catalog ? "Refresh tool catalog" : "Discover tools"}
+          {busy ? "Discovering tools…" : catalog ? "Refresh tools" : "Discover tools"}
         </button>
         {catalog && (
           <span role="status">
@@ -177,19 +161,19 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
       </div>
       {error != null && <Notice error={error} />}
       {approval && (
-        <div className="between panel pad" aria-label="Current catalog approval" role="region">
+        <div className="between panel pad" aria-label="Your read marks" role="region">
           <div className="tight">
-            <strong>Catalog approved</strong>
+            <strong>Your read marks</strong>
             <small>
-              {approval.tool_count} approved · {approval.read_count} marked read-only
+              {approval.read_count} of {approval.tool_count} tools marked as reads
             </small>
             {approval.read_list && approval.read_list.length > 0 && (
               <details>
-                <summary>Reviewed read list</summary>
-                <ul aria-label="Reviewed read list">
+                <summary>All tools</summary>
+                <ul aria-label="All tools">
                   {approval.read_list.map((item) => (
                     <li key={item.name}>
-                      <code>{item.name}</code>: {readStatus(item, false)}. Server hint:{" "}
+                      <code>{item.name}</code>: {readStatus(item, false)}. Server mark:{" "}
                       {HINTS[item.hint]}.
                     </li>
                   ))}
@@ -203,30 +187,11 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
             disabled={busy}
             onClick={() => void update("revoke")}
           >
-            Revoke catalog approval
+            Remove read marks
           </button>
         </div>
       )}
-      {approval === null &&
-        catalog &&
-        (catalog.tools.length > 0 ? (
-          <label className="stack">
-            Tools to approve
-            <select
-              value={mode}
-              disabled={busy}
-              onChange={(event) => {
-                setMode(event.currentTarget.value === "all" ? "all" : "subset");
-                clearSelection();
-              }}
-            >
-              <option value="subset">Choose individual tools</option>
-              <option value="all">All tools in this catalog</option>
-            </select>
-          </label>
-        ) : (
-          <p>No tools were listed.</p>
-        ))}
+      {catalog && !catalog.tools.length && <p>No tools were listed.</p>}
       {tool && (
         <div className="stack">
           <label className="stack">
@@ -242,46 +207,22 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
           <div className="stack">
             <h3>{tool.name}</h3>
             {tool.description && <p className="muted">{tool.description}</p>}
-            {approval === null && (
-              <div className="stack">
-                {mode === "subset" && (
-                  <label className="row">
-                    <input
-                      type="checkbox"
-                      checked={chosen.includes(tool.name)}
-                      disabled={busy}
-                      onChange={(event) => {
-                        const checked = event.currentTarget.checked;
-                        setChosen(toggle(chosen, tool.name, checked));
-                        if (!checked) setReads(toggle(reads, tool.name, false));
-                        setConfirmed(false);
-                      }}
-                    />
-                    Include {tool.name} in this approval
-                  </label>
-                )}
-                <label className="row">
-                  <input
-                    type="checkbox"
-                    checked={reads.includes(tool.name)}
-                    disabled={
-                      busy || refuted(row) || (mode === "subset" && !chosen.includes(tool.name))
-                    }
-                    onChange={(event) => {
-                      setReads(toggle(reads, tool.name, event.currentTarget.checked));
-                      setConfirmed(false);
-                    }}
-                  />
-                  Mark {tool.name} read-only
-                </label>
-                <small className="muted">
-                  Tools are treated as writes unless you explicitly verify a tool is read-only.
-                </small>
-              </div>
+            {approval === null && row?.hint !== "read_only" && (
+              <label className="row">
+                <input
+                  type="checkbox"
+                  checked={reads.includes(tool.name)}
+                  disabled={busy || refuted(row)}
+                  onChange={(event) =>
+                    setReads(toggle(reads, tool.name, event.currentTarget.checked))
+                  }
+                />
+                Mark {tool.name} as a read
+              </label>
             )}
             <small role="note" aria-label="Read status">
               {readStatus(row, approval === null && reads.includes(tool.name))}.
-              {row && ` Server hint (unverified): ${HINTS[row.hint]}.`}
+              {row && ` Server mark: ${HINTS[row.hint]}.`}
             </small>
             <div>
               <strong>Input schema</strong>
@@ -308,30 +249,16 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
           </div>
         </div>
       )}
-      {approval === null && catalog && catalog.tools.length > 0 && (
-        <div className="stack panel pad">
-          <strong>
-            {count} selected · {reads.length} marked read-only
-          </strong>
-          <label className="row">
-            <input
-              type="checkbox"
-              checked={confirmed}
-              disabled={busy || !count}
-              onChange={(event) => setConfirmed(event.currentTarget.checked)}
-            />
-            I reviewed this exact tool selection.
-          </label>
-          <div>
-            <button
-              className="button"
-              type="button"
-              disabled={busy || !count || !confirmed}
-              onClick={() => void update("approve")}
-            >
-              Approve tool catalog
-            </button>
-          </div>
+      {approval === null && reads.length > 0 && (
+        <div>
+          <button
+            className="button"
+            type="button"
+            disabled={busy}
+            onClick={() => void update("approve")}
+          >
+            Save read marks ({reads.length})
+          </button>
         </div>
       )}
     </section>

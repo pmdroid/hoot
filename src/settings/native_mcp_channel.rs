@@ -1,14 +1,13 @@
-//! Native MCP approval and explicit channel grant are separate boundaries.
-//! Only a live turn admitted with a reviewed header/anonymous read grant can
-//! request a credential from the scoped database function. A native
-//! connection acts as its own shared (system) account: writes need the
-//! grant's separate write switch, then go through the channel's write policy
-//! and the same durable approval path as plugin writes.
+//! Sharing a native MCP connection with a channel. Only a live turn admitted
+//! with a grant of a header/anonymous connection can request a credential
+//! from the scoped database function. A native connection acts as its own
+//! shared (system) account: writes follow the channel's write setting and use
+//! the same durable approval path as plugin writes.
 //!
 //! A channel may share several connections. Each grant is independent (its
-//! own approval, scope revision, write switch and connection policy); a run
-//! pins every live grant at admission and every call, write and delivery
-//! rechecks only the grant it used.
+//! own tool list, scope revision and connection policy); a run pins every
+//! live grant at admission and every call, write and delivery rechecks only
+//! the grant it used.
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -23,7 +22,13 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{Body, Bundle, native_mcp::credential_purpose, parse};
+use super::{
+    Body, Bundle,
+    approvals::Rule,
+    native_mcp::credential_purpose,
+    native_mcp_tools::{self as tools, Access, Snapshot},
+    parse,
+};
 use crate::{
     ApiError, App, Job, Stage, audit, auth,
     broker::{
@@ -32,12 +37,11 @@ use crate::{
             catalog_review::Tool,
             native_discovery::{self, NativeReadApproval},
             native_draft::{AuthDraft, Draft, Validated},
-            native_policy::NativePolicy,
         },
     },
     channels,
     policy::Operation,
-    visuals, worker,
+    worker,
 };
 
 type Private = Result<([(header::HeaderName, &'static str); 1], Json<Value>), ApiError>;
@@ -63,9 +67,6 @@ struct Change {
     expected_grant: Option<Uuid>,
     // Null removes `expected_grant`. It cannot create a scope.
     approval: Option<Uuid>,
-    /// Also allow the approval's write tools. Off unless asked for.
-    #[serde(default)]
-    writes: bool,
 }
 
 #[derive(sqlx::FromRow, Serialize)]
@@ -73,7 +74,6 @@ struct Grant {
     id: Uuid,
     approval: Uuid,
     connection: Uuid,
-    writes: bool,
 }
 
 /// The live grants of the channel's current scope, by connection.
@@ -83,7 +83,7 @@ async fn grants(
     channel: &str,
 ) -> Result<Vec<Grant>, ApiError> {
     Ok(sqlx::query_as(
-        "SELECT g.id,g.approval_id AS approval,a.connection_id AS connection,g.writes
+        "SELECT g.id,g.approval_id AS approval,a.connection_id AS connection
          FROM native_mcp_channel_reads g
          JOIN native_mcp_catalog_current_approvals a ON a.id=g.approval_id
             AND (a.team_id,a.generation)=(g.team_id,g.generation)
@@ -223,36 +223,33 @@ async fn set(
         let id = Uuid::new_v4();
         let connection: Option<Uuid> = sqlx::query_scalar(
             "WITH stored AS (
-              INSERT INTO native_mcp_channel_reads(id,team_id,generation,channel,scope_revision,approval_id,actor,writes)
-              SELECT $4,cs.team_id,cs.generation,cs.channel,cs.scope_revision,a.id,$6,$7
+              INSERT INTO native_mcp_channel_reads(id,team_id,generation,channel,scope_revision,approval_id,actor)
+              SELECT $4,cs.team_id,cs.generation,cs.channel,cs.scope_revision,a.id,$6
               FROM channel_settings cs
               JOIN workspace w ON (w.team_id,w.generation)=(cs.team_id,cs.generation) AND w.active
               JOIN native_mcp_catalog_current_approvals a ON (a.team_id,a.generation)=(cs.team_id,cs.generation)
               JOIN native_mcp_connections c ON (c.team_id,c.generation,c.id,c.revision,c.endpoint)
                 =(a.team_id,a.generation,a.connection_id,a.revision,a.endpoint)
               WHERE cs.team_id=$1 AND cs.generation=$2 AND cs.channel=$3 AND cs.active
-                AND a.id=$5 AND a.read_count>0 AND a.oauth_actor IS NULL AND c.auth->>'kind' IN ('headers','none')
-                AND (NOT $7 OR a.tool_count>a.read_count)
+                AND a.id=$5 AND a.oauth_actor IS NULL AND c.auth->>'kind' IN ('headers','none')
               RETURNING approval_id)
              SELECT a.connection_id FROM stored s JOIN native_mcp_catalog_approvals a ON a.id=s.approval_id",
         ).bind(&app.config.team_id).bind(app.config.generation).bind(&channel)
-          .bind(id).bind(approval).bind(&actor.actor).bind(input.writes).fetch_optional(&mut *tx).await?;
+          .bind(id).bind(approval).bind(&actor.actor).fetch_optional(&mut *tx).await?;
         let connection = connection.ok_or_else(|| {
-            ApiError::bad("Choose a current native MCP approval with explicitly approved reads (and, for writes, an approved write tool) and a shared header or anonymous connection.")
+            ApiError::bad("Choose a connection with a header credential or without one, after Hoot has listed its tools.")
         })?;
         Some(Grant {
             id,
             approval,
             connection,
-            writes: input.writes,
         })
     } else {
         None
     };
     let action = match &grant {
-        Some(grant) if grant.writes => "native_mcp.channel_write_enabled",
-        Some(_) => "native_mcp.channel_read_enabled",
-        None => "native_mcp.channel_read_disabled",
+        Some(_) => "native_mcp.channel_shared",
+        None => "native_mcp.channel_unshared",
     };
     audit(&mut tx, &app.config.team_id, &actor.actor, action).await?;
     let all = grants(&mut tx, &app, &channel).await?;
@@ -276,7 +273,6 @@ pub(crate) struct Scope {
     revision: i64,
     endpoint: String,
     credential_instance: String,
-    fingerprint: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -298,27 +294,6 @@ struct Live {
     credential_ciphertext: Option<Vec<u8>>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Snapshot {
-    connection: Uuid,
-    revision: i64,
-    endpoint: String,
-    credential_instance: String,
-    fingerprint: String,
-    tools: Vec<Selected>,
-    // Approvals sealed before connection policies existed have none.
-    #[serde(default)]
-    policy: NativePolicy,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Selected {
-    tool: Tool,
-    access: String,
-}
-
 impl Live {
     fn scope(&self) -> Scope {
         Scope {
@@ -328,12 +303,11 @@ impl Live {
             revision: self.revision,
             endpoint: self.endpoint.clone(),
             credential_instance: self.credential_instance.clone(),
-            fingerprint: self.fingerprint.clone(),
         }
     }
 
     fn snapshot(&self, app: &App) -> Result<Snapshot> {
-        let snapshot = open_snapshot(
+        let snapshot = tools::open(
             app,
             self.approval_id,
             self.key_id.as_deref(),
@@ -346,20 +320,15 @@ impl Live {
                 && snapshot.credential_instance == self.credential_instance
                 && snapshot.fingerprint == self.fingerprint
                 && snapshot.tools.len() <= 512
-                && snapshot
-                    .tools
-                    .iter()
-                    .filter(|entry| entry.access == "read")
-                    .count()
-                    == self.read_count as usize
+                && snapshot.reads() == self.read_count as usize
                 && snapshot.policy.check_limits().is_ok(),
-            "native MCP approval changed"
+            "native MCP tool list changed"
         );
         Ok(snapshot)
     }
 
-    /// Whether the grant still allows writes. The caller also compares the
-    /// scope, so a regranted channel never inherits an earlier switch.
+    /// Whether the channel has writes on. The caller also compares the scope,
+    /// so a regranted channel never uses an earlier grant.
     async fn writes(&self, app: &App, job: &Job) -> Result<bool> {
         Ok(live_write(app, job, self.grant_id, false)
             .await?
@@ -404,24 +373,6 @@ impl Live {
         let headers = draft.headers(&values)?;
         Ok((draft, headers))
     }
-}
-
-fn open_snapshot(
-    app: &App,
-    approval: Uuid,
-    key_id: Option<&str>,
-    sealed: Option<&[u8]>,
-) -> Result<Snapshot> {
-    let bytes = visuals::open(
-        &app.config,
-        key_id.context("approval key unavailable")?,
-        approval,
-        "native_mcp_catalog/v1",
-        sealed
-            .filter(|x| x.len() <= 550_000)
-            .context("approval unavailable")?,
-    )?;
-    Ok(serde_json::from_slice(&bytes)?)
 }
 
 /// Runs that may use a native grant at all.
@@ -475,8 +426,8 @@ async fn live_all(app: &App, job: &Job) -> Result<Vec<Live>> {
     Ok(all)
 }
 
-/// The same live grant as [`live`], only while its write switch is on and
-/// only for an interactive run in its read stage.
+/// The same live grant as [`live`], only while the channel has writes on
+/// and only for an interactive run in its read stage.
 async fn live_write(
     app: &App,
     job: &Job,
@@ -567,8 +518,8 @@ pub(crate) async fn record_tool_hint(run: &(App, Job), scope: &Scope, name: &str
     .await;
 }
 
-/// The reviewed tools a run may be offered: the approved reads and, where
-/// the grant's write switch is on, the approved writes.
+/// The tools a run may be offered: the connection's reads and, where the
+/// channel has writes on, its writes. Never a tool an admin removed.
 pub(crate) struct Offered {
     pub(crate) scope: Scope,
     pub(crate) display: String,
@@ -577,7 +528,7 @@ pub(crate) struct Offered {
 }
 
 /// The tools of every live grant the run pinned, by connection. A grant
-/// whose origin the channel's network rule blocks, or whose approval no
+/// whose origin the channel's network rule blocks, or whose tool list no
 /// longer opens, is left out without affecting the others.
 pub(crate) async fn offer(app: &App, job: &Job) -> Result<Vec<Offered>> {
     let all = live_all(app, job).await?;
@@ -601,15 +552,16 @@ pub(crate) async fn offer(app: &App, job: &Job) -> Result<Vec<Offered>> {
             continue;
         }
         let Ok(snapshot) = live.snapshot(app) else {
-            skip("approval");
+            skip("tools");
             continue;
         };
-        let writes = live.writes(app, job).await.unwrap_or(false);
-        let (mut reads, mut approved) = (Vec::new(), Vec::new());
-        for selected in snapshot.tools {
-            match selected.access.as_str() {
-                "read" => reads.push(selected.tool),
-                "write" if writes => approved.push(selected.tool),
+        tools::refresh_due(app, live.approval_id);
+        let writable = live.writes(app, job).await.unwrap_or(false);
+        let (mut reads, mut writes) = (Vec::new(), Vec::new());
+        for entry in snapshot.tools {
+            match entry.access {
+                Access::Read => reads.push(entry.tool),
+                Access::Write | Access::Always if writable => writes.push(entry.tool),
                 _ => {}
             }
         }
@@ -617,7 +569,7 @@ pub(crate) async fn offer(app: &App, job: &Job) -> Result<Vec<Offered>> {
             scope: live.scope(),
             display: live.display_name,
             reads,
-            writes: approved,
+            writes,
         });
     }
     Ok(offered)
@@ -626,7 +578,7 @@ pub(crate) async fn offer(app: &App, job: &Job) -> Result<Vec<Offered>> {
 struct LiveGuard {
     run: Arc<(App, Job)>,
     scope: Scope,
-    /// A write also needs the grant's write switch at every frame.
+    /// A write also needs the channel's writes to be on at every frame.
     write: bool,
 }
 
@@ -693,14 +645,13 @@ async fn read(run: Arc<(App, Job)>, scope: Scope, name: &str, arguments: Value) 
             .context("native MCP grant revoked")?;
         ensure!(live.scope() == scope, "native MCP connection changed");
         let sealed = live.snapshot(app)?;
-        let mut chosen = sealed.tools.iter().filter(|entry| entry.tool.name == name);
-        let tool = chosen
-            .next()
-            .filter(|entry| entry.access == "read")
-            .context("MCP tool is not an approved read")?;
+        let live_list = live.approval_id;
+        let tool = sealed
+            .entry(name)
+            .filter(|entry| entry.access == Access::Read)
+            .context("MCP tool is not a read")?;
         ensure!(
-            chosen.next().is_none()
-                && serde_json::to_vec(&arguments)?.len() <= 16384
+            serde_json::to_vec(&arguments)?.len() <= 16384
                 && crate::agent::plugin::valid_native_tool_args(
                     &tool.tool.input_schema,
                     &arguments
@@ -717,14 +668,8 @@ async fn read(run: Arc<(App, Job)>, scope: Scope, name: &str, arguments: Value) 
             write: false,
         });
         let approval = NativeReadApproval {
-            id: scope.connection,
-            revision: scope.revision,
-            fingerprint: &scope.fingerprint,
             tool: &tool.tool,
             read_only: true,
-            workspace: &job.team_id,
-            generation: job.generation,
-            credential_instance: &scope.credential_instance,
             policy: &sealed.policy,
         };
         let result = {
@@ -743,7 +688,7 @@ async fn read(run: Arc<(App, Job)>, scope: Scope, name: &str, arguments: Value) 
                         guard.clone(),
                         arguments,
                     )
-                    .await?
+                    .await
                 }
                 #[cfg(not(test))]
                 {
@@ -762,9 +707,14 @@ async fn read(run: Arc<(App, Job)>, scope: Scope, name: &str, arguments: Value) 
                     .collect();
                 let target = draft.pin(&ips)?;
                 native_discovery::invoke_read(approval, &target, headers, guard.clone(), arguments)
-                    .await?
+                    .await
             }
-        };
+        }
+        .inspect_err(|error| {
+            if error.is::<native_discovery::ToolChanged>() {
+                tools::refresh_outdated(app, live_list);
+            }
+        })?;
         guard.check().await?;
         policy(app, job, &scope.endpoint).await?;
         let stored: bool =
@@ -789,22 +739,16 @@ pub(crate) const RECEIPT_SOURCE: &str = "native-mcp";
 /// Longest argument preview a person is asked to approve.
 const MAX_PREVIEW: usize = 6000;
 
-/// The channel write-policy key of one approved write. It names the exact
-/// approval, so a new approval never inherits an earlier exception.
-pub(crate) fn write_key(approval: Uuid, tool: &str) -> String {
-    format!("{RECEIPT_SOURCE}/{approval}/{tool}")
-}
-
 impl Scope {
-    /// Bind a model-proposed write to this exact grant and approval.
-    pub(crate) fn write(&self, tool: &str, args: Value) -> crate::tools::NativeWrite {
+    /// Bind a model-proposed write to this exact grant and tool definition.
+    pub(crate) fn write(&self, tool: &str, pin: &str, args: Value) -> crate::tools::NativeWrite {
         crate::tools::NativeWrite {
             version: crate::tools::NATIVE_WRITE_VERSION,
             grant: self.grant,
             approval: self.approval,
             connection: self.connection,
             revision: self.revision,
-            fingerprint: self.fingerprint.clone(),
+            fingerprint: pin.to_owned(),
             tool: tool.to_owned(),
             args,
         }
@@ -828,7 +772,7 @@ pub(crate) fn log_write(call: &crate::tools::NativeWrite, outcome: &'static str,
 /// Why a write cannot be proposed or run. Never names an argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteRefusal {
-    /// The grant, approval, catalog, switch or channel changed or is gone.
+    /// The grant, tool, write setting or channel changed or is gone.
     Unavailable,
     /// The reviewed schema or the connection policy denies the arguments.
     Denied,
@@ -839,6 +783,12 @@ struct CheckedWrite {
     sealed: Snapshot,
     index: usize,
     target: Value,
+}
+
+/// A write that may be shown or run, and what decides whether it asks.
+pub(crate) struct Previewed {
+    pub(crate) target: Value,
+    pub(crate) rule: Rule,
 }
 
 /// Every check a write needs before anything is sent: live run, audience,
@@ -869,18 +819,19 @@ async fn check_write(
         scope.connection,
         scope.revision,
     ) != (call.grant, call.approval, call.connection, call.revision)
-        || scope.fingerprint != call.fingerprint
     {
         return Err(Unavailable);
     }
     let sealed = live.snapshot(app).map_err(|_| Unavailable)?;
-    let mut chosen = sealed
+    let index = sealed
         .tools
         .iter()
-        .enumerate()
-        .filter(|(_, entry)| entry.tool.name == call.tool);
-    let (index, entry) = chosen.next().ok_or(Unavailable)?;
-    if chosen.next().is_some() || entry.access != "write" {
+        .position(|entry| entry.tool.name == call.tool)
+        .ok_or(Unavailable)?;
+    let entry = &sealed.tools[index];
+    if !matches!(entry.access, Access::Write | Access::Always)
+        || entry.tool.pin() != call.fingerprint
+    {
         return Err(Unavailable);
     }
     if !crate::agent::plugin::valid_native_tool_args(&entry.tool.input_schema, &call.args) {
@@ -908,7 +859,7 @@ async fn check_write(
             "channel":job.channel,"requester":job.actor,
             "grant":scope.grant,"approval":scope.approval,"connection":scope.connection,
             "revision":scope.revision,"endpoint":scope.endpoint,
-            "credential_instance":scope.credential_instance,"fingerprint":scope.fingerprint,
+            "credential_instance":scope.credential_instance,"fingerprint":call.fingerprint,
             "tool":call.tool,"arguments":call.args,
         });
         format!("{:x}", Sha256::digest(bound.to_string().as_bytes()))
@@ -916,7 +867,6 @@ async fn check_write(
     let target = json!({
         "summary":summary,
         "binding":binding,
-        "key":write_key(call.approval, &call.tool),
         "shown":shown.chars().count() <= MAX_PREVIEW,
     });
     Ok(CheckedWrite {
@@ -932,11 +882,22 @@ pub(crate) async fn preview_write(
     app: &App,
     job: &Job,
     call: &crate::tools::NativeWrite,
-) -> Result<Value, WriteRefusal> {
+) -> Result<Previewed, WriteRefusal> {
     let checked = tokio::time::timeout(Duration::from_secs(5), check_write(app, job, call, false))
         .await
         .map_err(|_| WriteRefusal::Unavailable)??;
-    Ok(checked.target)
+    let entry = &checked.sealed.tools[checked.index];
+    let rule = if entry.access == Access::Always {
+        Rule::Always
+    } else if entry.destructive() {
+        Rule::Ask
+    } else {
+        Rule::Channel
+    };
+    Ok(Previewed {
+        target: checked.target,
+        rule,
+    })
 }
 
 /// Whether a preview can be shown in full on an approval card.
@@ -1008,14 +969,8 @@ pub(crate) async fn execute_write(
     }
     let tool = &sealed.tools[index].tool;
     let approval = NativeReadApproval {
-        id: scope.connection,
-        revision: scope.revision,
-        fingerprint: &scope.fingerprint,
         tool,
         read_only: false,
-        workspace: &job.team_id,
-        generation: job.generation,
-        credential_instance: &scope.credential_instance,
         policy: &sealed.policy,
     };
     let guard = Arc::new(LiveGuard {
@@ -1024,7 +979,7 @@ pub(crate) async fn execute_write(
         write: true,
     });
     let outcome = match native_discovery::prepare_write(&approval, call.args.clone()) {
-        Err(_) => native_discovery::WriteOutcome::Failed,
+        Err(_) => native_discovery::WriteOutcome::FAILED,
         Ok(frame) => {
             #[cfg(test)]
             let fixture = app.setup.endpoint.as_deref();
@@ -1048,16 +1003,19 @@ pub(crate) async fn execute_write(
                         native_discovery::invoke_write(approval, &target, headers, guard, frame)
                             .await
                     }
-                    None => native_discovery::WriteOutcome::Failed,
+                    None => native_discovery::WriteOutcome::FAILED,
                 },
             }
         }
     };
+    if let native_discovery::WriteOutcome::Failed { outdated: true } = outcome {
+        tools::refresh_outdated(app, scope.approval);
+    }
     let (status, written, logged) = match outcome {
         native_discovery::WriteOutcome::Succeeded(result) => {
             ("succeeded", Written::Succeeded(result), "executed")
         }
-        native_discovery::WriteOutcome::Failed => ("failed", Written::Failed, "failed"),
+        native_discovery::WriteOutcome::Failed { .. } => ("failed", Written::Failed, "failed"),
         native_discovery::WriteOutcome::Uncertain => ("uncertain", Written::Uncertain, "uncertain"),
     };
     // A lost update leaves the receipt started, which reads as uncertain.
@@ -1100,46 +1058,6 @@ pub(crate) async fn record_write(run: &(App, Job), call: &crate::tools::NativeWr
         .unwrap_or(false)
 }
 
-/// The write-policy keys of the channel's approved native writes, for the
-/// channel write-approval screen. Empty unless the write switch is on.
-pub(crate) async fn write_keys(app: &App, channel: &str) -> Vec<String> {
-    type Row = (Uuid, Option<String>, Option<Vec<u8>>, Uuid);
-    let rows: Vec<Row> = sqlx::query_as(
-        "SELECT a.id,a.key_id,a.snapshot,a.connection_id
-         FROM native_mcp_channel_reads g
-         JOIN native_mcp_catalog_current_approvals a ON a.id=g.approval_id
-            AND (a.team_id,a.generation)=(g.team_id,g.generation)
-         JOIN channel_settings cs ON (cs.team_id,cs.generation,cs.channel,cs.scope_revision)
-            =(g.team_id,g.generation,g.channel,g.scope_revision) AND cs.active
-         WHERE g.team_id=$1 AND g.generation=$2 AND g.channel=$3 AND g.writes
-           AND a.oauth_actor IS NULL",
-    )
-    .bind(&app.config.team_id)
-    .bind(app.config.generation)
-    .bind(channel)
-    .fetch_all(&app.db)
-    .await
-    .unwrap_or_default();
-    let mut keys = Vec::new();
-    for (approval, key_id, sealed, connection) in rows {
-        let Ok(snapshot) = open_snapshot(app, approval, key_id.as_deref(), sealed.as_deref())
-        else {
-            continue;
-        };
-        if snapshot.connection != connection {
-            continue;
-        }
-        keys.extend(
-            snapshot
-                .tools
-                .iter()
-                .filter(|entry| entry.access == "write")
-                .map(|entry| write_key(approval, &entry.tool.name)),
-        );
-    }
-    keys
-}
-
 pub(crate) async fn check_delivery(app: &App, job: &Job) -> Result<()> {
     if job.stage != Stage::Send {
         return Ok(());
@@ -1179,7 +1097,10 @@ mod tests {
             "credential_instance":"v1:test","fingerprint":"0".repeat(64),"tools":[tool],
         });
         let snapshot: Snapshot = serde_json::from_value(old.clone()).unwrap();
-        assert_eq!(snapshot.policy, NativePolicy::default());
+        assert_eq!(
+            snapshot.policy,
+            crate::broker::mcp::native_policy::NativePolicy::default()
+        );
         let mut current = old.clone();
         current["policy"] =
             json!({"tools":{"get_item":{"arguments":[{"pointer":"/id","one_of":["a"]}]}}});

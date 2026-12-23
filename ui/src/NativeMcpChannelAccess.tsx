@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { ApiError, client } from "./api";
 import { StatusPill } from "./controls";
 import { nativeId } from "./McpOAuthApps";
+import { counts, toolList } from "./McpTools";
 
 type Rule = {
   mode?: "inherit" | "allowlist" | "block_all";
@@ -9,7 +10,7 @@ type Rule = {
   origins?: string[];
 };
 type Policy = { workspace?: Rule; channel?: Rule };
-type Grant = { id: string; approval: string; connection: string; writes: boolean };
+export type Grant = { id: string; approval: string; connection: string };
 type Connection = { id: string; revision: number; name: string; origin: string };
 type Candidate = Connection & { approval: string; reads: number; writes: number };
 type Loaded = {
@@ -25,14 +26,14 @@ const apps = "apps/mcp-connections";
 // The server's limit on connections shared with one channel.
 const maxGrants = 16;
 
-function scopeRevision(value: unknown): number | null {
+export function scopeRevision(value: unknown): number | null {
   if (value === null) return null;
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
     throw new Error("Invalid native channel scope");
   return value;
 }
 
-function grantList(value: unknown): Grant[] {
+export function grantList(value: unknown): Grant[] {
   if (!Array.isArray(value) || value.length > maxGrants)
     throw new Error("Invalid native channel grants");
   const grants = value.map((row) => grantRecord(row));
@@ -58,17 +59,10 @@ function grantRecord(value: unknown): Grant | null {
     typeof row.approval !== "string" ||
     !nativeId.test(row.approval) ||
     typeof row.connection !== "string" ||
-    !nativeId.test(row.connection) ||
-    (row.writes !== undefined && typeof row.writes !== "boolean")
+    !nativeId.test(row.connection)
   )
     throw new Error("Invalid native channel grant");
-  // Older servers don't report the write switch; they never run writes.
-  return {
-    id: row.id,
-    approval: row.approval,
-    connection: row.connection,
-    writes: row.writes === true,
-  };
+  return { id: row.id, approval: row.approval, connection: row.connection };
 }
 
 function sharedConnection(value: unknown): Connection | undefined {
@@ -111,32 +105,11 @@ function sharedConnection(value: unknown): Connection | undefined {
   }
 }
 
-function readApproval(value: unknown, connection: Connection): Candidate | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const row = value as Partial<{
-    id: string;
-    revision: number;
-    read_count: number;
-    tool_count: number;
-  }>;
-  if (
-    typeof row.id !== "string" ||
-    !nativeId.test(row.id) ||
-    row.revision !== connection.revision ||
-    typeof row.read_count !== "number" ||
-    !Number.isSafeInteger(row.read_count) ||
-    row.read_count < 1 ||
-    row.read_count > 512
-  )
-    return undefined;
-  const writes =
-    typeof row.tool_count === "number" &&
-    Number.isSafeInteger(row.tool_count) &&
-    row.tool_count >= row.read_count &&
-    row.tool_count <= 512
-      ? row.tool_count - row.read_count
-      : 0;
-  return { ...connection, approval: row.id, reads: row.read_count, writes };
+function candidate(value: unknown, connection: Connection): Candidate | undefined {
+  const list = toolList(value, connection.revision);
+  if (!list) return undefined;
+  const { reads, writes } = counts(list);
+  return { ...connection, approval: list.id, reads, writes };
 }
 
 // Only describe the origin restrictions returned by the access resolver.
@@ -191,7 +164,6 @@ export function NativeMcpChannelAccess({
   const [loading, setLoading] = useState(true);
   const [attempt, setAttempt] = useState(0);
   const [selected, setSelected] = useState<string>();
-  const [allowWrites, setAllowWrites] = useState(false);
   const [busy, setBusy] = useState(false);
   const [stale, setStale] = useState(false);
   const [notice, setNotice] = useState("");
@@ -237,10 +209,10 @@ export function NativeMcpChannelAccess({
           const chunk = await Promise.all(
             connections.slice(offset, offset + 6).map(async (row) => {
               try {
-                const { approval } = await request<{ approval: unknown }>(
-                  apps + "/" + encodeURIComponent(row.id) + "/approval",
+                const { list } = await request<{ list: unknown }>(
+                  apps + "/" + encodeURIComponent(row.id) + "/tools",
                 );
-                return readApproval(approval, row);
+                return candidate(list, row);
               } catch {
                 if (!controller.signal.aborted) listFailed = true;
                 return undefined;
@@ -278,7 +250,6 @@ export function NativeMcpChannelAccess({
     setLoading(true);
     setStale(false);
     setSelected(undefined);
-    setAllowWrites(false);
     setError("");
     setNotice("");
     setAttempt((n) => n + 1);
@@ -287,8 +258,6 @@ export function NativeMcpChannelAccess({
   const grants = data?.grants ?? [];
   const connectionOf = (grant: Grant) =>
     data?.connections.find((row) => row.id === grant.connection);
-  const candidateOf = (grant: Grant) =>
-    data?.candidates.find((row) => row.approval === grant.approval);
   // A connection already shared here is changed through its own grant.
   const available = (data?.candidates ?? []).filter(
     (row) => !grants.some((grant) => grant.connection === row.id),
@@ -303,11 +272,10 @@ export function NativeMcpChannelAccess({
     !!choice &&
     networkFor(choice.origin, policy) === "permitted";
 
-  // With `current`, this removes that grant (approval null) or toggles its
-  // write switch; without it, this shares the chosen approval as a new grant.
+  // With `current`, this removes that grant; without it, this shares the
+  // chosen connection as a new grant.
   // Every other grant of the channel is left as it is.
-  async function change(current: Grant | null, approval: string | null, writes?: boolean) {
-    const toggle = writes !== undefined;
+  async function change(current: Grant | null, approval: string | null) {
     if (
       mutation.current ||
       busy ||
@@ -315,14 +283,10 @@ export function NativeMcpChannelAccess({
       !data ||
       data.scopeRevision === null ||
       (current
-        ? !grants.some((grant) => grant.id === current.id) ||
-          (toggle
-            ? approval !== current.approval || (writes && !candidateOf(current)?.writes)
-            : approval !== null)
-        : approval === null || toggle || !canEnable || approval !== choice?.approval)
+        ? !grants.some((grant) => grant.id === current.id) || approval !== null
+        : approval === null || !canEnable || approval !== choice?.approval)
     )
       return;
-    const write = toggle ? writes : approval !== null && allowWrites && !!choice?.writes;
     setBusy(true);
     setNotice("");
     setError("");
@@ -337,7 +301,6 @@ export function NativeMcpChannelAccess({
         expected_scope_revision: data.scopeRevision,
         expected_grant: current?.id ?? null,
         approval,
-        ...(write ? { writes: true } : {}),
       });
       if (scopeRevision(result.scope_revision) !== data.scopeRevision)
         throw new Error("Native channel access result changed channel scope");
@@ -349,8 +312,7 @@ export function NativeMcpChannelAccess({
           ? next !== null
           : !next ||
             next.approval !== approval ||
-            next.connection !== (current ? current.connection : choice?.id) ||
-            next.writes !== write ||
+            next.connection !== choice?.id ||
             !all.some((grant) => grant.id === next.id)) ||
         all.some((grant) => grant.id === current?.id) ||
         !others.every((grant) => all.some((row) => row.id === grant.id))
@@ -359,15 +321,10 @@ export function NativeMcpChannelAccess({
       if (!controller.signal.aborted) {
         setData((previous) => (previous ? { ...previous, grants: all } : previous));
         setSelected(undefined);
-        setAllowWrites(false);
         setNotice(
-          toggle
-            ? write
-              ? "Approved writes allowed. Each one asks the requester to confirm unless this channel’s write approvals list it."
-              : "Approved writes turned off for this connection."
-            : next
-              ? "Hosted MCP connection shared with this channel."
-              : "Hosted MCP connection removed from this channel.",
+          next
+            ? "Hosted MCP server shared with this channel."
+            : "Hosted MCP server removed from this channel.",
         );
       }
     } catch (err) {
@@ -388,9 +345,9 @@ export function NativeMcpChannelAccess({
 
   if (unavailable && !data) return null;
   return (
-    <section className="panel pad stack channel-native-mcp" aria-label="Hosted MCP reads">
+    <section className="panel pad stack channel-native-mcp" aria-label="Hosted MCP servers">
       <div className="between actions">
-        <h2>Hosted MCP reads</h2>
+        <h2>Hosted MCP servers</h2>
         <StatusPill tone={grants.length && !stale ? "accent" : "neutral"}>
           {stale || (!data && failed)
             ? "Access not verified"
@@ -399,14 +356,13 @@ export function NativeMcpChannelAccess({
               : data?.scopeRevision === null
                 ? "Channel inactive"
                 : grants.length
-                  ? "Read access configured"
-                  : "Not configured"}
+                  ? "Shared"
+                  : "None shared"}
         </StatusPill>
       </div>
       <p className="muted">
-        Share one or more reviewed workspace MCP servers. Each is shared and removed on its own.
-        Only tools explicitly marked read-only can be used for reads. Network rules above still
-        apply.
+        Share one or more MCP servers with this channel. Their writes follow the channel’s write
+        setting. Network rules above still apply.
       </p>
       {notice && <p role="status">{notice}</p>}
       {error && <p role="alert">{error}</p>}
@@ -417,7 +373,6 @@ export function NativeMcpChannelAccess({
       )}
       {grants.map((grant) => {
         const connection = connectionOf(grant);
-        const granted = candidateOf(grant);
         const name = connection?.name ?? "Configured MCP server";
         return (
           <div className="stack divider" key={grant.id}>
@@ -433,64 +388,37 @@ export function NativeMcpChannelAccess({
               </div>
               <button
                 className="button"
-                aria-label={`Disable hosted MCP reads for ${name}`}
+                aria-label={`Remove ${name} from this channel`}
                 disabled={busy || stale}
                 onClick={() => void change(grant, null)}
               >
-                Disable hosted MCP reads
+                Remove
               </button>
             </div>
-            {(grant.writes || !!granted?.writes) && (
-              <div className="between actions">
-                <div className="tight">
-                  <strong>
-                    {grant.writes ? "Approved writes allowed" : "Approved writes not allowed"}
-                  </strong>
-                  <small className="muted">
-                    Writes run as the connection’s shared account. Each one asks the requester to
-                    confirm the exact call unless this channel’s write approvals list it, and every
-                    write asks after the turn has read MCP data.
-                  </small>
-                </div>
-                <button
-                  className="button"
-                  aria-label={`${grant.writes ? "Turn off approved writes" : "Allow approved writes"} for ${name}`}
-                  disabled={busy || stale}
-                  onClick={() => void change(grant, grant.approval, !grant.writes)}
-                >
-                  {grant.writes ? "Turn off approved writes" : "Allow approved writes"}
-                </button>
-              </div>
-            )}
           </div>
         );
       })}
-      {!grants.length && loading && <p role="status">Checking reviewed MCP servers…</p>}
+      {!grants.length && loading && <p role="status">Checking MCP servers…</p>}
       {!grants.length && !loading && failed && <p role="alert">MCP access could not be loaded.</p>}
       {!loading && data?.scopeRevision === null && (
-        <p>Activate this channel before enabling hosted MCP reads.</p>
+        <p>Activate this channel before sharing an MCP server.</p>
       )}
       {!loading && !failed && !stale && data?.scopeRevision != null && (
         <>
-          {data.listFailed && (
-            <p>Some catalog reviews couldn’t be verified. Only verified choices are shown.</p>
-          )}
+          {data.listFailed && <p>Some servers couldn’t be checked. Only the others are shown.</p>}
           {grants.length >= maxGrants ? (
             <p>This channel shares the most MCP servers allowed. Remove one to share another.</p>
           ) : !available.length ? (
             !grants.length && (
               <p>
-                No eligible catalogs. In Connections, review a shared header or keyless MCP server
-                and mark the tools verified as read-only. Personal OAuth is not available for
-                channel-wide reads.
+                No server to share. Add one under Connections that uses a header or no sign-in.
+                Personal OAuth sign-ins can’t be shared with a channel.
               </p>
             )
           ) : (
             <>
               <fieldset className="stack" disabled={busy}>
-                <legend>
-                  {grants.length ? "Share another reviewed server" : "Choose a reviewed server"}
-                </legend>
+                <legend>{grants.length ? "Share another server" : "Choose a server"}</legend>
                 {available.map((candidate) => {
                   const network = networkFor(candidate.origin, policy);
                   return (
@@ -501,18 +429,12 @@ export function NativeMcpChannelAccess({
                         value={candidate.approval}
                         checked={selected === candidate.approval}
                         disabled={network !== "permitted"}
-                        onChange={() => {
-                          setSelected(candidate.approval);
-                          setAllowWrites(false);
-                        }}
+                        onChange={() => setSelected(candidate.approval)}
                       />
                       <span className="tight">
                         <strong>{candidate.name}</strong>
                         <small>
-                          {candidate.origin} · {candidate.reads}{" "}
-                          {candidate.reads === 1 ? "read-only tool" : "read-only tools"}
-                          {candidate.writes > 0 &&
-                            ` · ${candidate.writes} approved ${candidate.writes === 1 ? "write" : "writes"}`}
+                          {candidate.origin} · {candidate.reads} read · {candidate.writes} write
                         </small>
                         {network !== "permitted" && <small>{status(network)}</small>}
                       </span>
@@ -520,26 +442,12 @@ export function NativeMcpChannelAccess({
                   );
                 })}
               </fieldset>
-              {!!choice?.writes && (
-                <label className="row">
-                  <input
-                    type="checkbox"
-                    checked={allowWrites}
-                    disabled={busy}
-                    onChange={(event) => setAllowWrites(event.target.checked)}
-                  />
-                  <span>
-                    Also allow approved writes. They run as the connection’s shared account and ask
-                    the requester to confirm unless this channel’s write approvals list them.
-                  </span>
-                </label>
-              )}
               <button
                 className="button primary mcp-back"
                 disabled={busy || !canEnable}
                 onClick={() => choice && void change(null, choice.approval)}
               >
-                Enable hosted MCP reads
+                Share with this channel
               </button>
             </>
           )}

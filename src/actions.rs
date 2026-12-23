@@ -297,12 +297,6 @@ pub(crate) async fn stage_run(
             .map_err(|_| anyhow::anyhow!("invalid memory draft"))?,
         _ => anyhow::bail!("invalid proposal"),
     };
-    let always = match &a {
-        Action::Plugin(call) => settings::approvals::button(app, j, call, &target).await,
-        Action::Native(_) => settings::approvals::native_button(app, j, &target).await,
-        // Delegated work asks every time, so it never offers an exception.
-        _ => None,
-    };
     // Keep instruction text out of the plaintext proposal row. The target
     // already carries the authenticated ciphertext for confirmation.
     let stored_action = match &a {
@@ -333,7 +327,7 @@ pub(crate) async fn stage_run(
         _ => a.clone(),
     };
     let result=sqlx::query("UPDATE queue_runs SET proposal=$3,proposal_until=now()+interval '10 minutes' WHERE id=$1 AND token=$2 AND stage='read' AND lease_until>now()")
- .bind(j.id).bind(j.token).bind(json!({"action":stored_action,"target":target,"always":always,"rig_run":checkpoint,"ephemeral":true,"confirm":bound})).execute(&app.db).await?;
+ .bind(j.id).bind(j.token).bind(json!({"action":stored_action,"target":target,"rig_run":checkpoint,"ephemeral":true,"confirm":bound})).execute(&app.db).await?;
     ensure!(result.rows_affected() == 1, "expired");
     let _ = crate::plan::waiting(app, j).await;
     crate::worker::session_status(app, j, "suspended").await;
@@ -579,7 +573,6 @@ pub(crate) enum Outcome {
 pub(crate) fn decision(job: &Job) -> Option<(Uuid, bool)> {
     let mut words = job.text.split_whitespace();
     let cancel = match words.next()? {
-        "always" if job.ts.starts_with("button:") => false,
         "confirm" => false,
         "cancel" => true,
         _ => return None,
@@ -745,7 +738,7 @@ async fn apply_inner(
         });
     }
     if let Action::Native(call) = &a {
-        return Ok(native_apply(app, j, id, p, call, target).await);
+        return Ok(native_apply(app, j, id, call, target).await);
     }
     if let Action::Handoff(call) = &a {
         return Ok(handoff_apply(app, j, id, call, target).await);
@@ -779,14 +772,6 @@ async fn apply_inner(
         let saved=sqlx::query("UPDATE queue_runs SET watch=$3,next_poll=now()+interval '5 minutes' WHERE id=$1 AND token=$2 AND stage='read' AND lease_until>now()").bind(j.id).bind(j.token).bind(json!({"action":a,"last":target})).execute(&app.db).await?;
         ensure!(saved.rows_affected() == 1, "expired");
         return Ok(Outcome::Started);
-    }
-    if j.ts == format!("button:{id}")
-        && j.text == format!("always {id}")
-        && settings::approvals::remember(app, j, call, &p["always"], target)
-            .await
-            .is_err()
-    {
-        return Ok(Outcome::Changed);
     }
     let committed = worker::confirmed_plugin(app, j, call, (target, id), request.as_deref()).await;
     // The host refused the mutation before sending it. Nothing changed.
@@ -847,28 +832,18 @@ async fn apply_inner(
     })
 }
 
-/// A confirmed native MCP write: the same "always" handling as a plugin
-/// write, then exactly one attempt under the proposal's receipt. Nothing
+/// A confirmed native MCP write: exactly one attempt under the proposal's receipt. Nothing
 /// that changed since the preview runs, and an uncertain outcome is never
 /// reported as success or retried.
 async fn native_apply(
     app: &App,
     j: &Job,
     id: Uuid,
-    p: &Value,
     call: &crate::tools::NativeWrite,
     target: &Value,
 ) -> Outcome {
     use crate::settings::native_mcp_channel::{self as native, Written};
     native::log_write(call, "approved", "requester");
-    if j.ts == format!("button:{id}")
-        && j.text == format!("always {id}")
-        && settings::approvals::remember_native(app, j, &p["always"], target)
-            .await
-            .is_err()
-    {
-        return Outcome::Changed;
-    }
     let run = std::sync::Arc::new((app.clone(), j.clone()));
     match native::execute_write(run, call, target, id).await {
         Written::Succeeded(_) => Outcome::Succeeded {

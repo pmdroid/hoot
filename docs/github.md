@@ -15,7 +15,7 @@ asked.
    with the organization as resource owner. Select only the needed
    repositories. Grant read-only **Contents**, **Issues**, **Pull requests**
    and, for CI questions, **Actions**. Add write permissions only for the
-   writes you plan to approve.
+   writes you want Hoot to make.
 3. Your organization may require approval for fine-grained tokens, and
    Copilot Business or Enterprise organizations must allow MCP servers in
    Copilot. See GitHub's
@@ -35,13 +35,13 @@ asked.
    header.
 4. Allow `api.githubcopilot.com` in workspace network settings if outbound
    traffic is restricted.
-5. **Discover tools**, include only the tools the team needs, and mark the
-   reads read-only. Every tool left unmarked is an approved write.
+5. Hoot lists the tools and turns them on. Tools that GitHub marks read-only
+   are reads, all others are writes. Turn off the ones you do not want.
 
 ## Scope it with a connection policy
 
 The token's repository selection is the main boundary. Add a
-[connection policy](https://github.com/pmdroid/hoot/blob/main/docs/native-mcp-policy.md) before **Save tool access** to pin
+[connection policy](https://github.com/pmdroid/hoot/blob/main/docs/native-mcp-policy.md) to pin
 the organization and repositories, refuse credential files and bound large
 results, for example:
 
@@ -68,11 +68,11 @@ results, for example:
 ```
 
 Search tools take a free-text query, so a policy cannot keep a search inside
-one repository. Leave search tools out, or rely on the token's repository
+one repository. Turn search tools off, or rely on the token's repository
 selection.
 
-Then enable the connection per channel in **Tools & access**. Writes need the
-channel's **Allow approved writes** switch and follow its write policy, as
+Then turn on its channels on the server's page under **Connections**. The channel's
+**Writes** setting decides whether writes are off, ask first or run directly, as
 [Writes](https://github.com/pmdroid/hoot/blob/main/docs/native-mcp-policy.md#writes) describes.
 
 ## Coming from the bundled GitHub plugin

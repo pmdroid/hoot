@@ -364,7 +364,7 @@ registration: {
 - Use `publicClient: true` in both `auth.oauth2` and `credential.oauth2`. Only the client ID is collected. Confidential clients still use their secret. OAuth over MCP requires PKCE.
 - Declare `routeFields: ["gateway"]` in `defineAccess`. Each bound field must be a required, unconditional, single-line, public text setting. The host accepts 1–128 ASCII letters, digits, underscores or hyphens. Every operation must bind exactly those whole path segments. Leave planner `params` empty. For a fixed endpoint remove the setting and `routeFields`, and use a literal HTTPS origin and path.
 - The optional OAuth `resource` equals the API origin plus the route template for every operation. The broker expands it from approved settings for authorization, exchange and refresh. Use a separate plugin for a different resource.
-- For each additional remote tool, review its behavior and map a fixed remote name to an explicit Hoot operation with a schema, capabilities, a projection, a skill and response fixtures. An unbound read can only send `tools/list`. For a reviewed read, declare `http.mcp("read", api, route, { mcpTool: "lookup_ticket" })`. The broker checks the name before sending. The planner can return `mcp.callTool("lookup_ticket", { id: args.id })`. Validate and project only the fields needed from `mcp.result(reply)`. For a generic dispatcher such as `sample_call_tool`, use `http.mcp("write", api, route)` and a write tool. Dynamic calls require confirmation by default. Operators can enable [trusted MCP reads](#trusted-mcp-reads) and admins can review channel exceptions. Set `mcpTool` on writes to narrow the allowed name.
+- For each additional remote tool, review its behavior and map a fixed remote name to an explicit Hoot operation with a schema, capabilities, a projection, a skill and response fixtures. An unbound read can only send `tools/list`. For a reviewed read, declare `http.mcp("read", api, route, { mcpTool: "lookup_ticket" })`. The broker checks the name before sending. The planner can return `mcp.callTool("lookup_ticket", { id: args.id })`. Validate and project only the fields needed from `mcp.result(reply)`. For a generic dispatcher such as `sample_call_tool`, use `http.mcp("write", api, route)` and a write tool. A remote tool that the server marks read-only runs as a read. Every other dynamic call follows the channel's write setting. Operators can add [trusted MCP reads](#trusted-mcp-reads). Set `mcpTool` on writes to narrow the allowed name.
 - If the provider genuinely uses the same scopes for reads and writes, a declaration containing a write can opt in with `allowWriteWithoutScope: true` on `credential.oauth2`. Leave `writeScopes` empty. Explicit write consent, a write grant and confirmation are still required. In Apps, select **Authorize writes with OAuth** for the installed plugin and finish consent. Reauthorizing can change accounts, so you must reapprove this connection in each channel.
 - Enter the Slack channel ID and select **Read and write** to allow members to propose actions. Slack asks the requester to confirm each write. **Read only** is the default and removes any existing write grant. **Disabled** revokes both grants for that plugin in the selected channel. Other plugins and channels retain their grants.
 
@@ -394,14 +394,17 @@ available. Building, inspecting and installing bundles never register a client.
 
 ## Trusted MCP reads
 
-Hoot treats a generic MCP call as a read only when someone reviewed that remote tool as a read and the gateway lists it during the current run. A reviewed read counts against the read budget, uses read retries and includes its result as evidence. No approval or write receipt is required. The dispatcher still needs a channel write grant.
+Hoot treats a generic MCP call as a read when the gateway lists the remote tool during the current run and one of these marks it as a read:
 
-A server annotation is advice. `annotations.readOnlyHint: true` alone never makes a call a read. A tool that reports `readOnlyHint: false` or `destructiveHint: true` asks for confirmation even when it was reviewed. There are two reviewed lists:
+- the server itself, with `annotations.readOnlyHint: true`;
+- an administrator, for a tool without a mark, under **MCP tools** in **Apps** (see [Your read marks](#your-read-marks));
+- the operator, who lists remote tool names under `reads` in `HOOT_MCP_READS`. Use this for tools a selector recommends.
 
-- An administrator marks tools read-only in **Apps** when approving the connection's tool catalog (see [Reviewed reads](#reviewed-reads)). This covers shared API-key connections. The tool's description, schemas and hints must still match what was reviewed.
-- The operator lists remote tool names under `reads` in `HOOT_MCP_READS`. Use this for connections the dashboard review cannot reach and for tools a selector recommends.
+A tool that reports `readOnlyHint: false` or `destructiveHint: true` is never a read, whatever the lists say. A read counts against the read budget, uses read retries and includes its result as evidence. It needs no confirmation or write receipt. The dispatcher still needs a channel write grant, so its reads are not offered in a channel whose **Writes** setting is **Off**.
 
-To list reviewed reads, pin a plugin to a specific endpoint or explicitly pair a dispatcher with a selector, set this variable on each worker and restart Hoot.
+Every other call follows the channel's write setting. A tool that the server marks as destructive, or that Hoot has not seen the server list, asks first even in a channel that allows writes.
+
+To list reads as the operator, pin a plugin to a specific endpoint or explicitly pair a dispatcher with a selector, set this variable on each worker and restart Hoot.
 
 ```sh
 HOOT_MCP_READS='{"sample":{"endpoint":"https://api.example.com/mcp/sample","reads":["Example_SelectTools","Example_ListItems"],"selectors":{"Example_UseTool":"Example_SelectTools"}}}'
@@ -409,21 +412,11 @@ HOOT_MCP_READS='{"sample":{"endpoint":"https://api.example.com/mcp/sample","read
 
 Hoot checks the exact plugin, endpoint and connection against the broker’s own observation of `tools/list`. Use the remote name in `args.name`. Hoot checks the outgoing request again. Text in a prompt or tool description cannot authorize a read.
 
-For nested calls, automatic discovery pairs one selector whose output schema declares a string `query_id` and a `tools` array with one dispatcher whose input schema declares string `tool_name` and `query_id` fields. For a pinned gateway, the `selectors` map replaces automatic pairing and binds a nested dispatcher to its recommendation tool. The selector must be a reviewed read and return `result.structuredContent` with a string `query_id` and a `tools` array. An item needs `name` or `tool_name`. A nested call is a read only when `reads` lists the inner tool, the item does not report `read_only: false`, `readOnlyHint: false` or `destructiveHint: true`, and the call matches both the inner tool and query ID in `arguments`. Otherwise normal approval rules apply, even to a name like `Gmail.ListEmails`.
+For nested calls, automatic discovery pairs one selector whose output schema declares a string `query_id` and a `tools` array with one dispatcher whose input schema declares string `tool_name` and `query_id` fields. For a pinned gateway, the `selectors` map replaces automatic pairing and binds a nested dispatcher to its recommendation tool. The selector must be a read and return `result.structuredContent` with a string `query_id` and a `tools` array. An item needs `name` or `tool_name`. A nested call is a read only when `reads` lists the inner tool, the item does not report `read_only: false`, `readOnlyHint: false` or `destructiveHint: true`, and the call matches both the inner tool and query ID in `arguments`. Otherwise it is a write, even to a name like `Gmail.ListEmails`.
 
-Upgrading: earlier versions trusted `readOnlyHint: true` without a review. After upgrading, such tools ask for confirmation until an administrator marks them read-only or the operator adds them to `reads`.
+### Your read marks
 
-### Reviewed reads
-
-An administrator's approval of a tool catalog is the read list for that connection's generic MCP dispatcher. A call through it skips the write confirmation only when all of these hold:
-
-- the tool is marked read-only in the current approval, or the operator listed it under `reads` in `HOOT_MCP_READS`;
-- the broker listed the tool in this run from the same endpoint and shared connection, and its description, schemas and hints still match what was reviewed;
-- the server does not report the tool as not read-only or destructive.
-
-A server hint can only withdraw a reviewed read. It never makes one. Every other call follows the channel's normal approval rules. Hoot loads the approval when a run starts and checks that it is still current before each such read, so revoking it takes effect on the next call.
-
-Upgrade note: earlier versions treated a tool as a read when the server set `readOnlyHint: true`. After upgrading, those tools ask for confirmation until an administrator marks them read-only or the operator lists them.
+An administrator can mark tools that the server left without a mark. This covers shared API-key connections. The mark holds while the broker lists the tool from the same endpoint and shared connection with the same description, schemas and hints. Hoot loads the marks when a run starts and checks before each such read that they are still current, so removing them takes effect on the next call.
 
 ### Result length and discovery
 

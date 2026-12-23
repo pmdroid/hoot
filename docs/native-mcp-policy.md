@@ -3,26 +3,50 @@
 A connection policy lets an administrator express, on a native MCP
 connection, the argument and result checks that the retired GitHub, Linear,
 Datadog and Sentry plugins enforced in code. Argument rules apply to every
-approved tool, reads and writes. Result rules apply to reads; a write's
-result is always released through a fixed text window (see
-[Writes](#writes)). A policy cannot mark a tool read-only, turn on writes or
-widen what an approval allows.
+tool of the connection, reads and writes. Result rules apply to reads; a
+write's result is always released through a fixed text window (see
+[Writes](#writes)). A policy cannot turn a tool on, make it a read or decide
+whether a write asks first.
 
-The policy is part of the catalog approval. Hoot seals it with the exact
-tool selection, so changing it means revoking the approval, discovering the
-tools again and approving again. Approvals saved without a policy keep their
-existing behavior.
+## Tools
 
-## Where to set it
+When an administrator connects a server, Hoot lists its tools and turns all
+of them on. Nothing needs approval. Hoot sorts the tools by the server's own
+marks:
 
-In **Apps → Connections**, discover the tools, include and mark the reads,
-then paste the policy into **Connection policy (JSON, optional)** before
-**Save tool access**. Leave it empty for no policy.
+- a tool marked read-only is a read;
+- a tool that is not marked read-only, or has no mark, is a write;
+- a tool marked destructive is a write that asks first, even in a channel
+  that allows writes.
 
-The approval API accepts the same object as an optional `policy` field beside
-`revision`, `fingerprint`, `selection` and `read_only` in
-`POST /api/apps/mcp-connections/{id}/approval`. A successful response returns
-the saved `policy` next to the approval receipt.
+Under **Connections**, each tool has one menu to change that: **Automatic**,
+**Read**, **Write**, **Write, never asks** or **Off**. Hoot offers a tool that
+is **Off** nowhere. The choice stays when the server changes the tool.
+
+Hoot checks the arguments of every call against the tool's input schema. It
+cannot do that for some schemas, for example ones with `$ref` or a field that
+takes several types. Such a tool shows **Not supported by Hoot yet** and is
+never offered.
+
+Hoot refreshes the list by itself: when a run uses the server and the list is
+older than 15 minutes, and soon after a call finds that a tool changed. New
+tools then appear and follow their marks. A connection that signs in with
+OAuth is refreshed only with **Refresh tools**.
+
+Channels can use a server only after an administrator turns them on under
+**Channels** on the server's page, or shares the server in the channel's own
+access settings.
+
+## Where to set the policy
+
+Open the server under **Connections**, then **Advanced**.
+Paste the policy into **Connection policy (JSON)** and choose **Save
+connection policy**. Leave it empty for no policy. Hoot seals the policy with
+the tool list and keeps it when the list is refreshed.
+
+The API takes the same object as `policy`, beside the `id` of the list, in
+`POST /api/apps/mcp-connections/{id}/tools`. The response returns the saved
+list with its `policy`.
 
 ## Format
 
@@ -41,7 +65,7 @@ the saved `policy` next to the approval receipt.
 }
 ```
 
-- `tools` maps `"*"` (every approved tool) or the name of a selected tool to
+- `tools` maps `"*"` (every tool) or the name of a selected tool to
   a tool policy. Both the `"*"` entry and the tool's own entry apply to a
   call.
 - A tool policy has `arguments` (a list of argument rules) and an optional
@@ -122,42 +146,27 @@ the answer used, and drops the answer if any was removed.
 
 ## Writes
 
-A selected tool that is not marked read-only is an approved write. Writes
-run as the connection's shared account (its header credential, or none for
-a keyless server), never as the person who asked.
+[Tools](#tools) describes which tools are writes. Writes run as the
+connection's shared account (its header credential, or none for a keyless
+server), never as the person who asked.
 
-- A write is offered only where the channel's native grant for that
-  connection has **Allow approved writes** turned on. Existing grants have it
-  off. A channel that shares several connections has one grant, and one
-  switch, per connection.
+- The channel's **Writes** setting decides: **Off** offers no write, **Ask
+  first** waits for the requester to confirm the exact call on a card, and
+  **Allow** runs it without a card. See
+  [channel write approvals](slack.md#channel-write-approvals).
 - It runs only for a person's request, not a scheduled or watch run.
-- In a turn where a native MCP read or write result, or an imported MCP
-  reference, has already entered the run, the write can still be proposed, so
-  a look-up and a create work in one turn. It then always waits for the
-  requester to confirm the exact call on a card, even if the channel's write
-  policy exempts that tool. Plugin writes, visuals and staged changes stay
-  unavailable in such a turn.
-- It needs the requester's confirmation by default. It runs without a
-  confirmation card only where the channel's saved write policy (**Channel
-  actions**) lists its key, `native-mcp/{approval id}/{tool}`, as an
-  exception. A channel that never saved a policy, or one whose policy lets all
-  (plugin) writes run without asking, still asks for every native write. The
-  key names the approval, so a new approval never inherits an exception listed
-  for an earlier one.
-- Once other outside content has entered the run, such as earlier thread
-  messages or a plugin read, the write asks again unless its key is also
-  excepted for that (see
-  [channel write approvals](slack.md#channel-write-approvals)).
+- A look-up and a write work in one turn. What Hoot read earlier in the turn
+  does not change whether the write asks.
 
 Before Hoot shows the confirmation or runs the write, it checks the reviewed
 input schema and the policy's argument rules. A denied write is never shown or sent. The
 confirmation shows the exact arguments, and Hoot binds it to the channel,
-requester, grant, approval, connection revision, catalog fingerprint, tool
-and an exact hash of the arguments. If any of these changed when the person
+requester, grant, tool list, connection revision, the tool's definition and
+an exact hash of the arguments. If any of these changed when the person
 confirms, Hoot aborts without contacting the server.
 
-On confirmation, Hoot checks the grant, network rules and catalog
-fingerprint again on a fresh connection, then sends the call exactly once.
+On confirmation, Hoot checks the grant, network rules and the tool's
+definition again on a fresh connection, then sends the call exactly once.
 If the server answers with a tool error, the write is recorded as failed.
 If the connection breaks, times out or the answer is incomplete after the
 call was sent, Hoot records the outcome as uncertain, tells the person it
@@ -283,15 +292,12 @@ happen as that person. Keep that path on the Linear plugin.
 
 ## What a policy does not do
 
-- It does not enable writes. The channel's write switch and write policy
-  decide whether a write runs and whether it needs the person's
-  confirmation.
+- It does not enable writes. The channel's **Writes** setting decides whether
+  a write runs and whether it needs the person's confirmation.
 - It does not make a write act as the person. Native writes always use the
   connection's shared account.
 - It does not replace channel grants, workspace egress rules or credential
   scope. Keep the provider credential as narrow as the policy.
-- It does not change an existing approval. Revoke and approve again to add or
-  change a policy.
 - It is not a parser for each provider's query language. Pin structured
   arguments where the tool has them, and test denials in staging
   before you switch over.

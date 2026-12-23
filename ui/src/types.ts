@@ -68,7 +68,7 @@ export type Settings = {
   slack_working_scope_missing?: boolean;
   reply_mode?: "smart" | "mentions" | "threads" | "all" | "smart_sleeping" | "every_conversation";
   runtime_policy?: { thread_retention_days: number; diagnostic_filter: string };
-  channel_defaults?: { mode: string; mode_locked: boolean };
+  channel_defaults?: { mode: string; mode_locked: boolean; writes?: "off" | "ask" | "allow" };
   workspace_guidance?: {
     revision?: number;
     instructions?: string | null;

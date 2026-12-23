@@ -48,6 +48,7 @@ fn channel(channel: &str, scope_revision: i64) -> Workspace {
         reply_mode: "mentions".into(),
         new_channel_mode: "mentions".into(),
         new_channel_mode_locked: false,
+        new_channel_writes: "ask".into(),
         pending_sources: vec![],
         grants: Default::default(),
     })

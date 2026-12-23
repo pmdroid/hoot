@@ -27,9 +27,9 @@ pub(crate) mod credentials;
 pub(crate) mod grants;
 mod installed;
 mod native_mcp;
-mod native_mcp_approvals;
 pub(crate) mod native_mcp_channel;
 mod native_mcp_oauth;
+mod native_mcp_tools;
 mod oauth;
 mod personal_grants;
 pub(crate) mod personal_oauth;
@@ -69,7 +69,7 @@ pub fn routes() -> Router<App> {
         .route("/api/apps", get(apps::list))
         .merge(native_mcp::routes())
         .merge(native_mcp_channel::routes())
-        .merge(native_mcp_approvals::routes())
+        .merge(native_mcp_tools::routes())
         .merge(native_mcp_oauth::routes())
         .route("/api/channel", post(preview))
         .route("/api/channel/actions", post(approvals::configure))
@@ -108,6 +108,7 @@ struct ChannelDefaults {
     revision: i64,
     mode: String,
     mode_locked: bool,
+    writes: approvals::Writes,
 }
 
 async fn save_channel_defaults(
@@ -127,7 +128,7 @@ async fn save_channel_defaults(
     let mut tx = app.db.begin().await?;
     auth::check_write(&mut tx, &admin).await?;
     let saved = sqlx::query_as::<_, Workspace>(
-        "UPDATE workspace SET new_channel_mode=$4,new_channel_mode_locked=$5,revision=revision+1
+        "UPDATE workspace SET new_channel_mode=$4,new_channel_mode_locked=$5,new_channel_writes=$6,revision=revision+1
          WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *",
     )
     .bind(&w.team_id)
@@ -135,6 +136,7 @@ async fn save_channel_defaults(
     .bind(req.revision)
     .bind(req.mode)
     .bind(req.mode_locked)
+    .bind(req.writes.as_str())
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(stale)?;
@@ -339,7 +341,7 @@ async fn response(app: &App, w: &Workspace) -> Response {
     Ok(Json(json!({
         "credential_forms":forms,
         "workspace_guidance": workspace_guidance,
-        "channel_defaults": {"mode": w.new_channel_mode, "mode_locked": w.new_channel_mode_locked},
+        "channel_defaults": {"mode": w.new_channel_mode, "mode_locked": w.new_channel_mode_locked, "writes": w.new_channel_writes},
         "runtime_policy": {
             "thread_retention_days": app.config.threads.days,
             "diagnostic_filter": crate::telemetry::effective_filter().1
@@ -1104,6 +1106,7 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         return Err(stale());
     }
     let default_mode_locked = w.new_channel_mode_locked;
+    let default_writes = w.new_channel_writes.clone();
     let (_, mode, pending, old_scope) =
         channel_state.unwrap_or_else(|| (false, w.new_channel_mode.clone(), vec![], 0));
     w.channel = req.channel.clone();
@@ -1188,13 +1191,13 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(stale)?;
-    sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources,lock_mode,lock_instructions,last_engagement_at)
-        VALUES($1,$2,$3,$4,true,$5,$6,$7,$8,false,clock_timestamp()) ON CONFLICT(team_id,generation,channel)
+    sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources,lock_mode,lock_instructions,last_engagement_at,writes)
+        VALUES($1,$2,$3,$4,true,$5,$6,$7,$8,false,clock_timestamp(),$9) ON CONFLICT(team_id,generation,channel)
         DO UPDATE SET active=true,name=excluded.name,scope_revision=excluded.scope_revision,
         reply_mode=excluded.reply_mode,pending_sources=excluded.pending_sources")
         .bind(&saved.team_id).bind(saved.generation).bind(&saved.channel).bind(verified.name)
         .bind(saved.scope_revision).bind(&saved.reply_mode).bind(&saved.pending_sources)
-        .bind(default_mode_locked).execute(&mut *tx).await?;
+        .bind(default_mode_locked).bind(&default_writes).execute(&mut *tx).await?;
     if active {
         sqlx::query("UPDATE channel_grants SET scope_revision=$4 WHERE team_id=$1 AND generation=$2 AND channel=$3 AND origin='plugin' AND scope_revision=$5")
             .bind(&saved.team_id).bind(saved.generation).bind(&saved.channel).bind(saved.scope_revision).bind(old_scope).execute(&mut *tx).await?;

@@ -99,8 +99,8 @@ GRANT SELECT, INSERT, DELETE ON personal_plugin_oauth_pending TO hoot_app;
 GRANT SELECT, INSERT ON personal_plugin_write_claims TO hoot_app;
 
 GRANT SELECT, INSERT, DELETE ON mcp_tool_catalog_approvals,
-    native_mcp_catalog_approvals, native_mcp_channel_reads TO hoot_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON native_mcp_connections,
+    native_mcp_channel_reads TO hoot_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON native_mcp_connections, native_mcp_catalog_approvals,
     native_mcp_oauth_pending, native_mcp_oauth_grants TO hoot_app;
 GRANT SELECT, INSERT ON native_mcp_oauth_apps, native_mcp_dcr_attempts TO hoot_app;
 GRANT SELECT, INSERT, UPDATE ON native_mcp_discovery_status TO hoot_app;
@@ -193,6 +193,14 @@ To roll back, stop every replica of the newer build, then run [the rollback scri
 ### Upgrading to previews after outside content
 
 Migration 0092 adds the list of tools a channel still runs without a preview after outside content has entered a run (see **Channel write approvals** in the [Slack guide](slack.md)). It starts empty, so channels that allow writes without a preview ask again for runs that have read anything until an admin fills it in. Stop older workers before applying it; the existing grants cover the new column. To roll back, stop every replica of the newer build and run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0092_channel_action_outside.sql) with `psql -1` as the migration role. The exceptions are lost and the older binary goes back to its previous policy.
+
+Migration 0101 replaces the write approval lists with one **Writes** setting per channel and removes the approval of MCP tool lists. **Apply the runtime grant block again after it**: Hoot now updates saved tool lists itself. What changes for an existing installation:
+
+- Channels start on **Ask first**, also those that ran some or all writes without a preview. Set **Allow** where you want that. A channel whose hosted MCP servers and plugins could only read starts on **Off**.
+- Tools that were left out of an approved list stay **Off**. Tools marked as reads by hand stay reads.
+- The exceptions from Migration 0092 and the per-server write switches from Migration 0097 stay in the database but are no longer used.
+
+Stop older workers before applying it. To roll back, stop every replica of the newer build and run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0101_simple_permissions.sql) with `psql -1` as the migration role. The old exceptions and switches apply again, and the new settings are lost.
 
 ### Removing the old memory tables
 
@@ -402,7 +410,7 @@ Key IDs may use up to 64 letters, digits, `.`, `_` and `-`. Use a new ID for eve
 What to expect:
 
 - The index key is not used to seal anything after the rotation. Hoot derives the lookup identifiers of channel memory and of private thread history from the first key, and these identifiers cannot be recomputed from stored data. Without the index key Hoot would treat existing memory as empty. It therefore stays in the environment for the life of the installation and needs the same protection as the current key.
-- Tool lists that an admin approved for a hosted MCP server or a plugin are tied to the stored credential they were read with. After `hoot rekey` moves those credentials, review and approve the affected tool lists again in **Apps**.
+- Tool lists are tied to the stored credential they were read with. After `hoot rekey` moves those credentials, choose **Refresh tools** for each hosted MCP server under **Connections**; its settings and channels stay. For a plugin, save its read marks again.
 - `hoot rekey` only handles the current installation generation. Values of earlier generations are unreachable to the service and are left as they are.
 - To go back to the old key before step 7, make the old key and ID current again, list the new pair in `HOOT_ENCRYPTION_PREVIOUS_KEYS`, keep `HOOT_ENCRYPTION_INDEX_KEY`, restart all replicas and run `hoot rekey`. It moves the values written in the meantime back to the old key.
 
@@ -987,22 +995,13 @@ answers or delivery receipts.
 
 ## Native MCP channel writes
 
-Migration 0097 adds a write switch to each channel's native MCP grant. It is
-off for every existing grant, so nothing new runs until an administrator turns
-it on. Approved writes run as the connection's shared account and go through
-the channel write policy and the existing confirmation card; receipts use the
-existing `plugin_write_receipts` table. The runtime role needs only the new
-`hoot_native_mcp_live_write` function privilege in the grant block above.
-Stop newer replicas before `migrations/rollback/0097_native_mcp_channel_writes.sql`;
-the rollback removes the switch and the function, and pending native write
-confirmations then abort without contacting the server.
-feature.
-
-Native writes ask for confirmation by default: a channel that never saved a
-write policy, or whose policy lets all plugin writes run without asking, still
-shows a card for every native write. Only a saved policy that lists the tool's
-`native-mcp/{approval id}/{tool}` key as an exception skips the card. This
-needs no migration; plugin write behaviour is unchanged.
+Migration 0097 added a write switch to each channel's native MCP grant and the
+`hoot_native_mcp_live_write` function in the grant block above. Since migration
+0101 the channel's **Writes** setting takes the place of the switch. Writes run
+as the connection's shared account; receipts use the existing
+`plugin_write_receipts` table. Roll back 0101 first, and stop newer replicas,
+before `migrations/rollback/0097_native_mcp_channel_writes.sql`; pending native
+write confirmations then abort without contacting the server.
 
 ### Several native MCP connections per channel
 

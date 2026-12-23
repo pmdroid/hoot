@@ -233,7 +233,9 @@ async fn button(app: &App, p: &Value) -> Result<()> {
         return Ok(());
     };
     let verb = match action["action_id"].as_str() {
-        Some("hoot_always") if ephemeral || durable_private => "always",
+        // "Always allow" is only on cards posted before that button was
+        // removed. It approves the one action the card shows.
+        Some("hoot_always") if ephemeral || durable_private => "confirm",
         Some("hoot_confirm") => "confirm",
         Some("hoot_cancel") => "cancel",
         _ => return Ok(()),

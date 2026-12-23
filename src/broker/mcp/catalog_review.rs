@@ -22,8 +22,8 @@ pub(crate) struct Tool {
     untrusted_annotations: Option<Value>,
 }
 
-/// What the server claims about a tool. A claim is never an authorization:
-/// it can only keep a tool from running as a read.
+/// What the server claims about a tool. It decides whether the tool counts as
+/// a read or a write unless an admin chose otherwise.
 pub(crate) fn hint(annotations: &Value) -> &'static str {
     if annotations
         .get("destructiveHint")
@@ -82,6 +82,10 @@ impl Tool {
     fn annotations(&self) -> &Value {
         self.untrusted_annotations.as_ref().unwrap_or(&Value::Null)
     }
+    pub(crate) fn hint(&self) -> &'static str {
+        hint(self.annotations())
+    }
+    /// Digest of this exact definition.
     pub(crate) fn pin(&self) -> String {
         pin(
             &self.description,
@@ -91,11 +95,18 @@ impl Tool {
         )
     }
     /// `marked` is the administrator's read mark, `operator` the operator
-    /// policy's. Either makes a read unless the server's hint refutes it.
+    /// policy's. Either makes a read unless the server's hint refutes it, and
+    /// a tool the server calls read-only needs neither.
     pub(crate) fn read_status(&self, marked: bool, operator: bool) -> ReadStatus<'_> {
         let hint = hint(self.annotations());
-        let read = (marked || operator) && !refuted(self.annotations());
-        let source = read.then_some(if marked { "approval" } else { "operator" });
+        let read = hint == "read_only" || ((marked || operator) && !refuted(self.annotations()));
+        let source = read.then_some(if hint == "read_only" {
+            "server"
+        } else if marked {
+            "approval"
+        } else {
+            "operator"
+        });
         ReadStatus {
             name: &self.name,
             hint,
@@ -119,10 +130,6 @@ pub(crate) struct Reviewed<'a> {
 }
 
 impl<'a> Reviewed<'a> {
-    /// An explicitly reviewed read's name, for policy validation.
-    pub(crate) fn read_name(&self) -> Option<&str> {
-        (self.access == "read").then_some(self.tool.name.as_str())
-    }
     pub(crate) fn tool(&self) -> &'a Tool {
         self.tool
     }
@@ -132,11 +139,6 @@ impl<'a> Reviewed<'a> {
     /// Marked as a read although the server reports it can change data.
     pub(crate) fn refuted_read(&self) -> bool {
         self.read() && refuted(self.tool.annotations())
-    }
-
-    /// A selected tool not marked read-only, for policy validation.
-    pub(crate) fn write_name(&self) -> Option<&str> {
-        (self.access == "write").then_some(self.tool.name.as_str())
     }
 }
 
@@ -399,14 +401,14 @@ mod tests {
             let tool = catalog.iter().find(|t| t.name == name).unwrap();
             serde_json::to_value(tool.read_status(marked, operator)).unwrap()
         };
-        // A hint alone asks first. A mark makes a read unless the hint refutes it.
+        // A read-only hint is enough. A mark makes a read unless the hint refutes it.
         assert_eq!(
             status("hinted", false, false),
-            json!({"name":"hinted","hint":"read_only","read":false})
+            json!({"name":"hinted","hint":"read_only","read":true,"source":"server"})
         );
         assert_eq!(
             status("hinted", true, false),
-            json!({"name":"hinted","hint":"read_only","read":true,"source":"approval"})
+            json!({"name":"hinted","hint":"read_only","read":true,"source":"server"})
         );
         assert_eq!(
             status("plain", false, true),

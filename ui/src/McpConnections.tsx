@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError } from "./api";
-import { catalogFingerprint, McpCatalogReview } from "./McpCatalogReview";
+import { McpChannels } from "./McpChannels";
+import { McpTools } from "./McpTools";
 import { SearchField, StatusPill } from "./controls";
 import { type McpStarter, validateMcpDirectory } from "./mcp-directory";
 import { McpOAuthApps, httpsOAuthUrl, nativeId, type useNativeMcpOAuth } from "./McpOAuthApps";
@@ -44,6 +45,8 @@ type Saved = {
   status: "saved" | "needs_authorization" | "authorized" | "verified";
   discovery?: "tools" | "empty" | "failed";
   icon?: McpStarter["icon"];
+  /** Only a sign-in that is not one person's can be shared with channels. */
+  shareable: boolean;
 };
 
 export function mcpConnectionHealth(row: Saved) {
@@ -99,6 +102,9 @@ function savedConnection(value: unknown): Saved {
         ? row.discovery
         : undefined,
     icon: trustedIcon(row.icon),
+    shareable: ["headers", "none"].includes(
+      (value as { auth?: { kind?: string } }).auth?.kind ?? "",
+    ),
   };
 }
 
@@ -169,7 +175,6 @@ type ToolPreview = { name: string; description: string; input_schema: string };
 type Discovery = {
   actor: string;
   revision: number;
-  fingerprint: string;
   tools: ToolPreview[];
 };
 
@@ -209,9 +214,7 @@ function ToolPreviewResults({ tools }: { tools: ToolPreview[] }) {
         <strong>
           {tools.length === 1 ? "1 tool discovered" : tools.length + " tools discovered"}
         </strong>
-        <StatusPill>Preview only</StatusPill>
       </div>
-      <p>Not available in channels yet. Discovery does not approve or run tools.</p>
       {tool && (
         <>
           <label>
@@ -233,18 +236,23 @@ function ToolPreviewResults({ tools }: { tools: ToolPreview[] }) {
   );
 }
 
-export function McpConnectionDetails({
+export function McpServerPage({
   model,
   connectionId,
   hasOAuth,
   onDisconnect,
+  onBack,
 }: {
   model: ReturnType<typeof useMcpConnections>;
   connectionId: string;
   hasOAuth: boolean;
   onDisconnect: () => void;
+  onBack: () => void;
 }) {
   const { request, write, busy, session } = useDashboard();
+  const [list, setList] = useState<string>();
+  const title = useRef<HTMLHeadingElement>(null);
+  useEffect(() => title.current?.focus(), []);
   const [disconnect, setDisconnect] = useState<string>();
   const [message, setMessage] = useState("");
   const [snapshot, setSnapshot] = useState<Discovery>();
@@ -267,7 +275,7 @@ export function McpConnectionDetails({
   useEffect(() => {
     if (!canDiscover || revision === undefined) return;
     const controller = new AbortController();
-    request<{ tools: unknown; fingerprint: unknown }>(
+    request<{ tools: unknown }>(
       api + "/" + encodeURIComponent(connectionId) + "/discover",
       { revision },
       controller.signal,
@@ -275,10 +283,9 @@ export function McpConnectionDetails({
       .then((result) => {
         if (controller.signal.aborted) return;
         const tools = parsePreview(result.tools);
-        const fingerprint = catalogFingerprint(result.fingerprint);
         if (new Set(tools.map((tool) => tool.name)).size !== tools.length)
           throw new Error("Duplicate tool names");
-        setSnapshot({ actor: session.actor, revision, fingerprint, tools });
+        setSnapshot({ actor: session.actor, revision, tools });
         setDiscovery({ key: discoveryKey });
         observe(connectionId, revision, tools.length ? "tools" : "empty");
       })
@@ -301,9 +308,10 @@ export function McpConnectionDetails({
 
   if (!row) return null;
   return (
-    <div className="stack">
-      {message && <p role="status">{message}</p>}
-      {discoveryError && <p role="status">{discoveryError}</p>}
+    <div className="stack mcp-server">
+      <button type="button" className="link mcp-back" disabled={busy} onClick={onBack}>
+        ← Connections
+      </button>
       {(() => {
         const preview =
           snapshot?.revision === row.revision &&
@@ -312,15 +320,26 @@ export function McpConnectionDetails({
             ? snapshot
             : undefined;
         return (
-          <article className="stack divider" key={row.id} aria-label={row.display_name}>
-            <div className="between actions mcp-saved-row">
+          <article className="stack" key={row.id} aria-label={row.display_name}>
+            <div className="between mcp-server-title">
               <div className="row">
-                <small>{row.endpoint}</small>
+                <PluginMark name={row.display_name} icon={row.icon} />
+                <div className="tight">
+                  <h1 ref={title} tabIndex={-1}>
+                    {row.display_name}
+                  </h1>
+                  <small className="muted">{row.endpoint}</small>
+                </div>
               </div>
               <div className="actions">
                 <StatusPill tone={mcpConnectionHealth(row).tone}>
                   {mcpConnectionHealth(row).label}
                 </StatusPill>
+                {canDiscover && disconnect !== row.id && (
+                  <button className="button" disabled={busy || discovering} onClick={refreshTools}>
+                    {discovering ? "Loading tools…" : "Refresh tools"}
+                  </button>
+                )}
                 {disconnect !== row.id && row.status === "needs_authorization" && hasOAuth && (
                   <button
                     className="button"
@@ -392,29 +411,25 @@ export function McpConnectionDetails({
                 )}
               </div>
             </div>
-            <p>Saved server settings do not grant tools or channel access.</p>
-            {discovering && <p role="status">Discovering tools…</p>}
-            {preview && (
-              <details>
-                <summary>Tool descriptions</summary>
-                <ToolPreviewResults tools={preview.tools} />
-              </details>
+            {message && <p role="status">{message}</p>}
+            {discoveryError && <p role="status">{discoveryError}</p>}
+            {canDiscover && row.shareable && (
+              <McpChannels connection={row.id} name={row.display_name} list={list} />
+            )}
+            {canDiscover && !row.shareable && (
+              <p>This server uses one person’s sign-in, so it can’t be shared with channels.</p>
             )}
             {canDiscover && disconnect !== row.id && (
-              <McpCatalogReview
+              <McpTools
                 key={row.id + ":" + row.revision + ":" + session.actor}
-                path={api + "/" + encodeURIComponent(row.id) + "/approval"}
+                path={api + "/" + encodeURIComponent(row.id) + "/tools"}
                 revision={row.revision}
-                preview={
-                  preview && {
-                    fingerprint: preview.fingerprint,
-                    names: preview.tools.map(({ name }) => name),
-                  }
-                }
-                onDiscover={refreshTools}
-                canDiscover={!discovering}
-                onInvalidatePreview={() => setSnapshot(undefined)}
-              />
+                version={preview}
+                refreshing={discovering}
+                onList={setList}
+              >
+                {preview && <ToolPreviewResults tools={preview.tools} />}
+              </McpTools>
             )}
           </article>
         );

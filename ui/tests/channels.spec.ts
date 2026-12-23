@@ -45,7 +45,7 @@ const test = base.extend<{
     let networkOrigins: string[] = [];
     const approvedOrigins = ["https://api.linear.app", "https://api.github.com"];
     const blockedOrigin = "https://metrics.example.com";
-    type NativeGrant = { id: string; approval: string; connection: string; writes: boolean };
+    type NativeGrant = { id: string; approval: string; connection: string };
     let nativeGrants: NativeGrant[] = [];
     let conflict = nativeMode === "stale" || nativeMode === "scope-changed";
     let nativeScope: number | null = nativeMode === "inactive" ? null : 12;
@@ -292,10 +292,7 @@ const test = base.extend<{
         if (conflict) {
           conflict = false;
           if (nativeMode === "scope-changed") nativeScope = (nativeScope ?? 12) + 1;
-          else
-            nativeGrants = [
-              { id: competingGrant, approval: approvalId, connection: nativeId, writes: false },
-            ];
+          else nativeGrants = [{ id: competingGrant, approval: approvalId, connection: nativeId }];
           return route.fulfill({ status: 409, json: { error: "Channel grant or scope changed." } });
         }
         // One grant per connection; a change names the grant it replaces.
@@ -317,7 +314,6 @@ const test = base.extend<{
                 id: tracker ? trackerGrant : savedGrant,
                 approval: body.approval,
                 connection: tracker ? trackerId : nativeId,
-                writes: body.writes === true,
               };
         if (grant) nativeGrants = [...nativeGrants, grant];
         return route.fulfill({
@@ -363,7 +359,7 @@ const test = base.extend<{
               {
                 id: outdatedId,
                 revision: 4,
-                display_name: "Stale approval",
+                display_name: "Unlisted server",
                 endpoint: "https://api.linear.app/mcp",
                 auth: { kind: "headers" },
                 status: "saved",
@@ -375,24 +371,38 @@ const test = base.extend<{
       if (
         nativeMode !== "off" &&
         path.startsWith("/api/apps/mcp-connections/") &&
-        path.endsWith("/approval")
+        path.endsWith("/tools")
       ) {
         expect.soft(path).not.toContain(oauthId);
         const id = path.split("/").at(-2);
         return route.fulfill({
           json: {
-            approval: {
-              id:
-                id === blockedId
-                  ? blockedApproval
-                  : id === trackerId
-                    ? trackerApproval
-                    : approvalId,
-              revision: id === outdatedId ? 3 : 4,
-              read_count: 2,
-              tool_count: 3,
-              fingerprint: "a".repeat(64),
-            },
+            list:
+              id === outdatedId
+                ? null
+                : {
+                    id:
+                      id === blockedId
+                        ? blockedApproval
+                        : id === trackerId
+                          ? trackerApproval
+                          : approvalId,
+                    revision: 4,
+                    policy: { tools: {} },
+                    tools: [
+                      ["search", "read_only", "read"],
+                      ["fetch", "read_only", "read"],
+                      ["create", "none", "write"],
+                      ["purge", "destructive", "off"],
+                    ].map(([name, hint, access]) => ({
+                      name,
+                      hint,
+                      access,
+                      description: "",
+                      usable: true,
+                      setting: access === "off" ? "off" : null,
+                    })),
+                  },
           },
         });
       }
@@ -1241,14 +1251,14 @@ test("channel members see reference information without admin lock controls", as
 
 test.describe("native MCP channel grants", () => {
   test.use({ nativeMode: "available" });
-  test("enables one reviewed shared server and disables it without editing network rules", async ({
+  test("shares one server and removes it without editing network rules", async ({
     page,
     writes,
   }) => {
     await page.setViewportSize(desktopViewport);
     await page.goto("/?channel=C123&tab=access&test-mode=admin");
     const rules = page.getByRole("region", { name: "Network policy" });
-    const native = page.getByRole("region", { name: "Hosted MCP reads" });
+    const native = page.getByRole("region", { name: "Hosted MCP servers" });
     await expect(rules).toBeVisible();
     const choice = native.getByRole("radio", { name: /Engineering docs/ });
     await expect(choice).not.toBeChecked();
@@ -1257,9 +1267,10 @@ test.describe("native MCP channel grants", () => {
     await expect(
       native.getByText("Blocked by workspace network rules", { exact: true }),
     ).toBeVisible();
+    await expect(native.getByText(/2 read · 1 write/).first()).toBeVisible();
     await expect(native.getByText("Private OAuth connection")).toHaveCount(0);
-    await expect(native.getByText("Stale approval")).toHaveCount(0);
-    const enable = native.getByRole("button", { name: "Enable hosted MCP reads" });
+    await expect(native.getByText("Unlisted server")).toHaveCount(0);
+    const enable = native.getByRole("button", { name: "Share with this channel" });
     await expect(enable).toBeDisabled();
     await choice.check();
     expect(writes).not.toContainEqual({
@@ -1270,7 +1281,7 @@ test.describe("native MCP channel grants", () => {
       await page.screenshot({ path: process.env.HOOT_NATIVE_MCP_CHANNEL_CHOOSE_SHOT });
     }
     await enable.click();
-    await expect(native.getByText("Read access configured", { exact: true })).toBeVisible();
+    await expect(native.getByText("Shared", { exact: true })).toBeVisible();
     await expect(
       native.getByText("Permitted by current network rules", { exact: true }),
     ).toBeVisible();
@@ -1281,8 +1292,8 @@ test.describe("native MCP channel grants", () => {
       await native.scrollIntoViewIfNeeded();
       await page.screenshot({ path: process.env.HOOT_NATIVE_MCP_CHANNEL_CONFIGURED_SHOT });
     }
-    await native.getByRole("button", { name: "Disable hosted MCP reads" }).click();
-    await expect(native.getByText("Not configured", { exact: true })).toBeVisible();
+    await native.getByRole("button", { name: "Remove Engineering docs from this channel" }).click();
+    await expect(native.getByText("None shared", { exact: true })).toBeVisible();
     expect(writes).toContainEqual({
       nativeMcp: { expected_scope_revision: 12, expected_grant: savedGrant, approval: null },
     });
@@ -1291,39 +1302,37 @@ test.describe("native MCP channel grants", () => {
     ).toBe(false);
   });
 
-  test("shares two reviewed servers and removing one keeps the other", async ({ page, writes }) => {
+  test("shares two servers and removing one keeps the other", async ({ page, writes }) => {
     await page.goto("/?channel=C123&tab=access&test-mode=admin");
-    const native = page.getByRole("region", { name: "Hosted MCP reads" });
-    const enable = native.getByRole("button", { name: "Enable hosted MCP reads" });
+    const native = page.getByRole("region", { name: "Hosted MCP servers" });
+    const enable = native.getByRole("button", { name: "Share with this channel" });
     await native.getByRole("radio", { name: /Engineering docs/ }).check();
     await enable.click();
-    await expect(native.getByText("Read access configured", { exact: true })).toBeVisible();
+    await expect(native.getByText("Shared", { exact: true })).toBeVisible();
     // A shared server leaves the list of choices; the other stays available.
     await expect(native.getByRole("radio", { name: /Engineering docs/ })).toHaveCount(0);
     await native.getByRole("radio", { name: /Issue tracker/ }).check();
     await enable.click();
     await expect(
-      native.getByRole("button", { name: "Disable hosted MCP reads for Engineering docs" }),
+      native.getByRole("button", { name: "Remove Engineering docs from this channel" }),
     ).toBeVisible();
     await expect(
-      native.getByRole("button", { name: "Disable hosted MCP reads for Issue tracker" }),
+      native.getByRole("button", { name: "Remove Issue tracker from this channel" }),
     ).toBeVisible();
     expect(writes).toContainEqual({
       nativeMcp: { expected_scope_revision: 12, expected_grant: null, approval: trackerApproval },
     });
-    await native
-      .getByRole("button", { name: "Disable hosted MCP reads for Engineering docs" })
-      .click();
+    await native.getByRole("button", { name: "Remove Engineering docs from this channel" }).click();
     expect(writes).toContainEqual({
       nativeMcp: { expected_scope_revision: 12, expected_grant: savedGrant, approval: null },
     });
     await expect(
-      native.getByRole("button", { name: "Disable hosted MCP reads for Issue tracker" }),
+      native.getByRole("button", { name: "Remove Issue tracker from this channel" }),
     ).toBeVisible();
     await expect(
-      native.getByRole("button", { name: "Disable hosted MCP reads for Engineering docs" }),
+      native.getByRole("button", { name: "Remove Engineering docs from this channel" }),
     ).toHaveCount(0);
-    await expect(native.getByText("Read access configured", { exact: true })).toBeVisible();
+    await expect(native.getByText("Shared", { exact: true })).toBeVisible();
     await expect(native.getByRole("radio", { name: /Engineering docs/ })).toBeVisible();
   });
 
@@ -1338,7 +1347,7 @@ test.describe("native MCP channel grants", () => {
     });
     await page.goto("/?channel=C123&tab=access&test-mode=member");
     await expect(page.getByRole("region", { name: "Tools and access" })).toBeVisible();
-    await expect(page.getByRole("region", { name: "Hosted MCP reads" })).toHaveCount(0);
+    await expect(page.getByRole("region", { name: "Hosted MCP servers" })).toHaveCount(0);
     expect(requests).toEqual([]);
   });
 });
@@ -1347,16 +1356,16 @@ test.describe("stale native MCP channel grants", () => {
   test.use({ nativeMode: "stale" });
   test("refreshes a stale grant before allowing a new write", async ({ page, writes }) => {
     await page.goto("/?channel=C123&tab=access&test-mode=admin");
-    const native = page.getByRole("region", { name: "Hosted MCP reads" });
+    const native = page.getByRole("region", { name: "Hosted MCP servers" });
     await native.getByRole("radio", { name: /Engineering docs/ }).check();
-    await native.getByRole("button", { name: "Enable hosted MCP reads" }).click();
+    await native.getByRole("button", { name: "Share with this channel" }).click();
     await expect(native.getByRole("alert")).toContainText("changed elsewhere");
     await expect(native.getByText("Access not verified", { exact: true })).toBeVisible();
-    await expect(native.getByRole("button", { name: "Enable hosted MCP reads" })).toHaveCount(0);
+    await expect(native.getByRole("button", { name: "Share with this channel" })).toHaveCount(0);
     await native.getByRole("button", { name: "Refresh MCP access" }).click();
-    await expect(native.getByText("Read access configured", { exact: true })).toBeVisible();
-    await native.getByRole("button", { name: "Disable hosted MCP reads" }).click();
-    await expect(native.getByText("Not configured", { exact: true })).toBeVisible();
+    await expect(native.getByText("Shared", { exact: true })).toBeVisible();
+    await native.getByRole("button", { name: "Remove Engineering docs from this channel" }).click();
+    await expect(native.getByText("None shared", { exact: true })).toBeVisible();
     expect(writes).toContainEqual({
       nativeMcp: { expected_scope_revision: 12, expected_grant: competingGrant, approval: null },
     });
@@ -1370,9 +1379,9 @@ test.describe("native MCP channel scope changes", () => {
     writes,
   }) => {
     await page.goto("/?channel=C123&tab=access&test-mode=admin");
-    const native = page.getByRole("region", { name: "Hosted MCP reads" });
+    const native = page.getByRole("region", { name: "Hosted MCP servers" });
     const choice = native.getByRole("radio", { name: /Engineering docs/ });
-    const enable = native.getByRole("button", { name: "Enable hosted MCP reads" });
+    const enable = native.getByRole("button", { name: "Share with this channel" });
     await choice.check();
     await enable.click();
     await expect(native.getByRole("alert")).toContainText("changed elsewhere");
@@ -1382,12 +1391,12 @@ test.describe("native MCP channel scope changes", () => {
       nativeMcp: { expected_scope_revision: 12, expected_grant: null, approval: approvalId },
     });
     await native.getByRole("button", { name: "Refresh MCP access" }).click();
-    await expect(native.getByText("Not configured", { exact: true })).toBeVisible();
+    await expect(native.getByText("None shared", { exact: true })).toBeVisible();
     await expect(choice).not.toBeChecked();
     await expect(enable).toBeDisabled();
     await choice.check();
     await enable.click();
-    await expect(native.getByText("Read access configured", { exact: true })).toBeVisible();
+    await expect(native.getByText("Shared", { exact: true })).toBeVisible();
     expect(writes).toContainEqual({
       nativeMcp: { expected_scope_revision: 13, expected_grant: null, approval: approvalId },
     });
@@ -1405,12 +1414,12 @@ test.describe("inactive native MCP channel", () => {
       if (pathname.startsWith("/api/apps/mcp-connections")) catalog.push(pathname);
     });
     await page.goto("/?channel=C123&tab=access&test-mode=admin");
-    const native = page.getByRole("region", { name: "Hosted MCP reads" });
+    const native = page.getByRole("region", { name: "Hosted MCP servers" });
     await expect(native.getByText("Channel inactive", { exact: true })).toBeVisible();
     await expect(
-      native.getByText("Activate this channel before enabling hosted MCP reads."),
+      native.getByText("Activate this channel before sharing an MCP server."),
     ).toBeVisible();
-    await expect(native.getByRole("button", { name: "Enable hosted MCP reads" })).toHaveCount(0);
+    await expect(native.getByRole("button", { name: "Share with this channel" })).toHaveCount(0);
     expect(catalog).toEqual([]);
   });
 });

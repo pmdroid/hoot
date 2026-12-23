@@ -105,9 +105,9 @@ async fn reviewed_reads_come_only_from_a_current_approval_that_opens(db: PgPool)
     assert_eq!(
         shown["read_list"],
         json!([
-            {"name":"search","hint":"read_only","read":true,"source":"approval"},
+            {"name":"search","hint":"read_only","read":true,"source":"server"},
             {"name":"fetch","hint":"none","read":true,"source":"approval"},
-            {"name":"hinted","hint":"read_only","read":false},
+            {"name":"hinted","hint":"read_only","read":true,"source":"server"},
             {"name":"purge","hint":"destructive","read":false},
         ])
     );
@@ -120,7 +120,7 @@ async fn reviewed_reads_come_only_from_a_current_approval_that_opens(db: PgPool)
     let listed = approval(&p).await?;
     assert_eq!(
         listed["read_list"][2],
-        json!({"name":"hinted","hint":"read_only","read":true,"source":"operator"})
+        json!({"name":"hinted","hint":"read_only","read":true,"source":"server"})
     );
     assert_eq!(listed["read_list"][3]["read"], false);
 

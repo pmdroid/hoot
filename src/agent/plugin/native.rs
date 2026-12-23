@@ -14,7 +14,9 @@ pub(super) struct Native {
     shape: schema::Shape,
     parameters: Value,
     scope: Scope,
-    /// An approved write on a grant whose write switch is on.
+    /// Digest of the listed tool definition.
+    pin: String,
+    /// A write in a channel that has writes on.
     write: bool,
 }
 
@@ -30,6 +32,7 @@ impl Native {
             shape: schema::Shape::compile(&parameters).unwrap(),
             parameters,
             scope: Default::default(),
+            pin: String::new(),
             write: false,
         }
     }
@@ -153,6 +156,7 @@ impl Offer {
                     Arc::new(Native {
                         display: display.clone(),
                         recent_priority: recent.iter().position(|candidate| candidate == &hint),
+                        pin: tool.pin(),
                         name: tool.name,
                         document,
                         shape,
@@ -169,11 +173,11 @@ impl Offer {
         self.native_used.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Whether `name` is an offered native MCP write.
-    pub(in crate::agent) fn native_write(&self, name: &str) -> bool {
+    /// Whether `name` is an offered native MCP tool.
+    pub(in crate::agent) fn native_tool(&self, name: &str) -> bool {
         self.native
             .lock()
-            .is_ok_and(|native| native.get(name).is_some_and(|route| route.write))
+            .is_ok_and(|native| native.contains_key(name))
     }
 
     pub(super) fn native_effect(&self, name: &str, raw: &str) -> Option<Effect> {
@@ -208,7 +212,7 @@ impl Offer {
             let run = ctx.scope.clone();
             if route.write {
                 let description = format!(
-                    "Run the administrator-approved write {} / {}. It acts as the connection's shared account and may need the requester's confirmation. After any MCP data entered this turn, it always does.",
+                    "Run the write {} / {}. It acts as the connection's shared account and may need the requester's confirmation.",
                     route.display, route.name
                 );
                 let ctx = ctx.clone();
@@ -219,14 +223,9 @@ impl Offer {
                             if !route.shape.check(&args) {
                                 return Err(ToolExecutionError::from_error(Failure::Model));
                             }
-                            let call = route.scope.write(&route.name, args);
-                            // Outside content already in this run (a native
-                            // read or write result, or an imported reference)
-                            // means the write always waits for confirmation.
-                            let outside = offer.native_used() || offer.imported_used();
-                            let output = ctx.invoke_native(call, outside).await;
-                            // A write's answer is provider data too. Don't
-                            // chain it into another write or approval.
+                            let call = route.scope.write(&route.name, &route.pin, args);
+                            let output = ctx.invoke_native(call).await;
+                            // A write's answer is provider data too.
                             offer
                                 .native_used
                                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -240,10 +239,7 @@ impl Offer {
                 );
                 continue;
             }
-            let description = format!(
-                "Run the administrator-approved read {} / {}.",
-                route.display, route.name
-            );
+            let description = format!("Run the read {} / {}.", route.display, route.name);
             set.add_dynamic_tool(
                 DynamicTool::new(tool_name, description, schema, move |args| {
                     let (run, route, offer) = (run.clone(), route.clone(), offer.clone());
@@ -251,8 +247,8 @@ impl Offer {
                         if !route.shape.check(&args) {
                             return Err(ToolExecutionError::from_error(Failure::Model));
                         }
-                        // Once a native read has run, don't combine its untrusted
-                        // result with unrelated writes or another approval path.
+                        // Its untrusted result must not reach Hoot's own
+                        // memory, visuals or channel settings.
                         offer
                             .native_used
                             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -438,6 +434,48 @@ fn native_schema_accepts_only_known_dialect_and_reviewed_arguments() {
         &schema,
         &json!({"query":"synthetic"})
     ));
+}
+
+#[test]
+fn native_schemas_of_common_servers_are_usable_without_undeclared_arguments() {
+    let schema = json!({
+        "title":"Search","type":"object",
+        "properties":{
+            "query":{"type":"string","title":"Query","default":"","format":"uri","pattern":"^h"},
+            "limit":{"type":"integer","default":10,"exclusiveMinimum":0},
+            "cursor":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Cursor"},
+            "labels":{"type":"array","items":{"type":"string"},"uniqueItems":true},
+            "state":{"enum":["open","closed"]},
+            "filter":{"type":"object","properties":{"team":{"type":"string"}}}
+        },
+        "required":["query"]
+    });
+    assert!(native_tool_usable(&schema));
+    let args = json!({"query":"x","limit":5,"cursor":null,"labels":["a"],"state":"open",
+        "filter":{"team":"t"}});
+    assert!(valid_native_tool_args(&schema, &args));
+    for bad in [
+        json!({}),
+        json!({"query":"x","other":1}),
+        json!({"query":"x","filter":{"other":"t"}}),
+        json!({"query":"x","state":"merged"}),
+        json!({"query":null}),
+    ] {
+        assert!(!valid_native_tool_args(&schema, &bad), "{bad}");
+    }
+    // A tool without arguments.
+    assert!(valid_native_tool_args(
+        &json!({"type":"object"}),
+        &json!({})
+    ));
+    for unsupported in [
+        json!({"type":"object","properties":{"a":{"$ref":"#/$defs/A"}},"$defs":{"A":{}}}),
+        json!({"type":"object","properties":{"a":{"anyOf":[{"type":"string"},{"type":"integer"}]}}}),
+        json!({"type":"object","properties":{},"additionalProperties":true}),
+        json!({"type":"object","properties":{"a":{}}}),
+    ] {
+        assert!(!native_tool_usable(&unsupported), "{unsupported}");
+    }
 }
 
 #[test]

@@ -34,6 +34,8 @@ type Api = {
   extraAdmin?: boolean;
   serveModelCatalog?: boolean;
   reverifyChannel?: boolean;
+  /** Answers every read of the channel's write setting, in any order. */
+  channelWrites?: string;
   expectPost: (path: string, body: object | null, response: object | null, status?: number) => void;
 };
 
@@ -126,6 +128,8 @@ const test = base.extend<{ api: Api }>({
           expect.soft(req.postDataJSON()).toEqual({});
           return route.fulfill({ json: { models } });
         }
+        if (path === "/api/channel/actions" && api.channelWrites && !req.postDataJSON().writes)
+          return route.fulfill({ json: { writes: api.channelWrites } });
         if (path === "/api/channel" && api.reverifyChannel && writes.length === 0) {
           expect.soft(req.headers()["x-csrf-token"]).toBe("test-csrf");
           expect.soft(req.headers().origin).toBe(origin);
@@ -525,6 +529,7 @@ test("change installed plugin grants on an active channel", async ({ page, api }
   const shared = { ...installed, channels: [channel.id], write_channels: [channel.id] };
   api.settings = { ...live, plugins: [shared] };
   api.expectPost("channel", { channel: channel.id }, channel);
+  api.channelWrites = "ask";
   api.expectPost(
     "settings/activate",
     {
@@ -543,91 +548,21 @@ test("change installed plugin grants on an active channel", async ({ page, api }
   await expect(page.getByLabel("Sample access")).toHaveValue("read");
 });
 
-test("channel writes default to allowed but admins can require confirmation", async ({
-  page,
-  api,
-}) => {
-  api.settings = live;
-  const available = ["tracker/create", "tracker/comment"];
-  const read = { channel: channel.id };
-  api.expectPost("channel", read, channel);
-  api.expectPost("channel/actions", read, { available, version: "a", allow_all: true, tools: [] });
-  api.expectPost(
-    "channel/actions",
-    { ...read, version: "a", allow_all: false, tools: [], after_outside: [] },
-    { available, version: "b", allow_all: false, tools: [] },
-  );
-  api.expectPost(
-    "channel/actions",
-    { ...read, version: "b", allow_all: false, tools: [available[0]], after_outside: [] },
-    { available, version: "c", allow_all: false, tools: [available[0]] },
-  );
-  api.expectPost(
-    "channel/actions",
-    { ...read, version: "c", allow_all: true, tools: [], after_outside: [] },
-    { available, version: "d", allow_all: true, tools: [], after_outside: [] },
-  );
-  api.expectPost(
-    "channel/actions",
-    { ...read, version: "d", allow_all: true, tools: [], after_outside: [available[0]] },
-    { available, version: "e", allow_all: true, tools: [], after_outside: [available[0]] },
-  );
-  await page.goto("/?setup_channel=C123");
-  await button(page, /^Review write approvals$/).click();
-  const save = button(page, /Save write approvals/);
-  const confirm = page.getByRole("checkbox", { name: "Require confirmation for writes" });
-  await expect(confirm).not.toBeChecked();
-  await expect(save).toBeDisabled();
-  if (process.env.HOOT_WRITE_DEFAULTS_SCREENSHOT) {
-    await page.setViewportSize({ width: 1360, height: 1340 });
-    await page.evaluate(() => window.scrollTo(0, 0));
-    await page.screenshot({ path: process.env.HOOT_WRITE_DEFAULTS_SCREENSHOT });
-  }
-  await confirm.check();
-  await save.click();
-  await expect(save).toBeDisabled();
-  await expect(confirm).toBeChecked();
-  if (process.env.HOOT_WRITE_CONFIRMATION_SCREENSHOT) {
-    await page.evaluate(() => window.scrollTo(0, 0));
-    await page.screenshot({ path: process.env.HOOT_WRITE_CONFIRMATION_SCREENSHOT });
-  }
-  await page.getByRole("checkbox", { name: "tracker/create", exact: true }).check();
-  await save.click();
-  await expect(save).toBeDisabled();
-  await confirm.uncheck();
-  await save.click();
-  await expect(page.getByText("Write approvals saved.")).toBeVisible();
-  await expect(page.getByRole("checkbox", { name: "tracker/create", exact: true })).toHaveCount(0);
-  // A run that holds outside content asks again unless the tool is excepted.
-  const still = page.getByRole("checkbox", { name: "tracker/create after outside content" });
-  await expect(still).not.toBeChecked();
-  await still.check();
-  await save.click();
-  await expect(save).toBeDisabled();
-  await expect(still).toBeChecked();
-});
-
-test("paid and delegated tools are listed apart and take no exception", async ({ page, api }) => {
+test("one setting decides what writes do in a channel", async ({ page, api }) => {
   api.settings = live;
   const read = { channel: channel.id };
   api.expectPost("channel", read, channel);
-  api.expectPost("channel/actions", read, {
-    available: ["tracker/create", "agents/start_task"],
-    always_ask: ["agents/start_task"],
-    version: "a",
-    allow_all: true,
-    tools: [],
-    after_outside: [],
-  });
+  api.expectPost("channel/actions", read, { writes: "ask" });
+  api.expectPost("channel/actions", { ...read, writes: "allow" }, { writes: "allow" });
   await page.goto("/?setup_channel=C123");
-  await button(page, /^Review write approvals$/).click();
-  await expect(page.getByText(/Always confirmed, because they start paid/)).toContainText(
-    "agents/start_task",
-  );
-  await expect(
-    page.getByRole("checkbox", { name: "tracker/create after outside content" }),
-  ).toBeVisible();
-  await expect(page.getByRole("checkbox", { name: /agents\/start_task/ })).toHaveCount(0);
+  const writes = page.getByRole("combobox", { name: "Writes" });
+  await expect(writes).toHaveValue("ask");
+  await expect(page.getByText("The person who asked confirms every change.")).toBeVisible();
+  await writes.selectOption("allow");
+  await expect(page.getByText("Write setting saved.")).toBeVisible();
+  await expect(writes).toHaveValue("allow");
+  await expect(page.getByText(/Changes run without a question/)).toBeVisible();
+  if (process.env.HOOT_WRITES_SHOT) await page.screenshot({ path: process.env.HOOT_WRITES_SHOT });
 });
 
 test("a member never loads the connections inventory", async ({ page, api }) => {
@@ -663,9 +598,9 @@ test("General saves new-channel defaults without editing existing channels", asy
   page,
   api,
 }) => {
-  const defaults = { mode: "mentions", mode_locked: false };
+  const defaults = { mode: "mentions", mode_locked: false, writes: "ask" as const };
   api.settings = { ...live, channel_defaults: defaults };
-  const changed = { mode: "smart_sleeping", mode_locked: false };
+  const changed = { mode: "smart_sleeping", mode_locked: false, writes: "allow" };
   api.expectPost(
     "settings/channel-defaults",
     { revision: live.revision, ...changed },
@@ -677,6 +612,7 @@ test("General saves new-channel defaults without editing existing channels", asy
   );
   await page.goto("/?settings=general");
   await page.getByRole("combobox", { name: "Default participation" }).selectOption(changed.mode);
+  await page.getByRole("combobox", { name: "Default writes" }).selectOption(changed.writes);
   // Participation is always admin-only, so the defaults offer no choice about it.
   await expect(page.getByRole("combobox", { name: "Who can change participation?" })).toHaveCount(
     0,
@@ -914,7 +850,7 @@ test("managed security fields cannot be submitted", async ({ page, api }) => {
   };
   await page.goto("/?settings=security");
   const security = page.getByRole("region", { name: "Workspace security" });
-  await expect(security.getByText("Writes need requester approval")).toBeVisible();
+  await expect(security.getByText("Each channel decides about writes")).toBeVisible();
   await expect(security.getByText("New connections aren’t shared by default")).toBeVisible();
   await expect(security.locator("details, select")).toHaveCount(0);
   await page.goto("/?settings=advanced");
