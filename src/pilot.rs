@@ -179,16 +179,14 @@ async fn shared_thread_through_model_switch_and_recovery(db: PgPool) -> Result<(
     assert!(queue::complete(&p.app, &one, "stale").await.is_err());
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
-    assert!(p.providers.prompts.lock().unwrap().iter().all(|p| {
-        p["model"] == "google/flash"
-            && p["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|m| m["role"] == "user")
-                .count()
-                == 1
-    }));
+    assert!(
+        p.providers
+            .prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|p| { p["model"] == "google/flash" && earlier(p).is_empty() })
+    );
     let mut summary = question(3, "U3", "Summarize these findings");
     summary.ts = "300.000003".into();
     assert!(queue::admit(&p.app, &summary).await?);
@@ -199,8 +197,12 @@ async fn shared_thread_through_model_switch_and_recovery(db: PgPool) -> Result<(
         let last = calls.last().unwrap();
         assert_eq!(last["model"], "other/chat");
         assert!(last.get("tools").is_none());
-        let thread = &asked(last)["untrusted_slack_thread"];
-        assert_eq!(thread["root"]["text"], first.text);
+        // The root is a turn of the conversation, not quoted a second time.
+        assert!(context(last).is_empty());
+        assert_eq!(
+            asked(last),
+            format!("U3 at {}: {}", summary.ts, summary.text)
+        );
         let texts = earlier(last);
         assert_eq!(texts.len(), 4);
         // Confirmation order: the second speaker was answered first.
@@ -249,11 +251,22 @@ async fn shared_thread_through_model_switch_and_recovery(db: PgPool) -> Result<(
     Ok(())
 }
 
-/// The envelope around the question a request asks.
-fn asked(request: &Value) -> Value {
+/// The question a request asks.
+fn asked(request: &Value) -> &str {
     let messages = request["messages"].as_array().unwrap();
     let last = messages.iter().rev().find(|m| m["role"] == "user").unwrap();
-    serde_json::from_str(last["content"].as_str().unwrap()).unwrap_or_default()
+    last["content"].as_str().unwrap()
+}
+
+/// Context the host adds around the conversation, such as live Slack messages.
+fn context(request: &Value) -> Vec<&str> {
+    let messages = request["messages"].as_array().unwrap();
+    messages
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["content"].as_str())
+        .filter(|text| text.starts_with("untrusted_") || text.starts_with("missing_history"))
+        .collect()
 }
 
 /// Earlier questions and answers a request carries as messages, in order.
@@ -265,6 +278,7 @@ fn earlier(request: &Value) -> Vec<String> {
         .filter(|m| m["role"] != "tool")
         .filter_map(|m| m["content"].as_str())
         .filter(|text| !crate::recall::is_envelope(text))
+        .filter(|text| !context(request).contains(text))
         .map(str::to_owned)
         .collect()
 }
@@ -498,15 +512,12 @@ async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
     for (followup, original) in [(&left, &native), (&right, &explicit)] {
         let input = calls
             .iter()
-            .find(|c| asked(c)["current"] == followup.text)
+            .find(|c| asked(c).ends_with(&followup.text))
             .unwrap();
         let texts = earlier(input);
         assert_eq!(texts.len(), 2);
         assert!(texts[0].ends_with(&original.text));
-        let input = asked(input);
-        let thread = &input["untrusted_slack_thread"];
-        assert_eq!(thread["root"]["text"], original.text);
-        assert_eq!(thread["root"]["author"], original.actor);
+        assert!(texts[0].starts_with(&original.actor));
     }
     Ok(())
 }
@@ -1834,11 +1845,16 @@ async fn old_slack_alert_precedes_smart_and_text_only_decisions(db: PgPool) -> R
     {
         let calls = p.providers.prompts.lock().unwrap();
         assert_eq!(calls.len(), 2);
+        let triage: Value = serde_json::from_str(asked(&calls[0]))?;
+        assert_eq!(triage["current"], event.text);
+        assert_eq!(
+            asked(&calls[1]),
+            format!("U2 at {}: {}", event.ts, event.text)
+        );
+        assert_eq!(context(&calls[1]).len(), 2);
         for call in calls.iter() {
             assert!(call.get("tools").is_none());
-            let body = call["messages"][1]["content"].as_str().unwrap();
-            let input: Value = serde_json::from_str(body)?;
-            assert_eq!(input["current"], event.text);
+            let body = &call["messages"].to_string();
             assert_eq!(body.matches(&event.text).count(), 1);
             assert!(body.contains("synthetic outage") && body.contains("check the last 5m"));
             assert!(!body.contains("expired question"));
@@ -1856,7 +1872,7 @@ async fn old_slack_alert_precedes_smart_and_text_only_decisions(db: PgPool) -> R
     {
         let calls = p.providers.prompts.lock().unwrap();
         assert_eq!(calls.len(), 3);
-        assert_eq!(asked(&calls[2])["missing_history"], true);
+        assert!(context(&calls[2])[0].starts_with("missing_history"));
         assert!(calls[2].to_string().contains("Recovered."));
         assert!(!calls[2].to_string().contains("expired question"));
     }

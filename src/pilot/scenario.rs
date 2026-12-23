@@ -226,7 +226,7 @@ async fn threads_workers_clock_plugin_and_duplicate_delivery(db: PgPool) -> Resu
     s.ask(2, "U2", "Where does Goembed live?").await?;
     let inputs = s.model_inputs();
     assert_eq!(inputs.last().unwrap().actor, "U2");
-    assert!(super::asked(&inputs.last().unwrap().request)["current_speaker"] == "U2");
+    assert!(super::asked(&inputs.last().unwrap().request).starts_with("U2 at "));
     let receipts = s.receipts();
     assert_eq!(receipts.len(), 2);
     assert_eq!((receipts[1].actor.as_str(), receipts[1].root.as_str(), receipts[1].text.as_str()), ("U2", "100.000001", "The Goembed repository lives in sample-api."));

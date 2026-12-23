@@ -571,8 +571,8 @@ where
     if let Some(scope) = scope.as_ref() {
         budget.behavior_guidance = crate::channels::guidance(&scope.0, &scope.1).await;
     }
+    let recalled = scope.clone();
     budget.recall = recall_scope;
-    budget.history = input.history.cloned();
     let saved = match continuing {
         Some(saved) => Some(
             saved
@@ -672,13 +672,19 @@ where
             .unwrap_or_default(),
         input.history.map(|h| h.recent_tools()).unwrap_or_default(),
     );
+    if let (Some(history), Some(scope)) = (input.history, &recalled) {
+        question = history.question(&scope.1, &question);
+    }
     let past = input
         .history
         .map(|h| {
             // Results of a hosted server stay out of the model once an admin
             // removes the server or the tool from the channel.
             let offered = |name: &str| !name.starts_with("mcp_native_") || offer.native_tool(name);
-            h.conversation(budget.window(), tools, offered)
+            match &recalled {
+                Some(scope) => h.conversation(&scope.1, budget.window(), tools, offered),
+                None => Vec::new(),
+            }
         })
         .unwrap_or_default();
     let prompt = match saved {

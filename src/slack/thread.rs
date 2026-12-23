@@ -17,6 +17,19 @@ pub struct Thread {
     filtered_root: bool,
 }
 
+/// One live message as it is quoted to the model.
+pub(crate) struct Quoted {
+    pub(crate) ts: String,
+    pub(crate) author: String,
+    pub(crate) text: String,
+}
+
+impl Quoted {
+    pub(crate) fn before(&self, ts: &str) -> bool {
+        time(&self.ts) < time(ts)
+    }
+}
+
 fn time(ts: &str) -> Option<u64> {
     timestamp(ts).then(|| ts.replace('.', "").parse().ok())?
 }
@@ -214,6 +227,25 @@ impl Thread {
         };
         let replies: Vec<_> = self.messages.into_values().collect();
         Some(json!({"root":root,"replies":replies,"incomplete":self.incomplete}))
+    }
+
+    /// The root and the newest live replies in order, and whether some are
+    /// missing.
+    pub(crate) fn messages(self, job: &Job) -> (Vec<Quoted>, bool) {
+        let Some(found) = self.context(job, &[]) else {
+            return (Vec::new(), false);
+        };
+        let text = |m: &Value, key: &str| m[key].as_str().unwrap_or_default().to_owned();
+        let messages = std::iter::once(&found["root"])
+            .chain(found["replies"].as_array().into_iter().flatten())
+            .filter(|m| m.is_object())
+            .map(|m| Quoted {
+                ts: text(m, "ts"),
+                author: text(m, "author"),
+                text: text(m, "text"),
+            })
+            .collect();
+        (messages, found["incomplete"] == true)
     }
 
     pub(crate) async fn filter(
