@@ -1563,11 +1563,12 @@ function AccessTab({
           csrf={csrf}
           policy={data?.unknown ? undefined : data?.policy}
           onDenied={onDenied}
+          onOpenConnections={() => onGlobal("/?connections")}
         />
       )}
       {data?.quick_checks && !data.unknown && (
         <QuickChecks
-          key={channel + ":" + data.quick_checks.revision}
+          key={`quick-checks:${channel}:${data.quick_checks.revision}`}
           csrf={csrf}
           channel={channel}
           state={data.quick_checks}
@@ -1582,7 +1583,7 @@ function AccessTab({
       {checksNotice && <p role="status">{checksNotice}</p>}
       {data?.mockups && !data.unknown && (
         <Mockups
-          key={channel + ":" + data.mockups.revision}
+          key={`mockups:${channel}:${data.mockups.revision}`}
           csrf={csrf}
           channel={channel}
           state={data.mockups}
@@ -1597,7 +1598,7 @@ function AccessTab({
       {mockupsNotice && <p role="status">{mockupsNotice}</p>}
       {data?.image_generation && !data.unknown && (
         <ImageGeneration
-          key={channel + ":" + data.image_generation.revision}
+          key={`image-generation:${channel}:${data.image_generation.revision}`}
           csrf={csrf}
           channel={channel}
           state={data.image_generation}
