@@ -7,6 +7,7 @@ import { Memory } from "./Memory";
 import { NativeMcpChannelAccess } from "./NativeMcpChannelAccess";
 import { ImageGeneration, type ImageGenerationState } from "./ImageGeneration";
 import { Mockups, type MockupsState } from "./Mockups";
+import { GitHubCache, type GitHubCacheState } from "./GitHubCache";
 import { QuickChecks, type QuickChecksState } from "./QuickChecks";
 import { Heading, PluginMark } from "./shared";
 import { Shell, rememberChannel, rememberedChannels, type ShellChannel } from "./Shell";
@@ -1483,6 +1484,7 @@ function AccessTab({
     destinations?: AccessDestination[];
     links?: Array<{ host?: string; port?: number; name?: string; label?: string }>;
     policy?: NetworkPolicyData;
+    github_cache?: GitHubCacheState;
     quick_checks?: QuickChecksState;
     mockups?: MockupsState;
     image_generation?: ImageGenerationState;
@@ -1564,6 +1566,16 @@ function AccessTab({
           policy={data?.unknown ? undefined : data?.policy}
           onDenied={onDenied}
           onOpenConnections={() => onGlobal("/?connections")}
+        />
+      )}
+      {data?.github_cache && !data.unknown && (
+        <GitHubCache
+          key={`github-cache:${channel}:${data.github_cache.revision}`}
+          csrf={csrf}
+          channel={channel}
+          state={data.github_cache}
+          admin={admin}
+          onChanged={retry}
         />
       )}
       {data?.quick_checks && !data.unknown && (

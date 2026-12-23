@@ -865,6 +865,14 @@ Admins can restrict outbound destinations with workspace and channel network rul
 
 The broker checks the actual outbound origin before every send and allowed text redirect hop, including retries and hosted MCP, against live rules. OAuth sign-in and installation traffic stay separate and continue to use their existing reviewed destinations. Admin previews show affected plugins and channels; committing requires the current policy revision, so a stale preview cannot overwrite a newer change. Audit rows contain only fixed outcomes/reasons, actor, revision and safe references, never URLs or payloads.
 
+## GitHub code cache
+
+Assign a repository under **Channels → Tools & access → GitHub code cache**. Enter `owner/repo` and save. Assign private repositories only in channels where every eligible member may see the source and receive excerpts in model-generated replies. Clear the field and save to remove access.
+
+For private repositories, set `HOOT_GITHUB_CACHE_TOKEN` in the protected Hoot service environment on each worker replica. Use a fine-grained GitHub token with repository **Contents** read access, scoped to the repositories you intend to share. An unset token uses GitHub's public access. If you restrict network destinations, allow both `https://api.github.com` and `https://codeload.github.com` for the channel.
+
+Workers in the same Hoot process share in-memory snapshots. Each process loads a snapshot on demand, and each tool call checks current channel access and GitHub's default-branch commit before returning source. Tool results identify the commit and indicate whether the snapshot was refreshed. If GitHub access is revoked, reads return an unavailable status until access is restored.
+
 ## Paws notifications
 
 Paws notifications are optional. Hoot keeps notification receipts and the originating request of each verified Linear hand-off.
