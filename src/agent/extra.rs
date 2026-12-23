@@ -80,6 +80,9 @@ impl Context {
             let reads = {
                 let mut notes = self.notes.lock().unwrap();
                 if notes.completed.iter().any(|prior| {
+                    let Action::Plugin(prior) = prior else {
+                        return false;
+                    };
                     prior.plugin == call.plugin
                         && prior.tool == call.tool
                         && prior.operation == call.operation
@@ -157,7 +160,7 @@ impl Context {
                             let _ = self.failure.set(err);
                         })?;
                     let mut notes = self.notes.lock().unwrap();
-                    notes.completed.push(call.clone());
+                    notes.completed.push(action.clone());
                     let data = notes.summary(row);
                     return Ok(ToolOutput::text(json!({"status":"executed","approval":"channel","result":serde_json::from_str::<Value>(&data).unwrap_or_default()}).to_string()));
                 }
@@ -202,6 +205,23 @@ impl Context {
     }
 }
 
+/// What the model may see of a native write's result.
+pub(crate) async fn written(
+    run: &(crate::App, crate::Job),
+    call: &NativeWrite,
+    result: Option<Value>,
+) -> Value {
+    match result {
+        Some(result) if crate::settings::native_mcp_channel::record_write(run, call).await => {
+            super::plugin::native_evidence(Some(result))
+                .as_json()
+                .cloned()
+                .unwrap_or_default()
+        }
+        _ => json!({"note":"The result is withheld."}),
+    }
+}
+
 impl Context {
     /// A native write proposed by the model.
     pub(super) async fn invoke_native(&self, call: NativeWrite) -> Result<ToolOutput, Failure> {
@@ -223,6 +243,12 @@ impl Context {
         let (app, job) = &*self.scope;
         if job.scheduled || job.watch_parent.is_some() {
             return text("unavailable", "Writes never run from scheduled work.");
+        }
+        if self.notes.lock().unwrap().completed.iter().any(|prior| {
+            matches!(prior, Action::Native(prior) if prior.connection == call.connection
+                && prior.tool == call.tool && prior.args == call.args)
+        }) {
+            return ToolOutput::text("Already executed. Use the existing result.");
         }
         let crate::settings::native_mcp_channel::Previewed { target, rule } =
             match native::preview_write(app, job, &call).await {
@@ -248,14 +274,9 @@ impl Context {
                     .await
                 {
                     Written::Succeeded(result) => {
-                        let evidence = match result {
-                            Some(result) if native::record_write(&self.scope, &call).await => {
-                                super::plugin::native_evidence(Some(result))
-                            }
-                            _ => ToolOutput::json(json!({"note":"The result is withheld."})),
-                        };
+                        let evidence = written(&self.scope, &call, result).await;
                         ToolOutput::text(
-                            json!({"status":"executed","approval":"channel","result":evidence.as_json()})
+                            json!({"status":"executed","approval":"channel","result":evidence})
                                 .to_string(),
                         )
                     }

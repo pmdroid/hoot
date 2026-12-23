@@ -1054,7 +1054,21 @@ async fn hosted_mcp_channel_shares_several_independent_connections(db: PgPool) -
     assert_eq!(proposal["action"]["Native"]["grant"], json!(beta_grant));
     assert_eq!(proposal["action"]["Native"]["connection"], json!(beta));
     assert!(calls.lock().unwrap().is_empty());
+    p.providers.choices.lock().unwrap().clear();
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("The record exists now."));
     p.ask(3, "U1", &format!("confirm {write}")).await?;
+    // The same conversation continues with what the server returned.
+    let last = p.providers.prompts.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert!(last.contains("Executed after approval") && last.contains("titled Synthetic"));
+    assert!(
+        p.slack.updates.lock().unwrap().last().unwrap()["blocks"]
+            .to_string()
+            .contains("The record exists now.")
+    );
     assert_eq!(
         *calls.lock().unwrap(),
         [(

@@ -570,6 +570,46 @@ pub(crate) enum Outcome {
     },
 }
 
+/// What a thread remembers of a decision, written by the host. `None` for
+/// settings, and when nothing was decided.
+pub(crate) fn remembered(action: &Value, outcome: &Outcome, actor: &str) -> Option<String> {
+    let (what, title) = match serde_json::from_value::<Action>(action.clone()).ok()? {
+        Action::Plugin(call) => (call.tool, call.args["title"].as_str().map(str::to_owned)),
+        Action::Native(call) => (call.tool, call.args["title"].as_str().map(str::to_owned)),
+        Action::Handoff(call) => ("linear_delegate_to_paws".into(), Some(call.title)),
+        Action::Memory(_) => ("change to MEMORY.md".into(), None),
+        Action::Schedule(_) => ("scheduled follow-up".into(), None),
+        _ => return None,
+    };
+    let mut what = format!("`{what}`");
+    if let Some(title) = title {
+        what.push_str(&format!(
+            " “{}”",
+            title.chars().take(200).collect::<String>()
+        ));
+    }
+    Some(match outcome {
+        Outcome::Succeeded {
+            identifier, link, ..
+        } => {
+            let mut text = format!("{actor} approved {what} and it ran.");
+            for part in [identifier, link].into_iter().flatten() {
+                text.push(' ');
+                text.push_str(part);
+            }
+            text
+        }
+        Outcome::Started | Outcome::Remembered => format!("{actor} approved {what} and it ran."),
+        Outcome::Scheduled { at } => format!("{actor} approved {what} for {}.", at.to_rfc3339()),
+        Outcome::Cancelled => format!("{actor} cancelled {what}. It did not run."),
+        Outcome::Failed => format!("{actor} approved {what}, but it failed."),
+        Outcome::Unknown => {
+            format!("{actor} approved {what}, but nobody could verify whether it ran.")
+        }
+        _ => return None,
+    })
+}
+
 pub(crate) fn decision(job: &Job) -> Option<(Uuid, bool)> {
     let mut words = job.text.split_whitespace();
     let cancel = match words.next()? {
@@ -642,7 +682,8 @@ async fn continue_after(
     data: Option<Value>,
     deadline: tokio::time::Instant,
 ) {
-    if !p["action"]["Plugin"].is_object() || p["ephemeral"] != true {
+    let action = &p["action"];
+    if !(action["Plugin"].is_object() || action["Native"].is_object()) || p["ephemeral"] != true {
         return;
     }
     let mut original = String::new();
@@ -738,7 +779,7 @@ async fn apply_inner(
         });
     }
     if let Action::Native(call) = &a {
-        return Ok(native_apply(app, j, id, call, target).await);
+        return Ok(native_apply(app, j, id, call, p, deadline).await);
     }
     if let Action::Handoff(call) = &a {
         return Ok(handoff_apply(app, j, id, call, target).await);
@@ -840,18 +881,23 @@ async fn native_apply(
     j: &Job,
     id: Uuid,
     call: &crate::tools::NativeWrite,
-    target: &Value,
+    p: &Value,
+    deadline: tokio::time::Instant,
 ) -> Outcome {
     use crate::settings::native_mcp_channel::{self as native, Written};
     native::log_write(call, "approved", "requester");
     let run = std::sync::Arc::new((app.clone(), j.clone()));
-    match native::execute_write(run, call, target, id).await {
-        Written::Succeeded(_) => Outcome::Succeeded {
-            label: None,
-            title: None,
-            identifier: None,
-            link: None,
-        },
+    match native::execute_write(run.clone(), call, &p["target"], id).await {
+        Written::Succeeded(result) => {
+            let result = crate::agent::extra::written(&run, call, result).await;
+            continue_after(app, j, id, p, Some(result), deadline).await;
+            Outcome::Succeeded {
+                label: None,
+                title: None,
+                identifier: None,
+                link: None,
+            }
+        }
         Written::Changed => Outcome::Changed,
         Written::Failed => Outcome::Failed,
         Written::Uncertain => Outcome::Unknown,

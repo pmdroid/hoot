@@ -289,7 +289,7 @@ async fn scripted(
         .register(builder, Dispatch::Fake(host.clone()))
         .build();
     let select = Some((rig.tool_server_handle().clone(), offer.clone()));
-    let pause = crate::agent::pause::Pause::new(Default::default(), 5, select);
+    let pause = crate::agent::pause::Pause::new(Default::default(), select);
     let ok = if resume {
         let run = rig_agent::AgentRun::new(rig_agent::completion::Message::user("Investigate"));
         rig.resume(run.max_turns(5))
@@ -722,8 +722,7 @@ async fn rig_retrieves_bounded_matches_from_all_pages() -> Result<()> {
             .iter()
             .all(|item| !item.name.as_str().starts_with("mcp_example_"))
     );
-    let pause =
-        crate::agent::pause::Pause::new(Default::default(), 5, Some((server, offer.clone())));
+    let pause = crate::agent::pause::Pause::new(Default::default(), Some((server, offer.clone())));
     rig.prompt("Find a monitor")
         .add_hook(pause)
         .tool_concurrency(1)

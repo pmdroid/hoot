@@ -1284,10 +1284,11 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             .contains("Both reads completed")
     );
     let prompt = p.providers.prompts.lock().unwrap().last().unwrap().clone();
+    // Approved writes from earlier in the thread come before the question.
+    let messages = prompt["messages"].as_array().unwrap();
+    let asked = messages.iter().rposition(|m| m["role"] == "user").unwrap();
     assert_eq!(
-        prompt["messages"]
-            .as_array()
-            .unwrap()
+        messages[asked..]
             .iter()
             .filter(|m| m["role"] == "tool" && m.to_string().contains("executed"))
             .count(),

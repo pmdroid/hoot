@@ -289,7 +289,7 @@ With **Allow**, text that Hoot reads during a run, such as an issue, a comment o
 
 Hoot always checks the requester, the tool and the action target. Read-only connections never gain write access. Watches and Hoot's own administrative controls keep their separate rules.
 
-Hoot stores the paused Rig conversation encrypted with the proposal in PostgreSQL. On approval the actual tool result goes back to the model. On cancellation the model receives a decline. Additional proposed changes require another approval. The follow-up stays private. If the model cannot continue after approval, Hoot adds a private notice to the receipt. Check which steps completed before repeating the request.
+Hoot stores the paused Rig conversation encrypted with the proposal in PostgreSQL. This covers plugin writes and hosted MCP writes. On approval the actual tool result goes back to the model. On cancellation the model receives a decline. Additional proposed changes require another approval. The thread remembers the decision: later questions from anyone in it see what was approved or cancelled, by whom, and what Hoot read or wrote. The follow-up text under the card stays private, and only the person who approved gets it back in later answers. If the model cannot continue after approval, Hoot adds a private notice to the receipt. Check which steps completed before repeating the request.
 
 For a gateway login, **I’ve signed in** and **Cancel** replace the private prompt with a short status when Slack supplies a response URL. Untouched ephemeral messages have no edit URL. Hoot deactivates expired controls and sends a private expiry notice.
 
