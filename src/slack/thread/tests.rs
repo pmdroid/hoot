@@ -37,6 +37,7 @@ fn old_alert_and_saved_turns_merge_in_slack_order() {
         actor: "U1".into(),
         question: "first".into(),
         answer: "prior".into(),
+        tools: Vec::new(),
     };
     let data = Thread::from_page(&job, &page, "UHOOT")
         .context(&job, &[prior])
@@ -433,6 +434,7 @@ fn confirmed_pairs_have_a_separate_limit_from_live_replies() {
             actor: "U1".into(),
             question: "question".into(),
             answer: "answer".into(),
+            tools: Vec::new(),
         })
         .collect();
     let data = Thread::from_page(&job, &page, "UHOOT")

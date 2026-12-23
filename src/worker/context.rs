@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 #[derive(Default)]
 pub(crate) struct Initial {
     history: Vec<Turn>,
+    /// Stored tool messages of each turn in `history`.
+    tools: Vec<Vec<Message>>,
     thread: Option<Thread>,
     checkpoint: Option<String>,
     project: Option<Value>,
@@ -48,17 +50,20 @@ pub(super) async fn initial(app: &App, job: &Job) -> Result<Arc<Initial>> {
             Err(_) => context.gap = true,
         }
     }
-    for (seq, t) in page.turns {
+    for (seq, mut t) in page.turns {
+        let tools = std::mem::take(&mut t.tools);
         if t.ts == job.root {
             root = Some(t.clone());
         }
         if seq > through {
             context.history.push(t);
+            context.tools.push(tools);
         }
     }
     if follow_up(job) && !page.forgotten {
         if let Some(handoff) = crate::slack::handoff::continuation(app, job).await? {
             context.history.push(handoff);
+            context.tools.push(Vec::new());
         }
         let mut snapshot = timeout(Duration::from_secs(12), app.slack.thread(job))
             .await
@@ -90,6 +95,16 @@ pub(super) async fn initial(app: &App, job: &Job) -> Result<Arc<Initial>> {
     Ok(Arc::new(context))
 }
 
+fn pair(turn: &Turn) -> [Arc<Message>; 2] {
+    [
+        Arc::new(Message::user(format!(
+            "{} at {}: {}",
+            turn.actor, turn.ts, turn.question
+        ))),
+        Arc::new(Message::assistant(&turn.answer)),
+    ]
+}
+
 impl Initial {
     pub(super) fn pending(&self, job: &Job) -> Option<&str> {
         self.history
@@ -100,10 +115,66 @@ impl Initial {
     pub(super) fn active(&self) -> bool {
         !self.history.is_empty() || self.checkpoint.is_some()
     }
+    /// The first turn that fits `window`: tokens and bytes.
+    fn first(&self, (tokens, bytes): (usize, usize)) -> usize {
+        let mut left = bytes.min(16384);
+        let n = self.history.len();
+        let mut first = n;
+        while first > n.saturating_sub(self.count) {
+            let turn = &self.history[first - 1];
+            let size = turn.question.len() + turn.answer.len() + 64;
+            let Some(rest) = left.checked_sub(size) else {
+                break;
+            };
+            left = rest;
+            first -= 1;
+        }
+        let messages: Vec<_> = self.history[first..].iter().flat_map(pair).collect();
+        let boundaries: Vec<_> = (0..=n - first).map(|i| 2 * i).collect();
+        first + history::recent_start(&messages, &boundaries, self.count, tokens)
+    }
+
+    /// Earlier turns as one Rig conversation. Questions and answers come
+    /// first; what the newest turns read fills the room that is left.
+    pub(crate) fn conversation(
+        &self,
+        window: (usize, usize),
+        tools: bool,
+        offered: impl Fn(&str) -> bool,
+    ) -> Vec<Message> {
+        let first = self.first(window);
+        let turns = &self.history[first..];
+        let used: usize = turns
+            .iter()
+            .map(|t| t.question.len() + t.answer.len() + 64)
+            .sum();
+        let mut left = window.1.saturating_sub(used);
+        let mut from = self.history.len();
+        while tools && from > first {
+            let size = json!(self.tools[from - 1]).to_string().len();
+            let Some(rest) = left.checked_sub(size) else {
+                break;
+            };
+            left = rest;
+            from -= 1;
+        }
+        let mut messages = Vec::new();
+        for (i, turn) in turns.iter().enumerate() {
+            let [question, answer] = pair(turn);
+            messages.push(Arc::unwrap_or_clone(question));
+            if tools && first + i >= from {
+                let read = self.tools[first + i].clone();
+                messages.extend(crate::agent::exchange::renumber(read, i, &offered));
+            }
+            messages.push(Arc::unwrap_or_clone(answer));
+        }
+        messages
+    }
+
     // Attach only after tool schemas and independently scoped Notes are on
     // the wire. The original user message may include explicit lookup data.
     pub(crate) fn attach(&self, job: &Job, body: &mut Value, cap: usize, smart: bool) {
-        self.attach_with(job, body, cap, smart, None);
+        self.attach_with(job, body, cap, smart, None, None);
     }
 
     pub(crate) fn attach_with(
@@ -113,6 +184,7 @@ impl Initial {
         cap: usize,
         smart: bool,
         history_tokens: Option<usize>,
+        native: Option<(usize, usize)>,
     ) {
         if (smart || self.discovery.is_none())
             && self.project.is_none()
@@ -139,6 +211,9 @@ impl Initial {
         };
         let fixed = body.to_string().len() - messages[index]["content"].to_string().len();
         let room = cap.saturating_sub(fixed);
+        // Rig already carries these turns as messages. The envelope adds only
+        // what is not part of the conversation with Hoot.
+        let native = native.map(|window| self.first(window));
         let render = |first: usize, checkpoint: Option<&String>| {
             let mut input = base.clone();
             if !smart && let Some(project) = &self.project {
@@ -164,8 +239,12 @@ impl Initial {
             }
 
             if let Some(snapshot) = &self.thread {
-                input["untrusted_slack_thread"] = json!(snapshot.clone().context(job, turns));
-            } else {
+                input["untrusted_slack_thread"] = json!(
+                    snapshot
+                        .clone()
+                        .context(job, if native.is_some() { &[] } else { turns })
+                );
+            } else if native.is_none() {
                 input["recent_thread"] = json!(turns);
             }
             if let Some(text) = checkpoint {
@@ -184,17 +263,16 @@ impl Initial {
             }
             json!(input.to_string())
         };
+        if let Some(first) = native {
+            let mut value = render(first, self.checkpoint.as_ref());
+            if value.to_string().len() > room {
+                value = render(first, None);
+            }
+            body["messages"][index]["content"] = value;
+            return;
+        }
         let n = self.history.len();
-        let messages: Vec<_> = self
-            .history
-            .iter()
-            .flat_map(|t| {
-                [
-                    Arc::new(Message::user(format!("{}: {}", t.actor, t.question))),
-                    Arc::new(Message::assistant(&t.answer)),
-                ]
-            })
-            .collect();
+        let messages: Vec<_> = self.history.iter().flat_map(pair).collect();
         let boundaries: Vec<_> = (0..=n).map(|i| 2 * i).collect();
         let (count, tokens) = if smart {
             (self.count.min(3), 800)
@@ -248,6 +326,7 @@ mod tests {
                 actor: "U1".into(),
                 question: format!("question[{i}] {}", "🦉".repeat(400)),
                 answer: format!("answer[{i}] {}", "語".repeat(400)),
+                tools: Vec::new(),
             })
             .collect();
         for thread in [
@@ -293,5 +372,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_conversation_keeps_answers_before_tool_results() {
+        use rig_agent::completion::message::{ToolCall, ToolFunction, ToolName, ToolResultContent};
+        let read = |n: usize| {
+            let name = ToolName::new("http_detail").unwrap();
+            let call = ToolCall::from_wire("call", ToolFunction::new(name, json!({"id":n})));
+            let result = call.result(vec![ToolResultContent::text("r".repeat(3000))]);
+            vec![
+                Message::Assistant(rig_agent::completion::message::AssistantMessage::new(vec![
+                    rig_agent::completion::message::AssistantContent::ToolCall(call),
+                ])),
+                Message::tool_results(vec![result]),
+            ]
+        };
+        let initial = Initial {
+            count: 4,
+            history: (0..6)
+                .map(|i| Turn {
+                    ts: format!("{}.000001", 110 + i),
+                    reply_ts: format!("{}.000002", 110 + i),
+                    actor: "U1".into(),
+                    question: format!("question[{i}]"),
+                    answer: format!("answer[{i}]"),
+                    tools: Vec::new(),
+                })
+                .collect(),
+            tools: (0..6).map(read).collect(),
+            ..Default::default()
+        };
+        let wire = |bytes, tools| {
+            let messages = initial.conversation((4096, bytes), tools, |_| true);
+            assert!(rig_core::conversation::pairing::validate(&messages).is_ok());
+            json!(messages).to_string()
+        };
+        // Four turns are in the window, and only the newest two results fit.
+        let full = wire(8000, true);
+        assert!(!full.contains("answer[1]") && full.contains("answer[2]"));
+        assert!(full.contains("question[5]") && full.contains("U1 at 115.000001"));
+        assert!(full.contains("past_3_0") && full.contains("past_2_0"));
+        assert!(!full.contains("past_1_0"));
+        let plain = wire(8000, false);
+        assert!(plain.contains("answer[2]") && !plain.contains("past_"));
     }
 }

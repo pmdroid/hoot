@@ -85,7 +85,7 @@ fn shrink(value: &mut Value, size: usize) {
     }
 }
 
-pub(super) fn evidence(text: &str, room: usize) -> String {
+pub(crate) fn evidence(text: &str, room: usize) -> String {
     if json!(text).to_string().len() <= room {
         return text.into();
     }

@@ -756,12 +756,19 @@ impl Providers for FakeProviders {
             .as_str()
             .unwrap_or_default();
         let envelope = serde_json::from_str::<Value>(content).unwrap_or_default();
-        let prior = envelope["untrusted_slack_thread"]["replies"]
+        // Earlier answers are messages of the conversation. A synthesis or
+        // triage request still quotes them in its envelope.
+        let quoted = envelope["untrusted_slack_thread"]["replies"]
             .as_array()
-            .map_or_else(
-                || messages.iter().filter(|m| m["role"] == "user").count() - 1,
-                |replies| replies.iter().filter(|m| m["author"] == "Hoot").count(),
-            );
+            .into_iter()
+            .flatten()
+            .filter(|m| m["author"] == "Hoot")
+            .count();
+        let prior = quoted
+            + messages
+                .iter()
+                .filter(|m| m["role"] == "assistant" && m["tool_calls"].is_null())
+                .count();
         let mut choices = self.choices.lock().unwrap();
         let choice = if let Some(choice) = choices.pop_front() {
             choice
@@ -872,6 +879,7 @@ pub fn job(root: &str) -> Job {
         claimed: None,
         audience: Default::default(),
         recalled: Default::default(),
+        exchange: Default::default(),
         id: uuid::Uuid::new_v4(),
         token: uuid::Uuid::new_v4(),
         team_id: "T1".into(),

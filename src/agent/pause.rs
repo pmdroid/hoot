@@ -129,6 +129,12 @@ impl AgentHook for Pause {
             dispatch.mark_failure(error);
             return CompletionCallAction::stop("Imported MCP reference is no longer approved");
         }
+        self.notes.lock().unwrap().messages = event
+            .history
+            .iter()
+            .cloned()
+            .chain([Arc::new(event.prompt.clone())])
+            .collect();
         let mut run = AgentRun::new(event.prompt.clone())
             .with_history(event.history.iter().cloned())
             .max_turns(self.attempts);

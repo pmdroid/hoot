@@ -178,6 +178,12 @@ async fn write(
         .change_by(&app, &mut tx, input.revision, change, Some(author))
         .await
         .map_err(problem)?;
+    // Clearing the document is the dashboard's way to forget it.
+    if document.markdown.trim().is_empty() {
+        crate::queue::history::forget_channel(&app, &mut tx, &id)
+            .await
+            .map_err(|_| problem(Error::Storage))?;
+    }
     tx.commit().await?;
     Ok(view(id, name, document))
 }

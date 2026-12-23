@@ -285,13 +285,19 @@ impl ArtifactStep {
     }
 }
 
-/// Whether any earlier turn of this request called an artifact tool. Read
+/// The messages after the question being answered. Anything before it is an
+/// earlier turn of the thread, with calls this run never made.
+pub(super) fn current_turn(messages: &Value) -> &[Value] {
+    let messages = messages.as_array().map(Vec::as_slice).unwrap_or_default();
+    let asked = messages.iter().rposition(|m| m["role"] == "user");
+    &messages[asked.map_or(0, |at| at + 1)..]
+}
+
+/// Whether any earlier round of this request called an artifact tool. Read
 /// from the host-built conversation, never from model text.
 fn artifact_called(body: &Value) -> bool {
-    body["messages"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    current_turn(&body["messages"])
+        .iter()
         .filter(|message| message["role"] == "assistant")
         .flat_map(|message| message["tool_calls"].as_array().into_iter().flatten())
         .any(|call| {
@@ -358,6 +364,13 @@ impl Budget {
 
     pub(crate) fn targets(&self) -> crate::recall::Targets {
         crate::recall::Targets::for_model(self.limits.context, MAX_OUTPUT as usize + 256)
+    }
+
+    /// Bytes earlier turns may take in a request, tool results included.
+    pub(crate) fn window(&self) -> (usize, usize) {
+        let tokens = self.targets().history;
+        let cap = self.limits.phase_cap(!self.tools, false) / 2;
+        (tokens, crate::recall::Targets::bytes(tokens).min(cap))
     }
 
     pub(crate) fn snapshot(&self) -> Option<Value> {
@@ -430,7 +443,7 @@ impl Budget {
         } else {
             ArtifactStep::Create
         };
-        for message in body["messages"].as_array().into_iter().flatten() {
+        for message in current_turn(&body["messages"]) {
             if message["role"] != "assistant" {
                 continue;
             }
@@ -841,7 +854,15 @@ impl Budget {
             None
         };
         if let (Some(initial), Some(scope)) = (&self.history, &self.recall) {
-            initial.attach_with(&scope.1, &mut body, cap, false, Some(targets.history));
+            let native = (!final_round).then(|| self.window());
+            initial.attach_with(
+                &scope.1,
+                &mut body,
+                cap,
+                false,
+                Some(targets.history),
+                native,
+            );
         }
         // Registered tool names from Rig's request, never model text.
         let tools = body["tools"].clone();

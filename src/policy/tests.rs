@@ -75,6 +75,7 @@ fn run(w: &Workspace) -> Job {
         claimed: None,
         audience: Default::default(),
         recalled: Default::default(),
+        exchange: Default::default(),
         id: Uuid::nil(),
         token: Uuid::nil(),
         team_id: w.team_id.clone(),

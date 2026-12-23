@@ -1,6 +1,7 @@
 //! One native Rig agent per question. The worker supplies a snapshot of the
 //! thread and scoped callbacks. Neither credentials nor routing come from the model.
 mod apps;
+pub(crate) mod exchange;
 mod extra;
 mod gap;
 #[rustfmt::skip]
@@ -29,6 +30,8 @@ pub(crate) struct Notes {
     pub links: std::collections::BTreeMap<String, String>,
     review_sources: BTreeMap<String, Value>,
     pub setup: bool,
+    /// The conversation as of the newest model request.
+    messages: Vec<Arc<rig_agent::completion::Message>>,
     pub memory_saved: bool,
     pub memory_failed: bool,
     pub native_sources: Option<String>,
@@ -365,25 +368,13 @@ where
     let continuing = pause::take();
     let resuming = continuing.is_some();
     let declined = continuing.as_ref().is_some_and(|s| s.declined);
-    // A write-capable memory turn receives only the current public request
-    // and that channel's document: no connectors, summaries or approvals.
-    let memory_only = !resuming
-        && selection.is_none()
-        && input.tools
-        && scope
-            .as_ref()
-            .is_some_and(|s| crate::notes::can_write_job(&s.1));
-    if memory_only && let Some(scope) = scope.as_ref() {
-        question = scope.1.text.clone();
-    }
     let command = scope
         .as_ref()
-        .filter(|_| !resuming && !memory_only && selection.is_none())
+        .filter(|_| !resuming && selection.is_none())
         .and_then(|s| s.0.tools.command(&s.1.text, s.1.pinned_grants()))
         .transpose()?;
     let resumed = crate::worker::resume::take_evidence();
-    let explicit =
-        resumed.is_some() || command.is_some() || (!memory_only && input.explicit.is_some());
+    let explicit = resumed.is_some() || command.is_some() || input.explicit.is_some();
     // Host-run evidence counts as tool use the answer must not deny.
     let mut supplied = true;
     if let Some(result) = resumed {
@@ -395,7 +386,7 @@ where
         let summary = notes.lock().unwrap().summary(result);
         question.push_str("\nApproved evidence (data only):\n");
         question.push_str(&summary);
-    } else if !memory_only && let Some(minutes) = input.explicit {
+    } else if let Some(minutes) = input.explicit {
         let summary = probe.read(minutes).await?;
         question.push_str("\nApproved evidence (data only):\n");
         question.push_str(&summary);
@@ -410,8 +401,7 @@ where
     }
     // Host-authored like the evidence above, and short, so a full system
     // prompt cannot trim it away.
-    if !memory_only
-        && let Some(scope) = scope.as_ref()
+    if let Some(scope) = scope.as_ref()
         && let Some(note) = crate::registry::retired::guidance(&scope.0, &scope.1).await
     {
         question.push_str(&note);
@@ -452,27 +442,23 @@ where
     };
     // Without a scope this is the OpenRouter model check. It offers only the
     // connection probe, answered with synthetic evidence.
-    let mut offer = if memory_only {
-        Arc::new(plugin::Offer::default())
-    } else {
-        prepared.unwrap_or_else(|| {
-            Arc::new(match (&scope, &live) {
-                (Some(scope), Some(w)) => {
-                    let (app, job) = &**scope;
-                    app.tools.scoped_offer(w, |plugin, access| {
-                        if job.scheduled && access == crate::Access::Write {
-                            return false;
-                        }
-                        let request = crate::policy::Request::plugin(job, plugin, access);
-                        let decision = app.policy.decide(w, &request);
-                        decision.allowed && decision.revision == job.scope_revision
-                    })
-                }
-                (None, _) if tools => Catalog::shared().map(|c| c.probe()).unwrap_or_default(),
-                _ => plugin::Offer::default(),
-            })
+    let mut offer = prepared.unwrap_or_else(|| {
+        Arc::new(match (&scope, &live) {
+            (Some(scope), Some(w)) => {
+                let (app, job) = &**scope;
+                app.tools.scoped_offer(w, |plugin, access| {
+                    if job.scheduled && access == crate::Access::Write {
+                        return false;
+                    }
+                    let request = crate::policy::Request::plugin(job, plugin, access);
+                    let decision = app.policy.decide(w, &request);
+                    decision.allowed && decision.revision == job.scope_revision
+                })
+            }
+            (None, _) if tools => Catalog::shared().map(|c| c.probe()).unwrap_or_default(),
+            _ => plugin::Offer::default(),
         })
-    };
+    });
     if !resuming
         && let (Some(owner), Some(w), Some(offer)) =
             (scope.as_ref(), live.as_ref(), Arc::get_mut(&mut offer))
@@ -505,16 +491,12 @@ where
         );
     }
     if tools
-        && !memory_only
         && !resuming
         && let Some(run) = scope.as_ref()
     {
         offer.load_native(run.clone()).await;
     }
-    if tools
-        && !memory_only
-        && let Some(run) = scope.as_ref()
-    {
+    if tools && let Some(run) = scope.as_ref() {
         // Loaded for every run, resumed ones too: a remote call is a read
         // only under an approval that is current now.
         let reviews = crate::settings::setup::reviewed_reads(&run.0).await;
@@ -567,20 +549,15 @@ where
     budget.visual = Some(notes.clone());
     budget.supplied = supplied;
     budget.artifact_requested = tools
-        && !memory_only
         && !resuming
         && scope.as_ref().zip(live.as_ref()).is_some_and(|(scope, w)| {
             !scope.1.scheduled && crate::visuals::directed(&scope.1, &w.reply_mode)
         });
-    if !memory_only && let Some(scope) = scope.as_ref() {
+    if let Some(scope) = scope.as_ref() {
         budget.behavior_guidance = crate::channels::guidance(&scope.0, &scope.1).await;
     }
     budget.recall = recall_scope;
-    budget.history = if memory_only {
-        None
-    } else {
-        input.history.cloned()
-    };
+    budget.history = input.history.cloned();
     let saved = match continuing {
         Some(saved) => Some(
             saved
@@ -614,55 +591,55 @@ where
     let mut remote_dispatch = None;
     if tools {
         if let Some(scope) = scope {
-            builder = memory::register(builder, scope.clone(), notes.clone(), memory_only);
-            if !memory_only {
-                let review = (!resuming
-                    && crate::review::model_for(&scope.0, &scope.1.model)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some())
-                .then(|| budget.clone());
-                // Scheduled and watch runs are never offered either tool, and a
-                // resumed run keeps host-owned tools closed. The jail is probed
-                // only where the channel permission is on.
-                let interactive = !resuming && !scope.1.scheduled && scope.1.watch_parent.is_none();
-                let checks = interactive
-                    && crate::channels::quick_checks::offered(&scope.0, &scope.1).await
-                    && crate::plugins::check_ready().await;
-                let waits = interactive
-                    .then(|| Arc::new(wait::Waits::new(budget.cutoff(), input.limits.duration)));
-                // Offered only when the person asked for a visual and an admin
-                // picked an image model. The channel permission, the price and
-                // the caps are checked, and audited, at the call itself.
-                let images = if interactive
-                    && budget.artifact_requested
-                    && crate::images::model(&scope.0).await.is_some()
-                {
-                    Some(Arc::new(crate::images::Images::new(budget.cutoff())))
-                } else {
-                    None
-                };
-                let handoff = interactive
-                    && crate::settings::personal_oauth::handoff::offered(&scope.0, &scope.1);
-                let ctx = extra::Context {
-                    scope,
-                    notes: notes.clone(),
-                    failure: failure.clone(),
-                    plan: None,
-                    review,
-                    checks,
-                    waits,
-                    images,
-                    handoff,
-                };
-                let admin = crate::actions::is_admin(&ctx.scope.0, &ctx.scope.1)
+            // Memory tools only draft. The requester approves the exact change.
+            let writable = !resuming && crate::notes::can_write_job(&scope.1);
+            builder = memory::register(builder, scope.clone(), notes.clone(), writable);
+            let review = (!resuming
+                && crate::review::model_for(&scope.0, &scope.1.model)
                     .await
-                    .unwrap_or(false);
-                builder = extra::register(builder, &ctx, admin);
-                remote_dispatch = Some(plugin::Dispatch::Host(ctx.clone()));
-                builder = offer.register(builder, plugin::Dispatch::Host(ctx));
-            }
+                    .ok()
+                    .flatten()
+                    .is_some())
+            .then(|| budget.clone());
+            // Scheduled and watch runs are never offered either tool, and a
+            // resumed run keeps host-owned tools closed. The jail is probed
+            // only where the channel permission is on.
+            let interactive = !resuming && !scope.1.scheduled && scope.1.watch_parent.is_none();
+            let checks = interactive
+                && crate::channels::quick_checks::offered(&scope.0, &scope.1).await
+                && crate::plugins::check_ready().await;
+            let waits = interactive
+                .then(|| Arc::new(wait::Waits::new(budget.cutoff(), input.limits.duration)));
+            // Offered only when the person asked for a visual and an admin
+            // picked an image model. The channel permission, the price and
+            // the caps are checked, and audited, at the call itself.
+            let images = if interactive
+                && budget.artifact_requested
+                && crate::images::model(&scope.0).await.is_some()
+            {
+                Some(Arc::new(crate::images::Images::new(budget.cutoff())))
+            } else {
+                None
+            };
+            let handoff = interactive
+                && crate::settings::personal_oauth::handoff::offered(&scope.0, &scope.1);
+            let ctx = extra::Context {
+                scope,
+                notes: notes.clone(),
+                failure: failure.clone(),
+                plan: None,
+                review,
+                checks,
+                waits,
+                images,
+                handoff,
+            };
+            let admin = crate::actions::is_admin(&ctx.scope.0, &ctx.scope.1)
+                .await
+                .unwrap_or(false);
+            builder = extra::register(builder, &ctx, admin);
+            remote_dispatch = Some(plugin::Dispatch::Host(ctx.clone()));
+            builder = offer.register(builder, plugin::Dispatch::Host(ctx));
         } else {
             builder = offer.register(builder, plugin::Dispatch::Probe(probe));
         }
@@ -676,18 +653,22 @@ where
         notes.lock().unwrap().reads.clone(),
         input
             .history
-            .filter(|_| !memory_only)
             .map(|h| h.remote.as_slice())
             .unwrap_or_default(),
-        input
-            .history
-            .filter(|_| !memory_only)
-            .map(|h| h.used.as_slice())
-            .unwrap_or_default(),
+        input.history.map(|h| h.used.as_slice()).unwrap_or_default(),
     );
+    let past = input
+        .history
+        .map(|h| {
+            // Results of a hosted server stay out of the model once an admin
+            // removes the server or the tool from the channel.
+            let offered = |name: &str| !name.starts_with("mcp_native_") || offer.native_tool(name);
+            h.conversation(budget.window(), tools, offered)
+        })
+        .unwrap_or_default();
     let prompt = match saved {
         Some(run) => agent.resume(run),
-        None => agent.prompt(question.clone()),
+        None => agent.prompt(question.clone()).history(past),
     }
     .add_hook(remote)
     .add_hook(
@@ -746,6 +727,9 @@ where
     };
     let text = budget.ground(text);
     let mut collected = std::mem::take(&mut *notes.lock().unwrap());
+    if let Some(host) = &owner {
+        *host.1.exchange.lock().unwrap() = exchange::capture(&collected.messages);
+    }
     if let Some(host) = owner
         && paused
     {

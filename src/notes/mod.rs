@@ -375,6 +375,7 @@ pub(crate) fn validate(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// A message that plainly asks to change memory needs no engagement check.
 pub(crate) fn requested(text: &str) -> bool {
     let input = text.trim().to_ascii_lowercase();
     let text = ["please ", "could you ", "can you "]
@@ -415,7 +416,6 @@ pub(crate) fn can_write_job(job: &Job) -> bool {
         && job.watch_parent.is_none()
         && job.edit_of.is_none()
         && job.mcp_ticket.is_none()
-        && requested(&job.text)
 }
 
 pub(crate) fn claim(text: &str) -> bool {

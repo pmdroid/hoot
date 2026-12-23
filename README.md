@@ -102,7 +102,7 @@ Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare trace
 | --- | --- |
 | Installed plugins and hosted MCP | The tools each installed plugin declares, and the tools an admin reviewed for each [hosted MCP connection](docs/installation.md#connect-a-hosted-mcp-server) enabled in the channel |
 | Slack | `slack_read_channel`, `slack_read_thread`, `slack_search_messages`, `slack_set_response_mode` |
-| Memory | `memory_read`. A request to change `MEMORY.md` runs with `memory_write`, `memory_append` and `memory_edit` and no other tools |
+| Memory | `memory_read`. When a person asks, `memory_write`, `memory_append` and `memory_edit` draft a change that the requester approves |
 | Threads | `update_plan`, `thread_project`, `schedule_thread` |
 | Skills | `load_skill` for plugin guides, `hoot_load_imported_skill` for imported MCP skills |
 | Visuals | `artifact_create_html`, `artifact_render_png`, `artifact_revise`, and `image_generate` where a Hoot admin picked an image model and turned image generation on for the channel |
@@ -112,7 +112,7 @@ Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare trace
 
 Requested mockups and diagrams are posted as images in the thread without a preview, with **Download HTML** and **Regenerate** buttons for the requester. Hoot previews one action per investigation in a private Slack message visible only to the requester. The requester uses the action or **Cancel** button in the Slack preview within ten minutes. Hoot consumes each proposal once and rechecks access before applying it. If a write times out, verify the result before making a new request. Proposals and follow-up state share the PostgreSQL queue's 24-hour retention. See [Slack setup](docs/slack.md) for response modes, channel search, connection management, mockups, diagrams and generated images.
 
-Hoot owns permissions, sessions and delivery. The worker loads confirmed turns from PostgreSQL for the current Slack thread and rechecks the caller, audience and job scope before each model request, provider read and Slack reply. Hoot supplies the approved scope and service credentials. Revoking access stops the run and suppresses delivery. Rig's temporary messages and tool results are discarded when the question ends.
+Hoot owns permissions, sessions and delivery. The worker loads confirmed turns from PostgreSQL for the current Slack thread and rechecks the caller, audience and job scope before each model request, provider read and Slack reply. Hoot supplies the approved scope and service credentials. Revoking access stops the run and suppresses delivery. Each thread continues as one Rig conversation. What Hoot read from connected apps is stored encrypted with the answer and expires with it. Other tool results are discarded when the question ends.
 
 Each channel has one [`MEMORY.md`](docs/slack.md#channel-and-private-memory) that Hoot can update on request, after you approve the exact change it shows you. Read the plain Markdown and its recent changes in **Memory**. A private DM has its own separate document.
 

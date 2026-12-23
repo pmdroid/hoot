@@ -261,7 +261,7 @@ async fn save(
         sqlx::query("DELETE FROM queue_runs WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5 AND id IS DISTINCT FROM $6 AND id IS DISTINCT FROM (SELECT edit_of FROM queue_runs WHERE id=$6)")
             .bind(&s.team_id).bind(s.generation).bind(&s.channel).bind(&s.root).bind(s.scope_revision).bind(owner).execute(&mut *db).await?;
         sqlx::query("UPDATE queue_runs SET text='',answer='',proposal='{}',slack_parts=NULL WHERE id=(SELECT edit_of FROM queue_runs WHERE id=$1)").bind(owner).execute(&mut *db).await?;
-        erase(db, s).await?;
+        erase(db, s, Some((&s.root, s.scope_revision))).await?;
         return Ok(());
     }
     let sealed = seal(

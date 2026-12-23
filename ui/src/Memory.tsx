@@ -422,6 +422,11 @@ function Document({
                 "This document changed while you were editing. Copy your draft if needed, then close and reopen the editor."}
             </p>
           )}
+          {!draft.markdown.trim() && doc.markdown.trim() && (
+            <p>
+              Saving an empty document also clears what Hoot remembers of this channel’s threads.
+            </p>
+          )}
           <div className="actions">
             <button
               type="submit"

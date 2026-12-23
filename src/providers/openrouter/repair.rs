@@ -53,7 +53,7 @@ impl Ledger {
     // are local to one exchange and their IDs remain spent.
     pub(super) fn matches_history(&self, messages: &Value) -> bool {
         let mut turns = self.turns.iter();
-        for message in messages.as_array().into_iter().flatten() {
+        for message in super::budget::current_turn(messages) {
             let Some(batch) = message["tool_calls"].as_array().filter(|b| !b.is_empty()) else {
                 continue;
             };
