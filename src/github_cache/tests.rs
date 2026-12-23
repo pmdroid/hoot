@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn file() -> Read {
     Read::File(RepoFile {
+        repository: "owner/private".into(),
         path: "src/example.rs".into(),
         start_line: 1,
     })
@@ -137,6 +138,7 @@ fn archive_reads_text_and_never_follows_entries() {
     let result = snapshot.query(
         "owner/repo",
         Read::Search(RepoSearch {
+            repository: "owner/repo".into(),
             query: "example".into(),
             path_prefix: Some("src/".into()),
         }),

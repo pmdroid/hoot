@@ -4,7 +4,8 @@ import { SaveBar, Section } from "./controls";
 import { useUnsavedChanges } from "./guard";
 import { Notice } from "./shared";
 
-export type GitHubCacheState = { repository: string | null; revision: number };
+export type GitHubCacheState = { repositories: string[] | null; revision: number };
+type Mode = "any" | "selected" | "off";
 
 export function GitHubCache({
   csrf,
@@ -19,21 +20,26 @@ export function GitHubCache({
   admin: boolean;
   onChanged: () => void;
 }) {
-  const original = state.repository ?? "";
-  const [repository, setRepository] = useState(original);
+  const originalMode =
+    state.repositories === null ? "any" : state.repositories.length ? "selected" : "off";
+  const originalRepositories = state.repositories?.join("\n") ?? "";
+  const [mode, setMode] = useState<Mode>(originalMode);
+  const [repositoryText, setRepositoryText] = useState(originalRepositories);
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<unknown>();
-  const dirty = repository.trim().toLowerCase() !== original;
+  const dirty =
+    mode !== originalMode || (mode === "selected" && repositoryText !== originalRepositories);
   useUnsavedChanges(dirty);
 
   async function save() {
     if (pending || !dirty) return;
     setPending(true);
     setFailure(undefined);
+    const repositories = mode === "selected" ? repositoryText.split(/[\s,]+/).filter(Boolean) : [];
     try {
       await client(new AbortController().signal, csrf)(
         "channels/" + encodeURIComponent(channel) + "/github-cache",
-        { revision: state.revision, repository: repository.trim() || null },
+        { revision: state.revision, mode, repositories },
       );
       onChanged();
     } catch (error) {
@@ -47,33 +53,64 @@ export function GitHubCache({
     <Section title="GitHub code cache">
       {admin ? (
         <>
-          <p>Hoot can read and quote source from this repository to anyone in this channel.</p>
           <label className="field">
-            <span>GitHub repository</span>
-            <input
-              value={repository}
-              placeholder="owner/repo"
-              maxLength={140}
+            <span>Repository access</span>
+            <select
+              value={mode}
               disabled={pending}
-              autoComplete="off"
-              onChange={(event) => setRepository(event.target.value)}
-            />
+              onChange={(event) => setMode(event.target.value as Mode)}
+            >
+              <option value="any">Any accessible repository</option>
+              <option value="selected">Only selected repositories</option>
+              <option value="off">Off</option>
+            </select>
           </label>
-          <p className="muted">Clear the repository and save to remove access.</p>
+          {mode === "any" && (
+            <p>
+              Hoot can share source from any public repository or any private repository the server
+              token can read.
+            </p>
+          )}
+          {mode === "selected" && (
+            <>
+              <label className="field">
+                <span>Allowed repositories</span>
+                <textarea
+                  value={repositoryText}
+                  placeholder="owner/repo"
+                  rows={3}
+                  maxLength={4600}
+                  disabled={pending}
+                  onChange={(event) => setRepositoryText(event.target.value)}
+                />
+              </label>
+              <p className="muted">
+                Enter one owner/repo per line. Hoot can share their source with anyone in this
+                channel.
+              </p>
+            </>
+          )}
           {!!failure && <Notice error={failure} />}
           <SaveBar
             dirty={dirty}
             pending={pending}
             onSave={() => void save()}
             onDiscard={() => {
-              setRepository(original);
+              setMode(originalMode);
+              setRepositoryText(originalRepositories);
               setFailure(undefined);
             }}
-            saveLabel="Save repository"
+            saveLabel="Save repository access"
           />
         </>
+      ) : state.repositories?.length ? (
+        <ul>
+          {state.repositories.map((repository) => (
+            <li key={repository}>{repository}</li>
+          ))}
+        </ul>
       ) : (
-        <p>{state.repository ?? "No repository assigned."}</p>
+        <p>{state.repositories === null ? "Any accessible repository" : "Off"}</p>
       )}
     </Section>
   );

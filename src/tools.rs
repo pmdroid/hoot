@@ -27,6 +27,8 @@ macro_rules! args {
 }
 args!(Empty {});
 args!(RepoSearch {
+    #[schemars(length(min = 3, max = 140))]
+    repository: String,
     #[schemars(length(min = 1, max = 160))]
     query: String,
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -34,6 +36,8 @@ args!(RepoSearch {
     path_prefix: Option<String>
 });
 args!(RepoFile {
+    #[schemars(length(min = 3, max = 140))]
+    repository: String,
     #[schemars(length(min = 1, max = 384))]
     path: String,
     #[serde(default = "first_line")]
@@ -491,7 +495,8 @@ impl Action {
             Self::Native(w) => w.valid(),
             Self::Handoff(h) => h.valid(),
             Self::RepoSearch(s) => {
-                !s.query.trim().is_empty()
+                crate::github_cache::valid_repository(&s.repository)
+                    && !s.query.trim().is_empty()
                     && s.query.len() <= 160
                     && !s.query.chars().any(char::is_control)
                     && s.path_prefix.as_deref().is_none_or(|path| {
@@ -499,7 +504,9 @@ impl Action {
                     })
             }
             Self::RepoFile(f) => {
-                crate::github_cache::valid_path(&f.path) && (1..=131072).contains(&f.start_line)
+                crate::github_cache::valid_repository(&f.repository)
+                    && crate::github_cache::valid_path(&f.path)
+                    && (1..=131072).contains(&f.start_line)
             }
         }
     }

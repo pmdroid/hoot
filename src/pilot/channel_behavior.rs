@@ -1028,8 +1028,16 @@ async fn github_cache_repository_is_admin_managed_and_live_on_each_replica(
     let path = "/api/channels/C1/github-cache";
     let read = "/api/channels/C1/access";
     let (_, initial, _) = call(&p.app, &admin, Method::GET, read, None).await;
+    assert_eq!(initial["github_cache"]["repositories"], Value::Null);
     let revision = initial["github_cache"]["revision"].as_i64().unwrap();
-    let assignment = json!({"revision":revision,"repository":"Owner/Private"});
+    let replica = App::new(p.app.db.clone(), fixtures::config())?;
+    let mut job = fixtures::job("100.000001");
+    let unrestricted = crate::channels::github_cache::offered(&replica, &job)
+        .await
+        .unwrap();
+    assert!(unrestricted.assignment("owner/any-repo").is_some());
+
+    let assignment = json!({"revision":revision,"mode":"selected","repositories":["Owner/Private","owner/public","owner/PRIVATE"]});
     let (status, _, _) = call(
         &p.app,
         &member,
@@ -1042,14 +1050,35 @@ async fn github_cache_repository_is_admin_managed_and_live_on_each_replica(
     let (status, saved, _) =
         call(&p.app, &admin, Method::POST, path, Some(assignment.clone())).await;
     assert_eq!(status, StatusCode::OK, "{saved}");
-    assert_eq!(saved["repository"], "owner/private");
+    assert_eq!(
+        saved["repositories"],
+        json!(["owner/private", "owner/public"])
+    );
 
-    let replica = App::new(p.app.db.clone(), fixtures::config())?;
-    let mut job = fixtures::job("100.000001");
     let offered = crate::channels::github_cache::offered(&replica, &job)
         .await
         .unwrap();
-    assert_eq!(offered.name, "owner/private");
+    let private = offered.assignment("Owner/Private").unwrap();
+    assert_eq!(private.name, "owner/private");
+    assert_ne!(
+        unrestricted.assignment("owner/private"),
+        Some(private.clone())
+    );
+    assert!(offered.assignment("owner/public").is_some());
+    assert!(offered.assignment("owner/unlisted").is_none());
+    assert!(offered.assignment("../unlisted").is_none());
+    let blocked = crate::github_cache::run(
+        &replica,
+        &job,
+        Some(&offered),
+        crate::github_cache::Read::File(crate::tools::RepoFile {
+            repository: "owner/unlisted".into(),
+            path: "README.md".into(),
+            start_line: 1,
+        }),
+    )
+    .await;
+    assert_eq!(blocked["reason"], "repository_restricted_by_channel");
     job.scheduled = true;
     assert!(
         crate::channels::github_cache::offered(&replica, &job)
@@ -1072,15 +1101,33 @@ async fn github_cache_repository_is_admin_managed_and_live_on_each_replica(
         &admin,
         Method::POST,
         path,
-        Some(json!({"revision":offered.revision,"repository":null})),
+        Some(json!({"revision":private.revision,"mode":"off"})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{removed}");
-    assert_eq!(removed["repository"], Value::Null);
+    assert_eq!(removed["repositories"], json!([]));
     assert!(
         crate::channels::github_cache::offered(&replica, &job)
             .await
             .is_none()
+    );
+
+    let (status, restored, _) = call(
+        &p.app,
+        &admin,
+        Method::POST,
+        path,
+        Some(json!({"revision":removed["revision"],"mode":"any"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["repositories"], Value::Null);
+    assert!(
+        crate::channels::github_cache::offered(&replica, &job)
+            .await
+            .unwrap()
+            .assignment("owner/unlisted")
+            .is_some()
     );
     Ok(())
 }

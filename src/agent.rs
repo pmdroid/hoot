@@ -638,14 +638,14 @@ where
             };
             let handoff = interactive
                 && crate::settings::personal_oauth::handoff::offered(&scope.0, &scope.1);
-            let github_repository = if interactive {
+            let github_repositories = if interactive {
                 Box::pin(crate::channels::github_cache::offered(&scope.0, &scope.1)).await
             } else {
                 None
             };
             let ctx = extra::Context {
                 scope,
-                github_repository,
+                github_repositories,
                 notes: notes.clone(),
                 failure: failure.clone(),
                 plan: None,

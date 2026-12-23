@@ -202,6 +202,7 @@ async fn body(
 #[derive(Clone, Copy, Debug)]
 enum Unavailable {
     Scope,
+    Restricted,
     Network,
     Repository,
     RateLimited,
@@ -217,6 +218,7 @@ impl Unavailable {
     fn reason(self) -> &'static str {
         match self {
             Self::Scope => "channel_access_unavailable",
+            Self::Restricted => "repository_restricted_by_channel",
             Self::Network => "destination_restricted",
             Self::Repository => "repository_missing_or_access_revoked",
             Self::RateLimited => "github_rate_limited",
@@ -282,9 +284,21 @@ pub(crate) enum Read {
     File(crate::tools::RepoFile),
 }
 
-pub(crate) async fn run(app: &App, job: &Job, repo: Option<&Assignment>, query: Read) -> Value {
-    let Some(repo) = repo else {
+pub(crate) async fn run(
+    app: &App,
+    job: &Job,
+    setting: Option<&channels::github_cache::Setting>,
+    query: Read,
+) -> Value {
+    let repository = match &query {
+        Read::Search(args) => &args.repository,
+        Read::File(args) => &args.repository,
+    };
+    let Some(setting) = setting else {
         return Unavailable::Scope.result();
+    };
+    let Some(repo) = setting.assignment(repository) else {
+        return Unavailable::Restricted.result();
     };
     let entry = match app.github_cache.entry(&repo.name) {
         Ok(entry) => entry,
@@ -295,7 +309,7 @@ pub(crate) async fn run(app: &App, job: &Job, repo: Option<&Assignment>, query: 
         .unwrap_or_default()
         .saturating_sub(Duration::from_secs(2));
     let until = tokio::time::Instant::now() + DEADLINE.min(remaining);
-    let result = entry.read(app, job, repo, query, until).await;
+    let result = entry.read(app, job, &repo, query, until).await;
     result.unwrap_or_else(Unavailable::result)
 }
 
@@ -311,7 +325,12 @@ async fn network_allowed(app: &App, job: &Job, origin: &str) -> Result<(), Unava
 }
 
 async fn authorize(app: &App, job: &Job, assignment: &Assignment) -> Result<(), Unavailable> {
-    if channels::github_cache::offered(app, job).await.as_ref() != Some(assignment) {
+    if channels::github_cache::offered(app, job)
+        .await
+        .and_then(|setting| setting.assignment(&assignment.name))
+        .as_ref()
+        != Some(assignment)
+    {
         return Err(Unavailable::Scope);
     }
     worker::authorized(app, job, &[Operation::ModelInput])

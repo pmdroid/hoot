@@ -867,9 +867,9 @@ The broker checks the actual outbound origin before every send and allowed text 
 
 ## GitHub code cache
 
-Assign a repository under **Channels → Tools & access → GitHub code cache**. Enter `owner/repo` and save. Assign private repositories only in channels where every eligible member may see the source and receive excerpts in model-generated replies. Clear the field and save to remove access.
+By default, Hoot chooses a repository for the request and can read any public repository or any private repository accessible to its server token. Under **Channels → Tools & access → GitHub code cache**, a Hoot admin can choose **Only selected repositories** and enter one `owner/repo` per line, or choose **Off**.
 
-For private repositories, set `HOOT_GITHUB_CACHE_TOKEN` in the protected Hoot service environment on each worker replica. Use a fine-grained GitHub token with repository **Contents** read access, scoped to the repositories you intend to share. An unset token uses GitHub's public access. If you restrict network destinations, allow both `https://api.github.com` and `https://codeload.github.com` for the channel.
+Set `HOOT_GITHUB_CACHE_TOKEN` in the protected Hoot service environment on every worker replica to enable private access. Use a fine-grained GitHub token with repository **Contents** read access. Scope the token to repositories you are willing to share in channels set to **Any accessible repository**. If you restrict network destinations, allow both `https://api.github.com` and `https://codeload.github.com` for the channel.
 
 Workers in the same Hoot process share in-memory snapshots. Each process loads a snapshot on demand, and each tool call checks current channel access and GitHub's default-branch commit before returning source. Tool results identify the commit and indicate whether the snapshot was refreshed. If GitHub access is revoked, reads return an unavailable status until access is restored.
 
