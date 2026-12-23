@@ -867,7 +867,7 @@ async fn repeated_memory_schema_errors_still_answer_the_question() {
     assert_eq!(requests.len(), 4);
     assert!(requests[1].to_string().contains("memory_revision"));
     assert!(requests[1].to_string().contains("exact integer"));
-    assert!(requests[3].get("tools").is_none());
+    assert!(crate::providers::openrouter::tools_off(&requests[3]));
     assert!(
         !requests
             .iter()

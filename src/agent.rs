@@ -710,9 +710,14 @@ where
     .max_invalid_tool_call_retries(0)
     .max_consecutive_malformed_tool_calls(0)
     .record_content_telemetry(false);
-    // Drop the entire Rig future at the cutoff, including any slow tool.
-    // Synthesis uses the same authorized callback and cannot dispatch tools.
-    let response = tokio::time::timeout_at(budget.cutoff(), async { prompt.await }).await;
+    // Drop the entire Rig future at the cutoff, including any slow tool. Only
+    // the closing turn, which cannot dispatch tools, may use the reserved time.
+    let mut turns = Box::pin(async { prompt.await });
+    let mut response = tokio::time::timeout_at(budget.cutoff(), &mut turns).await;
+    if response.is_err() && budget.closed() {
+        response = tokio::time::timeout_at(input.deadline, &mut turns).await;
+    }
+    drop(turns);
     if let Some(dispatch) = &remote_dispatch {
         offer.check_imports(dispatch).await?;
     }
@@ -728,13 +733,13 @@ where
     }
     let text = match response {
         _ if paused && failure.get().is_none() => String::new(),
-        Ok(Ok(response)) if failure.get().is_none() => response.output(),
+        Ok(Ok(response)) if failure.get().is_none() => budget.finished(response.output()),
         result => {
             if result.is_err() {
                 budget.stop("deadline");
             }
             match budget
-                .finish(&input, &question, &*complete, failure.get().copied())
+                .finish(input.model, &question, &*complete, failure.get().copied())
                 .await
             {
                 Ok(text) => text,

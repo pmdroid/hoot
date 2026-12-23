@@ -432,6 +432,8 @@ pub struct ModelBudget {
     pub context: Option<usize>,
     pub output: Option<u64>,
     pub price_nanos: Option<[u64; 2]>,
+    /// The model accepts `tool_choice`, so a request can forbid its tools.
+    pub tool_choice: bool,
 }
 
 /// An image model an admin may pick: it declares PNG output and a square
@@ -491,6 +493,7 @@ pub trait Providers: Send + Sync {
             context,
             output,
             price_nanos: None,
+            tool_choice: true,
         })
     }
     async fn models(&self, key: &str) -> anyhow::Result<Vec<Model>>;

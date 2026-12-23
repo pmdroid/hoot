@@ -43,6 +43,8 @@ pub(crate) struct Limits {
     pub model_output: u64,
     #[serde(skip)]
     pub price_nanos: Option<[u64; 2]>,
+    /// The selected model accepts `tool_choice`.
+    pub tool_choice: bool,
 }
 
 impl Default for Policy {
@@ -201,6 +203,7 @@ impl Policy {
             per_request: self.per_request as u64,
             model_output: u64::MAX,
             price_nanos: None,
+            tool_choice: true,
         }
     }
 }
@@ -302,7 +305,7 @@ mod tests {
         let lean = env(&[("HOOT_RUN_TOKENS", "70000")]).unwrap();
         assert_eq!(lean.context, 1_048_576);
         assert!(lean.resolve("deep dive").minimum_run_tokens() <= 70_000);
-        let error = env(&[("HOOT_RUN_TOKENS", "50000")]).err().unwrap();
+        let error = env(&[("HOOT_RUN_TOKENS", "30000")]).err().unwrap();
         assert!(
             error
                 .to_string()

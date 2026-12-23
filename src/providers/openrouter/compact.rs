@@ -122,12 +122,6 @@ pub(super) struct Limit {
     pub tokens: usize,
 }
 
-/// One token per serialized byte. Byte-level tokenizers never emit more
-/// tokens than bytes, so this overestimates; reported usage is checked later.
-pub(super) fn estimate(body: &Value) -> usize {
-    body.to_string().len()
-}
-
 // Never detach a tool message from its call, rewrite an argument or
 // shorten the active question. Older messages yield space first and the
 // newest tool result stays intact unless nothing older is left to clip.
@@ -136,7 +130,7 @@ pub(super) fn estimate(body: &Value) -> usize {
 pub(super) fn request(body: &mut Value, limit: Limit) {
     let before = body.to_string().len();
     let over_bytes = before.saturating_sub(limit.bytes);
-    let over_tokens = estimate(body).saturating_sub(limit.tokens);
+    let over_tokens = before.saturating_sub(limit.tokens.saturating_mul(BYTES_PER_TOKEN));
     let mut excess = over_bytes.max(over_tokens);
     if excess == 0 {
         return;
@@ -255,7 +249,7 @@ fn token_and_byte_pressure_compact_oldest_results_and_keep_the_protocol() {
     for limit in [
         Limit {
             bytes: size * 2,
-            tokens: tight,
+            tokens: tight / BYTES_PER_TOKEN,
         },
         Limit {
             bytes: tight,
@@ -264,7 +258,7 @@ fn token_and_byte_pressure_compact_oldest_results_and_keep_the_protocol() {
     ] {
         let mut body = original.clone();
         request(&mut body, limit);
-        assert!(body.to_string().len() <= tight && estimate(&body) <= tight);
+        assert!(body.to_string().len() <= tight);
         let (before, after) = (
             original["messages"].as_array().unwrap(),
             body["messages"].as_array().unwrap(),

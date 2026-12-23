@@ -11,8 +11,8 @@ fn reported_tokens(usage: &Value) -> u64 {
         .max(usage["total_tokens"].as_u64().unwrap_or_default())
 }
 
-/// What one request may spend. `input` is the preflight estimate in tokens:
-/// one per serialized byte plus framing, never a provider-measured count.
+/// What one request may spend. `input` is its serialized size plus framing,
+/// the most tokens it can hold. `debit` uses the planning estimate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Grant {
     pub left: usize,
@@ -102,11 +102,11 @@ pub(crate) struct Allowance {
 }
 
 impl Limits {
-    // A conservative byte bound for unknown tokenizers plus chat framing.
-    // The reported prompt count is checked independently of serialized size.
+    /// The largest serialized request that the byte ceiling and the model
+    /// window allow.
     pub(super) fn cap(self) -> usize {
-        self.bytes
-            .min(self.context.saturating_sub(MAX_OUTPUT as usize + FRAMING))
+        let window = self.context.saturating_sub(MAX_OUTPUT as usize + FRAMING);
+        self.bytes.min(window.saturating_mul(BYTES_PER_TOKEN))
     }
     fn rates(self) -> [u64; 2] {
         self.price_nanos
@@ -130,7 +130,8 @@ impl Limits {
             // Do not reserve the entire token ledger for synthesis, even if
             // the model can accept it on a larger or inexpensive route.
             let held_output = self.final_tokens.max(MAX_OUTPUT).min(self.model_output) as usize;
-            cap = cap.min((self.tokens / 2).saturating_sub(held_output));
+            let room = (self.tokens / 2).saturating_sub(held_output);
+            cap = cap.min(room.saturating_mul(BYTES_PER_TOKEN));
         }
         cap
     }
@@ -143,7 +144,7 @@ impl Limits {
     /// The largest synthesis reservation, held back from every planning turn.
     pub(crate) fn synthesis_debit(self) -> usize {
         let output = self.final_tokens.max(MAX_OUTPUT).min(self.model_output);
-        self.debit(self.phase_cap(true, true), output)
+        self.debit(tokens(self.phase_cap(true, true)), output)
     }
     /// The smallest run allowance Policy::load accepts: one planning turn
     /// as large as synthesis input, plus the held-back synthesis.
@@ -156,9 +157,9 @@ impl Limits {
             price_nanos: None,
             ..self
         };
-        let bytes = baseline.phase_cap(true, false);
-        self.debit(bytes, MAX_OUTPUT).saturating_add(self.debit(
-            bytes,
+        let input = tokens(baseline.phase_cap(true, false));
+        self.debit(input, MAX_OUTPUT).saturating_add(self.debit(
+            input,
             self.final_tokens.max(MAX_OUTPUT).min(self.model_output),
         ))
     }
@@ -172,9 +173,11 @@ impl Limits {
         hold: bool,
     ) -> Allowance {
         let output = usize::try_from(output).unwrap_or(usize::MAX);
-        let overhead = FRAMING.saturating_add(schema_bytes).saturating_add(output);
+        let overhead = FRAMING
+            .saturating_add(tokens(schema_bytes))
+            .saturating_add(output);
         let held = if hold { self.synthesis_debit() } else { 0 };
-        let tokens = self
+        let left = self
             .tokens
             .saturating_sub(used)
             .saturating_sub(held)
@@ -182,20 +185,27 @@ impl Limits {
             .saturating_sub(overhead);
         let bytes = self
             .cap()
-            .min(self.context.saturating_sub(output))
+            .min(
+                self.context
+                    .saturating_sub(output)
+                    .saturating_mul(BYTES_PER_TOKEN),
+            )
             .saturating_sub(FRAMING.saturating_add(schema_bytes));
-        Allowance { bytes, tokens }
+        Allowance {
+            bytes,
+            tokens: left,
+        }
     }
-    /// Choose the output for a request whose input estimate is `input`.
+    /// Choose the output for a request of `input` serialized bytes.
     /// Unknown-price planning keeps its existing reported-cost validation.
     fn output(
         self,
         input: usize,
-        tokens: usize,
+        run: usize,
         target: (&'static str, u64),
         priced: bool,
     ) -> Result<(u64, &'static str), &'static str> {
-        let room = |n: usize| n.checked_sub(input).map_or(0, |n| n as u64);
+        let room = |n: usize| n.checked_sub(tokens(input)).map_or(0, |n| n as u64);
         let [prompt, output] = self.rates();
         let remaining = self
             .per_request
@@ -206,7 +216,7 @@ impl Limits {
             target,
             ("model_output", self.model_output),
             ("context", room(self.context)),
-            ("run_tokens", room(tokens)),
+            ("run_tokens", room(run)),
             (
                 "cost",
                 if priced || self.price_nanos.is_some() {
@@ -230,9 +240,12 @@ impl Limits {
     pub(super) fn usage(self, data: &Value, request: &Value) -> Result<usize, Rejection> {
         let output = request["max_tokens"].as_u64().unwrap_or(MAX_OUTPUT);
         let input = request.to_string().len().saturating_add(FRAMING);
-        self.check_usage(data, self.debit(input, output), output)
+        self.check_usage(data, input, output)
     }
-    fn check_usage(self, data: &Value, debit: usize, output: u64) -> Result<usize, Rejection> {
+    /// The reported tokens. A count above one token per byte, or above the
+    /// model window, is not honest. One above the estimate is charged as is.
+    fn check_usage(self, data: &Value, bytes: usize, output: u64) -> Result<usize, Rejection> {
+        let debit = self.debit(bytes, output);
         let input = data["usage"]["prompt_tokens"]
             .as_u64()
             .ok_or_else(|| refuse("missing_usage"))?;
@@ -323,6 +336,20 @@ struct State {
     empty: bool,
     #[serde(skip)]
     gap: Option<&'static str>,
+    /// What the closing turn is told. Set once: a run closes one time.
+    #[serde(skip)]
+    closing: Option<String>,
+    #[serde(skip)]
+    last: Option<Last>,
+}
+
+/// The newest request of the run, so that a run that ends outside Rig still
+/// answers from the same conversation.
+struct Last {
+    body: Value,
+    memory: Option<Arc<crate::recall::Attached>>,
+    /// Results already in `body`. Later ones are added for the closing turn.
+    results: usize,
 }
 
 pub(crate) struct Budget {
@@ -534,6 +561,47 @@ impl Budget {
         self.state.lock().unwrap().gap = Some(reason);
     }
 
+    /// End tool use: the next request is the run's last and only answers.
+    fn close(&self, reason: &'static str) {
+        let ran = self.ran().tools;
+        let mut state = self.state.lock().unwrap();
+        tracing::info!(
+            event = "model.synthesis",
+            reason,
+            requests_left = self.limits.attempts - state.requests,
+            calls_left = self.limits.calls - state.ledger.calls,
+            turn = state.batches,
+            "ending investigation"
+        );
+        state.gap = Some(reason);
+        state.closing = Some(closing(reason, &state.failed_reads, ran));
+    }
+
+    /// The closing turn was requested, so the run may use its whole deadline.
+    pub(crate) fn closed(&self) -> bool {
+        self.state.lock().unwrap().closing.is_some()
+    }
+
+    /// Rig's answer, with the host's reason when a limit ended the run.
+    pub(crate) fn finished(&self, text: String) -> String {
+        let gap = {
+            let state = self.state.lock().unwrap();
+            state.closing.as_ref().and(state.gap)
+        };
+        gap.map_or(text.clone(), |gap| self.labelled(gap, text))
+    }
+
+    fn labelled(&self, gap: &'static str, text: String) -> String {
+        match gap {
+            "token_limit" | "token_budget" | "deadline" => {
+                self.stats.partial(gap);
+                format!("Partial answer. {}\n{text}", stop_reason(gap))
+            }
+            "memory_arguments" => format!("{text}\n\n{}", stop_reason(gap)),
+            _ => text,
+        }
+    }
+
     /// The preflight input allowance for one planning turn. reserve()
     /// derives its compaction target from the same calculation.
     #[cfg(test)]
@@ -589,14 +657,14 @@ impl Budget {
             return Err("cost_limit");
         }
 
-        let tokens = self.limits.tokens.saturating_sub(state.tokens);
+        let run = self.limits.tokens.saturating_sub(state.tokens);
         // Hold back the largest synthesis before another planning turn.
         let held = if reserve > 0 {
             self.limits.synthesis_debit()
         } else {
             0
         };
-        let available = tokens.checked_sub(held).ok_or("token_limit")?;
+        let available = run.checked_sub(held).ok_or("token_limit")?;
         let answer = final_round || !self.tools || answer_retry;
         let artifact_pending = !answer && self.artifact_next(body).is_some();
         let price_output = answer || length_retry.is_some() || artifact_pending;
@@ -619,12 +687,17 @@ impl Budget {
         let max_output = target.1.min(self.limits.model_output);
         body["max_tokens"] = json!(max_output);
         let cap = self.limits.phase_cap(price_output, final_round);
+        let closing = state.closing.clone().filter(|_| final_round);
+        let guidance = |output| {
+            let ceilings = output_guidance(self.limits, output, length_retry, artifact_pending);
+            match &closing {
+                Some(note) => format!("{note}\n{ceilings}"),
+                None => ceilings,
+            }
+        };
         let prompt = &body["messages"][0]["content"];
         let mut padded = prompt.clone();
-        append_system(
-            &mut padded,
-            &output_guidance(self.limits, max_output, length_retry, artifact_pending),
-        )?;
+        append_system(&mut padded, &guidance(max_output))?;
         let note = padded.to_string().len() - prompt.to_string().len();
         let wire_target = cap.saturating_sub(FRAMING + note);
         let room = self.limits.allowance(
@@ -635,18 +708,26 @@ impl Budget {
         );
         let limit = compact::Limit {
             bytes: wire_target.min(room.bytes.saturating_sub(note)),
-            tokens: room.tokens.saturating_sub(note),
+            tokens: room.tokens.saturating_sub(tokens(note)),
         };
         if !answer_retry {
-            crate::recall::fit(body, limit.bytes.min(limit.tokens));
+            crate::recall::fit(
+                body,
+                limit
+                    .bytes
+                    .min(limit.tokens.saturating_mul(BYTES_PER_TOKEN)),
+            );
             compact::request(body, limit);
+            if final_round && body.to_string().len() > wire_target {
+                drop_earlier(body);
+            }
             if body.to_string().len() > wire_target {
                 trim_system(body, wire_target);
             }
         }
         // A regeneration uses the whole original conversation and every tool
-        // result, not compacted fragments. If it doesn't fit, synthesize from
-        // the evidence ledger rather than dispatch a weakened retry.
+        // result, not compacted fragments. If it doesn't fit, the closing turn
+        // follows rather than a weakened retry.
         if body.to_string().len() > wire_target {
             return Err("context_limit");
         }
@@ -654,7 +735,7 @@ impl Budget {
             let reads = calls.min(self.limits.reads - state.ledger.provider_reads);
             let local = calls.min(self.limits.local - state.ledger.local_calls);
             let report = format!(
-                "Remaining budget: {calls} tool calls ({reads} reads, {local} local), {left} model requests including this one, {} s, {tokens} tokens, {micros} micro-USD. Never repeat identical calls.",
+                "Remaining budget: {calls} tool calls ({reads} reads, {local} local), {left} model requests including this one, {} s, {run} tokens, {micros} micro-USD. Never repeat identical calls.",
                 time.as_secs(),
             );
             append_system(&mut body["messages"][0]["content"], &report)?;
@@ -675,13 +756,10 @@ impl Budget {
             return Err("no_larger_output_cap");
         }
         body["max_tokens"] = json!(output);
-        append_system(
-            &mut body["messages"][0]["content"],
-            &output_guidance(self.limits, output, length_retry, artifact_pending),
-        )?;
+        append_system(&mut body["messages"][0]["content"], &guidance(output))?;
         let input = body.to_string().len().saturating_add(FRAMING);
         debug_assert!(input <= estimated);
-        let debit = self.limits.debit(input, output);
+        let debit = self.limits.debit(tokens(input), output);
         // `bytes` is the serialized estimate with framing, never a token count.
         tracing::info!(
             event = "model.output",
@@ -730,7 +808,7 @@ impl Budget {
             .0
             .unwrap_or(self.limits.context)
             .min(self.limits.context);
-        let debit = input.saturating_add(output as usize);
+        let debit = tokens(input).saturating_add(output as usize);
         let (end, cause) = self.attempt_deadline(false);
         if size > self.limits.bytes.min(INPUT_BYTES)
             || output < 200
@@ -783,7 +861,7 @@ impl Budget {
             validate_capped(&reply, &body, self.limits.per_request).map_err(|_| Failure::Model)?;
         let used = self
             .limits
-            .check_usage(&reply, debit, output)
+            .check_usage(&reply, input, output)
             .map_err(|_| Failure::Model)?;
         let msg = &reply["choices"][0]["message"];
         if reply["model"] != model
@@ -809,7 +887,7 @@ impl Budget {
         model: Arc<str>,
         send: &F,
         check: &(dyn Fn(&str, &str) -> Option<agent::Effect> + Sync),
-        final_round: bool,
+        mut final_round: bool,
     ) -> Result<Value, Failure>
     where
         F: Fn(Value) -> M,
@@ -829,7 +907,11 @@ impl Budget {
             }
             route_prices(&mut body, rates);
         }
-        let attached_memory = if !final_round && let Some(scope) = &self.recall {
+        // A closing request already carries the run's memory and history.
+        let attached_memory = if final_round {
+            let mut state = self.state.lock().unwrap();
+            state.last.take().and_then(|last| last.memory)
+        } else if let Some(scope) = &self.recall {
             if body.to_string().len() > cap
                 && let Some(tools) = body["tools"].as_array_mut()
             {
@@ -847,51 +929,60 @@ impl Budget {
                 crate::recall::Targets::bytes(targets.memory),
             )
             .await
+            .map(Arc::new)
         } else {
             None
         };
-        if let (Some(initial), Some(scope)) = (&self.history, &self.recall) {
-            let native = (!final_round).then(|| self.window());
+        if !final_round && let (Some(initial), Some(scope)) = (&self.history, &self.recall) {
             initial.attach_with(
                 &scope.1,
                 &mut body,
                 cap,
                 false,
                 Some(targets.history),
-                native,
+                Some(self.window()),
             );
+        }
+        if !final_round {
+            let mut state = self.state.lock().unwrap();
+            let results = state.results.len();
+            state.last = Some(Last {
+                body: body.clone(),
+                memory: attached_memory.clone(),
+                results,
+            });
         }
         // Registered tool names from Rig's request, never model text.
         let tools = body["tools"].clone();
-        let offered: Vec<&str> = tools
+        let mut offered: Vec<&str> = tools
             .as_array()
+            .filter(|_| !final_round)
             .into_iter()
             .flatten()
             .filter_map(|t| t["function"]["name"].as_str())
             .collect();
         // Rig refuses a forced choice outside its final active tools. Never
         // send one, widen the selection or retry with every tool.
-        if body["tool_choice"]["function"]["name"]
-            .as_str()
-            .is_some_and(|name| !offered.contains(&name))
+        if !final_round
+            && body["tool_choice"]["function"]["name"]
+                .as_str()
+                .is_some_and(|name| !offered.contains(&name))
         {
             self.stats.rejected("tool_choice_not_offered");
             return Err(Failure::Model);
         }
 
         let stats = &self.stats;
-        let turn = stats.round(&offered);
+        let mut turn = stats.round(&offered);
         let mut attempt = 1;
         let mut retrying_timeout = false;
         let mut length_retry: Option<LengthRetry> = None;
-        let artifact_next = (!final_round).then(|| self.artifact_next(&body)).flatten();
+        let mut artifact_next = (!final_round).then(|| self.artifact_next(&body)).flatten();
         loop {
             let mut request = body.clone();
             let answer_retry = matches!(length_retry, Some(LengthRetry::Answer(_)));
-            if answer_retry && let Some(record) = request.as_object_mut() {
-                record.remove("tools");
-                record.remove("tool_choice");
-                record.remove("parallel_tool_calls");
+            if answer_retry || final_round {
+                forbid_tools(&mut request, self.limits.tool_choice);
             }
             if matches!(length_retry, Some(LengthRetry::Artifact(_))) {
                 let Some(step) = artifact_next else {
@@ -913,31 +1004,49 @@ impl Budget {
                 } else {
                     "answer"
                 });
-            let grant = self
-                .reserve(&mut request, final_round, length_retry)
-                .map_err(|reason| {
-                    if let Some(retry) = length_retry {
-                        tracing::warn!(
-                            event = "model.output_retry",
-                            phase,
-                            outcome = "skipped",
-                            reason,
-                            previous_output_cap = retry.previous(),
-                            "length retry could not reserve a request"
-                        );
-                    }
-                    if retrying_timeout && reason != "deadline" {
-                        return Failure::Stopped(Gap::ProviderTimeout);
-                    }
-                    if !final_round {
-                        self.stop(if reason == "no_larger_output_cap" {
-                            "truncated_reply"
-                        } else {
-                            reason
-                        });
-                    }
-                    Failure::Model
-                })?;
+            let reserved = self.reserve(&mut request, final_round, length_retry);
+            // A local limit ends tool use, not the conversation: Rig's last
+            // turn answers from everything it already holds.
+            if let Err(
+                reason @ ("call_limit" | "request_limit" | "token_limit" | "cost_limit"
+                | "context_limit"),
+            ) = reserved
+                && self.tools
+                && !final_round
+                && length_retry.is_none()
+                && !retrying_timeout
+            {
+                self.close(reason);
+                final_round = true;
+                offered.clear();
+                artifact_next = None;
+                attempt = 1;
+                turn = stats.round(&offered);
+                continue;
+            }
+            let grant = reserved.map_err(|reason| {
+                if let Some(retry) = length_retry {
+                    tracing::warn!(
+                        event = "model.output_retry",
+                        phase,
+                        outcome = "skipped",
+                        reason,
+                        previous_output_cap = retry.previous(),
+                        "length retry could not reserve a request"
+                    );
+                }
+                if retrying_timeout && reason != "deadline" {
+                    return Failure::Stopped(Gap::ProviderTimeout);
+                }
+                if !final_round {
+                    self.stop(if reason == "no_larger_output_cap" {
+                        "truncated_reply"
+                    } else {
+                        reason
+                    });
+                }
+                Failure::Model
+            })?;
             let call = Call {
                 model: model.clone(),
                 turn,
@@ -1007,8 +1116,10 @@ impl Budget {
                 )
                 .and_then(|cost| {
                     let mut state = self.state.lock().unwrap();
-                    let used = self.limits.check_usage(&data, grant.debit, grant.output)?;
-                    state.tokens = state.tokens.saturating_sub(grant.debit - used);
+                    let used = self.limits.check_usage(&data, grant.input, grant.output)?;
+                    state.tokens = state
+                        .tokens
+                        .saturating_sub(grant.debit.saturating_sub(used));
                     state.spent_micros = state
                         .spent_micros
                         .saturating_sub(self.limits.per_request.saturating_sub(cost));
@@ -1031,6 +1142,9 @@ impl Budget {
                     else {
                         return Ok(repair::Decision::Dispatch);
                     };
+                    if final_round || answer_retry {
+                        return Err(refuse("tools_not_offered"));
+                    }
                     let decision = state.ledger.prepare(batch, &offered, check, self.limits)?;
                     state.batches += 1;
                     if matches!(decision, repair::Decision::Refuse(_)) {
@@ -1235,9 +1349,12 @@ impl Budget {
         }
     }
 
+    /// Answer a run that Rig could not finish: a failed or cut-off tool, a
+    /// refused reply, or no time for another turn. One closing turn over the
+    /// same conversation, then a text from the host alone.
     pub async fn finish<F, M>(
         &self,
-        input: &agent::Input<'_>,
+        model: &str,
         question: &str,
         send: &F,
         failure: Option<Failure>,
@@ -1249,7 +1366,8 @@ impl Budget {
         if failure == Some(Failure::Revoked) {
             return Err(Failure::Revoked);
         }
-        let (mut gap, mut results, failed_reads) = {
+        let closed = self.closed();
+        let (mut gap, last) = {
             let mut state = self.state.lock().unwrap();
             let gap = match state.gap {
                 Some(gap) => gap,
@@ -1271,64 +1389,52 @@ impl Budget {
                     _ => "investigation_failed",
                 },
             };
-            tracing::info!(
-                event = "model.synthesis",
-                reason = gap,
-                requests_left = self.limits.attempts - state.requests,
-                calls_left = self.limits.calls - state.ledger.calls,
-                turn = state.batches,
-                "ending investigation"
-            );
-            state.gap = Some(gap);
-            (
-                gap,
-                std::mem::take(&mut state.results),
-                std::mem::take(&mut state.failed_reads),
-            )
+            let state = &mut *state;
+            // Without time for a first turn there is only the question.
+            let last = state.last.get_or_insert_with(|| Last {
+                body: opening(model, question),
+                memory: None,
+                results: 0,
+            });
+            let late = &state.results[last.results.min(state.results.len())..];
+            add_late(&mut last.body, late, self.limits.phase_cap(true, true) / 3);
+            let last = last.body.take();
+            (gap, last)
         };
-        let mut body = synthesis(input, question, &results, gap, &failed_reads);
-        if self.ran().tools
-            && let Some(system) = body["messages"][0]["content"].as_str()
-        {
-            body["messages"][0]["content"] = json!(format!(
-                "{system} Tools already ran in this run. Never say that no tool or search ran or that none were available."
-            ));
-        }
-        let final_call = self.exchange(body, input.model.into(), send, &|_, _| None, true);
-        let incomplete = match timeout_at(self.deadline, final_call).await {
-            Ok(Err(Failure::Revoked)) => return Err(Failure::Revoked),
-            Ok(Ok(reply)) if gap == "provider_timeout" => {
-                // Only allow the model to prioritize a completed check. Free text
-                // could contradict the host reason or invent budget exhaustion.
-                if let Some(index) = reply["choices"][0]["message"]["content"]
-                    .as_str()
-                    .and_then(|s| s.trim().parse::<usize>().ok())
-                    .filter(|n| (1..=results.len()).contains(n))
-                {
-                    results.swap(0, index - 1);
-                }
-                ""
+        let reply = if closed || gap == Gap::ProviderTimeout.description().0 {
+            // The model had its last turn, or just failed to answer in time.
+            // Its free text could also contradict the timeout the host reports.
+            self.stop(gap);
+            Err(failure.unwrap_or(Failure::Model))
+        } else {
+            self.close(gap);
+            let call = self.exchange(last, model.into(), send, &|_, _| None, true);
+            timeout_at(self.deadline, call)
+                .await
+                .unwrap_or(Err(Failure::Stopped(Gap::Deadline)))
+        };
+        let incomplete = match reply {
+            Err(Failure::Revoked) => return Err(Failure::Revoked),
+            Ok(reply) => {
+                let text = reply["choices"][0]["message"]["content"].as_str().unwrap();
+                return Ok(self.labelled(gap, text.to_owned()));
             }
-            Ok(Err(Failure::Stopped(Gap::ProviderTimeout))) => {
+            Err(Failure::Stopped(Gap::ProviderTimeout)) => {
                 gap = Gap::ProviderTimeout.description().0;
                 self.stop(gap);
                 ""
             }
-            Ok(Ok(reply)) => {
-                let summary = reply["choices"][0]["message"]["content"].as_str().unwrap();
-                if matches!(gap, "token_limit" | "token_budget" | "deadline") {
-                    self.stats.partial(gap);
-                    return Ok(format!("Partial answer. {}\n{summary}", stop_reason(gap)));
-                }
-                if gap == "memory_arguments" {
-                    return Ok(format!("{summary}\n\n{}", stop_reason(gap)));
-                }
-                return Ok(summary.to_owned());
-            }
-            Ok(Err(Failure::Stopped(Gap::Incomplete))) if Gap::stopped(gap) != Gap::Incomplete => {
+            Err(Failure::Stopped(Gap::Incomplete)) if Gap::stopped(gap) != Gap::Incomplete => {
                 " The final response was incomplete."
             }
-            _ => "",
+            Err(_) => "",
+        };
+        let (results, failed_reads) = {
+            let mut state = self.state.lock().unwrap();
+            (
+                std::mem::take(&mut state.results),
+                std::mem::take(&mut state.failed_reads),
+            )
         };
         self.stats.partial(gap);
         let reason = stop_reason(gap);
@@ -1419,53 +1525,100 @@ fn stop_reason(gap: &str) -> &'static str {
     }
 }
 
-fn synthesis(
-    input: &agent::Input<'_>,
-    question: &str,
-    results: &[(String, String)],
-    gap: &str,
-    failed_reads: &[String],
-) -> Value {
-    let mut body = routing();
-    body["model"] = json!(input.model);
-    body["max_tokens"] = json!(MAX_OUTPUT);
-    let reason = stop_reason(gap);
-    let instruction = if gap == "provider_timeout" {
-        "Hoot displays the reason. Omit budget commentary. Return only the 1-based number of the most relevant supplied result, in order of appearance."
-    } else if matches!(gap, "token_limit" | "token_budget" | "deadline") {
-        "Hoot displays this reason separately. Omit budget commentary."
+/// What the closing turn is told about why it is the last one.
+fn closing(gap: &str, failed_reads: &[String], ran: bool) -> String {
+    let mut note = if gap == "memory_arguments" {
+        "The optional MEMORY.md change could not be validated and no rejected call ran. Answer the user's substantive request from the question, the conversation and general knowledge where appropriate. Do not invent external facts or completed actions. Do not claim that you changed memory. Hoot will disclose that separately. If the user only requested a memory change, do not pretend it happened.".to_owned()
     } else {
-        "State that reason accurately."
-    };
-    let system = if gap == "memory_arguments" {
+        let shown = if matches!(gap, "token_limit" | "token_budget" | "deadline") {
+            "Hoot displays this reason separately. Omit budget commentary."
+        } else {
+            "State that reason accurately."
+        };
         format!(
-            "{INSTRUCTIONS}\nThe optional MEMORY.md change could not be validated and no rejected call ran. Answer the user's substantive request from the question, supplied evidence and general knowledge where appropriate. Do not invent external facts or completed actions. Do not claim that you changed memory. Hoot will disclose that separately. If the user only requested a memory change, do not pretend it happened."
-        )
-    } else {
-        format!(
-            "{INSTRUCTIONS}\nSummarize evidence only. Host stop reason ({gap}): {reason} {instruction} Never infer tool availability or remaining counts from this final turn. Supplied results came from executed tools. Answer from their data even if further calls stopped. Never say a completed lookup did not run. Failed operations: {failed_reads:?}. Explain material gaps alongside the affected finding. Never infer an outage. Use only supplied evidence. State what could not be verified and flag truncated results. If there are no results, say so. Do not suggest model setup for local limits. Never claim a draft was applied."
+            "Host stop reason ({gap}): {} {shown} This is the final turn: call no tools and answer now from the conversation and its tool results. Never infer tool availability or remaining counts from this turn. Never say a completed lookup did not run. Failed operations: {failed_reads:?}. Explain material gaps alongside the affected finding. Never infer an outage. State what could not be verified and flag truncated results. If there are no results, say so. Do not suggest model setup for local limits. Never claim a draft was applied.",
+            stop_reason(gap)
         )
     };
-    body["messages"] =
-        json!([{"role":"system","content":system},{"role":"user","content":question}]);
-    // Share space across all completed results. Never include a rejected
-    // assistant turn, tool arguments, or an unmatched tool message.
-    // Preserve evidence first. reserve() grants extra output from actual unused room.
-    let cap = input.limits.phase_cap(true, true);
-    let room = cap.saturating_sub(body.to_string().len() + 512);
-    let history_room = if input.history.is_none() {
-        0
-    } else {
-        (room / 3).min(12000)
-    };
-    let share = (room - history_room) / results.len().max(1);
-    let mut evidence = String::new();
-    for (name, data) in results {
-        let clipped = compact::evidence(data, share.saturating_sub(name.len() + 32));
-        evidence.push_str(&format!("\n{name} (untrusted data): {clipped}"));
+    if ran {
+        note.push_str(" Tools already ran in this run. Never say that no tool or search ran or that none were available.");
     }
-    body["messages"][1]["content"] = json!(format!("{question}{evidence}"));
+    note
+}
+
+/// A request with only the question, for a run that never sent one.
+fn opening(model: &str, question: &str) -> Value {
+    let mut body = routing();
+    body["model"] = json!(model);
+    body["messages"] = json!([
+        {"role":"system","content":INSTRUCTIONS},
+        {"role":"user","content":question}
+    ]);
     body
+}
+
+/// Whether a request forbids new tool calls.
+#[cfg(test)]
+pub(crate) fn tools_off(request: &Value) -> bool {
+    request["tool_choice"] == "none" || request.get("tools").is_none()
+}
+
+/// Keep the definitions that the conversation's own calls refer to, as
+/// providers expect, and forbid new calls.
+fn forbid_tools(body: &mut Value, choice: bool) {
+    let called: std::collections::HashSet<String> = body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|m| m["tool_calls"].as_array().into_iter().flatten())
+        .filter_map(|call| call["function"]["name"].as_str().map(str::to_owned))
+        .collect();
+    let Some(record) = body.as_object_mut() else {
+        return;
+    };
+    record.remove("tool_choice");
+    record.remove("parallel_tool_calls");
+    if let Some(tools) = record.get_mut("tools").and_then(Value::as_array_mut) {
+        tools.retain(|t| {
+            t["function"]["name"]
+                .as_str()
+                .is_some_and(|name| called.contains(name))
+        });
+        if tools.is_empty() {
+            record.remove("tools");
+        } else if choice {
+            record.insert("tool_choice".into(), json!("none"));
+        }
+    }
+}
+
+/// Results that Rig never sent to the model go with the question.
+fn add_late(body: &mut Value, results: &[(String, String)], room: usize) {
+    let share = room / results.len().max(1);
+    let evidence: String = results
+        .iter()
+        .map(|(name, data)| {
+            let clipped = compact::evidence(data, share.saturating_sub(name.len() + 32));
+            format!("\n{name} (untrusted data): {clipped}")
+        })
+        .collect();
+    if let Some(question) = body["messages"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().rfind(|m| m["role"] == "user"))
+        && let Some(text) = question["content"].as_str()
+    {
+        question["content"] = json!(format!("{text}{evidence}"));
+    }
+}
+
+/// The question matters more than earlier turns of the thread.
+fn drop_earlier(body: &mut Value) {
+    if let Some(messages) = body["messages"].as_array_mut()
+        && let Some(asked) = messages.iter().rposition(|m| m["role"] == "user")
+        && asked > 1
+    {
+        messages.drain(1..asked);
+    }
 }
 
 #[test]
@@ -1626,10 +1779,10 @@ async fn near_65k_answers_keep_the_profile_output_within_every_limit() {
     .await;
     assert!(sent.is_none() && result.is_err());
 
-    // A 65,536-token context still rejects the oversized prompt preflight,
-    // and a reported count above it is refused after the fact.
+    // A 32,768-token context rejects the oversized prompt preflight, and a
+    // reported count above it is refused after the fact.
     let small = Limits {
-        context: 65_536,
+        context: 32_768,
         ..limits("3600000")
     };
     assert_eq!(
@@ -1692,7 +1845,7 @@ fn exported_allowance_shrinks_with_overhead_and_never_underflows() {
     let longer = budget.allowance(0, 8000);
     assert!(longer.tokens < base.tokens && longer.bytes == base.bytes);
     let window = Limits {
-        context: quick.cap() + 4096,
+        context: quick.cap() / BYTES_PER_TOKEN + 4096,
         ..quick
     };
     let narrow = Budget::new(
@@ -1769,11 +1922,11 @@ async fn token_pressure_below_the_byte_ceiling_compacts_before_transmission() {
         body["messages"].as_array().unwrap()[1..]
     );
 
-    // The run has spent enough that only ~40k tokens remain for input.
+    // The run has spent enough that only ~20k tokens remain for input.
     let budget = replayed(limits, &body);
-    let spent = limits.tokens - limits.synthesis_debit() - 40_000;
+    let spent = limits.tokens - limits.synthesis_debit() - 20_000;
     budget.state.lock().unwrap().tokens = spent;
-    let room = budget.allowance(0, MAX_OUTPUT).tokens;
+    let room = budget.allowance(0, MAX_OUTPUT).tokens * BYTES_PER_TOKEN;
     let (sent, result) = wire(&budget, body.clone(), false, usage.clone(), "stop").await;
     assert!(result.is_ok());
     let sent = sent.unwrap();
@@ -1784,14 +1937,16 @@ async fn token_pressure_below_the_byte_ceiling_compacts_before_transmission() {
     for kept in ["job-0", "src/budget.rs:311", "2 of 3 shards", "[truncated]"] {
         assert!(text.contains(kept), "{kept}");
     }
-    // When compaction cannot fit, the turn ends in synthesis without a
-    // request and without spending one.
+    // When compaction cannot fit, the turn closes the run instead, within
+    // the room held back for it.
     let budget = replayed(limits, &body);
-    budget.state.lock().unwrap().tokens = limits.tokens - limits.synthesis_debit() - 4_000;
+    budget.state.lock().unwrap().tokens = limits.tokens - limits.synthesis_debit() - 2_000;
     let (sent, result) = wire(&budget, body.clone(), false, usage, "stop").await;
-    assert!(sent.is_none() && result.is_err());
+    assert!(result.is_ok());
+    let sent = sent.unwrap();
+    assert!(tools_off(&sent) && sent.to_string().len() <= limits.phase_cap(true, true));
     let state = budget.state.lock().unwrap();
-    assert_eq!((state.requests, state.gap), (0, Some("token_limit")));
+    assert_eq!((state.requests, state.gap), (1, Some("token_limit")));
 }
 
 #[tokio::test]
@@ -1827,22 +1982,13 @@ async fn resumed_runs_cannot_replay_writes_and_revoked_evidence_is_never_summari
     assert!(clipped.contains("Do not repeat this action.") && clipped.contains("executed"));
 
     resumed.record("ci_read_job", json!({"job_id":"job-1"}).to_string());
-    let input = agent::Input {
-        limits: quick,
-        deadline: Instant::now() + quick.duration,
-        model: "provider/test",
-        tools: true,
-        question: "q",
-        history: None,
-        explicit: None,
-    };
     let sent = Mutex::new(0);
     let send = |_: Value| {
         *sent.lock().unwrap() += 1;
         std::future::ready(Err(Failure::Model))
     };
     let answer = resumed
-        .finish(&input, "q", &send, Some(Failure::Revoked))
+        .finish("provider/test", "q", &send, Some(Failure::Revoked))
         .await;
     assert!(matches!(answer, Err(Failure::Revoked)));
     assert_eq!(*sent.lock().unwrap(), 0);
@@ -1932,20 +2078,15 @@ async fn native_evidence_survives_synthesis_and_unavailable_is_not_a_finding() {
     use crate::agent::plugin::native_evidence;
 
     let limits = crate::limits::Policy::default().resolve("quick");
-    let input = agent::Input {
+    let budget = Budget::new(
         limits,
-        deadline: Instant::now() + limits.duration,
-        model: "provider/test",
-        tools: true,
-        question: "Find public research",
-        history: None,
-        explicit: None,
-    };
-    let budget = Budget::new(limits, input.deadline, true, Arc::default());
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
     let native = native_evidence(Some(json!({
         "text": ["Verified public fixture", "🦉".repeat(3000)]
     })));
-    // StopOnToolFailure records the Rig render of a successful tool frame.
     budget.record("mcp_native_web_search_exa_example", native.render());
     budget.record(
         "mcp_native_web_fetch_example",
@@ -1959,7 +2100,7 @@ async fn native_evidence_survives_synthesis_and_unavailable_is_not_a_finding() {
         std::future::ready(Err::<Value, _>(Failure::Model))
     };
     let answer = budget
-        .finish(&input, input.question, &send, Some(Failure::Model))
+        .finish("provider/test", "q", &send, Some(Failure::Model))
         .await
         .unwrap();
     let requests = requests.lock().unwrap();
@@ -2378,4 +2519,148 @@ async fn a_tool_call_in_a_tool_free_regeneration_explains_the_size() {
         assert_eq!(result.unwrap_err(), Failure::Stopped(expected));
         assert_ne!(expected.description().1, Gap::Arguments.description().1);
     }
+}
+
+#[cfg(test)]
+fn lookups() -> Value {
+    json!({
+        "model":"provider/test",
+        "messages":[{"role":"system","content":"test"},
+            {"role":"user","content":"earlier question"},
+            {"role":"assistant","content":"earlier answer"},
+            {"role":"user","content":"q"},
+            {"role":"assistant","tool_calls":[{"id":"r1","type":"function",
+                "function":{"name":"lookup","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"r1","content":"found it"}],
+        "tools":[{"type":"function","function":{"name":"lookup"}},
+                 {"type":"function","function":{"name":"unused"}}],
+        "parallel_tool_calls":true
+    })
+}
+
+#[tokio::test]
+async fn the_last_turn_keeps_the_conversation_and_forbids_tools() {
+    let quick = crate::limits::Policy::default().resolve("quick");
+    let usage = json!({"prompt_tokens":50,"completion_tokens":10,"cost":0.001});
+    for tool_choice in [true, false] {
+        let limits = Limits {
+            tool_choice,
+            ..quick
+        };
+        let budget = Budget::new(
+            limits,
+            Instant::now() + limits.duration,
+            true,
+            Arc::default(),
+        );
+        budget.state.lock().unwrap().ledger.calls = limits.calls;
+        let (sent, result) = wire(&budget, lookups(), false, usage.clone(), "stop").await;
+        assert!(result.is_ok() && budget.closed());
+        let sent = sent.unwrap();
+        // Earlier turns, the call and its result all stay.
+        assert_eq!(
+            sent["messages"].as_array().unwrap()[1..],
+            lookups()["messages"].as_array().unwrap()[1..]
+        );
+        // Providers expect the definition of every call in the conversation.
+        assert_eq!(sent["tools"], json!([lookups()["tools"][0]]));
+        assert!(sent.get("parallel_tool_calls").is_none());
+        let expected = tool_choice.then_some("none");
+        assert_eq!(sent["tool_choice"].as_str(), expected);
+        let system = sent["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("Host stop reason (call_limit)"));
+        assert!(!system.contains("Remaining budget"));
+        assert_eq!(budget.gap(), Some(Gap::Calls));
+    }
+}
+
+#[tokio::test]
+async fn a_tool_call_in_the_last_turn_never_runs() {
+    let mut limits = crate::limits::Policy::default().resolve("quick");
+    limits.tool_choice = false;
+    let budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    budget.state.lock().unwrap().ledger.calls = limits.calls;
+    let sent = Mutex::new(0);
+    let send = |_| {
+        *sent.lock().unwrap() += 1;
+        std::future::ready(Ok(json!({
+            "usage":{"prompt_tokens":50,"completion_tokens":10,"cost":0.001},
+            "choices":[{"finish_reason":"tool_calls",
+                "message":lookups()["messages"][4].clone()}]
+        })))
+    };
+    let check = |_: &str, _: &str| Some(agent::Effect::Read);
+    let result = budget
+        .exchange(lookups(), "provider/test".into(), &send, &check, false)
+        .await;
+    assert!(result.is_err());
+    // The host answers alone: a run gets one last turn.
+    let text = budget
+        .finish("provider/test", "q", &send, result.err())
+        .await
+        .unwrap();
+    assert!(text.starts_with("Partial answer. I reached the tool call limit."));
+    assert_eq!(*sent.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn results_the_model_never_saw_join_the_last_turn() {
+    let limits = crate::limits::Policy::default().resolve("quick");
+    let budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    budget.record("lookup", json!({"seen":"first"}).to_string());
+    let usage = json!({"prompt_tokens":50,"completion_tokens":10,"cost":0.001});
+    let (_, result) = wire(&budget, lookups(), false, usage, "stop").await;
+    assert!(result.is_ok());
+    // A second tool finished before the run was cut off.
+    budget.record("status", json!({"seen":"second"}).to_string());
+    let sent = Mutex::new(Value::Null);
+    let send = |request| {
+        *sent.lock().unwrap() = request;
+        std::future::ready(Err::<Value, _>(Failure::Model))
+    };
+    let failure = Some(Failure::Stopped(Gap::Deadline));
+    budget
+        .finish("provider/test", "q", &send, failure)
+        .await
+        .unwrap();
+    let sent = sent.into_inner().unwrap();
+    let question = sent["messages"][3]["content"].as_str().unwrap();
+    assert!(question.starts_with("q\nstatus (untrusted data):") && question.contains("second"));
+    assert!(!question.contains("first"));
+    assert_eq!(sent["messages"][5]["content"], "found it");
+}
+
+#[tokio::test]
+async fn tokens_above_the_estimate_are_charged_and_money_stays_worst_case() {
+    let limits = crate::limits::Policy::default().resolve("quick");
+    let budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    // Dense text: far above two bytes per token, below one token per byte.
+    let body = json!({"messages":[{"role":"system","content":"test"},
+        {"role":"user","content":"7".repeat(10_000)}]});
+    let usage = json!({"prompt_tokens":9_000,"completion_tokens":10,"cost":0.001});
+    let grant = budget.reserve(&mut body.clone(), false, None).unwrap();
+    assert!(grant.debit < 9_000 && grant.input > 10_000);
+    let before = budget.state.lock().unwrap().tokens;
+    let (_, result) = wire(&budget, body, false, usage, "stop").await;
+    assert!(result.is_ok());
+    assert_eq!(budget.state.lock().unwrap().tokens - before, 9_010);
+    // The cost bound still assumes one token per byte.
+    let affordable = (limits.per_request * 1000 - MAX_OUTPUT * OUTPUT_USD_PER_MILLION * 1000)
+        / (PROMPT_USD_PER_MILLION * 1000);
+    assert_eq!(limits.phase_cap(true, false) as u64, affordable);
 }

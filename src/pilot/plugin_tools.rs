@@ -1,17 +1,6 @@
 //! SDK-declared tools through the real worker, policy, proposal and Slack path.
 use super::*;
 
-fn offered(prompt: &Value) -> Vec<String> {
-    prompt["tools"]
-        .as_array()
-        .map(|t| {
-            t.iter()
-                .map(|t| t["function"]["name"].as_str().unwrap().to_owned())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn sdk_tools_keep_host_policy_and_revocation_across_instances(db: PgPool) -> Result<()> {
@@ -122,7 +111,7 @@ async fn fifty_calls_and_a_refused_extra_call_produce_one_slack_answer(db: PgPoo
     assert_eq!(requests.lock().unwrap().len(), 50);
     let prompts = p.providers.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 50);
-    assert!(offered(&prompts[49]).is_empty());
+    assert!(crate::providers::openrouter::tools_off(&prompts[49]));
     assert!(prompts[49].to_string().contains("Timeout"));
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 1);
