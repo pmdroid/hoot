@@ -6,7 +6,7 @@ Plugin execution requires Linux x86-64 or arm64 with seccomp and Linux 5.9 or la
 
 ## Setup guides
 
-Start with installation, then connect Slack, OpenRouter and at least one of GitHub, Sentry, Linear or Datadog. The guides also ship with the binary under `/docs`. The sign-in screen and the rows under **Connections** link directly to the relevant instructions.
+For a small installation, run `hoot init`: it asks for an empty database, HTTPS address and temporary Slack app configuration token, then opens Slack’s authorization flow and writes `hoot.env` ([quick start](docs/installation.md#quick-start-with-hoot-init)). Otherwise start with installation, then connect Slack, OpenRouter and at least one of GitHub, Sentry, Linear or Datadog. The guides also ship with the binary under `/docs`. The sign-in screen and the rows under **Connections** link directly to the relevant instructions.
 
 | Guide | What it covers |
 | --- | --- |

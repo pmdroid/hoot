@@ -14,6 +14,7 @@ pub mod config;
 pub(crate) mod diag;
 mod egress;
 mod images;
+pub mod init;
 pub mod keyring;
 mod limits;
 mod mcp_skill_store;

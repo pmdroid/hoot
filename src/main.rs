@@ -17,6 +17,10 @@ const HELP: &str = concat!(
 
 Usage: hoot [COMMAND]
 
+  init [--out PATH] [--answers FILE] [--team ID]
+                   Set up one new installation and write hoot.env
+  init --manifest HTTPS_ORIGIN
+                   Print the Slack manifest as JSON without network or database access
   check-bundle FILE SHA256 | FILE PUBLIC.der SIGNATURE    Load a reviewed plugin offline
   plugins          Apply a reviewed registry change from stdin
   migrate          Apply embedded PostgreSQL migrations with MIGRATION_DATABASE_URL
@@ -372,6 +376,16 @@ async fn service() -> ExitCode {
         _ => None,
     };
     match args.as_slice() {
+        [cmd, rest @ ..] if cmd == "init" => {
+            let result = match hoot::init::Options::parse(rest) {
+                Ok(options) => hoot::init::run(options).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                eprintln!("hoot init: {error:#}");
+                return ExitCode::FAILURE;
+            }
+        }
         [cmd, file, key, rest @ ..] if cmd == "check-bundle" => {
             use hoot::archive::{Trust, check};
             let trust = match rest {

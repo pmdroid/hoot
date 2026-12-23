@@ -125,7 +125,7 @@ pub fn required(name: &str) -> Result<String> {
         .filter(|s| !s.trim().is_empty())
         .with_context(|| format!("Missing {name}"))
 }
-fn origin(value: &str) -> Result<String> {
+pub(crate) fn origin(value: &str) -> Result<String> {
     let url = Url::parse(value).context("Invalid HOOT_PUBLIC_URL")?;
     ensure!(
         url.scheme() == "https"
