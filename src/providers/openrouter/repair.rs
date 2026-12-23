@@ -11,7 +11,6 @@ pub(super) struct Ledger {
     ids: HashSet<String>,
     reads: HashSet<(String, Value)>,
     effects: HashSet<Effect>,
-    #[serde(default)]
     unclassified_local_effect: bool,
     repairs: usize,
     pub provider_reads: usize,

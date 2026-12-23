@@ -59,8 +59,8 @@ END; $checks$;
 RESET ROLE;
 UPDATE queue_runs SET stage='sent',answer='synthetic',reply_ts='1.004',reply_seq=10,handoff_evidence=true
 WHERE id='33333333-3333-4333-8333-333333333340';
-INSERT INTO thread_turns(team_id,generation,channel,root,scope_revision,seq,run_id,ts,access_scope,received_at,expires_at,legacy,sealed)
-SELECT team_id,generation,channel,root,scope_revision,reply_seq,id,ts,'[]'::jsonb,received_at,expires_at,false,decode(repeat('ab',64),'hex')
+INSERT INTO thread_turns(team_id,generation,channel,root,scope_revision,seq,run_id,ts,access_scope,received_at,expires_at,sealed)
+SELECT team_id,generation,channel,root,scope_revision,reply_seq,id,ts,'[]'::jsonb,received_at,expires_at,decode(repeat('ab',64),'hex')
 FROM queue_runs WHERE id='33333333-3333-4333-8333-333333333340';
 SET LOCAL ROLE fixture_native_recent;
 DO $checks$ BEGIN

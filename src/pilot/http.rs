@@ -372,45 +372,6 @@ async fn denied_channel_and_target_substitution_never_reach_http(db: PgPool) -> 
     Ok(())
 }
 
-#[sqlx::test(migrations = false)]
-#[ignore = "requires disposable PostgreSQL"]
-async fn broker_upgrade_preserves_existing_grants(db: PgPool) -> Result<()> {
-    use sqlx::migrate::Migrator;
-    let versions: Vec<_> = MIGRATIONS.iter().map(|m| m.version).collect();
-    assert!(versions.windows(2).all(|pair| pair[0] < pair[1]));
-    let old = Migrator {
-        migrations: MIGRATIONS
-            .iter()
-            .take_while(|m| m.version < 21)
-            .cloned()
-            .collect::<Vec<_>>()
-            .into(),
-        ..Migrator::DEFAULT
-    };
-    old.run(&db).await?;
-    sqlx::raw_sql("INSERT INTO workspace(team_id,generation,active,channel,scope_revision,project_id)
-          VALUES ('T1',1,true,'C1',1,'42');
-        INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode)
-          VALUES ('T1',1,'C1','one',true,1,'mentions')").execute(&db).await?;
-    let grants = "SELECT grants FROM channel_workspace WHERE channel='C1'";
-    let before: Value = sqlx::query_scalar(grants).fetch_one(&db).await?;
-    assert!(!before.as_array().unwrap().is_empty());
-    MIGRATIONS.run(&db).await?;
-    assert_eq!(
-        sqlx::query_scalar::<_, Value>(grants)
-            .fetch_one(&db)
-            .await?,
-        before
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM plugin_write_receipts")
-            .fetch_one(&db)
-            .await?,
-        0
-    );
-    Ok(())
-}
-
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn changed_write_or_reconnected_account_requires_fresh_approval(db: PgPool) -> Result<()> {

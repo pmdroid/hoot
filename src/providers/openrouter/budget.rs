@@ -318,9 +318,7 @@ struct State {
     tokens: usize,
     results: Vec<(String, String)>,
     failed_reads: Vec<String>,
-    #[serde(default)]
     planning_retry_used: bool,
-    #[serde(default)]
     answer_retry_used: bool,
     empty: bool,
     #[serde(skip)]

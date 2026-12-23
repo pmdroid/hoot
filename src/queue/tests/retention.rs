@@ -4,15 +4,6 @@ use super::{
 };
 use std::sync::Arc;
 
-const DOWN: &str = concat!(
-    include_str!("../../../migrations/rollback/0035_thread_compaction.sql"),
-    include_str!("../../../migrations/rollback/0034_thread_history.sql")
-);
-const UP: &str = concat!(
-    include_str!("../../../migrations/0034_thread_history.sql"),
-    include_str!("../../../migrations/0035_thread_compaction.sql")
-);
-
 async fn count(app: &App) -> Result<i64> {
     Ok(sqlx::query_scalar("SELECT count(*) FROM thread_turns")
         .fetch_one(&app.db)
@@ -115,7 +106,6 @@ async fn checkpoint_race_forget_and_delayed_receipt(db: PgPool) -> Result<()> {
     );
     assert!(sqlx::query_scalar::<_,bool>("SELECT bool_and(position('private'::bytea in sealed)=0 AND position('private'::bytea in checkpoint)=0)
         FROM thread_turns CROSS JOIN queue_threads").fetch_one(&app.db).await?);
-    assert!(sqlx::raw_sql(DOWN).execute(&app.db).await.is_err());
     assert!(history::publish(&app, &current, &fresh, seq, 2, b"new format").await?);
     let fresh = history::read(&app, &current, None, 2, Some(2)).await?;
     assert_eq!(fresh.checkpoint.as_ref().unwrap().bytes, b"new format");
@@ -138,40 +128,28 @@ async fn checkpoint_race_forget_and_delayed_receipt(db: PgPool) -> Result<()> {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn migration_preserves_deadlines_and_caps_stale_work(db: PgPool) -> Result<()> {
-    let mut app = active(db).await?;
-    answer(&app, &ask(&app, "1.0").await?, "legacy", "2.0").await?;
-    sqlx::raw_sql(DOWN).execute(&app.db).await?;
-    app.db = PgPool::connect_with((*app.db.connect_options()).clone()).await?;
+async fn stale_work_ends_and_history_leaves_with_the_channel(db: PgPool) -> Result<()> {
+    let app = active(db).await?;
+    answer(&app, &ask(&app, "1.0").await?, "kept", "2.0").await?;
     let stale = ask(&app, "3.0").await?;
-    sqlx::raw_sql(
+    sqlx::query(
         "UPDATE queue_runs SET received_at=now()-interval '2 days',
-       expires_at=now()+interval '2 days',next_poll=now()",
+         expires_at=now()-interval '1 day',next_poll=now() WHERE id=$1",
     )
+    .bind(stale.id)
     .execute(&app.db)
     .await?;
-    sqlx::raw_sql(UP).execute(&app.db).await?;
-    app.db = PgPool::connect_with((*app.db.connect_options()).clone()).await?;
-    history::prepare(&app).await?;
     assert!(history(&app, &stale).await.is_err());
     cleanup(&app).await?;
     assert!(claim(&app).await?.is_none());
     let live = ask(&app, "4.0").await?;
-    assert_eq!(history(&app, &live).await?[0].answer, "legacy");
-    assert!(
-        sqlx::query_scalar::<_, bool>(
-            "SELECT legacy AND expires_at>now()+interval '47 hours' FROM thread_turns"
-        )
-        .fetch_one(&app.db)
-        .await?
-    );
+    assert_eq!(history(&app, &live).await?[0].answer, "kept");
     sqlx::query("UPDATE channel_settings SET active=false WHERE channel='C1'")
         .execute(&app.db)
         .await?;
     assert!(history(&app, &live).await.is_err());
     history::purge(&app).await?;
     assert_eq!(count(&app).await?, 0);
-    sqlx::raw_sql(DOWN).execute(&app.db).await?;
     Ok(())
 }
 
