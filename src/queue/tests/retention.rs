@@ -54,14 +54,14 @@ async fn across_day(db: PgPool, days: i32) -> Result<()> {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn default_day(db: PgPool) -> Result<()> {
+async fn one_day(db: PgPool) -> Result<()> {
     across_day(db, 1).await
 }
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn thirty_days(db: PgPool) -> Result<()> {
-    across_day(db, 30).await
+async fn default_retention_outlives_queue(db: PgPool) -> Result<()> {
+    across_day(db, crate::config::Threads::default().days).await
 }
 
 #[sqlx::test(migrations = "./migrations")]
