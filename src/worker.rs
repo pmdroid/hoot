@@ -427,6 +427,7 @@ async fn investigate_with_context(
             limits.context = limits.context.min(model.context.unwrap_or(usize::MAX));
             limits.model_output = model.output.unwrap_or(u64::MAX);
             limits.price_nanos = model.price_nanos;
+            limits.tool_choice = model.tool_choice;
         }
         Err(e) => {
             const TEXT: &str =

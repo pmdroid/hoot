@@ -743,10 +743,11 @@ async fn a_failed_read_is_a_gap_even_when_synthesis_fails(db: PgPool) -> Result<
     let prompts = p.providers.prompts.lock().unwrap();
     assert!((4..=5).contains(&prompts.len()), "{}", prompts.len());
     let final_prompt = prompts.last().unwrap();
-    assert!(final_prompt.get("tools").is_none());
+    assert!(crate::providers::openrouter::tools_off(final_prompt));
     let wire = final_prompt["messages"].to_string();
     assert!(wire.contains("a0") && wire.contains("http_fixture_detail"));
-    assert!(!wire.contains("PLANTED") && !wire.contains("operation_failed"));
+    // The conversation keeps the failed call, never the discarded replies.
+    assert!(!wire.contains("PLANTED-CUT"));
     assert_eq!(log.lock().unwrap().len(), 3);
     let posts = p.slack.sent.lock().unwrap();
     assert!(
