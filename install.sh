@@ -1,6 +1,6 @@
 #!/bin/sh
-# Installs the hoot executable from the latest GitHub release and starts the
-# setup wizard.
+# Installs only the hoot executable from the latest GitHub release.
+# Run hoot init separately for a fresh installation.
 #
 #   curl -fsSL https://raw.githubusercontent.com/pmdroid/hoot/main/install.sh | sh
 #
@@ -8,7 +8,7 @@
 #   HOOT_VERSION      Release tag to install, such as v0.2.0. Default: latest.
 #   HOOT_INSTALL_DIR  Where to put hoot. Default: /usr/local/bin when it is
 #                     writable, otherwise ~/.local/bin.
-#   HOOT_NO_INIT=1    Install only; skip hoot init.
+#   HOOT_NO_INIT=1    Accepted for explicit binary-only updates; now the default.
 #
 # The archive is checked against the SHA-256 the release publishes before
 # anything is installed. Supported: Linux and macOS on x86_64 and arm64.
@@ -112,19 +112,10 @@ main() {
 		;;
 	esac
 
-	if [ "${HOOT_NO_INIT:-}" = 1 ]; then
-		say "Next: run $hoot init to set up Hoot."
-		return
-	fi
-	# Piped through sh, standard input is this script, so the wizard reads
-	# the terminal directly.
-	if ! (: </dev/tty) 2>/dev/null; then
-		say "No terminal to ask questions in. Next: run $hoot init."
-		return
-	fi
-	say ""
-	say "Starting $hoot init. It writes hoot.env in $(pwd)."
-	"$dir/hoot" init </dev/tty
+	# Configurations may live anywhere, not just the current directory.
+	# Never launch init implicitly: an upgrade must keep the original key.
+	say "For a fresh installation only: run $hoot init."
+	say "For upgrades: keep the existing configuration and encryption key; see the upgrade guide."
 }
 
 main "$@"
