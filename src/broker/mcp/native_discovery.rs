@@ -84,46 +84,30 @@ fn fingerprint(tools: &[Tool], id: Uuid, revision: i64, endpoint: &Url) -> Resul
     )
 }
 
-pub(crate) fn reviewed_fingerprint(
-    tools: &[Tool],
-    workspace: &str,
-    generation: i64,
-    connection: Uuid,
-    revision: i64,
-    endpoint: &str,
-    credential_instance: &str,
-) -> Result<String> {
-    catalog_review::fingerprint(
-        tools,
-        &json!({
-            "native_catalog": "v1",
-            "workspace": workspace,
-            "generation": generation,
-            "connection": connection,
-            "revision": revision,
-            "endpoint": endpoint,
-            "credential_instance": credential_instance,
-        }),
-    )
+/// The server no longer lists the tool as the saved list has it. Nothing was
+/// called, and the list is due for a refresh.
+#[derive(Debug)]
+pub(crate) struct ToolChanged;
+
+impl std::fmt::Display for ToolChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MCP tool changed")
+    }
 }
 
-/// Supplied only by the host after opening a current, sealed administrator
-/// approval. An external request or model output must never construct it.
+impl std::error::Error for ToolChanged {}
+
+/// Supplied only by the host after opening the connection's current, sealed
+/// tool list. An external request or model output must never construct it.
 pub(crate) struct NativeReadApproval<'a> {
-    pub(crate) id: Uuid,
-    pub(crate) revision: i64,
-    pub(crate) workspace: &'a str,
-    pub(crate) generation: i64,
-    pub(crate) credential_instance: &'a str,
-    pub(crate) fingerprint: &'a str,
     pub(crate) tool: &'a Tool,
     pub(crate) read_only: bool,
-    /// Sealed with the same approval; empty for approvals without a policy.
+    /// Sealed with the same list; empty without a policy.
     pub(crate) policy: &'a NativePolicy,
 }
 
 /// A runtime guard must check the run lease, workspace and channel/read
-/// grant, approved catalog and credential revision, and exact URL policy.
+/// grant, credential revision, and exact URL policy.
 pub(crate) async fn invoke_read(
     approval: NativeReadApproval<'_>,
     target: &PinnedTarget,
@@ -147,7 +131,6 @@ pub(crate) async fn invoke_read(
         invoke_on(
             transport,
             endpoint,
-            endpoint,
             &credentials,
             guard.as_ref(),
             approval,
@@ -168,9 +151,16 @@ pub(crate) enum WriteOutcome {
     /// The server completed the call. `None` when its answer cannot be
     /// released, for example because it reflected a credential.
     Succeeded(Option<Value>),
-    /// Nothing was sent, or the server reported a tool error.
-    Failed,
+    /// Nothing was sent, or the server reported a tool error. `outdated`
+    /// when the server changed the tool since the list was saved.
+    Failed {
+        outdated: bool,
+    },
     Uncertain,
+}
+
+impl WriteOutcome {
+    pub(crate) const FAILED: Self = Self::Failed { outdated: false };
 }
 
 /// The exact frame of one approved write. The caller builds it before any
@@ -182,8 +172,6 @@ pub(crate) fn prepare_write(
     ensure!(
         !approval.read_only
             && super::tool_name(&approval.tool.name)
-            && approval.fingerprint.len() == 64
-            && approval.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
             && arguments.is_object()
             && serde_json::to_vec(&arguments)?.len() <= MAX_ARGUMENTS,
         "MCP write is not an approved bounded invocation"
@@ -202,8 +190,8 @@ pub(crate) fn prepare_write(
     }))
 }
 
-/// Sends one approved write on a fresh peer after the catalog fingerprint
-/// is verified again on that same peer. The guard is the same as a read's.
+/// Sends one approved write on a fresh peer after that same peer
+/// lists the tool unchanged. The guard is the same as a read's.
 pub(crate) async fn invoke_write(
     approval: NativeReadApproval<'_>,
     target: &PinnedTarget,
@@ -222,11 +210,10 @@ pub(crate) async fn invoke_write(
         }
     }) {
         Ok(transport) => transport,
-        Err(_) => return WriteOutcome::Failed,
+        Err(_) => return WriteOutcome::FAILED,
     };
     write_on(
         transport,
-        endpoint,
         endpoint,
         &credentials,
         guard.as_ref(),
@@ -239,7 +226,6 @@ pub(crate) async fn invoke_write(
 async fn write_on(
     transport: StreamableHttpClientTransport<GuardedHttp>,
     endpoint: &Url,
-    reviewed_endpoint: &Url,
     credentials: &HeaderMap,
     guard: &dyn Guard,
     approval: NativeReadApproval<'_>,
@@ -250,19 +236,7 @@ async fn write_on(
         let peer = connect(transport, endpoint, credentials, guard).await?;
         let outcome = async {
             let tools = list_peer(&peer, endpoint, credentials, guard).await?;
-            ensure!(
-                reviewed_fingerprint(
-                    &tools,
-                    approval.workspace,
-                    approval.generation,
-                    approval.id,
-                    approval.revision,
-                    reviewed_endpoint.as_str(),
-                    approval.credential_instance,
-                )? == approval.fingerprint
-                    && tools.iter().any(|tool| tool == approval.tool),
-                "MCP approved catalog or tool changed"
-            );
+            ensure!(tools.iter().any(|tool| tool == approval.tool), ToolChanged);
             check(guard, endpoint).await?;
             let request = serde_json::from_value::<ClientRequest>(json!({
                 "method":"tools/call",
@@ -286,7 +260,7 @@ async fn write_on(
                 return Ok(WriteOutcome::Uncertain);
             }
             if !(payload["isError"].is_null() || payload["isError"] == false) {
-                return Ok(WriteOutcome::Failed);
+                return Ok(WriteOutcome::FAILED);
             }
             // The write happened. A revoked grant or an unreleasable answer
             // only withholds the result.
@@ -305,7 +279,8 @@ async fn write_on(
         Ok(Ok(outcome)) => outcome,
         // Before the frame was handed to the transport nothing was sent.
         _ if sent.sent() => WriteOutcome::Uncertain,
-        _ => WriteOutcome::Failed,
+        Ok(Err(error)) if error.is::<ToolChanged>() => WriteOutcome::Failed { outdated: true },
+        _ => WriteOutcome::FAILED,
     }
 }
 
@@ -313,8 +288,6 @@ fn prepare_read(approval: &NativeReadApproval<'_>, arguments: Value) -> Result<A
     ensure!(
         approval.read_only
             && super::tool_name(&approval.tool.name)
-            && approval.fingerprint.len() == 64
-            && approval.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
             && arguments.is_object()
             && serde_json::to_vec(&arguments)?.len() <= MAX_ARGUMENTS,
         "MCP read is not an approved bounded invocation"
@@ -336,7 +309,6 @@ fn prepare_read(approval: &NativeReadApproval<'_>, arguments: Value) -> Result<A
 async fn invoke_on(
     transport: StreamableHttpClientTransport<GuardedHttp>,
     endpoint: &Url,
-    reviewed_endpoint: &Url,
     credentials: &HeaderMap,
     guard: &dyn Guard,
     approval: NativeReadApproval<'_>,
@@ -345,19 +317,7 @@ async fn invoke_on(
     let peer = connect(transport, endpoint, credentials, guard).await?;
     let result = async {
         let tools = list_peer(&peer, endpoint, credentials, guard).await?;
-        ensure!(
-            reviewed_fingerprint(
-                &tools,
-                approval.workspace,
-                approval.generation,
-                approval.id,
-                approval.revision,
-                reviewed_endpoint.as_str(),
-                approval.credential_instance,
-            )? == approval.fingerprint
-                && tools.iter().any(|tool| tool == approval.tool),
-            "MCP approved catalog or tool changed"
-        );
+        ensure!(tools.iter().any(|tool| tool == approval.tool), ToolChanged);
         check(guard, endpoint).await?;
         let request = serde_json::from_value::<ClientRequest>(json!({
             "method":"tools/call",
@@ -837,7 +797,6 @@ pub(crate) async fn invoke_fixture(
     invoke_on(
         transport,
         &wire,
-        reviewed,
         &credentials,
         guard.as_ref(),
         approval,
@@ -857,10 +816,10 @@ pub(crate) async fn invoke_write_fixture(
     frame: Arc<ReadFrame>,
 ) -> WriteOutcome {
     let Ok(wire) = Url::parse(fixture) else {
-        return WriteOutcome::Failed;
+        return WriteOutcome::FAILED;
     };
     if !(wire.scheme() == "http" && wire.host_str() == Some("127.0.0.1")) {
-        return WriteOutcome::Failed;
+        return WriteOutcome::FAILED;
     }
     struct DialFixture {
         reviewed: Url,
@@ -892,7 +851,6 @@ pub(crate) async fn invoke_write_fixture(
     write_on(
         transport,
         &wire,
-        reviewed,
         &credentials,
         guard.as_ref(),
         approval,
@@ -1215,7 +1173,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_reviewed_read_rechecks_catalog_on_one_peer_and_withholds_revoked_results() {
+    async fn native_read_rechecks_its_own_tool_on_one_peer_and_withholds_revoked_results() {
         for case in [
             "success",
             "hint only",
@@ -1228,7 +1186,6 @@ mod tests {
             let calls = Arc::new(AtomicUsize::new(0));
             let sessions = Arc::new(AtomicUsize::new(0));
             let verified_peers = Arc::new(Mutex::new(Vec::<String>::new()));
-            let connection = Uuid::from_u128(42);
             let query_schema = json!({
                 "type":"object",
                 "properties":{"query":{"type":"string"}},
@@ -1270,8 +1227,8 @@ mod tests {
                                     allowed.0.store(false, Ordering::SeqCst);
                                 }
                                 Json(reply(json!({"tools":[
-                                    {"name":"web_search_fixture","inputSchema":schema,"annotations":{"readOnlyHint":true}},
-                                    {"name":"catalog_companion","description":if runtime && case == "drift" {"changed"} else {"unchanged"},"inputSchema":{"type":"object"}},
+                                    {"name":"web_search_fixture","description":if runtime && case == "drift" {"changed"} else {"unchanged"},"inputSchema":schema,"annotations":{"readOnlyHint":true}},
+                                    {"name":"catalog_companion","description":if runtime {"another tool may change"} else {"unchanged"},"inputSchema":{"type":"object"}},
                                 ]}))).into_response()
                             }
                             "tools/call" => {
@@ -1304,23 +1261,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 0);
-            let reviewed = reviewed_fingerprint(
-                &tools,
-                "Tfixture",
-                3,
-                connection,
-                7,
-                endpoint.as_str(),
-                "v1:test",
-            )
-            .unwrap();
             let approval = NativeReadApproval {
-                id: connection,
-                revision: 7,
-                workspace: "Tfixture",
-                generation: 3,
-                credential_instance: "v1:test",
-                fingerprint: &reviewed,
                 tool: tools
                     .iter()
                     .find(|tool| tool.name == "web_search_fixture")
@@ -1346,7 +1287,6 @@ mod tests {
                 Duration::from_secs(3),
                 invoke_on(
                     transport,
-                    &endpoint,
                     &endpoint,
                     &headers,
                     allowed.as_ref(),
@@ -1430,26 +1370,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let connection = Uuid::from_u128(43);
-        let reviewed = reviewed_fingerprint(
-            &tools,
-            "Tfixture",
-            3,
-            connection,
-            7,
-            endpoint.as_str(),
-            "v1:test",
-        )
-        .unwrap();
         let policy: NativePolicy = serde_json::from_value(policy).unwrap();
         policy.validate(["get_file_contents"], []).unwrap();
         let approval = NativeReadApproval {
-            id: connection,
-            revision: 7,
-            workspace: "Tfixture",
-            generation: 3,
-            credential_instance: "v1:test",
-            fingerprint: &reviewed,
             tool: &tools[0],
             read_only: true,
             policy: &policy,
@@ -1467,7 +1390,6 @@ mod tests {
                     Duration::from_secs(3),
                     invoke_on(
                         transport,
-                        &endpoint,
                         &endpoint,
                         &headers,
                         allowed.as_ref(),
@@ -1623,29 +1545,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let connection = Uuid::from_u128(44);
-        let reviewed = reviewed_fingerprint(
-            &tools,
-            "Tfixture",
-            3,
-            connection,
-            7,
-            endpoint.as_str(),
-            "v1:test",
-        )
-        .unwrap();
         let policy: NativePolicy = serde_json::from_value(json!({"tools":{"create_fixture_note":{
             "arguments":[{"pointer":"/team","required":true,"one_of":["ENG"]}]
         }}}))
         .unwrap();
         policy.validate([], ["create_fixture_note"]).unwrap();
         let approval = NativeReadApproval {
-            id: connection,
-            revision: 7,
-            workspace: "Tfixture",
-            generation: 3,
-            credential_instance: "v1:test",
-            fingerprint: &reviewed,
             tool: &tools[0],
             read_only: case == "read approval",
             policy: &policy,
@@ -1667,7 +1572,6 @@ mod tests {
                         Duration::from_secs(5),
                         write_on(
                             transport,
-                            &endpoint,
                             &endpoint,
                             &headers,
                             allowed.as_ref(),
@@ -1696,7 +1600,10 @@ mod tests {
         assert_eq!(calls, 1);
         // A tool error is a clear failure; a broken answer may have acted.
         let (outcome, calls) = fixture_write("tool error", ok.clone()).await;
-        assert!(matches!(outcome, Some(WriteOutcome::Failed)), "{outcome:?}");
+        assert!(
+            matches!(outcome, Some(WriteOutcome::Failed { .. })),
+            "{outcome:?}"
+        );
         assert_eq!(calls, 1);
         let (outcome, calls) = fixture_write("bad gateway", ok.clone()).await;
         assert!(
@@ -1704,14 +1611,18 @@ mod tests {
             "{outcome:?}"
         );
         assert_eq!(calls, 1, "an uncertain write is never retried");
-        // Catalog drift or a revoked grant stops before the write frame.
+        // A changed tool or a revoked grant stops before the write frame.
         for case in ["drift", "revoked"] {
             let (outcome, calls) = fixture_write(case, ok.clone()).await;
             assert!(
-                matches!(outcome, Some(WriteOutcome::Failed)),
+                matches!(outcome, Some(WriteOutcome::Failed { .. })),
                 "{case}: {outcome:?}"
             );
             assert_eq!(calls, 0, "{case}");
+            assert_eq!(
+                matches!(outcome, Some(WriteOutcome::Failed { outdated: true })),
+                case == "drift"
+            );
         }
         // Policy, schema and read-only approvals refuse before any network call.
         for (case, arguments) in [

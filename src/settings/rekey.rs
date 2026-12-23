@@ -145,7 +145,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             },
         },
         // The field names below are the ones the approval writers seal with:
-        // `setup::mcp_skills` and `native_mcp_approvals`.
+        // `setup::mcp_skills` and `native_mcp_tools`.
         Spec {
             name: "mcp_tool_catalog_approvals",
             table: "mcp_tool_catalog_approvals",

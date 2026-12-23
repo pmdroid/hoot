@@ -9,14 +9,14 @@ The one exception is the personal Paws handoff below, where Linear must record t
 1. In Linear, create or choose a bot or service user that has access to only the teams Hoot should see. Create a personal API key for it under **Settings → Security & access**. Give the key the narrowest permissions and teams Linear offers.
 2. In Hoot, open **Apps → Connections**, choose **Add MCP server** and pick the **Linear** starter.
 3. Keep the endpoint `https://mcp.linear.app/mcp`, choose **Linear API key** and paste the key. Hoot sends it as `Authorization: Bearer <key>`, which Linear's MCP server accepts directly ([Linear MCP documentation](https://linear.app/docs/mcp)). For a connection that must never write, replace the endpoint with `https://mcp.linear.app/mcp/readonly`.
-4. Discover the tools, include the ones the channel needs and mark the reads. Every tool that is not marked read-only is a write.
-5. Share the connection with a channel in **Apps → Review channel access**. Writes are offered only where the channel's native grant has **Allow approved writes** turned on.
+4. Hoot lists the tools and turns them on. Tools that Linear marks read-only are reads, all others are writes. Change or turn off single tools if needed.
+5. On the same page, turn on the channels that can use the server. The channel's **Writes** setting decides whether writes are off, ask first or run directly.
 
 The **OAuth** choice on the starter signs in as whoever completes the browser consent. Use it only with the system account's own Linear login, because everyone in the channel then acts through that account.
 
 ## Scope it with a connection policy
 
-A key's Linear permissions are the hard limit. To narrow what Hoot may ask for within them, paste a connection policy before **Save tool access**. The [native MCP policy guide](https://github.com/pmdroid/hoot/blob/main/docs/native-mcp-policy.md) describes every rule. Tool names and argument names come from discovery, so check them there before you write the policy. For example, to keep calls that name a team on one team and cap large results:
+A key's Linear permissions are the hard limit. To narrow what Hoot may ask for within them, save a connection policy. The [native MCP policy guide](https://github.com/pmdroid/hoot/blob/main/docs/native-mcp-policy.md) describes every rule. Tool names and argument names come from discovery, so check them there before you write the policy. For example, to keep calls that name a team on one team and cap large results:
 
 ```json
 {
@@ -33,7 +33,7 @@ An argument rule passes when the pointer matches nothing, so add `"required": tr
 
 ## Confirmation
 
-Native MCP writes follow the channel's write policy in **Channel actions**. Each write asks for confirmation in the thread until an admin lists that tool as one that may run without asking.
+Writes follow the channel's **Writes** setting. By default, the requester confirms each write. See [channel write approvals](https://github.com/pmdroid/hoot/blob/main/docs/slack.md#channel-write-approvals).
 
 ## Personal handoff to Paws
 

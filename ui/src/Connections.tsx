@@ -1,7 +1,7 @@
 import { AppDetailsDialog } from "./AppDetailsDialog";
 import {
-  McpConnectionDetails,
   McpDirectory,
+  McpServerPage,
   mcpConnectionHealth,
   useMcpConnections,
 } from "./McpConnections";
@@ -398,7 +398,13 @@ export function Connections() {
     const search = params.toString();
     void route(search ? "/?" + search : "/?connections");
     setDrawer(undefined);
-    restore.current?.focus();
+    const opener = restore.current;
+    // A server page replaces the list, so its button is a new element.
+    if (opener?.isConnected) opener.focus();
+    else if (drawer)
+      requestAnimationFrame(() =>
+        document.querySelector<HTMLElement>(`[data-connection="${CSS.escape(drawer)}"]`)?.focus(),
+      );
   }
   function closeAdd() {
     setAdding(false);
@@ -415,7 +421,7 @@ export function Connections() {
     setDrawer(new URLSearchParams(location.search).get("connection") ?? undefined);
   });
   useEffect(() => {
-    if (!drawer && !adding) return;
+    if ((!drawer || drawer.startsWith("mcp:")) && !adding) return;
     function handleKey(event: KeyboardEvent) {
       if (event.key === "Escape" && !busy) {
         event.preventDefault();
@@ -455,6 +461,20 @@ export function Connections() {
       )
     : undefined;
 
+  if (drawerRow?.hostedConnection)
+    return (
+      <McpServerPage
+        key={drawerRow.key}
+        model={mcp}
+        connectionId={drawerRow.hostedConnection}
+        hasOAuth={!!mcpOAuth.data}
+        onBack={close}
+        onDisconnect={() => {
+          close();
+          setMcpMessage("Connection disconnected.");
+        }}
+      />
+    );
   return (
     <div className="connections-page">
       <div className="between connections-title">
@@ -527,6 +547,7 @@ export function Connections() {
                   {row.available && (
                     <button
                       className="button"
+                      data-connection={row.key}
                       disabled={busy}
                       onClick={(event) =>
                         row.page ? navigate(row.page) : select(row.key, event.currentTarget)
@@ -608,18 +629,7 @@ export function Connections() {
               <p>{drawerRow.summary}</p>
               {drawerRow.account && !drawerRow.hasSetup && <p>Account · {drawerRow.account}</p>}
               <div className="drawer-body">
-                {drawerRow.hostedConnection ? (
-                  <McpConnectionDetails
-                    key={drawerRow.key}
-                    model={mcp}
-                    connectionId={drawerRow.hostedConnection}
-                    hasOAuth={!!mcpOAuth.data}
-                    onDisconnect={() => {
-                      close();
-                      setMcpMessage("Connection disconnected.");
-                    }}
-                  />
-                ) : drawerRow.hasSetup ? (
+                {drawerRow.hasSetup ? (
                   <AppSetup key={drawerRow.key} id={drawerRow.plugin} compact />
                 ) : (
                   <p>Manage this app’s settings from Installed apps.</p>
@@ -630,60 +640,49 @@ export function Connections() {
               <div className="connections-drawer-section">
                 <h3>Channel access</h3>
                 <p>Changes apply to everyone in the selected channel.</p>
-                {drawerRow.hostedConnection && (
-                  <p>
-                    Open a channel’s Tools &amp; access to share reviewed tools from this
-                    connection.
-                  </p>
-                )}
-                {!drawerRow.hostedConnection &&
-                  (settings.channels ?? []).map((channel) => (
-                    <div className="connections-drawer-row" key={channel.id}>
-                      <div className="between">
-                        <strong>#{channel.name}</strong>
-                        <div className="actions">
-                          <span className="muted">
-                            {savedGrants?.write_channels.includes(channel.id)
-                              ? "Read & write"
-                              : savedGrants?.channels.includes(channel.id)
-                                ? "Read only"
-                                : "Off"}
-                          </span>
-                          <AppDetailsDialog
-                            title={"Edit access for #" + channel.name}
-                            triggerLabel="Edit access"
-                            closeLabel="Close access editor"
-                          >
-                            <ConnectionChannelAccess channel={channel.id} row={drawerRow} />
-                          </AppDetailsDialog>
-                        </div>
+                {(settings.channels ?? []).map((channel) => (
+                  <div className="connections-drawer-row" key={channel.id}>
+                    <div className="between">
+                      <strong>#{channel.name}</strong>
+                      <div className="actions">
+                        <span className="muted">
+                          {savedGrants?.write_channels.includes(channel.id)
+                            ? "Read & write"
+                            : savedGrants?.channels.includes(channel.id)
+                              ? "Read only"
+                              : "Off"}
+                        </span>
+                        <AppDetailsDialog
+                          title={"Edit access for #" + channel.name}
+                          triggerLabel="Edit access"
+                          closeLabel="Close access editor"
+                        >
+                          <ConnectionChannelAccess channel={channel.id} row={drawerRow} />
+                        </AppDetailsDialog>
                       </div>
                     </div>
-                  ))}
-                {!drawerRow.hostedConnection && !settings.channels?.length && (
-                  <p>No channels are available.</p>
-                )}
+                  </div>
+                ))}
+                {!settings.channels?.length && <p>No channels are available.</p>}
               </div>
             )}
-            {!drawerRow.hostedConnection && (
-              <div className="connections-drawer-section">
-                <button
-                  type="button"
-                  className="button"
-                  onClick={() => {
-                    close();
-                    navigate("plugins");
-                  }}
-                >
-                  Manage installation
-                </button>
-                <AppDetailsDialog title="Technical details">
-                  <p>App ID · {drawerRow.plugin}</p>
-                  <p>{drawerRow.version ? "Version " + drawerRow.version : "Bundled with Hoot"}</p>
-                  <p>Sign-in · {drawerRow.auth}</p>
-                </AppDetailsDialog>
-              </div>
-            )}
+            <div className="connections-drawer-section">
+              <button
+                type="button"
+                className="button"
+                onClick={() => {
+                  close();
+                  navigate("plugins");
+                }}
+              >
+                Manage installation
+              </button>
+              <AppDetailsDialog title="Technical details">
+                <p>App ID · {drawerRow.plugin}</p>
+                <p>{drawerRow.version ? "Version " + drawerRow.version : "Bundled with Hoot"}</p>
+                <p>Sign-in · {drawerRow.auth}</p>
+              </AppDetailsDialog>
+            </div>
           </aside>
         </div>
       )}

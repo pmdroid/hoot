@@ -451,10 +451,6 @@ fn add_controls(body: &mut Value, id: Uuid, proposal: &Value) {
             {"type":"button","action_id":"hoot_cancel","value":id,"text":{"type":"plain_text","text":"Cancel"}}
         ]
     }));
-    if let Some(tool) = proposal["always"]["tool"].as_str() {
-        let actions = body["blocks"].as_array_mut().unwrap().last_mut().unwrap();
-        actions["elements"].as_array_mut().unwrap().push(json!({"type":"button","action_id":"hoot_always","value":id,"text":{"type":"plain_text","text":"Always allow in this channel"},"confirm":{"title":{"type":"plain_text","text":"Allow channel writes?"},"text":{"type":"plain_text","text":format!("Approve this action and let everyone in this channel run {tool} with any arguments without confirmation.")},"confirm":{"type":"plain_text","text":"Always allow"},"deny":{"type":"plain_text","text":"Back"}}}));
-    }
 }
 
 /// One threaded message: caption, the private PNG as an

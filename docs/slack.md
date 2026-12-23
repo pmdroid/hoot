@@ -270,21 +270,24 @@ Active projects accept eligible replies after 30 minutes. Mention Hoot if Slack 
 
 ## Channel write approvals
 
-By default, every plugin write asks first: the requester gets a private preview and can confirm or cancel it within ten minutes. Hoot still checks the requester, the tool and the action target, read-only connections never gain write access, and watches and Hoot's own administrative controls keep their separate rules.
+Each channel has one **Writes** setting in its access settings. It covers installed plugins and hosted MCP servers:
 
-Admins can exempt individual tools in a channel, including by choosing **Always allow in this channel** on an eligible Slack preview. To let every current write run without a preview, open **Review write approvals** in the channel's settings, turn off **Require confirmation for writes**, and save. Exempting a whole MCP dispatcher covers its permitted remote operations, including those used when Hoot engages in Smart mode. Content Hoot reads during a run, such as issue text, comments or channel memory, can steer the model, so keep confirmation on in channels whose sources you do not fully trust.
+- **Off**: Hoot can look things up but never changes anything. Write tools are not offered, and a preview that is still waiting no longer runs.
+- **Ask first** (the default): the requester gets a private preview and can confirm or cancel it within ten minutes.
+- **Allow**: writes run without a question.
 
-An exemption covers a write only while the run holds nothing but the request itself. Once outside content has entered a run, every later write in that run asks first, even in a channel that allows all writes. Outside content is anything the model sees that the requester did not type in the current message:
+New channels start with **Default writes** from **Settings → General**. Changing that default does not change existing channels.
 
-- recalled channel memory;
-- attached thread context: earlier turns and Hoot's earlier answers, the Slack thread, a thread summary, the thread's project record and remembered tool suggestions. Earlier answers carry what earlier runs read, so Hoot does not try to tell the requester's own earlier messages apart;
-- every tool result, including plugin and MCP reads, Slack history reads, memory reads, a reopened mockup, the result of an earlier write and the name of an option picked from a list. The only results that do not count are Hoot's own: the checklist, a wait, a quick check, schedule, response-mode, connection and artifact tools, the independent review and reviewed plugin guides.
+Two kinds of write ask even where the channel allows writes:
 
-The current message, Hoot's instructions, reviewed tool descriptions and workspace and channel guidance are not outside content. In practice an exemption applies to the first message of a thread in a channel without saved memory, when the model writes before it reads anything. A dashboard admin can keep a tool running without a preview after outside content: under **Review write approvals**, tick it under **After outside content**. That list starts empty, also for channels saved earlier with confirmation turned off, so those channels ask again until an admin ticks the tools they trust with content from outside. **Always allow in this channel** on a preview never adds to it. The mark is set by Hoot, never by the model, and a paused run keeps it.
+- a tool that the server marks as destructive, or a remote tool of a plugin that Hoot has not seen the server list. For a hosted MCP server, an admin can set such a tool to **Write, never asks**;
+- paid work or work handed to another agent: a tool whose reviewed declaration carries the `delegate` capability, such as starting a Cursor agent, and a Linear issue created with the Paws hand-off. No setting turns this question off.
 
-Writes that start paid work or hand work to another agent always ask, whatever the channel allows: a tool whose reviewed declaration carries the `delegate` capability, such as starting a Cursor agent, and a Linear issue created with the Paws hand-off. They get no **Always allow in this channel** button, an existing exemption for one no longer skips the preview, and the dashboard lists them as always confirmed.
+Hoot decides what is a write from the server's own marks. A remote tool marked read-only is a read and runs without a question. A tool without a mark counts as a write. For hosted MCP servers, admins can change single tools or turn them off under **Connections**; see the [native MCP guide](https://github.com/pmdroid/hoot/blob/main/docs/native-mcp-policy.md#tools).
 
-Saved policies stay in effect, including channels saved earlier with confirmation turned off. Channel access or installed plugin revision changes clear individual exemptions but do not turn confirmation off. Review channel membership and tool grants before allowing writes without a prompt.
+With **Allow**, text that Hoot reads during a run, such as an issue, a comment or channel memory, can lead the model to a write that nobody confirms. Hoot also relies on the server's marks being right. Use **Allow** only in channels whose sources and servers you trust, and keep credentials as narrow as possible.
+
+Hoot always checks the requester, the tool and the action target. Read-only connections never gain write access. Watches and Hoot's own administrative controls keep their separate rules.
 
 Hoot stores the paused Rig conversation encrypted with the proposal in PostgreSQL. On approval the actual tool result goes back to the model. On cancellation the model receives a decline. Additional proposed changes require another approval. The follow-up stays private. If the model cannot continue after approval, Hoot adds a private notice to the receipt. Check which steps completed before repeating the request.
 

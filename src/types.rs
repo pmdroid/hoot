@@ -22,6 +22,8 @@ pub struct Workspace {
     pub new_channel_mode: String,
     #[sqlx(default)]
     pub new_channel_mode_locked: bool,
+    #[sqlx(default)]
+    pub new_channel_writes: String,
     pub pending_sources: Vec<String>,
     /// Every grant of this channel scope, approved or not. Read from the
     /// `channel_workspace` view. Empty when loaded from `workspace` alone.

@@ -5,6 +5,7 @@ import { WorkspaceNetwork } from "./WorkspaceNetwork";
 import { OpenRouter } from "./OpenRouter";
 import { Queue } from "./Queue";
 import { SaveBar, SelectRow, StatusPill, useDraft } from "./controls";
+import { type Writes, writeHelp, writeOptions } from "./ChannelActions";
 import { Heading, Notice, useDashboard } from "./shared";
 import { workspaceUrl } from "./routes";
 
@@ -71,7 +72,9 @@ export function SettingsPage({ section }: { section: SettingsSection }) {
 function GeneralSettings() {
   const { settings, session, request, write, navigate, busy } = useDashboard();
   const defaults = settings.channel_defaults;
-  const draft = useDraft(defaults ?? { mode: "mentions", mode_locked: false });
+  const draft = useDraft(
+    defaults ?? { mode: "mentions", mode_locked: false, writes: "ask" as Writes },
+  );
   const [error, setError] = useState<unknown>();
   async function save() {
     if (!defaults || busy || !draft.dirty) return;
@@ -93,7 +96,7 @@ function GeneralSettings() {
     <div className="stack">
       <section className="panel pad stack" aria-label="Workspace defaults">
         <h2>Channel defaults</h2>
-        <p>New channels start with these settings. Existing channels keep their current mode.</p>
+        <p>New channels start with these settings. Existing channels keep their own.</p>
         <SelectRow
           label="Default participation"
           value={draft.draft.mode}
@@ -106,6 +109,14 @@ function GeneralSettings() {
           disabled={busy || !defaults}
           reason={!defaults ? "This server does not expose channel defaults." : undefined}
           onChange={(mode) => draft.setDraft({ ...draft.draft, mode })}
+        />
+        <SelectRow
+          label="Default writes"
+          help={writeHelp[draft.draft.writes ?? "ask"]}
+          value={draft.draft.writes ?? "ask"}
+          options={writeOptions}
+          disabled={busy || !defaults}
+          onChange={(writes) => draft.setDraft({ ...draft.draft, writes: writes as Writes })}
         />
         <p>Only Hoot admins can change a channel’s participation, in the dashboard and in Slack.</p>
         <Notice error={error} />
@@ -134,12 +145,15 @@ function SecuritySettings() {
           <h2>Tool permissions</h2>
         </div>
         <div className="tight">
-          <strong>Writes need requester approval</strong>
-          <p>Unless a channel grants an explicit exception, Hoot asks before making a change.</p>
+          <strong>Each channel decides about writes</strong>
+          <p>
+            Writes are off, ask first or are allowed. New channels start with the default under
+            General.
+          </p>
         </div>
         <div className="tight">
           <strong>New connections aren’t shared by default</strong>
-          <p>An admin reviews and approves access for each channel.</p>
+          <p>An admin shares each connection with the channels that may use it.</p>
         </div>
       </section>
       {network?.available_origins ? (

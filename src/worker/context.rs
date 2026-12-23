@@ -97,15 +97,6 @@ impl Initial {
             .filter(|t| t.actor == job.actor && pending_reply(&t.answer, &job.text))
             .map(|t| t.ts.as_str())
     }
-    /// Whether any attached context was written by someone or something
-    /// other than the requester's current message. The gap flag is host-made.
-    pub(crate) fn outside(&self) -> bool {
-        self.active()
-            || self.thread.is_some()
-            || self.project.is_some()
-            || self.discovery.is_some()
-            || !self.remote.is_empty()
-    }
     pub(super) fn active(&self) -> bool {
         !self.history.is_empty() || self.checkpoint.is_some()
     }
@@ -245,56 +236,6 @@ impl Initial {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn any_attached_context_is_outside_content_and_a_bare_request_is_not() {
-        let turn = Turn {
-            ts: "110.000001".into(),
-            reply_ts: "110.000002".into(),
-            actor: "U1".into(),
-            question: "earlier".into(),
-            answer: "what an earlier run read".into(),
-        };
-        assert!(!Initial::default().outside());
-        // A gap is the host's own note that history is missing.
-        assert!(
-            !Initial {
-                gap: true,
-                missing: true,
-                count: 12,
-                ..Default::default()
-            }
-            .outside()
-        );
-        for attached in [
-            Initial {
-                history: vec![turn],
-                ..Default::default()
-            },
-            Initial {
-                thread: Some(Thread::default()),
-                ..Default::default()
-            },
-            Initial {
-                checkpoint: Some("summary".into()),
-                ..Default::default()
-            },
-            Initial {
-                project: Some(json!({"goal":"ship"})),
-                ..Default::default()
-            },
-            Initial {
-                discovery: Some(json!({"known_tools":[]})),
-                ..Default::default()
-            },
-            Initial {
-                remote: vec![("mcp".into(), "shared".into(), json!({"name":"search"}))],
-                ..Default::default()
-            },
-        ] {
-            assert!(attached.outside());
-        }
-    }
 
     #[test]
     fn both_envelopes_keep_complete_pairs_inside_both_limits() {

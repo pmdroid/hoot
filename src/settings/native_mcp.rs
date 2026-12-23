@@ -1,5 +1,6 @@
-//! Saved native MCP connections. Saving metadata is not discover, approve,
-//! enable, or execute. Discovery is a separate guarded read-only action.
+//! Saved native MCP connections. Saving metadata does not contact the server
+//! or share it with a channel. Discovery is a guarded read-only action that
+//! also saves the tool list.
 use std::{
     collections::BTreeMap,
     sync::{Arc, LazyLock, Mutex},
@@ -368,19 +369,52 @@ struct Stored {
     ciphertext: Option<Vec<u8>>,
 }
 
+/// Who lists a server's tools: an admin in the dashboard, or Hoot when it
+/// refreshes the saved list of a shared connection.
+#[derive(Clone)]
+pub(super) enum By {
+    Admin(Arc<auth::Session>),
+    Hoot,
+}
+
+impl By {
+    pub(super) async fn check(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        app: &App,
+    ) -> Result<(), ApiError> {
+        match self {
+            Self::Admin(session) => auth::check_write(tx, session).await,
+            Self::Hoot => {
+                sqlx::query(
+                    "SELECT 1 FROM workspace WHERE team_id=$1 AND generation=$2 AND active",
+                )
+                .bind(&app.config.team_id)
+                .bind(app.config.generation)
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or_else(ApiError::forbidden)?;
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn actor(&self) -> &str {
+        match self {
+            Self::Admin(session) => &session.actor,
+            Self::Hoot => "",
+        }
+    }
+}
+
 struct PreviewPin {
     draft: Validated,
     headers: mcp_http::header::HeaderMap,
 }
 
-async fn for_discovery(
-    app: &App,
-    admin: &auth::Session,
-    id: Uuid,
-    revision: i64,
-) -> anyhow::Result<PreviewPin> {
+async fn for_discovery(app: &App, by: &By, id: Uuid, revision: i64) -> anyhow::Result<PreviewPin> {
     let mut tx = app.db.begin().await?;
-    auth::check_write(&mut tx, admin).await?;
+    by.check(&mut tx, app).await?;
     let Stored {
         connection,
         key_id,
@@ -442,6 +476,9 @@ async fn for_discovery(
             serde_json::from_str(&raw).context("Invalid saved MCP credentials")?
         }
         (AuthDraft::OauthApp { app_id }, None, None, None) => {
+            let By::Admin(admin) = by else {
+                anyhow::bail!("A personal sign-in is only used by its owner");
+            };
             let headers = native_mcp_oauth::oauth_headers(
                 app,
                 admin,
@@ -461,18 +498,18 @@ async fn for_discovery(
 
 struct DiscoveryGuard {
     app: App,
-    actor: Arc<auth::Session>,
+    by: By,
     id: Uuid,
     revision: i64,
     pin: PreviewPin,
-    reviewed: super::native_mcp_approvals::Binding,
+    reviewed: super::native_mcp_tools::Binding,
     failure: Arc<Mutex<Option<ApiError>>>,
 }
 
 #[async_trait::async_trait]
 impl Guard for DiscoveryGuard {
     async fn check(&self) -> anyhow::Result<()> {
-        let live = for_discovery(&self.app, &self.actor, self.id, self.revision)
+        let live = for_discovery(&self.app, &self.by, self.id, self.revision)
             .await
             .inspect_err(|error| {
                 // The transport intentionally drops error details. Preserve only
@@ -483,7 +520,7 @@ impl Guard for DiscoveryGuard {
                     *failure = Some(error);
                 }
             })?;
-        let binding = current_catalog_binding(&self.app, &self.actor, self.id, self.revision)
+        let binding = current_catalog_binding(&self.app, &self.by, self.id, self.revision)
             .await
             .inspect_err(|error| {
                 if error.status().is_server_error()
@@ -521,7 +558,8 @@ async fn discover(
     let admin = auth::require(&app, &headers, true).await?;
     let revision = parse(body)?.revision;
     let admin = Arc::new(admin);
-    let before = current_catalog_binding(&app, &admin, id, revision).await?;
+    let by = By::Admin(admin.clone());
+    let before = current_catalog_binding(&app, &by, id, revision).await?;
     let policy: i64 = sqlx::query_scalar(
         "SELECT network_revision FROM workspace WHERE team_id=$1 AND generation=$2",
     )
@@ -529,19 +567,11 @@ async fn discover(
     .bind(app.config.generation)
     .fetch_one(&app.db)
     .await?;
-    match fetch_preview(app.clone(), admin.clone(), id, revision).await {
+    match fetch_preview(app.clone(), by, id, revision).await {
         Ok((preview, reviewed)) if reviewed == before => {
-            save_discovery(
-                &app,
-                &admin,
-                id,
-                revision,
-                policy,
-                &before,
-                Some(preview.tools.len() as i32),
-            )
-            .await?;
-            private(serde_json::to_value(preview).map_err(anyhow::Error::from)?)
+            let listed = serde_json::to_value(&preview).map_err(anyhow::Error::from)?;
+            save_discovery(&app, &admin, id, revision, policy, &before, Some(preview)).await?;
+            private(listed)
         }
         Ok(_) => Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -562,8 +592,8 @@ async fn save_discovery(
     id: Uuid,
     revision: i64,
     policy: i64,
-    reviewed: &super::native_mcp_approvals::Binding,
-    count: Option<i32>,
+    reviewed: &super::native_mcp_tools::Binding,
+    preview: Option<native_discovery::CatalogPreview>,
 ) -> Result<(), ApiError> {
     let mut tx = app.db.begin().await?;
     auth::check_write(&mut tx, admin).await?;
@@ -582,7 +612,8 @@ async fn save_discovery(
            tool_count=EXCLUDED.tool_count",
     )
     .bind(&app.config.team_id).bind(app.config.generation).bind(id).bind(revision)
-    .bind(&reviewed.endpoint).bind(&reviewed.instance).bind(policy).bind(&admin.actor).bind(count)
+    .bind(&reviewed.endpoint).bind(&reviewed.instance).bind(policy).bind(&admin.actor)
+    .bind(preview.as_ref().map(|preview| preview.tools.len() as i32))
     .execute(&mut *tx).await?;
     if changed.rows_affected() != 1 {
         return Err(ApiError::new(
@@ -590,28 +621,32 @@ async fn save_discovery(
             "MCP connection changed during discovery.",
         ));
     }
+    if let Some(preview) = preview {
+        super::native_mcp_tools::store(app, &mut tx, id, revision, reviewed, &admin.actor, preview)
+            .await?;
+    }
     tx.commit().await?;
     Ok(())
 }
 
 pub(super) async fn fetch_preview(
     app: App,
-    admin: Arc<auth::Session>,
+    by: By,
     id: Uuid,
     revision: i64,
 ) -> Result<
     (
         native_discovery::CatalogPreview,
-        super::native_mcp_approvals::Binding,
+        super::native_mcp_tools::Binding,
     ),
     ApiError,
 > {
-    let reviewed = current_catalog_binding(&app, &admin, id, revision)
+    let reviewed = current_catalog_binding(&app, &by, id, revision)
         .await
         .map_err(ApiError::native_mcp_preview)?;
     let guard_failure = Arc::new(Mutex::new(None));
     let preview = tokio::time::timeout(Duration::from_secs(12), async {
-        let pin = for_discovery(&app, &admin, id, revision).await?;
+        let pin = for_discovery(&app, &by, id, revision).await?;
         ensure!(
             reviewed.endpoint == pin.draft.endpoint().as_str(),
             "Native MCP connection changed"
@@ -622,7 +657,7 @@ pub(super) async fn fetch_preview(
             let headers = pin.headers.clone();
             let guard = DiscoveryGuard {
                 app: app.clone(),
-                actor: admin.clone(),
+                by: by.clone(),
                 id,
                 revision,
                 pin,
@@ -645,7 +680,7 @@ pub(super) async fn fetch_preview(
         let target = pin.draft.pin(&observed)?;
         let guard = DiscoveryGuard {
             app: app.clone(),
-            actor: admin.clone(),
+            by: by.clone(),
             id,
             revision,
             pin,
@@ -679,7 +714,7 @@ pub(super) async fn fetch_preview(
                 .unwrap_or_else(|| ApiError::bad("MCP discovery timed out.")));
         }
     };
-    let current = current_catalog_binding(&app, &admin, id, revision)
+    let current = current_catalog_binding(&app, &by, id, revision)
         .await
         .map_err(ApiError::native_mcp_preview)?;
     if current != reviewed {
@@ -714,13 +749,13 @@ fn preview_error(error: anyhow::Error) -> ApiError {
 
 async fn current_catalog_binding(
     app: &App,
-    admin: &auth::Session,
+    by: &By,
     id: Uuid,
     revision: i64,
-) -> Result<super::native_mcp_approvals::Binding, ApiError> {
+) -> Result<super::native_mcp_tools::Binding, ApiError> {
     let mut tx = app.db.begin().await?;
-    auth::check_write(&mut tx, admin).await?;
-    let binding = super::native_mcp_approvals::binding(&mut tx, app, admin, id, revision).await?;
+    by.check(&mut tx, app).await?;
+    let binding = super::native_mcp_tools::binding(&mut tx, app, by.actor(), id, revision).await?;
     tx.commit().await?;
     Ok(binding)
 }

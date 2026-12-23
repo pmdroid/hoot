@@ -43,7 +43,7 @@ async fn channel_grant(
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads(
+async fn hosted_mcp_lists_sorts_and_calls_only_reads_of_a_shared_connection(
     db: PgPool,
 ) -> Result<()> {
     let mut p = Pilot::new(db.clone()).await?;
@@ -81,6 +81,7 @@ async fn hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads(
                         inventoried.lock().unwrap().insert(session.to_owned());
                         Json(reply(json!({"tools":[
                             {"name":SEARCH,"description":"Search public web sources for relevant articles",
+                             "annotations":{"readOnlyHint":true},
                              "inputSchema":{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":160}},
                                 "required":["query"],"additionalProperties":false}},
                             {"name":FETCH,"description":"Fetch a specific public URL and return its text",
@@ -133,9 +134,9 @@ async fn hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads(
     let connection: Uuid = serde_json::from_value(saved["connection"]["id"].clone())?;
     let search = alias(connection, SEARCH);
     let fetch = alias(connection, FETCH);
-    let unreviewed = alias(connection, WRITE);
+    let removed = alias(connection, WRITE);
     let discover = format!("{base}/{connection}/discover");
-    let approval_path = format!("{base}/{connection}/approval");
+    let tools_path = format!("{base}/{connection}/tools");
     let preview = p.post(&discover, json!({"revision":1})).await?;
     assert_eq!(preview["tools"].as_array().unwrap().len(), 3);
     assert_eq!(
@@ -147,21 +148,50 @@ async fn hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads(
             .unwrap()["untrusted_annotations"]["readOnlyHint"],
         true,
     );
-    let approval = p
-        .post(
-            &approval_path,
-            json!({
-                "revision":1,"fingerprint":preview["fingerprint"],"selection":{"mode":"all"},
-                "read_only":[SEARCH,FETCH]
-            }),
+    // The list is saved without an approval step and sorted by annotation.
+    let (_, listed) = channel_grant(&p, &tools_path, None).await?;
+    let access = |list: &Value| -> Vec<(String, String)> {
+        list["list"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| {
+                let text = |key: &str| tool[key].as_str().unwrap().to_owned();
+                (text("name"), text("access"))
+            })
+            .collect()
+    };
+    let pair = |name: &str, access: &str| (name.to_owned(), access.to_owned());
+    assert_eq!(
+        access(&listed),
+        [
+            pair(WRITE, "read"),
+            pair(FETCH, "write"),
+            pair(SEARCH, "read")
+        ]
+    );
+    // An admin corrects one tool the server left unmarked and removes one.
+    let list = listed["list"]["id"].clone();
+    for (name, setting) in [(FETCH, "read"), (WRITE, "off")] {
+        p.post(
+            &tools_path,
+            json!({"id":list,"tool":{"name":name,"setting":setting}}),
         )
         .await?;
-    assert_eq!(approval["approval"]["tool_count"], 3);
-    assert_eq!(approval["approval"]["read_count"], 2);
+    }
+    let (_, listed) = channel_grant(&p, &tools_path, None).await?;
+    assert_eq!(
+        access(&listed),
+        [
+            pair(WRITE, "off"),
+            pair(FETCH, "read"),
+            pair(SEARCH, "read")
+        ]
+    );
     let grant_route = "/api/channels/C1/native-mcp";
     assert!(
         calls.lock().unwrap().is_empty(),
-        "catalog review is not tool execution"
+        "listing tools runs none of them"
     );
     p.providers
         .choices
@@ -185,7 +215,7 @@ async fn hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads(
             grant_route,
             json!({
                 "expected_scope_revision":before_grant["scope_revision"],
-                "expected_grant":null,"approval":approval["approval"]["id"]
+                "expected_grant":null,"approval":list
             }),
         )
         .await?;
@@ -212,8 +242,8 @@ async fn hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads(
             .clone();
         assert!(offered.to_string().contains(&search));
         assert!(
-            !offered.to_string().contains(&unreviewed),
-            "remote read hints are not authorization"
+            !offered.to_string().contains(&removed),
+            "a removed tool is never offered"
         );
         let exposed = offered
             .as_array()
@@ -333,7 +363,7 @@ async fn hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads(
         grant_route,
         Some(json!({
             "expected_scope_revision":reviewed,
-            "expected_grant":null,"approval":approval["approval"]["id"]
+            "expected_grant":null,"approval":list
         })),
     )
     .await?;
@@ -354,6 +384,11 @@ const NOTE_TEXT: &str = "Create a synthetic note in the fixture notebook";
 const NORMAL: u8 = 0;
 const BROKEN: u8 = 1;
 const DRIFT: u8 = 2;
+/// The server calls the write destructive.
+const DESTRUCTIVE: u8 = 3;
+/// The server lists one more read.
+const EXTRA: u8 = 4;
+const EXTRA_TOOL: &str = "fixture_list_notebooks";
 
 /// The synthetic notes server of the write tests: one read (`LOOKUP`) and
 /// one write (`NOTE`), behind the shared `KEY`.
@@ -394,8 +429,9 @@ async fn serve_notes(
                             } else {
                                 NOTE_TEXT
                             };
-                            Json(reply(json!({"tools":[
+                            let mut tools = json!([
                                 {"name":LOOKUP,"description":"Look up a synthetic fixture note",
+                                 "annotations":{"readOnlyHint":true},
                                  "inputSchema":{"type":"object","properties":{"title":{"type":"string"}},
                                    "required":["title"],"additionalProperties":false}},
                                 {"name":NOTE,"description":note,
@@ -403,8 +439,19 @@ async fn serve_notes(
                                     "title":{"type":"string","minLength":1,"maxLength":80},
                                     "team":{"type":"string"}},
                                    "required":["title","team"],"additionalProperties":false}},
-                            ]})))
-                            .into_response()
+                            ]);
+                            match mode.load(Ordering::SeqCst) {
+                                DESTRUCTIVE => {
+                                    tools[1]["annotations"] = json!({"destructiveHint":true});
+                                }
+                                EXTRA => tools.as_array_mut().unwrap().push(json!({
+                                    "name":EXTRA_TOOL,"description":"List synthetic notebooks",
+                                    "annotations":{"readOnlyHint":true},
+                                    "inputSchema":{"type":"object","additionalProperties":false}
+                                })),
+                                _ => {}
+                            }
+                            Json(reply(json!({ "tools": tools }))).into_response()
                         }
                         Some("tools/call") if rpc["params"]["name"] == LOOKUP => {
                             Json(reply(json!({"content":[
@@ -413,7 +460,7 @@ async fn serve_notes(
                             .into_response()
                         }
                         Some("tools/call") => {
-                            assert_eq!(rpc["params"]["name"], NOTE, "no unapproved call");
+                            assert_eq!(rpc["params"]["name"], NOTE, "only the offered write");
                             writes.lock().unwrap().push(rpc["params"]["arguments"].clone());
                             if mode.load(Ordering::SeqCst) == BROKEN {
                                 return StatusCode::BAD_GATEWAY.into_response();
@@ -439,8 +486,8 @@ async fn serve_notes(
     Ok(task)
 }
 
-/// Save, review and share the notes connection with C1 (reads only). The
-/// administrator pins the team every write may target.
+/// Save and share the notes connection with C1. The administrator pins the
+/// team every write may target.
 async fn share_notes(p: &Pilot) -> Result<(Uuid, Uuid, Value)> {
     let base = "/api/apps/mcp-connections";
     let saved = p.post(base, json!({
@@ -448,41 +495,34 @@ async fn share_notes(p: &Pilot) -> Result<(Uuid, Uuid, Value)> {
         "credentials":{"x-api-key":KEY}
     })).await?;
     let connection: Uuid = serde_json::from_value(saved["connection"]["id"].clone())?;
-    let preview = p
-        .post(
-            &format!("{base}/{connection}/discover"),
-            json!({"revision":1}),
-        )
-        .await?;
-    let approval = p
-        .post(
-            &format!("{base}/{connection}/approval"),
-            json!({
-                "revision":1,"fingerprint":preview["fingerprint"],"selection":{"mode":"all"},
-                "read_only":[LOOKUP],
-                "policy":{"tools":{NOTE:{"arguments":[{"pointer":"/team","required":true,"one_of":["ENG"]}]}}}
-            }),
-        )
-        .await?;
-    assert_eq!(approval["approval"]["tool_count"], 2);
-    assert_eq!(approval["approval"]["read_count"], 1);
-    let approval_id: Uuid = serde_json::from_value(approval["approval"]["id"].clone())?;
+    p.post(
+        &format!("{base}/{connection}/discover"),
+        json!({"revision":1}),
+    )
+    .await?;
+    let tools = format!("{base}/{connection}/tools");
+    let (_, listed) = channel_grant(p, &tools, None).await?;
+    let list: Uuid = serde_json::from_value(listed["list"]["id"].clone())?;
+    p.post(
+        &tools,
+        json!({"id":list,"policy":{"tools":{NOTE:{"arguments":[{"pointer":"/team","required":true,"one_of":["ENG"]}]}}}}),
+    )
+    .await?;
     let route = "/api/channels/C1/native-mcp";
     let (_, empty) = channel_grant(p, route, None).await?;
     let grant = p
         .post(
             route,
             json!({"expected_scope_revision":empty["scope_revision"],"expected_grant":null,
-                   "approval":approval_id}),
+                   "approval":list}),
         )
         .await?;
-    assert_eq!(grant["grant"]["writes"], false);
-    Ok((connection, approval_id, grant))
+    Ok((connection, list, grant))
 }
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
+async fn hosted_mcp_writes_run_as_the_shared_account_under_the_channel_setting(
     db: PgPool,
 ) -> Result<()> {
     use std::sync::atomic::AtomicU8;
@@ -492,13 +532,19 @@ async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
     let task = serve_notes(&mut p, writes.clone(), mode.clone()).await?;
     let base = "/api/apps/mcp-connections";
     let route = "/api/channels/C1/native-mcp";
-    let (connection, approval_id, grant) = share_notes(&p).await?;
+    let (connection, list, grant) = share_notes(&p).await?;
     let note = alias(connection, NOTE);
-    let key = format!("native-mcp/{approval_id}/{NOTE}");
-    let review = p
-        .post("/api/channel/actions", json!({"channel":"C1"}))
-        .await?;
-    assert!(!review["available"].to_string().contains(&key));
+    let tools = format!("{base}/{connection}/tools");
+    let set = |setting: Value| {
+        let (p, tools) = (&p, tools.clone());
+        async move {
+            p.post(
+                &tools,
+                json!({"id":list,"tool":{"name":NOTE,"setting":setting}}),
+            )
+            .await
+        }
+    };
 
     let args = json!({"title":"Synthetic note","team":"ENG"});
     let ask_write = |n: u32, args: Value| {
@@ -541,40 +587,19 @@ async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
             .any(|request| request["tools"].to_string().contains(&note))
     };
 
-    // A read grant alone never offers or runs an approved write.
+    // With writes off, a write is neither offered nor run.
+    p.writes("off").await?;
     let before = p.providers.prompts.lock().unwrap().len();
     let read_only = ask_write(1, args.clone()).await?;
-    assert!(!offered(before), "a write is not offered on a read grant");
+    assert!(!offered(before), "a write is not offered with writes off");
     assert!(proposal(read_only).await?.is_none());
     assert!(writes.lock().unwrap().is_empty());
-
-    // The administrator turns on the grant's write switch.
-    let grant = p
-        .post(
-            route,
-            json!({"expected_scope_revision":grant["scope_revision"],"expected_grant":grant["grant"]["id"],
-                   "approval":approval_id,"writes":true}),
-        )
-        .await?;
-    assert_eq!(grant["grant"]["writes"], true);
-    let review = p
-        .post("/api/channel/actions", json!({"channel":"C1"}))
-        .await?;
-    assert_eq!(review["allow_all"], false);
-    assert!(
-        review["available"]
-            .as_array()
-            .unwrap()
-            .contains(&json!(key))
-    );
+    p.writes("ask").await?;
 
     // The connection policy denies another team before any network call.
     let before = p.providers.prompts.lock().unwrap().len();
     let denied = ask_write(2, json!({"title":"Synthetic note","team":"OPS"})).await?;
-    assert!(
-        offered(before),
-        "an approved write is offered with the switch on"
-    );
+    assert!(offered(before), "a write is offered with writes on");
     assert!(proposal(denied).await?.is_none());
     assert!(writes.lock().unwrap().is_empty());
     assert!(
@@ -617,7 +642,7 @@ async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
     assert_eq!(writes.lock().unwrap().len(), 1);
     assert_eq!(receipt(tampered).await?, None);
 
-    // A catalog that changed on the server aborts before the write frame.
+    // A tool that changed on the server aborts before the write frame.
     let drifted = ask_write(8, args.clone()).await?;
     mode.store(DRIFT, Ordering::SeqCst);
     p.ask(9, "U1", &format!("confirm {drifted}")).await?;
@@ -625,30 +650,17 @@ async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
     assert_eq!(writes.lock().unwrap().len(), 1);
     assert_eq!(receipt(drifted).await?.as_deref(), Some("failed"));
 
-    // The earlier turns of this thread are outside content, so an exempted
-    // write still asks, as a plugin write does.
-    let review = p
-        .post("/api/channel/actions", json!({"channel":"C1"}))
-        .await?;
-    let exempted = p
-        .post(
-            "/api/channel/actions",
-            json!({"channel":"C1","version":review["version"],"allow_all":false,"tools":[key]}),
-        )
-        .await?;
-    let asked = ask_write(10, args.clone()).await?;
-    let card = proposal(asked).await?.expect("outside content asks again");
-    assert!(card["always"].is_null());
+    // Turning writes off stops a write that already waits.
+    let stopped = ask_write(10, args.clone()).await?;
+    assert!(proposal(stopped).await?.is_some());
+    p.writes("off").await?;
+    p.ask(15, "U1", &format!("confirm {stopped}")).await?;
     assert_eq!(writes.lock().unwrap().len(), 1);
+    assert_eq!(receipt(stopped).await?, None);
 
-    // Without confirmation (the channel allows it even then), an ambiguous
-    // answer is recorded as uncertain and not retried.
-    p.post(
-        "/api/channel/actions",
-        json!({"channel":"C1","version":exempted["version"],"allow_all":false,"tools":[key],
-               "after_outside":[key]}),
-    )
-    .await?;
+    // With writes allowed nothing asks, although the thread has earlier
+    // turns. An ambiguous answer is recorded as uncertain and not retried.
+    p.writes("allow").await?;
     mode.store(BROKEN, Ordering::SeqCst);
     let broken = ask_write(11, args.clone()).await?;
     mode.store(NORMAL, Ordering::SeqCst);
@@ -668,7 +680,7 @@ async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
             .contains("may or may not have happened")
     );
 
-    // The listed exception runs at once and returns only text.
+    // The next write runs at once and returns only text.
     let direct = ask_write(12, args.clone()).await?;
     assert!(proposal(direct).await?.is_none());
     assert_eq!(writes.lock().unwrap().len(), 3);
@@ -676,9 +688,7 @@ async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
     assert!(conversation.contains("NOTE-7"));
     assert!(!conversation.contains("AAAA") && !conversation.contains(KEY));
 
-    // A look-up and then a create in the same turn: the write is still
-    // offered, but after the read it waits for the requester even though
-    // the channel exempts this tool.
+    // A look-up and then a create in the same turn both run.
     let lookup = alias(connection, LOOKUP);
     let read_then_write = |n: u32, args: Value| {
         let (p, lookup, note) = (&p, lookup.clone(), note.clone());
@@ -688,7 +698,7 @@ async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
                 choices.clear();
                 choices.extend([
                     batch(&[(&lookup, json!({"title":"Synthetic note"})), (&note, args)]),
-                    smart_reply("Waiting for confirmation."),
+                    smart_reply("Done."),
                 ]);
             }
             p.ask(
@@ -700,36 +710,14 @@ async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
         }
     };
     let after_read = read_then_write(20, args.clone()).await?;
-    let stored = proposal(after_read)
-        .await?
-        .expect("an exempted write after a read still asks");
-    assert_eq!(stored["action"]["Native"]["tool"], NOTE);
-    assert_eq!(stored["action"]["Native"]["args"], args);
-    assert!(
-        stored["target"]["summary"]
-            .as_str()
-            .unwrap()
-            .contains("\"Synthetic note\""),
-        "the card shows the exact call"
-    );
-    assert_eq!(
-        writes.lock().unwrap().len(),
-        3,
-        "nothing ran before confirmation"
-    );
+    assert!(proposal(after_read).await?.is_none());
+    assert_eq!(writes.lock().unwrap().len(), 4);
     assert!(
         p.providers.prompts.lock().unwrap().last().unwrap()["messages"]
             .to_string()
             .contains("NOTE-3"),
         "the read ran in the same turn"
     );
-    p.ask(21, "U1", &format!("confirm {after_read}")).await?;
-    assert_eq!(
-        writes.lock().unwrap().len(),
-        4,
-        "the confirmed write runs once"
-    );
-    assert_eq!(receipt(after_read).await?.as_deref(), Some("succeeded"));
     // A write the connection policy denies stays denied after a read.
     let denied_after_read =
         read_then_write(22, json!({"title":"Synthetic note","team":"OPS"})).await?;
@@ -741,25 +729,53 @@ async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
             .contains("connection policy")
     );
 
-    // A revoked approval stops a pending write without a server call.
-    let review = p
-        .post("/api/channel/actions", json!({"channel":"C1"}))
-        .await?;
-    p.post(
-        "/api/channel/actions",
-        json!({"channel":"C1","version":review["version"],"allow_all":false,"tools":[]}),
-    )
-    .await?;
-    let revoked = ask_write(13, args.clone()).await?;
-    assert!(proposal(revoked).await?.is_some());
-    p.post(
-        &format!("{base}/{connection}/approval/revoke"),
-        json!({"id":approval_id}),
-    )
-    .await?;
-    p.ask(14, "U1", &format!("confirm {revoked}")).await?;
+    // A write the server calls destructive asks even here, once Hoot has the
+    // new list. An admin can still set it to run without asking.
+    mode.store(DESTRUCTIVE, Ordering::SeqCst);
+    let discover = format!("{base}/{connection}/discover");
+    p.post(&discover, json!({"revision":1})).await?;
+    let destructive = ask_write(23, args.clone()).await?;
+    assert!(proposal(destructive).await?.is_some());
     assert_eq!(writes.lock().unwrap().len(), 4);
-    assert_eq!(receipt(revoked).await?, None);
+    set(json!("always")).await?;
+    p.writes("ask").await?;
+    let always = ask_write(24, args.clone()).await?;
+    assert!(proposal(always).await?.is_none());
+    assert_eq!(writes.lock().unwrap().len(), 5);
+    // The choice survives the next refresh.
+    mode.store(NORMAL, Ordering::SeqCst);
+    p.post(&discover, json!({"revision":1})).await?;
+    let (_, kept) = channel_grant(&p, &tools, None).await?;
+    assert_eq!(kept["list"]["id"], json!(list));
+    assert_eq!(kept["list"]["tools"][0]["access"], "always");
+    set(Value::Null).await?;
+
+    // A tool an admin removes stops a pending write without a server call,
+    // and is not offered again.
+    let removed = ask_write(13, args.clone()).await?;
+    assert!(proposal(removed).await?.is_some());
+    set(json!("off")).await?;
+    p.ask(14, "U1", &format!("confirm {removed}")).await?;
+    assert_eq!(writes.lock().unwrap().len(), 5);
+    assert_eq!(receipt(removed).await?, None);
+    let before = p.providers.prompts.lock().unwrap().len();
+    ask_write(16, args.clone()).await?;
+    assert!(!offered(before));
+    assert_eq!(writes.lock().unwrap().len(), 5);
+
+    // So does a connection that is no longer shared.
+    set(Value::Null).await?;
+    let unshared = ask_write(17, args.clone()).await?;
+    assert!(proposal(unshared).await?.is_some());
+    p.post(
+        route,
+        json!({"expected_scope_revision":grant["scope_revision"],
+               "expected_grant":grant["grant"]["id"],"approval":null}),
+    )
+    .await?;
+    p.ask(18, "U1", &format!("confirm {unshared}")).await?;
+    assert_eq!(writes.lock().unwrap().len(), 5);
+    assert_eq!(receipt(unshared).await?, None);
     task.abort();
     Ok(())
 }
@@ -805,7 +821,8 @@ async fn hosted_mcp_channel_shares_several_independent_connections(db: PgPool) -
                     let lookup = json!({"name":SHARED_LOOKUP,
                         "description":"Look up a synthetic fixture record by title",
                         "inputSchema":{"type":"object","properties":{"title":{"type":"string"}},
-                          "required":["title"],"additionalProperties":false}});
+                          "required":["title"],"additionalProperties":false},
+                        "annotations":{"readOnlyHint":true}});
                     let create = json!({"name":CREATE,"description":"Create a synthetic fixture record",
                         "inputSchema":{"type":"object","properties":{"title":{"type":"string"}},
                           "required":["title"],"additionalProperties":false}});
@@ -825,7 +842,8 @@ async fn hosted_mcp_channel_shares_several_independent_connections(db: PgPool) -
                                 json!([lookup, {"name":ALPHA_ONLY,
                                     "description":"Summarize the synthetic alpha fixture records",
                                     "inputSchema":{"type":"object","properties":{"topic":{"type":"string"}},
-                                      "required":["topic"],"additionalProperties":false}},
+                                      "required":["topic"],"additionalProperties":false},
+                                    "annotations":{"readOnlyHint":true}},
                                     create])
                             } else {
                                 json!([lookup, create])
@@ -881,27 +899,14 @@ async fn hosted_mcp_channel_shares_several_independent_connections(db: PgPool) -
                 }))
                 .await?;
             let connection: Uuid = serde_json::from_value(saved["connection"]["id"].clone())?;
-            let preview = p
-                .post(
-                    &format!("{base}/{connection}/discover"),
-                    json!({"revision":1}),
-                )
-                .await?;
-            let reads: Vec<&str> = preview["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|tool| tool["name"].as_str())
-                .filter(|name| *name != CREATE)
-                .collect();
-            let approval = p
-                .post(
-                    &format!("{base}/{connection}/approval"),
-                    json!({"revision":1,"fingerprint":preview["fingerprint"],
-                           "selection":{"mode":"all"},"read_only":reads}),
-                )
-                .await?;
-            let approval: Uuid = serde_json::from_value(approval["approval"]["id"].clone())?;
+            p.post(
+                &format!("{base}/{connection}/discover"),
+                json!({"revision":1}),
+            )
+            .await?;
+            let tools = format!("{base}/{connection}/tools");
+            let (_, listed) = channel_grant(p, &tools, None).await?;
+            let approval: Uuid = serde_json::from_value(listed["list"]["id"].clone())?;
             anyhow::Ok((connection, approval))
         }
     };
@@ -917,14 +922,14 @@ async fn hosted_mcp_channel_shares_several_independent_connections(db: PgPool) -
         .post(
             route,
             json!({"expected_scope_revision":scope,"expected_grant":null,
-                            "approval":alpha_approval,"writes":true}),
+                            "approval":alpha_approval}),
         )
         .await?;
     let second = p
         .post(
             route,
             json!({"expected_scope_revision":scope,"expected_grant":null,
-                            "approval":beta_approval,"writes":true}),
+                            "approval":beta_approval}),
         )
         .await?;
     let alpha_grant: Uuid = serde_json::from_value(first["grant"]["id"].clone())?;
@@ -1166,99 +1171,72 @@ async fn hosted_mcp_channel_shares_several_independent_connections(db: PgPool) -
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn hosted_mcp_writes_ask_by_default_unless_listed(db: PgPool) -> Result<()> {
-    // No saved write policy, unlike `Pilot::new`.
-    let mut p = Pilot::fresh(db.clone()).await?;
-    fixtures::activate_channel(&p.app).await;
+async fn hosted_mcp_tool_lists_follow_the_server_by_themselves(db: PgPool) -> Result<()> {
+    use std::sync::atomic::AtomicU8;
+    let mut p = Pilot::new(db.clone()).await?;
     let writes = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let task = serve_notes(
-        &mut p,
-        writes.clone(),
-        Arc::new(std::sync::atomic::AtomicU8::new(NORMAL)),
-    )
-    .await?;
-    let route = "/api/channels/C1/native-mcp";
-    let (connection, approval_id, grant) = share_notes(&p).await?;
-    let grant = p
-        .post(
-            route,
-            json!({"expected_scope_revision":grant["scope_revision"],"expected_grant":grant["grant"]["id"],
-                   "approval":approval_id,"writes":true}),
-        )
-        .await?;
-    assert_eq!(grant["grant"]["writes"], true);
-    let (note, key) = (
-        alias(connection, NOTE),
-        format!("native-mcp/{approval_id}/{NOTE}"),
-    );
-    let review = p
-        .post("/api/channel/actions", json!({"channel":"C1"}))
-        .await?;
-    // With no saved policy, plugin writes ask first too.
-    assert_eq!(review["allow_all"], false);
-    assert!(
-        review["available"]
-            .as_array()
-            .unwrap()
-            .contains(&json!(key))
-    );
-    let args = json!({"title":"Synthetic note","team":"ENG"});
-    let ask_write = |n: u32| {
-        let (p, note, args) = (&p, note.clone(), args.clone());
+    let mode = Arc::new(AtomicU8::new(NORMAL));
+    let task = serve_notes(&mut p, writes.clone(), mode.clone()).await?;
+    let (connection, list, _) = share_notes(&p).await?;
+    let tools = format!("/api/apps/mcp-connections/{connection}/tools");
+    let (extra, lookup) = (alias(connection, EXTRA_TOOL), alias(connection, LOOKUP));
+    let ask = |n: u32, text: &'static str| {
+        let (p, lookup) = (&p, lookup.clone());
         async move {
+            let before = p.providers.prompts.lock().unwrap().len();
             {
                 let mut choices = p.providers.choices.lock().unwrap();
                 choices.clear();
-                choices.extend([batch(&[(&note, args)]), smart_reply("Done.")]);
+                choices.extend([
+                    batch(&[(&lookup, json!({"title":"Synthetic note"}))]),
+                    smart_reply("Done."),
+                ]);
             }
-            let mut event = question(n, "U1", &format!("{NOTE_TEXT} titled Synthetic note"));
-            event.ts = format!("400.{n:06}");
-            event.root = event.ts.clone();
-            event.mention = true;
-            assert!(queue::admit(&p.app, &event).await?);
-            let read = p.take(Stage::Read).await?;
-            worker::process(&p.app, &read).await?;
-            p.step(Stage::Send).await?;
-            let id = read.id;
-            anyhow::Ok(
-                sqlx::query_scalar::<_, Option<Value>>(
-                    "SELECT proposal FROM queue_runs WHERE id=$1",
-                )
-                .bind(id)
-                .fetch_one(&p.app.db)
-                .await?
-                .is_some(),
-            )
+            p.ask(n, "U1", text).await?;
+            let prompts = p.providers.prompts.lock().unwrap();
+            anyhow::Ok((
+                prompts[before]["tools"].to_string(),
+                prompts.last().unwrap()["messages"].to_string(),
+            ))
         }
     };
+    let listed = async || -> Result<Vec<String>> {
+        let (_, listed) = channel_grant(&p, &tools, None).await?;
+        assert_eq!(listed["list"]["id"], json!(list), "the list keeps its id");
+        Ok(listed["list"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect())
+    };
 
-    // A channel that never saved a write policy asks first.
-    assert!(ask_write(1).await?, "a native write asks by default");
-    assert!(writes.lock().unwrap().is_empty());
+    // The server adds a tool. The tools Hoot already knows keep working.
+    mode.store(EXTRA, Ordering::SeqCst);
+    let (_, answer) = ask(1, "Look up fixture_lookup_note").await?;
+    assert!(answer.contains("NOTE-3"));
+    assert_eq!(listed().await?, [NOTE, LOOKUP]);
 
-    // So does a saved policy that lets plugin writes run without asking.
-    p.post(
-        "/api/channel/actions",
-        json!({"channel":"C1","version":review["version"],"allow_all":true}),
-    )
-    .await?;
-    assert!(
-        ask_write(2).await?,
-        "allowing all writes doesn't cover native writes"
-    );
-    assert!(writes.lock().unwrap().is_empty());
-
-    // An administrator exempts this one native write explicitly.
-    let review = p
-        .post("/api/channel/actions", json!({"channel":"C1"}))
+    // Once the list is due, the next run has it refreshed in the background.
+    sqlx::query("UPDATE native_mcp_catalog_approvals SET checked_at=now()-interval '1 hour'")
+        .execute(&db)
         .await?;
-    p.post(
-        "/api/channel/actions",
-        json!({"channel":"C1","version":review["version"],"allow_all":false,"tools":[key]}),
-    )
-    .await?;
-    assert!(!ask_write(3).await?, "a listed native write runs at once");
-    assert_eq!(*writes.lock().unwrap(), [args]);
+    ask(2, "Look up fixture_lookup_note").await?;
+    for _ in 0..100 {
+        if listed().await?.len() == 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(listed().await?, [NOTE, EXTRA_TOOL, LOOKUP]);
+    let (offered, _) = ask(3, "Use fixture_list_notebooks and fixture_lookup_note").await?;
+    assert!(
+        offered.contains(&extra),
+        "a new read appears by itself: {offered}"
+    );
+    let policy: Value = channel_grant(&p, &tools, None).await?.1["list"]["policy"].clone();
+    assert!(policy["tools"][NOTE].is_object(), "the policy is kept");
+    assert!(writes.lock().unwrap().is_empty());
     task.abort();
     Ok(())
 }

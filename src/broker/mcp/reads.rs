@@ -1,6 +1,6 @@
-//! A remote call is a read only when an administrator reviewed that tool as one
-//! and the broker saw it listed by the same gateway and connection in this run.
-//! A server hint can withdraw a reviewed read. It never makes one.
+//! A remote call is a read when the broker saw the same gateway and connection
+//! list that tool in this run and either the server marks it read-only or an
+//! administrator did. A server hint can also withdraw an administrator's mark.
 use super::{catalog_review, tool_name};
 use crate::tools::Invocation;
 use serde_json::Value;
@@ -114,6 +114,12 @@ struct Listing {
     #[serde(default)]
     review: Option<uuid::Uuid>,
     direct: BTreeSet<String>,
+    /// Reads the server itself marks as read-only.
+    #[serde(default)]
+    hinted: BTreeSet<String>,
+    /// Every listed tool and whether the server marks it as destructive.
+    #[serde(default)]
+    marks: BTreeMap<String, bool>,
     dispatchers: BTreeSet<String>,
     selectors: BTreeSet<String>,
     selected: BTreeSet<(String, String, String)>,
@@ -124,6 +130,7 @@ struct State {
     // a suspended run, so a revoked approval cannot come back.
     reviews: Reviews,
     entries: BTreeMap<String, Listing>,
+    recalled: BTreeMap<(String, String), bool>,
 }
 #[derive(Default, Clone)]
 pub(crate) struct Reads(Arc<Mutex<State>>);
@@ -164,6 +171,13 @@ fn reads(tools: &Value, reviewed: impl Fn(&str, &Value) -> bool) -> BTreeSet<Str
         }
     }
     safe
+}
+fn marks(tools: &Value) -> impl Iterator<Item = (String, bool)> + '_ {
+    tools.as_array().into_iter().flatten().filter_map(|item| {
+        let name = item["tool_name"].as_str().or(item["name"].as_str())?;
+        let destructive = catalog_review::hint(&item["annotations"]) == "destructive";
+        Some((name.to_owned(), destructive))
+    })
 }
 fn arguments(call: &Invocation) -> Value {
     let Some(args) = call
@@ -385,7 +399,9 @@ impl Reads {
             return;
         }
         let mut state = self.0.lock().unwrap();
-        let State { reviews, entries } = &mut *state;
+        let State {
+            reviews, entries, ..
+        } = &mut *state;
         let listed = |name: &str| trust.is_some_and(|t| t.reads.contains(name));
         if request["method"] == "tools/list" {
             let cursor = request["params"].get("cursor");
@@ -470,8 +486,14 @@ impl Reads {
                 .get(plugin)
                 .filter(|r| r.endpoint == url && connection == crate::broker::SHARED);
             entry.review = review.map(|r| r.id);
+            entry.hinted = reads(&names, |_, item| {
+                catalog_review::hint(&item["annotations"]) == "read_only"
+            });
+            entry.marks = marks(&names).collect();
             entry.direct = reads(&names, |name, item| {
-                listed(name) || review.is_some_and(|r| r.reads.get(name) == Some(&listed_pin(item)))
+                catalog_review::hint(&item["annotations"]) == "read_only"
+                    || listed(name)
+                    || review.is_some_and(|r| r.reads.get(name) == Some(&listed_pin(item)))
             });
         } else if request["method"] == "tools/call"
             && let Some(entry) = entries.get_mut(plugin)
@@ -507,6 +529,7 @@ impl Reads {
                 entry.selection = Some(((*dispatcher).clone(), query.to_owned()));
                 entry.metadata = Some(metadata(&data["tools"]));
             }
+            entry.marks.extend(marks(&data["tools"]));
             for dispatcher in targets {
                 entry
                     .selected
@@ -549,6 +572,7 @@ impl Reads {
         // A restored observation is rechecked against the reviews of this run.
         entry.direct.contains(name)
             && (listed(name)
+                || entry.hinted.contains(name)
                 || state
                     .reviews
                     .get(plugin)
@@ -568,6 +592,53 @@ impl Reads {
             && call.args["name"]
                 .as_str()
                 .is_some_and(|name| self.allowed(trust, &call.plugin, name, &arguments(call), None))
+    }
+    /// What earlier runs of this thread saw listed. It only says whether a
+    /// write is known not to be destructive, never that a call is a read.
+    pub(crate) fn recall(&self, remote: &[(String, String, Value)]) {
+        let mut state = self.0.lock().unwrap();
+        for (plugin, _, tool) in remote {
+            if let Some(name) = tool["name"].as_str() {
+                state.recalled.insert(
+                    (plugin.clone(), name.to_owned()),
+                    catalog_review::hint(&tool["annotations"]) == "destructive",
+                );
+            }
+        }
+    }
+
+    /// Whether this call may be destructive: the server marked the remote
+    /// tool it names, directly or through a dispatcher, or Hoot has not seen
+    /// the server list that tool.
+    pub(crate) fn destructive(&self, app: &crate::App, call: &Invocation) -> bool {
+        let remote = app
+            .tools
+            .registry
+            .get(&call.plugin)
+            .ok()
+            .and_then(|plugin| plugin.operations.get(&call.operation))
+            .is_some_and(|op| op.mcp.is_some() && op.mcp_tool.is_none());
+        remote && self.hazardous(call)
+    }
+
+    fn hazardous(&self, call: &Invocation) -> bool {
+        let args = arguments(call);
+        let Some(name) = call.args["name"].as_str() else {
+            return true;
+        };
+        let state = self.0.lock().unwrap();
+        [Some(name), args["tool_name"].as_str()]
+            .into_iter()
+            .flatten()
+            .any(|name| {
+                state
+                    .entries
+                    .get(&call.plugin)
+                    .and_then(|entry| entry.marks.get(name))
+                    .or_else(|| state.recalled.get(&(call.plugin.clone(), name.to_owned())))
+                    .copied()
+                    .unwrap_or(true)
+            })
     }
     pub(in crate::broker) fn permits_plan(
         &self,
@@ -642,62 +713,120 @@ mod tests {
     }
 
     #[test]
-    fn a_hint_alone_never_makes_a_read() {
+    fn a_read_only_hint_makes_a_read_for_exactly_that_connection() {
         let reads = Reads::default();
         let list = |connection: &str, tool: &Value| {
             page(&reads, URL, connection, None, json!({"tools":[tool]}))
         };
         let allowed = || reads.allowed(None, "demo", "Search", &Value::Null, None);
         let search = listed("Search");
-        list("shared", &search);
-        assert!(!allowed());
-        // The approval is read when the catalog is listed, not before.
-        let id = approve(&reads, std::slice::from_ref(&search));
-        assert_eq!(reads.reviewed_by("demo"), Some(id));
-        assert!(!allowed());
+        assert!(!allowed(), "nothing is listed yet");
         list("shared", &search);
         assert!(allowed());
-        // An unmarked tool keeps asking, whatever the server says about it.
-        list("shared", &listed("Fetch"));
-        assert!(!reads.allowed(None, "demo", "Fetch", &Value::Null, None));
-        for (key, value) in [
-            ("annotations", json!({"readOnlyHint":false})),
-            (
-                "annotations",
-                json!({"readOnlyHint":true,"destructiveHint":true}),
-            ),
-            ("description", json!("Now does something else")),
-            (
-                "inputSchema",
-                json!({"type":"object","properties":{"force":{"type":"boolean"}}}),
-            ),
+        for annotations in [
+            json!({}),
+            json!({"readOnlyHint":false}),
+            json!({"readOnlyHint":true,"destructiveHint":true}),
         ] {
             let mut changed = search.clone();
-            changed[key] = value;
+            changed["annotations"] = annotations.clone();
             list("shared", &changed);
-            assert!(!allowed(), "{key}");
+            assert!(!allowed(), "{annotations}");
         }
-        list("personal", &search);
-        assert!(!allowed());
+        list("shared", &search);
+        let target = |url, connection| {
+            reads.allowed(
+                None,
+                "demo",
+                "Search",
+                &Value::Null,
+                Some((url, connection)),
+            )
+        };
+        assert!(target(URL, "shared"));
+        assert!(!target(URL, "personal"));
+        assert!(!target("https://example.org/other", "shared"));
+        // A new listing replaces what an earlier connection said.
+        let mut unmarked = search.clone();
+        unmarked["annotations"] = json!({});
         page(
             &reads,
             "https://example.org/other",
             "shared",
             None,
-            json!({"tools":[search]}),
+            json!({"tools":[unmarked]}),
         );
         assert!(!allowed());
-        list("shared", &search);
-        assert!(allowed());
-        // A replaced approval needs a fresh listing. A revoked one ends the read.
-        approve(&reads, std::slice::from_ref(&search));
+    }
+
+    #[test]
+    fn a_reviewed_read_ends_with_its_definition_or_its_review() {
+        let reads = Reads::default();
+        let list = |tool: &Value| page(&reads, URL, "shared", None, json!({"tools":[tool]}));
+        let allowed = || reads.allowed(None, "demo", "Search", &Value::Null, None);
+        let search = json!({"name":"Search","inputSchema":{"type":"object"}});
+        list(&search);
+        assert!(!allowed(), "an unmarked tool asks");
+        // The review is read when the catalog is listed, not before.
+        let id = approve(&reads, std::slice::from_ref(&search));
+        assert_eq!(reads.reviewed_by("demo"), Some(id));
         assert!(!allowed());
-        list("shared", &search);
+        list(&search);
+        assert!(allowed());
+        let mut changed = search.clone();
+        changed["description"] = json!("Now does something else");
+        list(&changed);
+        assert!(!allowed());
+        list(&search);
         assert!(allowed());
         reads.withdraw("demo");
         assert!(!allowed());
-        list("shared", &search);
+        list(&search);
         assert!(!allowed());
+    }
+
+    #[test]
+    fn only_a_tool_listed_without_a_destructive_mark_counts_as_harmless() {
+        let reads = Reads::default();
+        let call = |name: &str| Invocation {
+            version: crate::tools::INVOCATION_VERSION,
+            plugin: "demo".into(),
+            revision: "fixture".into(),
+            tool: "demo_call".into(),
+            operation: "call".into(),
+            connection: Some("shared".into()),
+            args: json!({"name":name}),
+            capabilities: vec![],
+            writes: true,
+        };
+        page(
+            &reads,
+            URL,
+            "shared",
+            None,
+            json!({"tools":[
+                {"name":"Purge","inputSchema":{"type":"object"},"annotations":{"destructiveHint":true}},
+                {"name":"Add","inputSchema":{"type":"object"}}
+            ]}),
+        );
+        assert!(reads.hazardous(&call("Purge")));
+        assert!(!reads.hazardous(&call("Add")));
+        assert!(reads.hazardous(&call("Unknown")));
+        let mut routed = call("Add");
+        routed.args["arguments"] = json!({"tool_name":"Unknown","query_id":"q1"});
+        assert!(reads.hazardous(&routed));
+        let later = Reads::default();
+        assert!(later.hazardous(&call("Add")));
+        let known = |name: &str, hint: bool| {
+            (
+                "demo".to_owned(),
+                "shared".to_owned(),
+                json!({"name":name,"annotations":{"destructiveHint":hint}}),
+            )
+        };
+        later.recall(&[known("Add", false), known("Purge", true)]);
+        assert!(!later.hazardous(&call("Add")));
+        assert!(later.hazardous(&call("Purge")));
     }
 
     #[test]
@@ -954,14 +1083,15 @@ mod tests {
 
     #[test]
     fn a_resumed_run_keeps_a_read_only_under_the_same_current_approval() {
+        let plain = json!({"name":"Search","inputSchema":{"type":"object"}});
         let reads = Reads::default();
-        approve(&reads, &[listed("Search")]);
+        approve(&reads, std::slice::from_ref(&plain));
         page(
             &reads,
             URL,
             "shared",
             None,
-            json!({"tools":[listed("Search")]}),
+            json!({"tools":[plain.clone()]}),
         );
         let snapshot = reads.snapshot(&Policy::new()).unwrap();
         let allowed = |r: &Reads| r.allowed(None, "demo", "Search", &Value::Null, None);
@@ -974,7 +1104,7 @@ mod tests {
         revoked.restore(&Policy::new(), snapshot.clone());
         assert!(!allowed(&revoked));
         let replaced = Reads::default();
-        approve(&replaced, &[listed("Search")]);
+        approve(&replaced, std::slice::from_ref(&plain));
         replaced.restore(&Policy::new(), snapshot);
         assert!(!allowed(&replaced));
     }
@@ -1012,11 +1142,12 @@ mod tests {
         );
         assert!(!reads.allowed(Some(trust), "demo", "Select", &Value::Null, None));
         reads.observe(&policy, "demo", &trust.endpoint, "shared", &list, &response);
-        // The operator's list needs no hint. An unlisted tool asks whatever it hints.
-        for name in ["Select", "Plain"] {
+        // The operator's list needs no hint, and a read-only hint needs no list.
+        // A dispatcher or an ambiguous name is never a read by itself.
+        for name in ["Select", "Plain", "Delete"] {
             assert!(reads.allowed(Some(trust), "demo", name, &Value::Null, None));
         }
-        for name in ["Use", "Delete", "Conflict", "GetWhatever"] {
+        for name in ["Use", "Conflict", "GetWhatever"] {
             assert!(!reads.allowed(Some(trust), "demo", name, &Value::Null, None));
         }
         let args = json!({"tool_name":"Inbox.List","query_id":"q1","inputs":{}});

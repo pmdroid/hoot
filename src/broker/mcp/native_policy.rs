@@ -94,7 +94,7 @@ impl NativePolicy {
         }
         for (name, tool) in &self.tools {
             if name != EVERY_READ && !super::tool_name(name) {
-                return Err("Connection policy tool keys must be \"*\" or an approved tool.");
+                return Err("Connection policy tool keys must be \"*\" or a listed tool.");
             }
             if tool.arguments.len() > MAX_RULES {
                 return Err("A connection policy tool can have at most 32 argument rules.");
@@ -164,7 +164,7 @@ impl NativePolicy {
                 continue;
             }
             if !writes.contains(name.as_str()) {
-                return Err("Connection policy entries must be \"*\" or a selected tool.");
+                return Err("Connection policy entries must be \"*\" or a listed tool.");
             }
             if tool.result.is_some() {
                 return Err("A write tool's policy entry cannot have a result rule.");

@@ -40,17 +40,6 @@ impl Pilot {
             .execute(&pilot.app.db)
             .await?;
         fixtures::activate_channel(&pilot.app).await;
-        // Existing scenarios exercise channels that explicitly require approval.
-        // Default-policy scenarios use fresh() and have no saved override.
-        let review = pilot
-            .post("/api/channel/actions", json!({"channel":"C1"}))
-            .await?;
-        pilot
-            .post(
-                "/api/channel/actions",
-                json!({"channel":"C1","version":review["version"],"allow_all":false,"tools":[]}),
-            )
-            .await?;
         Ok(pilot)
     }
     async fn fresh(pool: PgPool) -> Result<Self> {
@@ -91,6 +80,17 @@ impl Pilot {
         assert!(!workspace(&pilot.app).await?.active);
         pilot.activate().await?;
         Ok(pilot)
+    }
+    /// Change what writes do in C1.
+    async fn writes(&self, writes: &str) -> Result<()> {
+        let saved = self
+            .post(
+                "/api/channel/actions",
+                json!({"channel":"C1","writes":writes}),
+            )
+            .await?;
+        assert_eq!(saved, json!({ "writes": writes }));
+        Ok(())
     }
     async fn post(&self, path: &str, body: Value) -> Result<Value> {
         let mut req = Request::post(path)

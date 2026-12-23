@@ -19,6 +19,10 @@ SELECT count(*) FROM mcp_tool_catalog_approvals_current();
 -- The channel page lists configured MCP destinations through this projection.
 SELECT count(*) FROM hoot_configured_mcp_origins('DCR_RUNTIME_TEST',1);
 
+-- Hoot refreshes a saved MCP tool list in place and locks it first.
+SELECT id FROM native_mcp_catalog_approvals WHERE false FOR UPDATE;
+UPDATE native_mcp_catalog_approvals SET checked_at=now(), snapshot=snapshot WHERE false;
+
 -- These are the exact columns changed when rebinding a staged plugin review.
 UPDATE plugin_reviews SET id=id, payload=payload, digest=digest, evidence=evidence WHERE false;
 -- The origin insert's idempotency update must be permitted, not a wider update.

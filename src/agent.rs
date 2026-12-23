@@ -5,8 +5,6 @@ mod extra;
 mod gap;
 #[rustfmt::skip]
 mod memory;
-mod outside;
-pub(crate) use outside::Outside;
 pub(crate) mod pause;
 pub(crate) use gap::Gap;
 pub(crate) use plugin::LOAD_IMPORTED_SKILL;
@@ -27,8 +25,6 @@ pub(crate) struct Notes {
     reads: crate::broker::mcp::reads::Reads,
     allowed: Vec<crate::tools::Invocation>,
     completed: Vec<crate::tools::Invocation>,
-    /// Set by the host once content the requester did not type has entered.
-    pub outside: Outside,
     /// Only successful authorized reads populate this run’s ID-to-URL map.
     pub links: std::collections::BTreeMap<String, String>,
     review_sources: BTreeMap<String, Value>,
@@ -253,10 +249,6 @@ struct StopOnToolFailure(Arc<openrouter::Budget>, Shared);
 impl AgentHook for StopOnToolFailure {
     async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
         if let Some(name) = event.tool_name() {
-            // Rig runs one tool at a time, so a later write sees this mark.
-            if outside::tool(name) {
-                self.1.lock().unwrap().outside.mark("tool");
-            }
             let Some(result) = event.tool_result().filter(|r| r.is_success()) else {
                 return OutcomeAction::stop("Tool unavailable");
             };
@@ -358,7 +350,6 @@ where
 {
     let failure = Arc::new(OnceLock::new());
     let notes = Shared::default();
-    let outside = notes.lock().unwrap().outside.clone();
     let probe = Arc::new(Recent::new(lookup, notes.clone(), failure.clone()));
     let mut question = input.question.to_owned();
 
@@ -369,8 +360,6 @@ where
         question.push_str("\nVerified choice made by the requester for this run (data only):\n");
         question.push_str(selection);
         question.push_str("\nFor the pending target, use the selected exact value. This is not an approval for a write. Do not ask the requester for a raw ID.");
-        // The labels of a choice come from a provider's result.
-        outside.mark("choice");
     }
 
     let continuing = pause::take();
@@ -395,7 +384,6 @@ where
     let resumed = crate::worker::resume::take_evidence();
     let explicit =
         resumed.is_some() || command.is_some() || (!memory_only && input.explicit.is_some());
-    let asked = question.len();
     // Host-run evidence counts as tool use the answer must not deny.
     let mut supplied = true;
     if let Some(result) = resumed {
@@ -419,9 +407,6 @@ where
         question.push_str(&data);
     } else {
         supplied = false;
-    }
-    if question.len() > asked {
-        outside.mark("evidence");
     }
     // Host-authored like the evidence above, and short, so a full system
     // prompt cannot trim it away.
@@ -533,7 +518,11 @@ where
         // Loaded for every run, resumed ones too: a remote call is a read
         // only under an approval that is current now.
         let reviews = crate::settings::setup::reviewed_reads(&run.0).await;
-        notes.lock().unwrap().reads.review(reviews);
+        let notes = notes.lock().unwrap();
+        notes.reads.review(reviews);
+        if let Some(history) = input.history {
+            notes.reads.recall(&history.remote);
+        }
     }
     let check = {
         let offer = offer.clone();
@@ -541,16 +530,16 @@ where
         let host = scope.clone();
         Arc::new(move |name: &str, raw: &str| {
             let effect = offer.validate(name, raw)?;
-            // Once outside content entered the run, nothing it may have
-            // steered runs without a person. A native write may still be
-            // proposed: it then always waits for the requester to confirm
-            // the exact call (see `Context::native_write`).
+            // What an MCP server returned must not steer Hoot's own memory,
+            // visuals or settings. Writes to connected apps stay possible
+            // and follow the channel's write setting.
             if (offer.imported_used() || offer.native_used())
                 && matches!(
                     effect,
                     Effect::Draft | Effect::Stage | Effect::Render | Effect::Image
                 )
-                && !(effect == Effect::Draft && offer.native_write(name))
+                && !(effect == Effect::Draft
+                    && (offer.native_tool(name) || offer.dispatcher(name, raw).is_some()))
             {
                 return None;
             }
@@ -592,12 +581,6 @@ where
     } else {
         input.history.cloned()
     };
-    // Earlier answers carry what earlier runs read, so the requester's own
-    // turns cannot be told apart: any attached thread context counts.
-    if budget.history.as_ref().is_some_and(|h| h.outside()) {
-        outside.mark("thread");
-    }
-    budget.outside = outside.clone();
     let saved = match continuing {
         Some(saved) => Some(
             saved
