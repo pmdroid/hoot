@@ -24,6 +24,8 @@ use tokio::sync::oneshot;
 use url::Url;
 use zeroize::Zeroizing;
 
+// The routers below repeat this path as a literal, because the login sweep in
+// pilot.rs reads route paths from the source. The tests hit CALLBACK on them.
 pub(super) const CALLBACK: &str = "/auth/slack/install/callback";
 
 pub(super) struct AppCredentials {
@@ -364,7 +366,7 @@ impl Listener {
         let state = Arc::new(state);
         let (sender, receiver) = oneshot::channel();
         let router = Router::new()
-            .route(CALLBACK, get(callback))
+            .route("/auth/slack/install/callback", get(callback))
             .with_state(Pending {
                 state: state.clone(),
                 sender: Arc::new(Mutex::new(Some(sender))),
@@ -548,7 +550,7 @@ mod tests {
     fn pending() -> (Router, oneshot::Receiver<CallbackResult>) {
         let (sender, receiver) = oneshot::channel();
         let router = Router::new()
-            .route(CALLBACK, get(callback))
+            .route("/auth/slack/install/callback", get(callback))
             .with_state(Pending {
                 state: Arc::new(Zeroizing::new("test-state".into())),
                 sender: Arc::new(Mutex::new(Some(sender))),
