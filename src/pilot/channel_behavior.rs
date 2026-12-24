@@ -707,6 +707,84 @@ async fn sleeping_smart_and_every_conversation_admission(db: PgPool) -> Result<(
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn network_custom_domains_follow_workspace_and_channel_rules(db: PgPool) -> Result<()> {
+    let p = access_fixture(db).await?;
+    let admin = auth::test_headers(&p.app, "U1").await;
+    let workspace = "/api/workspace/network";
+    let channel = "/api/channels/C1/network";
+    let origin = "https://new.fixture.example";
+    for invalid in [
+        "https://localhost",
+        "https://bot.local",
+        "http://new.fixture.example",
+        "https://127.0.0.1",
+        "https://x@y.example",
+        "https://a.example/path",
+        "https://a.example/..",
+        "https://*.example.com",
+        "https://a..example",
+        "https://example.com:1234",
+    ] {
+        let (status, _, _) = call(
+            &p.app,
+            &admin,
+            Method::POST,
+            workspace,
+            Some(json!({"revision":1,"origins":[invalid]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+    }
+    let first = json!({"revision":1,"workspace_revision":1,"mode":"allowlist","origins":[origin]});
+    let (status, preview, _) = call(
+        &p.app,
+        &admin,
+        Method::POST,
+        "/api/channels/C1/network/preview",
+        Some(first.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["effective_origins"], json!([origin]));
+    let (status, saved, _) = call(&p.app, &admin, Method::POST, channel, Some(first)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, data, _) = call(&p.app, &admin, Method::GET, channel, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        data["available_origins"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(origin))
+    );
+    let (status, data, _) = call(
+        &p.app,
+        &admin,
+        Method::POST,
+        workspace,
+        Some(json!({"revision":1,"origins":["https://NEW.fixture.example/"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    assert_eq!(data["effective_origins"], json!([origin]));
+    let (_, data, _) = call(&p.app, &admin, Method::GET, workspace, None).await;
+    assert!(
+        data["available_origins"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(origin))
+    );
+    assert!(crate::channels::network_allowed(&p.app, "T1", 1, "C1", origin).await?);
+    assert!(
+        !crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://sub.new.fixture.example")
+            .await?
+    );
+    let (status, _, _) = call(&p.app,&admin,Method::POST,channel,Some(json!({"revision":2,"workspace_revision":2,"mode":"allowlist","origins":["https://elsewhere.example"]}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn network_restrictions_preview_version_intersection_and_access(db: PgPool) -> Result<()> {
     let p = access_fixture(db).await?;
     sqlx::query("INSERT INTO native_mcp_connections(team_id,generation,id,revision,display_name,endpoint,auth)
@@ -732,7 +810,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
         &u1,
         Method::POST,
         "/api/workspace/network",
-        Some(json!({"revision": 1, "origins": ["https://evil.example"]})),
+        Some(json!({"revision": 1, "origins": ["https://*.evil.example"]})),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");

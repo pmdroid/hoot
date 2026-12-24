@@ -992,7 +992,7 @@ async fn access(
     } else {
         declared_network_origins(&app)
     };
-    let available_network = effective_network(workspace_origins, &declared);
+    let available_network = network.available(declared);
     let mut network_policy = json!({
         "ownership": if channel_mode != NetworkMode::Inherit { "channel+workspace" } else if !workspace_origins.is_empty() { "workspace" } else { "approved_plugins" },
         "workspace": {
@@ -2360,6 +2360,15 @@ struct ChannelNetworkSnapshot {
 }
 
 impl ChannelNetworkSnapshot {
+    fn available(&self, mut declared: BTreeSet<String>) -> BTreeSet<String> {
+        if self.workspace_origins.is_empty() {
+            declared.extend(self.channel_origins.iter().cloned());
+            declared
+        } else {
+            self.workspace_origins.clone()
+        }
+    }
+
     fn mode(&self) -> NetworkMode {
         NetworkMode::stored(self.block_all, &self.channel_origins)
     }
@@ -2429,7 +2438,7 @@ fn effective_network(origins: &BTreeSet<String>, available: &BTreeSet<String>) -
     if origins.is_empty() {
         available.clone()
     } else {
-        origins.intersection(available).cloned().collect()
+        origins.clone()
     }
 }
 
@@ -2509,6 +2518,24 @@ async fn network_preview(
     }))
 }
 
+fn custom_domain(raw: &str, origin: &str) -> bool {
+    let Ok(url) = url::Url::parse(origin) else {
+        return false;
+    };
+    let Some(domain) = url.domain() else {
+        return false;
+    };
+    url.port().is_none()
+        && raw
+            .trim()
+            .strip_suffix('/')
+            .unwrap_or(raw.trim())
+            .eq_ignore_ascii_case(origin)
+        && !domain.contains('*')
+        && crate::broker::manifest::valid_redirect_host(domain)
+        && crate::egress::admit(&url).is_ok()
+}
+
 fn parse_network_origins(
     raw: &[String],
     available: &BTreeSet<String>,
@@ -2520,9 +2547,9 @@ fn parse_network_origins(
                 "Restrictions accept only exact HTTPS origins with optional port.",
             ));
         };
-        if !available.contains(&origin) {
+        if !available.contains(&origin) && !custom_domain(value, &origin) {
             return Err(ApiError::bad(
-                "That origin does not match a configured connection or plugin operation.",
+                "Enter one exact public HTTPS domain without a port, wildcard or path.",
             ));
         }
         origins.insert(origin);
@@ -2542,8 +2569,9 @@ struct NetworkChange {
 }
 
 pub(crate) async fn workspace_network_json(app: &App) -> Result<Value, ApiError> {
-    let available = approved_network_origins(app).await?;
+    let mut available = approved_network_origins(app).await?;
     let origins: BTreeSet<String> = workspace_network_origins(app).await?;
+    available.extend(origins.iter().cloned());
     let revision = workspace_network_revision(app).await?;
     Ok(json!({
         "ownership": "workspace",
@@ -2615,13 +2643,14 @@ async fn workspace_network_change(
         .origins
         .or(change.allowed_origins)
         .ok_or_else(|| ApiError::bad("Provide the allowed origins list."))?;
-    let available = approved_network_origins(app).await?;
+    let mut available = approved_network_origins(app).await?;
     let proposed = parse_network_origins(&raw, &available)?;
     let current_revision = workspace_network_revision(app).await?;
     if change.revision != current_revision {
         return Err(conflict());
     }
     let current: BTreeSet<String> = workspace_network_origins(app).await?;
+    available.extend(current.iter().chain(&proposed).cloned());
     let before = effective_network(&current, &available);
     let after = effective_network(&proposed, &available);
     let mut preview = network_preview(app, None, &proposed, &available, &before, &after).await?;
@@ -2702,10 +2731,7 @@ async fn get_channel_network(
     load_channel(&app, &id).await?.ok_or_else(forbidden)?;
     let network = channel_network_snapshot(&app, &id).await?;
     let mode = network.mode();
-    let available = effective_network(
-        &network.workspace_origins,
-        &approved_network_origins(&app).await?,
-    );
+    let available = network.available(approved_network_origins(&app).await?);
     let effective = mode.effective(&network.channel_origins, &available);
     Ok(Json(json!({
         "ownership": "channel",
@@ -2780,9 +2806,10 @@ async fn channel_network_change(
     {
         return Err(conflict());
     }
-    let declared = approved_network_origins(app).await?;
-    let available = effective_network(&network.workspace_origins, &declared);
+    let mut declared = approved_network_origins(app).await?;
     let proposed = parse_network_origins(&raw, &declared)?;
+    declared.extend(proposed.iter().cloned());
+    let available = network.available(declared);
     if !proposed.is_subset(&available) {
         return Err(ApiError::bad(
             "The workspace does not allow that destination.",

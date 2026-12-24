@@ -159,7 +159,7 @@ impl TextRead {
     }
 }
 
-fn valid_redirect_host(raw: &str) -> bool {
+pub(crate) fn valid_redirect_host(raw: &str) -> bool {
     let wildcard = raw.starts_with("*.");
     let host = if wildcard { &raw[2..] } else { raw };
     if host.is_empty()
