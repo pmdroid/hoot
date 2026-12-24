@@ -59,6 +59,10 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/channels/{id}/mockups", post(mockups::save))
         .route("/api/channels/{id}/image-generation", post(images::save))
         .route("/api/channels/{id}/activity", get(activity))
+        .route(
+            "/api/channels/{id}/activity/{run}/transcript",
+            get(transcript),
+        )
         .route("/api/channels/{id}/artifacts", get(artifacts))
         .route(
             "/api/channels/{id}/artifacts/{artifact}/image",
@@ -1266,6 +1270,7 @@ fn slack_link(channel: &str, root: &str) -> Option<String> {
 
 #[derive(FromRow)]
 struct ActivityRow {
+    recorded: bool,
     id: Uuid,
     root: String,
     actor: String,
@@ -1346,7 +1351,7 @@ async fn activity(
 ) -> Result<Json<Value>, ApiError> {
     let Query(query) = query.map_err(|_| ApiError::bad("Invalid activity query."))?;
     let (actor, admin) = member(&app, &headers, false).await?;
-    authorized_row(&app, &actor, &id).await?;
+    let channel = authorized_row(&app, &actor, &id).await?;
     let limit = query.limit.unwrap_or(25);
     if !(1..=100).contains(&limit) {
         return Err(ApiError::bad("Invalid activity limit."));
@@ -1358,13 +1363,20 @@ async fn activity(
     let needle = query.q.unwrap_or_default().trim().to_lowercase();
     let rows: Vec<ActivityRow> = sqlx::query_as(
         "SELECT id,root,actor,ts,received_at,stage,mention,scheduled,project_reply,
-            watch_parent,edit_of,proposal,consumed_at,edit_outcome,reply_ts
-         FROM queue_runs WHERE team_id=$1 AND generation=$2 AND channel=$3
+            watch_parent,edit_of,proposal,consumed_at,edit_outcome,reply_ts,
+            $4 AND r.scope_revision=$5 AND debug_transcript IS NOT NULL AND stage='sent' AND reply_ts IS NOT NULL
+            AND proposal IS NULL AND edit_of IS NULL AND answer IS NOT NULL
+            AND EXISTS(SELECT 1 FROM queue_threads t WHERE t.team_id=r.team_id AND t.generation=r.generation
+                AND t.channel=r.channel AND t.root=r.root AND t.scope_revision=r.scope_revision
+                AND t.forgotten_through<r.cutoff) AS recorded
+         FROM queue_runs r WHERE team_id=$1 AND generation=$2 AND channel=$3
            AND expires_at > now() ORDER BY received_at DESC, id DESC",
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
     .bind(&id)
+    .bind(admin && app.config.debug_transcripts)
+    .bind(channel.scope_revision)
     .fetch_all(&app.db)
     .await?;
     let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
@@ -1376,6 +1388,7 @@ async fn activity(
         let logical = row.edit_of.unwrap_or(row.id);
         let item = json!({
             "id": row.id,
+            "transcript": row.recorded,
             "logical_request": logical,
             "origin_request": logical,
             "reference": reference,
@@ -1423,6 +1436,62 @@ async fn activity(
         "items": page,
         "next_cursor": next,
         "admin": admin,
+    })))
+}
+
+fn transcript_text(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if crate::notes::validate(line).is_err()
+                || ["sk-or-", "glpat-", "hooks.slack.com/", "-----begin"]
+                    .iter()
+                    .any(|marker| lower.contains(marker))
+            {
+                "[redacted]"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn transcript(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path((id, run)): Path<(String, Uuid)>,
+) -> Result<Json<Value>, ApiError> {
+    let missing = || ApiError::new(StatusCode::NOT_FOUND, "Transcript unavailable.");
+    if !app.config.debug_transcripts {
+        return Err(missing());
+    }
+    let (actor, admin) = member(&app, &headers, false).await?;
+    if !admin {
+        return Err(forbidden());
+    }
+    let channel = authorized_row(&app, &actor, &id).await?;
+    let (question, answer, trace): (String, String, Value) = sqlx::query_as(
+        "SELECT r.text,r.answer,r.debug_transcript FROM queue_runs r
+         JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
+         WHERE r.id=$1 AND r.team_id=$2 AND r.generation=$3 AND r.channel=$4 AND r.scope_revision=$5
+         AND r.expires_at>clock_timestamp() AND r.stage='sent' AND r.reply_ts IS NOT NULL
+         AND r.proposal IS NULL AND r.edit_of IS NULL AND r.answer IS NOT NULL
+         AND r.debug_transcript IS NOT NULL AND r.cutoff>t.forgotten_through",
+    )
+    .bind(run)
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(&id)
+    .bind(channel.scope_revision)
+    .fetch_optional(&app.db)
+    .await?
+    .ok_or_else(missing)?;
+    Ok(Json(json!({
+        "question": transcript_text(&question),
+        "answer": transcript_text(&answer),
+        "tools": trace["tools"],
+        "error": trace["error"],
     })))
 }
 
