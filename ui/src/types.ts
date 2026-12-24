@@ -84,7 +84,7 @@ export type Settings = {
     effective_origins?: string[];
   };
   network_policy?: Settings["workspace_network"];
-  independent_review?: {
+  council?: {
     mode: "inherit" | "off" | "selected";
     model: string | null;
     effective_model: string | null;
@@ -95,7 +95,7 @@ export type Settings = {
     price_cap_micro_usd: number;
     per_channel_per_day: number;
   };
-  openrouter: { model: string; tools: boolean; review_model?: string | null } | null;
+  openrouter: { model: string; tools: boolean } | null;
 };
 export type Model = { id: string; name: string; tools: boolean; chat: boolean };
 export type Channel = { id: string; name: string };

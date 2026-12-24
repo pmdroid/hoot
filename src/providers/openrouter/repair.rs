@@ -51,14 +51,14 @@ impl Ledger {
         check: &dyn Fn(&str, &str) -> Option<Effect>,
         limits: Limits,
     ) -> Result<Decision, Rejection> {
-        // A model must receive the advisory review before it can propose
+        // A model must receive the council's feedback before it can propose
         // a later action; never dispatch a co-batched write ahead of it.
         if batch.len() > 1
             && batch
                 .iter()
-                .any(|call| call["function"]["name"] == crate::review::TOOL)
+                .any(|call| call["function"]["name"] == crate::council::TOOL)
         {
-            return Err(refuse("review_requires_own_turn"));
+            return Err(refuse("council_requires_own_turn"));
         }
         let used = self.calls + batch.len();
         if used > limits.calls {

@@ -131,12 +131,11 @@ smaller `max_text_bytes`.
 
 A channel can share up to 16 approved connections. Each grant has its own
 approval, write switch and policy; a policy applies only to its own
-connection's tools. The model sees each tool as
-`mcp_native_<tool>_<12 hex digits>`, where the digits are a hash of the
-connection id and the server's exact tool name. The name stays the same when
-another connection is shared, two servers with a tool called `search` get two
-different names, and a native tool is never offered under the name of an
-installed or built-in tool. Each read and write uses only its own
+connection's tools. The model sees each tool under the server's own name, such
+as `web_search`. If two shared servers have a tool with the same name, or Hoot
+or an installed app already uses it, the server's name comes first, such as
+`linear_search`. When a server leaves the channel, its earlier results leave the
+conversation too, even if another server has a tool with the same name. Each read and write uses only its own
 connection's credential, and Hoot logs the connection id with every call.
 
 A run pins every grant that was live when it started. Removing one grant

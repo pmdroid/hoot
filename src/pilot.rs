@@ -16,6 +16,7 @@ mod building_tools;
 mod channel_behavior;
 mod checkpoints;
 mod costs;
+mod council;
 mod hosted_mcp;
 mod idle;
 mod mcp_reads;
@@ -24,7 +25,6 @@ mod privileges;
 mod projects;
 mod queue_budgets;
 mod rekey;
-mod reviews;
 mod scenario;
 struct Pilot {
     app: App,

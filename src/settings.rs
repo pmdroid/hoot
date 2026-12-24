@@ -58,10 +58,7 @@ pub fn routes() -> Router<App> {
         .route("/api/plugins/{plugin}/authorize", post(grants::start))
         .route("/auth/plugins/{plugin}/callback", get(grants::callback))
         .route("/api/settings", get(settings))
-        .route(
-            "/api/settings/independent-review",
-            post(save_independent_review),
-        )
+        .route("/api/settings/council", post(save_council))
         .route(
             "/api/settings/channel-defaults",
             post(save_channel_defaults),
@@ -153,25 +150,21 @@ async fn save_channel_defaults(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct IndependentReview {
+struct Council {
     revision: i64,
-    mode: ReviewMode,
+    mode: CouncilMode,
     model: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum ReviewMode {
+enum CouncilMode {
     Inherit,
     Off,
     Selected,
 }
 
-async fn save_independent_review(
-    State(app): State<App>,
-    headers: HeaderMap,
-    body: Body<IndependentReview>,
-) -> Response {
+async fn save_council(State(app): State<App>, headers: HeaderMap, body: Body<Council>) -> Response {
     let admin = auth::require(&app, &headers, true).await?;
     let req = parse(body)?;
     let w = workspace(&app).await?;
@@ -179,14 +172,11 @@ async fn save_independent_review(
         return Err(stale());
     }
     let chosen = match (req.mode, req.model.as_deref()) {
-        (ReviewMode::Inherit, None) => None,
-        (ReviewMode::Off, None) => Some(""),
-        (ReviewMode::Selected, Some(model)) if crate::providers::openrouter::valid_model(model) => {
-            if w.model.is_empty() || model == w.model {
-                return Err(ApiError::bad(
-                    "Choose a reviewer different from the saved chat model.",
-                ));
-            }
+        (CouncilMode::Inherit, None) => None,
+        (CouncilMode::Off, None) => Some(""),
+        (CouncilMode::Selected, Some(model))
+            if crate::providers::openrouter::valid_model(model) =>
+        {
             let key = key_for(&app, Provider::OpenRouter, None).await?;
             if !app
                 .providers
@@ -197,17 +187,17 @@ async fn save_independent_review(
                 .any(|candidate| candidate.chat && candidate.id == model)
             {
                 return Err(ApiError::bad(
-                    "Choose a reviewer from the available chat models.",
+                    "Choose a council model from the available chat models.",
                 ));
             }
             Some(model)
         }
-        _ => return Err(ApiError::bad("Invalid independent review settings.")),
+        _ => return Err(ApiError::bad("Invalid council settings.")),
     };
     let mut tx = app.db.begin().await?;
     auth::check_write(&mut tx, &admin).await?;
     let saved = sqlx::query_as::<_, Workspace>(
-        "UPDATE workspace SET review_model_override=$4,revision=revision+1
+        "UPDATE workspace SET council_model=$4,revision=revision+1
          WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *",
     )
     .bind(&w.team_id)
@@ -217,13 +207,7 @@ async fn save_independent_review(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(stale)?;
-    audit(
-        &mut tx,
-        &w.team_id,
-        &admin.actor,
-        "settings.independent_review",
-    )
-    .await?;
+    audit(&mut tx, &w.team_id, &admin.actor, "settings.council").await?;
     tx.commit().await?;
     response(&app, &saved).await
 }
@@ -316,10 +300,9 @@ async fn save_image_model(
 }
 
 async fn response(app: &App, w: &Workspace) -> Response {
-    let override_model = crate::review::model_override(app).await?;
-    let operator_model = app.config.review_model.as_deref();
-    let review_model =
-        crate::review::selected_model(override_model.as_deref(), operator_model, &w.model);
+    let council = crate::council::choice(app).await?;
+    let operator_model = app.config.council_model.as_deref();
+    let council_model = crate::council::selected(council.as_deref(), operator_model, &w.model);
     let channels:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',channel,'name',name,'active',active,'reply_mode',reply_mode,'pending_sources',pending_sources,'lock_mode',lock_mode,'lock_instructions',lock_instructions)
         FROM channel_settings WHERE team_id=$1 AND generation=$2 ORDER BY name,channel")
         .bind(&w.team_id).bind(w.generation).fetch_all(&app.db).await?;
@@ -358,12 +341,11 @@ async fn response(app: &App, w: &Workspace) -> Response {
         "openrouter": (!w.model.is_empty()).then(|| json!({
             "model": w.model,
             "tools": w.tools,
-            "review_model": review_model,
         })),
-        "independent_review": {
-            "mode": match override_model.as_deref() { None => "inherit", Some("") => "off", _ => "selected" },
-            "model": override_model.as_deref().filter(|model| !model.is_empty()),
-            "effective_model": review_model,
+        "council": {
+            "mode": match council.as_deref() { None => "inherit", Some("") => "off", _ => "selected" },
+            "model": council.as_deref().filter(|model| !model.is_empty()),
+            "effective_model": council_model,
             "default_model": operator_model,
         },
         "image_generation": {

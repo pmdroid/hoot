@@ -197,7 +197,7 @@ impl Initial {
         job: &Job,
         window: (usize, usize),
         tools: bool,
-        offered: impl Fn(&str) -> bool,
+        offered: impl Fn(&str) -> Option<String>,
     ) -> Vec<Message> {
         let first = self.first(window);
         let turns = &self.history[first..];
@@ -366,7 +366,8 @@ mod tests {
             count: 12,
             ..Default::default()
         };
-        let messages = initial.conversation(&job, (4096, 16384), true, |_| true);
+        let messages =
+            initial.conversation(&job, (4096, 16384), true, |name| Some(name.to_owned()));
         let texts = texts(&messages);
         let expected = [
             r#"untrusted_discovery: {"known_tools":["x"]}"#,
@@ -450,7 +451,8 @@ mod tests {
                 count: 12,
                 ..Default::default()
             };
-            let messages = initial.conversation(&job, (8192, 32768), true, |_| true);
+            let messages =
+                initial.conversation(&job, (8192, 32768), true, |name| Some(name.to_owned()));
             let conversation = json!(messages).to_string();
             let mut triage = json!({"messages":[{"role":"system","content":"instructions"},
                 {"role":"user","content":json!({"current":"current question"}).to_string()}]});
@@ -509,7 +511,7 @@ mod tests {
                 &crate::fixtures::job("100.000001"),
                 (4096, bytes),
                 tools,
-                |_| true,
+                |name| Some(name.to_owned()),
             );
             assert!(rig_core::conversation::pairing::validate(&messages).is_ok());
             json!(messages).to_string()

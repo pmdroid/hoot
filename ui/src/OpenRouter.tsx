@@ -231,7 +231,7 @@ export function OpenRouter({ inSettings = false }: { inSettings?: boolean }) {
       </section>
       {inSettings ? (
         <>
-          <IndependentReviewSettings />
+          <CouncilSettings />
           <ImageModelSettings />
         </>
       ) : (
@@ -241,17 +241,17 @@ export function OpenRouter({ inSettings = false }: { inSettings?: boolean }) {
   );
 }
 
-function IndependentReviewSettings() {
+function CouncilSettings() {
   const { settings, session, request, write, navigate, busy, reload } = useDashboard();
-  const saved = settings.independent_review;
+  const saved = settings.council;
   const primary = settings.openrouter?.model;
-  const picker = useModelPicker(saved?.model ?? undefined, primary);
+  const picker = useModelPicker(saved?.model ?? undefined);
   const [mode, setMode] = useState<"inherit" | "off" | "selected">(saved?.mode ?? "inherit");
   const [error, setError] = useState<unknown>();
   const model = picker.catalog.selected?.id ?? saved?.model;
   const enabled = mode === "selected";
   const dirty = mode !== saved?.mode || (enabled && model !== saved?.model);
-  const valid = !enabled || (!!model && !!primary && model !== primary);
+  const valid = !enabled || !!model;
 
   async function save(event: FormEvent) {
     event.preventDefault();
@@ -259,22 +259,26 @@ function IndependentReviewSettings() {
     setError(undefined);
     try {
       const updated = await write(() =>
-        request<Settings>("settings/independent-review", {
+        request<Settings>("settings/council", {
           revision: settings.revision,
           mode,
           ...(enabled ? { model } : {}),
         }),
       );
-      navigate("intelligence", "Independent review settings saved.", updated);
+      navigate("intelligence", "Council settings saved.", updated);
     } catch (failure) {
       setError(failure);
     }
   }
 
   return (
-    <section className="panel pad stack" aria-labelledby="independent-review-heading">
-      <h2 id="independent-review-heading">Independent review</h2>
-      <p>Use a separate model to check selected claims. It cannot call tools or make changes.</p>
+    <section className="panel pad stack" aria-labelledby="council-heading">
+      <h2 id="council-heading">Council</h2>
+      <p>
+        Before Hoot gives you a plan or research, it can ask three reviewers for feedback on its
+        draft: one looks for mistakes, one checks the claims, one looks for a better way. This costs
+        extra model requests.
+      </p>
       <p>
         {saved?.effective_model ? (
           <>
@@ -288,16 +292,18 @@ function IndependentReviewSettings() {
         <form className="stack" onSubmit={save}>
           <fieldset className="stack" disabled={busy}>
             <label>
-              Review mode
+              Council
               <select value={mode} onChange={(event) => setMode(event.target.value as typeof mode)}>
-                <option value="inherit">Use operator default</option>
+                <option value="inherit">On, use the default model</option>
                 <option value="off">Off</option>
                 <option value="selected" disabled={!primary}>
-                  On, choose a reviewer
+                  On, choose a model
                 </option>
               </select>
             </label>
-            {mode === "inherit" && <small>{saved.default_model ?? "No operator model set."}</small>}
+            {mode === "inherit" && (
+              <small>The default is {saved.default_model ?? "your chat model"}.</small>
+            )}
             {enabled && (
               <ModelPicker
                 picker={picker}
@@ -305,11 +311,8 @@ function IndependentReviewSettings() {
                 showPrimaryGuidance={false}
               />
             )}
-            {enabled && primary === model && (
-              <small>Pick a different model from the primary chat model.</small>
-            )}
             <button className="button primary" type="submit" disabled={!dirty || !valid}>
-              Save independent review
+              Save council
             </button>
           </fieldset>
           <Notice error={error} message="" good={false} />

@@ -91,12 +91,11 @@ impl Offer {
 
     /// Offer the reviewed tools of every connection the channel shares.
     ///
-    /// Each tool is named `mcp_native_<tool slug>_<12 hex>`, where the hex
-    /// digest covers the connection id and the server's exact tool name. The
-    /// name is the same in every run of every channel and does not change
-    /// when another connection is shared, so two connections that both offer
-    /// `search` get two different names. A name that would equal an installed
-    /// or host tool, or an earlier connection's tool, is not offered.
+    /// The model sees the server's own tool name. Only when two servers have
+    /// a tool of that name, or Hoot or an installed app does, the server's
+    /// name comes first, as in `linear_search`. Stored conversations use
+    /// [`stored_key`] instead, so a name that later means another server's
+    /// tool never brings back results of the first one.
     pub(in crate::agent) async fn load_native(&self, run: Arc<(App, Job)>) {
         let Ok(Ok(offered)) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -109,6 +108,7 @@ impl Offer {
         let Ok(mut native) = self.native.lock() else {
             return;
         };
+        let mut tools = Vec::new();
         for offered in offered {
             let native_mcp_channel::Offered {
                 scope,
@@ -116,48 +116,60 @@ impl Offer {
                 reads,
                 writes,
             } = offered;
-            let tools = reads
+            let listed = reads
                 .into_iter()
                 .map(|tool| (tool, false))
                 .chain(writes.into_iter().map(|tool| (tool, true)));
-            for (tool, write) in tools {
+            for (tool, write) in listed {
                 let Some(parameters) = native_tool_schema(&tool.input_schema) else {
                     continue;
                 };
                 let Ok(shape) = schema::Shape::compile(&parameters) else {
                     continue;
                 };
-                let key = native_alias(scope.connection, &tool.name);
-                if self.get(&key).is_some()
-                    || extra::host_owned(&key)
-                    || memory::owned(&key)
-                    || native.contains_key(&key)
-                {
-                    tracing::warn!(
-                        event = "native_mcp.offer",
-                        reason = "name_taken",
-                        connection = %scope.connection,
-                        tool = %tool.name,
-                        "native MCP tool not offered"
-                    );
-                    continue;
-                }
-                let document = remote::rank::Document::new(&display, &tool.name, &tool.description);
-                native.insert(
-                    key,
-                    Arc::new(Native {
-                        display: display.clone(),
-                        pin: tool.pin(),
-                        name: tool.name,
-                        document,
-                        shape,
-                        parameters,
-                        scope: scope.clone(),
-                        write,
-                    }),
-                );
+                tools.push(Native {
+                    display: display.clone(),
+                    pin: tool.pin(),
+                    document: remote::rank::Document::new(&display, &tool.name, &tool.description),
+                    name: tool.name,
+                    shape,
+                    parameters,
+                    scope: scope.clone(),
+                    write,
+                });
             }
         }
+        tools.sort_by(|a, b| (a.scope.connection, &a.name).cmp(&(b.scope.connection, &b.name)));
+        let listed: Vec<_> = tools
+            .iter()
+            .map(|tool| (tool.display.as_str(), tool.name.as_str()))
+            .collect();
+        let names = model_names(&listed, |name| {
+            self.get(name).is_some() || super::super::reserved(name)
+        });
+        native.extend(names.into_iter().zip(tools.into_iter().map(Arc::new)));
+    }
+
+    /// The name a tool keeps in stored conversations.
+    pub(in crate::agent) fn stored_name(&self, name: &str) -> String {
+        self.native
+            .lock()
+            .ok()
+            .and_then(|native| Some(native.get(name)?.key()))
+            .unwrap_or_else(|| name.to_owned())
+    }
+
+    /// The name this run offers a stored tool under. `None` when a hosted
+    /// server or its tool is no longer in the channel.
+    pub(in crate::agent) fn offered_name(&self, stored: &str) -> Option<String> {
+        if !stored.starts_with(STORED) {
+            return Some(stored.to_owned());
+        }
+        let native = self.native.lock().ok()?;
+        native
+            .iter()
+            .find(|(_, tool)| tool.key() == stored)
+            .map(|(name, _)| name.clone())
     }
 
     pub(in crate::agent) fn native_used(&self) -> bool {
@@ -268,17 +280,68 @@ impl Offer {
     }
 }
 
-/// The model-facing name of one connection's tool; see
-/// [`Offer::load_native`].
-pub(crate) fn native_alias(connection: uuid::Uuid, name: &str) -> String {
-    // Remote names are checked ASCII by catalog validation.
-    let slug = name.replace(['.', '-'], "_").to_ascii_lowercase();
+/// Marks a stored name. The model never sees one of an offered tool.
+pub(in crate::agent) const STORED: &str = "mcp_native_";
+
+/// The stored name of one connection's tool, the same in every run.
+fn stored_key(connection: uuid::Uuid, name: &str) -> String {
     let digest = format!("{:x}", Sha256::digest(format!("{connection}/{name}")));
-    format!(
-        "mcp_native_{}_{}",
-        &slug[..slug.len().min(36)],
-        &digest[..12]
-    )
+    format!("{STORED}{}", &digest[..24])
+}
+
+impl Native {
+    fn key(&self) -> String {
+        stored_key(self.scope.connection, &self.name)
+    }
+}
+
+/// Model providers accept letters, digits, `_` and `-`, up to 64 characters.
+const NAME: usize = 64;
+fn clean(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            c if c.is_ascii_alphanumeric() || c == '-' => c,
+            _ => '_',
+        })
+        .take(NAME)
+        .collect()
+}
+
+/// One name per `(server, tool)`, in the same order.
+fn model_names(tools: &[(&str, &str)], taken: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut plain = std::collections::HashMap::<_, usize>::new();
+    for (_, tool) in tools {
+        *plain.entry(clean(tool).to_ascii_lowercase()).or_default() += 1;
+    }
+    let mut used = std::collections::HashSet::new();
+    let mut free = |name: &str| !taken(name) && used.insert(name.to_ascii_lowercase());
+    // Unshared names first, so that a longer name never takes one of them.
+    let mut names: Vec<_> = tools
+        .iter()
+        .map(|(_, tool)| {
+            let name = clean(tool);
+            (plain[&name.to_ascii_lowercase()] == 1 && free(&name)).then_some(name)
+        })
+        .collect();
+    for (name, (server, tool)) in names.iter_mut().zip(tools) {
+        if name.is_some() {
+            continue;
+        }
+        let server = clean(server).to_ascii_lowercase();
+        let server: Vec<_> = server.split('_').filter(|part| !part.is_empty()).collect();
+        let server: String = server.join("_").chars().take(24).collect();
+        let long = clean(&format!(
+            "{}_{tool}",
+            if server.is_empty() { "app" } else { &server }
+        ));
+        *name = std::iter::once(long.clone())
+            .chain((2..).map(|n| {
+                let end = format!("_{n}");
+                format!("{}{end}", &long[..long.len().min(NAME - end.len())])
+            }))
+            .find(|name| free(name));
+    }
+    names.into_iter().flatten().collect()
 }
 
 const EVIDENCE_BYTES: usize = 8192;
@@ -485,19 +548,59 @@ fn native_sources_distinguish_outcomes_and_keep_no_provider_data() {
 }
 
 #[test]
-fn native_aliases_are_stable_and_distinct_across_connections() {
-    let (alpha, beta) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
-    let first = native_alias(alpha, "search");
-    // Same connection and tool, same name, whatever else the channel shares.
-    assert_eq!(first, native_alias(alpha, "search"));
-    assert!(first.starts_with("mcp_native_search_"));
-    // The same server tool name on another connection never shadows it.
-    assert_ne!(first, native_alias(beta, "search"));
-    // Different tools of one connection whose slugs agree stay distinct.
-    assert_ne!(
-        native_alias(alpha, "issue.create"),
-        native_alias(alpha, "issue-create")
+fn the_model_sees_the_servers_own_tool_names() {
+    let names = |tools: &[(&str, &str)]| model_names(tools, |name| name == "memory_read");
+    assert_eq!(
+        names(&[("Exa", "web_search_exa"), ("Docs", "issue.create")]),
+        ["web_search_exa", "issue_create"]
     );
-    let long = native_alias(alpha, &"x".repeat(64));
-    assert_eq!(long.len(), "mcp_native_".len() + 36 + 1 + 12);
+    // Only a shared or reserved name says which server it belongs to.
+    assert_eq!(
+        names(&[
+            ("Linear", "search"),
+            ("My Docs!", "search"),
+            ("Docs", "memory_read"),
+            ("Docs", "fetch"),
+        ]),
+        [
+            "linear_search",
+            "my_docs_search",
+            "docs_memory_read",
+            "fetch"
+        ]
+    );
+    // Servers with the same name, and tools that differ only in signs.
+    assert_eq!(
+        names(&[("Docs", "a.b"), ("Docs", "a_b"), ("Docs", "docs_a_b")]),
+        ["docs_a_b_2", "docs_a_b_3", "docs_a_b"]
+    );
+    assert_eq!(
+        names(&[("\u{1f989}", "x"), ("", "x")]),
+        ["app_x", "app_x_2"]
+    );
+    let long = "x".repeat(100);
+    let names = names(&[("A", &long), ("A", &long)]);
+    assert!(names[0] != names[1] && names.iter().all(|name| name.len() == NAME));
+}
+
+#[test]
+fn stored_names_follow_the_connection_not_the_visible_name() {
+    let (alpha, beta) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+    let offer = Offer::default();
+    let offered = |connection| {
+        let mut tool = Native::fixture("Docs", "search");
+        tool.scope.connection = connection;
+        *offer.native.lock().unwrap() = [("search".into(), Arc::new(tool))].into();
+    };
+    offered(alpha);
+    let stored = offer.stored_name("search");
+    assert_eq!(offer.offered_name(&stored).as_deref(), Some("search"));
+    // Another server's tool now has the name. The first one's results stay out.
+    offered(beta);
+    assert_eq!(offer.offered_name(&stored), None);
+    assert_eq!(offer.stored_name("sentry_issue"), "sentry_issue");
+    assert_eq!(
+        offer.offered_name("sentry_issue").as_deref(),
+        Some("sentry_issue")
+    );
 }

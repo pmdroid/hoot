@@ -381,7 +381,7 @@ pub enum Action {
     /// Open the newest version of this thread's mockup for a change.
     Revise(Empty),
     Plan(crate::plan::PlanSnapshot),
-    Review(crate::review::Request),
+    Council(crate::council::Request),
     /// A model-written script run once in the plugin jail. Never a proposal.
     Check(Check),
     /// A bounded pause inside the current turn.
@@ -414,7 +414,7 @@ impl Action {
             | Self::Render(_)
             | Self::Revise(_)
             | Self::Plan(_)
-            | Self::Review(_)
+            | Self::Council(_)
             | Self::Check(_)
             | Self::Wait(_)
             | Self::Memory(_)
@@ -445,7 +445,7 @@ impl Action {
             | Self::SlackThread(_)
             | Self::SlackHistory(_)
             | Self::Plan(_) => true,
-            Self::Review(request) => request.valid(),
+            Self::Council(request) => request.valid(),
             Self::Check(check) => check.valid(),
             Self::Wait(wait) => (1..=crate::agent::wait::MAX_SECONDS).contains(&wait.seconds),
             Self::Memory(m) => (0..9_007_199_254_740_991).contains(&m.revision),

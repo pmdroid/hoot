@@ -32,9 +32,8 @@ after provider-confirmed attribution and never sends the Slack identity to Paws.
    the retired Linear plugin's connection and are no longer read: link again.
    Changing `HOOT_PERSONAL_LINEAR_CLIENT_ID` or the organization ID also
    requires every member to link again.
-4. In **Settings → Intelligence**, verify an effective independent reviewer
-   that differs from the primary chat model. If review is unavailable or
-   inconclusive, Hoot should not file a Paws issue. In that channel, explicitly ask Hoot to create and delegate one synthetic
+4. In **Settings → Intelligence**, verify that the council is on.
+   If the council is unavailable, Hoot should not file a Paws issue. In that channel, explicitly ask Hoot to create and delegate one synthetic
    issue to Paws in the configured Linear project. Hoot offers the tool only in
    the configured channel and only for a person's own request, never to a
    scheduled or watch run. It always shows a confirmation card, whatever the

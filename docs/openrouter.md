@@ -116,21 +116,24 @@ Include authorized channel memory, Slack context, system instructions, tool defi
 A timeout, incomplete response, missing usage or insufficient budget leaves the last checkpoint intact. Keep the full reservation for unmetered attempts. An inclusive gap identifies omitted sequences, including a checkpoint that could not fit. Treat those turns as unknown and reverify historical claims before acting. If the current request alone is too large, use the existing clipping safeguards and refuse an oversized request without dropping the question.
 
 
-## Independent review
+## Council
 
-Independent review is off by default. An operator can set `HOOT_REVIEW_MODEL`
-to a different text-chat model ID available to the existing OpenRouter key.
-Set the same value on all replicas. A model matching the primary model is
-not offered for review. The Intelligence page shows the configured reviewer,
-not live route health.
+Before Hoot answers with a plan, a recommendation, a root cause or research
+from several sources, it can ask the council for feedback on its draft. Three
+reviewers read the draft at the same time: one looks for mistakes and gaps, one
+compares the claims with the evidence quoted in the draft, and one looks for a
+simpler or better way. Hoot then improves its answer. The model decides when to
+ask, up to three times per question.
 
-The review tool performs an independent first pass using the objective and
-permitted citation metadata (such as title, identifier and state), then
-compares selected claims. It reports per-claim assessments and open questions.
-This is advisory: citation metadata does not verify substantive research claims,
-which remain unverified. It has no tools,
-shell, history, or connector access. Review uses the same request allowance as
-the rest of the turn and may be unavailable if the route or allowance is
-insufficient. It never falls back to the primary model, authorizes an action,
-or proves that a check ran in an external system. Disable by removing the
-environment variable and restarting Hoot.
+The council is on and uses the chat model. For a second opinion from another
+model, choose one in **Settings → Intelligence → Council**, where it can also be
+turned off. An operator can set the default for the workspace with
+`HOOT_COUNCIL_MODEL`. Set the same value on all replicas. If the chosen model
+fails, Hoot does not fall back to another one.
+
+Each time costs three extra model requests. They count toward the question's
+budget and show up in the channel's costs.
+
+Reviewers see only the goal, draft and questions that Hoot writes for them. They
+get no tools, no thread history and no access to connected apps. Their feedback
+is advice: it does not prove a claim, and it never approves an action.

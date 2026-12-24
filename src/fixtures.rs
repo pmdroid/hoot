@@ -12,7 +12,7 @@ pub fn config() -> Config {
         threads: Default::default(),
         audit_days: crate::config::AUDIT_DAYS,
         limits: Default::default(),
-        review_model: None,
+        council_model: None,
         team_id: "T1".into(),
         app_id: "A1".into(),
         bot_user_id: "UHOOT".into(),
