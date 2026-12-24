@@ -18,7 +18,7 @@ flate2 = "1"
 tar = "0.4"
 futures-util = "0.3"
 hmac = "0.12"
-jsonwebtoken = "9.3"
+jsonwebtoken = "10.3"
 jsonschema = { version = "0.58.3", default-features = false }
 libc = "0.2"
 pulldown-cmark = { version = "0.13", default-features = false }
