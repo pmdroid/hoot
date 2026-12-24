@@ -95,7 +95,8 @@ export function McpTools({
   /** Shown with the advanced settings. */
   children?: ReactNode;
 }) {
-  const { request, write, busy } = useDashboard();
+  const { request, write, busy, session } = useDashboard();
+  const admin = session.role === "owner" || session.role === "admin";
   const [list, setList] = useState<ToolList | null>();
   const [failed, setFailed] = useState(false);
   const [reload, setReload] = useState(0);
@@ -150,8 +151,8 @@ export function McpTools({
         )}
       </div>
       <p className="muted">
-        Everything is on and sorted by the server’s own marks. Reads run right away. Writes follow
-        each channel’s write setting.
+        Automatic tools follow the server’s read and write marks. Writes follow each channel’s write
+        setting.
       </p>
       {notice && <p role="status">{notice}</p>}
       {failed && (
@@ -192,7 +193,7 @@ export function McpTools({
                   <select
                     aria-label={"Use of " + tool.name}
                     value={tool.setting ?? "automatic"}
-                    disabled={busy}
+                    disabled={busy || !admin}
                     onChange={(event) => {
                       const setting = event.target.value;
                       save(
@@ -213,7 +214,9 @@ export function McpTools({
                     <option value="off">Off</option>
                   </select>
                 ) : (
-                  <small className="muted">Not supported by Hoot yet</small>
+                  <small className="muted">
+                    Unavailable · Hoot can’t validate this tool’s inputs
+                  </small>
                 )}
               </div>
             ))}

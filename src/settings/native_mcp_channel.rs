@@ -505,10 +505,10 @@ pub(crate) async fn offer(app: &App, job: &Job) -> Result<Vec<Offered>> {
         tools::refresh_due(app, live.approval_id);
         let writable = live.writes(app, job).await.unwrap_or(false);
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
-        for entry in snapshot.tools {
-            match entry.access {
-                Access::Read => reads.push(entry.tool),
-                Access::Write | Access::Always if writable => writes.push(entry.tool),
+        for entry in &snapshot.tools {
+            match snapshot.configured_access(entry) {
+                Access::Read => reads.push(entry.tool.clone()),
+                Access::Write | Access::Always if writable => writes.push(entry.tool.clone()),
                 _ => {}
             }
         }
@@ -527,6 +527,12 @@ struct LiveGuard {
     scope: Scope,
     /// A write also needs the channel's writes to be on at every frame.
     write: bool,
+    guarded_tool: Option<(String, String, Access)>,
+}
+
+fn guarded_tool(tool: &Tool, access: Access) -> Option<(String, String, Access)> {
+    (!crate::agent::plugin::native_tool_portable(&tool.input_schema))
+        .then(|| (tool.name.clone(), tool.pin(), access))
 }
 
 #[async_trait::async_trait]
@@ -540,6 +546,15 @@ impl Guard for LiveGuard {
         }
         .context("native MCP grant revoked")?;
         ensure!(next.scope() == self.scope, "native MCP connection changed");
+        if let Some((name, pin, access)) = &self.guarded_tool {
+            let snapshot = next.snapshot(app)?;
+            ensure!(
+                snapshot.entry(name).is_some_and(|entry| {
+                    entry.tool.pin() == *pin && snapshot.configured_access(entry) == *access
+                }),
+                "native MCP tool changed"
+            );
+        }
         // A legacy session can issue multiple frames before returning the
         // peer. Recheck the current audience on every frame as well.
         crate::policy::verify_audience(app, job).await?;
@@ -595,7 +610,7 @@ async fn read(run: Arc<(App, Job)>, scope: Scope, name: &str, arguments: Value) 
         let live_list = live.approval_id;
         let tool = sealed
             .entry(name)
-            .filter(|entry| entry.access == Access::Read)
+            .filter(|entry| sealed.configured_access(entry) == Access::Read)
             .context("MCP tool is not a read")?;
         ensure!(
             serde_json::to_vec(&arguments)?.len() <= 16384
@@ -613,6 +628,7 @@ async fn read(run: Arc<(App, Job)>, scope: Scope, name: &str, arguments: Value) 
             run: run.clone(),
             scope: scope.clone(),
             write: false,
+            guarded_tool: guarded_tool(&tool.tool, Access::Read),
         });
         let approval = NativeReadApproval {
             tool: &tool.tool,
@@ -776,8 +792,10 @@ async fn check_write(
         .position(|entry| entry.tool.name == call.tool)
         .ok_or(Unavailable)?;
     let entry = &sealed.tools[index];
-    if !matches!(entry.access, Access::Write | Access::Always)
-        || entry.tool.pin() != call.fingerprint
+    if !matches!(
+        sealed.configured_access(entry),
+        Access::Write | Access::Always
+    ) || entry.tool.pin() != call.fingerprint
     {
         return Err(Unavailable);
     }
@@ -834,7 +852,7 @@ pub(crate) async fn preview_write(
         .await
         .map_err(|_| WriteRefusal::Unavailable)??;
     let entry = &checked.sealed.tools[checked.index];
-    let rule = if entry.access == Access::Always {
+    let rule = if checked.sealed.configured_access(entry) == Access::Always {
         Rule::Always
     } else if entry.destructive() {
         Rule::Ask
@@ -914,9 +932,9 @@ pub(crate) async fn execute_write(
         log_write(call, "uncertain", "approved");
         return Written::Uncertain;
     }
-    let tool = &sealed.tools[index].tool;
+    let entry = &sealed.tools[index];
     let approval = NativeReadApproval {
-        tool,
+        tool: &entry.tool,
         read_only: false,
         policy: &sealed.policy,
     };
@@ -924,6 +942,7 @@ pub(crate) async fn execute_write(
         run: run.clone(),
         scope: scope.clone(),
         write: true,
+        guarded_tool: guarded_tool(&entry.tool, sealed.configured_access(entry)),
     });
     let outcome = match native_discovery::prepare_write(&approval, call.args.clone()) {
         Err(_) => native_discovery::WriteOutcome::FAILED,

@@ -17,7 +17,9 @@ use uuid::Uuid;
 
 use super::{Body, native_mcp, parse};
 use crate::{
-    ApiError, App, audit, auth,
+    ApiError, App,
+    agent::plugin::native_tool_usable,
+    audit, auth,
     broker::mcp::{
         catalog_review::{self, Tool},
         native_discovery::CatalogPreview,
@@ -94,14 +96,16 @@ fn access(tool: &Tool, setting: Option<Setting>) -> Access {
 #[serde(deny_unknown_fields)]
 pub(super) struct Entry {
     pub(super) tool: Tool,
-    pub(super) access: Access,
+    access: Access,
+    #[serde(default, rename = "reviewed", skip_serializing)]
+    _reviewed: bool,
 }
 
 impl Entry {
     /// The server says this write can destroy data and no admin decided
     /// otherwise, so it asks even where writes are allowed.
     pub(super) fn destructive(&self) -> bool {
-        self.access == Access::Write && self.tool.hint() == "destructive"
+        self.tool.hint() == "destructive"
     }
 }
 
@@ -147,6 +151,9 @@ impl Snapshot {
         live.iter()
             .filter_map(|tool| match self.entry(&tool.name) {
                 None => Some((tool.name.clone(), Setting::Off)),
+                Some(entry) if entry.access == Access::Off => {
+                    Some((tool.name.clone(), Setting::Off))
+                }
                 Some(entry) if entry.access == Access::Read && tool.hint() != "read_only" => {
                     Some((tool.name.clone(), Setting::Read))
                 }
@@ -155,10 +162,20 @@ impl Snapshot {
             .collect()
     }
 
+    pub(super) fn configured_access(&self, entry: &Entry) -> Access {
+        self.settings.as_ref().map_or(entry.access, |settings| {
+            access(&entry.tool, settings.get(&entry.tool.name).copied())
+        })
+    }
+
     fn sort(&mut self) {
         let settings = self.settings.get_or_insert_default();
         for entry in &mut self.tools {
-            entry.access = access(&entry.tool, settings.get(&entry.tool.name).copied());
+            entry.access = if native_tool_usable(&entry.tool.input_schema) {
+                access(&entry.tool, settings.get(&entry.tool.name).copied())
+            } else {
+                Access::Off
+            };
         }
     }
 
@@ -168,13 +185,14 @@ impl Snapshot {
             .tools
             .iter()
             .map(|entry| {
+                let usable = native_tool_usable(&entry.tool.input_schema);
                 json!({
                     "name":entry.tool.name,
                     "description":entry.tool.description.chars().take(700).collect::<String>(),
                     "hint":entry.tool.hint(),
                     // Hoot never offers a tool whose input it cannot check.
-                    "usable":crate::agent::plugin::native_tool_usable(&entry.tool.input_schema),
-                    "access":entry.access,
+                    "usable":usable,
+                    "access":if usable {self.configured_access(entry)} else {Access::Off},
                     "setting":settings.and_then(|all| all.get(&entry.tool.name)),
                 })
             })
@@ -313,6 +331,7 @@ pub(super) async fn store(
             .map(|tool| Entry {
                 tool,
                 access: Access::Off,
+                _reviewed: false,
             })
             .collect(),
         settings: Some(settings),
@@ -407,6 +426,7 @@ struct ToolEdit {
     name: String,
     /// Null follows the server's annotation again.
     setting: Option<Setting>,
+    review: Option<String>,
 }
 
 async fn edit(
@@ -443,8 +463,21 @@ async fn edit(
         }
     };
     if let Some(edit) = request.tool {
-        if !tool_name(&edit.name) || list.entry(&edit.name).is_none() {
+        let entry = list
+            .entry(&edit.name)
+            .filter(|_| tool_name(&edit.name))
+            .ok_or_else(changed)?;
+        if edit
+            .review
+            .as_ref()
+            .is_some_and(|pin| *pin != entry.tool.pin())
+        {
             return Err(changed());
+        }
+        if edit.setting.is_some_and(|setting| setting != Setting::Off)
+            && !native_tool_usable(&entry.tool.input_schema)
+        {
+            return Err(ApiError::bad("Hoot cannot validate this tool's inputs."));
         }
         match edit.setting {
             Some(setting) => settings.insert(edit.name, setting),
@@ -597,6 +630,47 @@ mod tests {
         Ok(web::router(app.clone())
             .oneshot(request.body(body)?)
             .await?)
+    }
+
+    #[test]
+    fn newly_validated_tools_follow_automatic_and_preserve_explicit_off() {
+        let mut snapshot: Snapshot = serde_json::from_value(json!({
+            "connection":Uuid::nil(),
+            "revision":1,
+            "endpoint":"https://mcp.example/mcp",
+            "credential_instance":"fixture",
+            "fingerprint":"fixture",
+            "settings":{},
+            "tools":[{
+                "tool":{
+                    "name":"CreateIssue",
+                    "description":"Create an issue",
+                    "input_schema":{"type":"object","additionalProperties":false,
+                        "properties":{"fields":{"type":"object","propertyNames":{"type":"string"},
+                            "additionalProperties":{"type":"string"}}}}
+                },
+                "access":"off",
+                "reviewed":false
+            }]
+        }))
+        .unwrap();
+        assert!(!crate::agent::plugin::native_tool_portable(
+            &snapshot.tools[0].tool.input_schema
+        ));
+        assert_eq!(
+            snapshot.configured_access(&snapshot.tools[0]),
+            Access::Write
+        );
+        assert_eq!(snapshot.public(Uuid::nil())["tools"][0]["access"], "write");
+        assert!(snapshot.public(Uuid::nil())["tools"][0]["setting"].is_null());
+        snapshot
+            .settings
+            .as_mut()
+            .unwrap()
+            .insert("CreateIssue".into(), Setting::Off);
+        snapshot.sort();
+        assert_eq!(snapshot.configured_access(&snapshot.tools[0]), Access::Off);
+        assert_eq!(snapshot.public(Uuid::nil())["tools"][0]["setting"], "off");
     }
 
     #[sqlx::test(migrations = "./migrations")]

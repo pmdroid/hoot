@@ -10,28 +10,25 @@ whether a write asks first.
 
 ## Tools
 
-When an administrator connects a server, Hoot lists its tools and turns all
-of them on. Nothing needs approval. Hoot sorts the tools by the server's own
-marks:
+When an administrator connects a server, Hoot lists its tools. Tools with a
+schema Hoot can validate start in **Automatic** mode and follow the
+server's own marks:
 
 - a tool marked read-only is a read;
 - a tool that is not marked read-only, or has no mark, is a write;
 - a tool marked destructive is a write that asks first, even in a channel
   that allows writes.
 
-Under **Connections**, each tool has one menu to change that: **Automatic**,
-**Read**, **Write**, **Write, never asks** or **Off**. Hoot offers a tool that
-is **Off** nowhere. The choice stays when the server changes the tool.
+Under **Connections**, automatic tools have one menu with **Automatic**,
+**Read**, **Write**, **Write, never asks** and **Off**. Hoot offers enabled
+tools to runs according to the channel's access rules.
 
-Hoot checks the arguments of every call against the tool's input schema. It
-cannot do that for some schemas, for example ones with `$ref` or a field that
-takes several types. Such a tool shows **Not supported by Hoot yet** and is
-never offered.
+Hoot validates calls against the tool's published input schema. An admin's
+tool setting stays in effect when the list refreshes.
 
-Hoot refreshes the list by itself: when a run uses the server and the list is
-older than 15 minutes, and soon after a call finds that a tool changed. New
-tools then appear and follow their marks. A connection that signs in with
-OAuth is refreshed only with **Refresh tools**.
+Hoot refreshes the list by itself when a run uses the server and the list is
+older than 15 minutes, and soon after a call finds that a tool changed. A
+connection that signs in with OAuth is refreshed with **Refresh tools**.
 
 Channels can use a server only after an administrator turns them on under
 **Channels** on the server's page, or shares the server in the channel's own
