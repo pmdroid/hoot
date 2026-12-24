@@ -1297,6 +1297,7 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
             } else {
                 queue::uncertain(app, job).await?;
                 if job.attempts >= queue::MAX_ATTEMPTS {
+                    crate::waiting::settle(app, job, job.id, true).await;
                     finish("unconfirmed", "no_slack_receipt", started);
                 } else {
                     tracing::info!(
@@ -1328,12 +1329,16 @@ pub(crate) async fn settle(
     match delivery {
         Delivery::Sent(ts) => {
             queue::confirm(app, job, &ts).await?;
+            if job.proposal.is_none() {
+                crate::waiting::settle(app, job, job.id, false).await;
+            }
             if !more_parts(job) {
                 finish("sent", "delivered", started);
             }
         }
         Delivery::Rejected => {
             queue::cancel(app, job).await?;
+            crate::waiting::settle(app, job, job.id, true).await;
             finish("failed", "slack_rejected", started);
         }
         Delivery::Retry => {

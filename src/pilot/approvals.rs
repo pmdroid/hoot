@@ -73,22 +73,24 @@ fn writes(log: &super::http::Requests) -> usize {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn durable_dm_decision_and_expiry_use_the_exact_requester_and_receipt(
+async fn a_decision_and_expiry_in_the_thread_use_the_exact_requester_and_receipt(
     db: PgPool,
 ) -> Result<()> {
     let (p, log) = writer(db).await?;
-    p.slack.durable_approvals.store(true, Ordering::Relaxed);
     let id = proposal(&p, 1).await?;
     let (card, ts): (Value, String) =
         sqlx::query_as("SELECT proposal,reply_ts FROM queue_runs WHERE id=$1")
             .bind(id)
             .fetch_one(&p.app.db)
             .await?;
-    assert_eq!(card["approval_dm"], "DU2");
-    assert_eq!(
-        p.slack.approval_dms.lock().unwrap().as_slice(),
-        &[("U2".to_owned(), "DU2".to_owned())]
-    );
+    assert_eq!(card["ephemeral"], true);
+    {
+        // The thread says who it waits for, and nothing about the request.
+        let waiting = p.slack.waiting.lock().unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert!(waiting[0].contains("Waiting for <@U2>"));
+        assert!(!waiting[0].contains("Confidential"));
+    }
     let click = |actor: &str, channel: &str, ephemeral: bool, receipt: &str| {
         json!({"type":"interactive","envelope_id":"card","payload":{
             "type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":actor},
@@ -97,15 +99,16 @@ async fn durable_dm_decision_and_expiry_use_the_exact_requester_and_receipt(
         }})
     };
     for spoof in [
-        click("U3", "DU2", false, &ts),
-        click("U2", "DU3", false, &ts),
-        click("U2", "C1", true, &ts),
-        click("U2", "DU2", false, "100.000004"),
+        click("U3", "C1", true, &ts),
+        click("U2", "C2", true, &ts),
+        click("U2", "C1", false, &ts),
+        click("U2", "DU2", false, &ts),
+        click("U2", "C1", true, "100.000004"),
     ] {
         slack::commit(&p.app, &spoof).await?;
         assert!(queue::claim(&p.app).await?.is_none());
     }
-    let accepted = click("U2", "DU2", false, &ts);
+    let accepted = click("U2", "C1", true, &ts);
     slack::commit(&p.app, &accepted).await?;
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
@@ -118,7 +121,7 @@ async fn durable_dm_decision_and_expiry_use_the_exact_requester_and_receipt(
             .lock()
             .unwrap()
             .iter()
-            .all(|edit| edit["channel"] == "DU2")
+            .all(|edit| edit["channel"] == "C1" && edit["user"] == "U2")
     );
     let second = proposal(&p, 3).await?;
     due(&p, second).await?;
@@ -126,13 +129,16 @@ async fn durable_dm_decision_and_expiry_use_the_exact_requester_and_receipt(
     p.step(Stage::Send).await?;
     let edits = p.slack.updates.lock().unwrap();
     let last = edits.last().unwrap();
-    assert_eq!(last["channel"], "DU2");
+    assert_eq!(last["user"], "U2");
     assert_eq!(
         last["text"],
         "Approval expired. Ask again to request a new approval."
     );
     assert!(!last.to_string().contains("Confidential title"));
     assert!(!last.to_string().contains("button"));
+    let waiting = p.slack.waiting.lock().unwrap();
+    assert_eq!(waiting.len(), 4);
+    assert!(waiting[1].contains("answered") && waiting[3].contains("expired"));
     Ok(())
 }
 
@@ -574,7 +580,7 @@ async fn channel_write_defaults_require_grants_on_both_run_and_channel(db: PgPoo
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn an_old_always_button_approves_only_its_own_card(db: PgPool) -> Result<()> {
+async fn a_button_hoot_does_not_know_approves_nothing(db: PgPool) -> Result<()> {
     let (p, log) = writer(db).await?;
     p.providers.choices.lock().unwrap().push_back(batch(&[(
         CREATE,
@@ -591,12 +597,9 @@ async fn an_old_always_button_approves_only_its_own_card(db: PgPool) -> Result<(
        "actions":[{"type":"button","action_id":"hoot_always","block_id":format!("proposal:{id}"),"value":id}]
     }});
     slack::commit(&p.app, &click).await?;
-    p.step(Stage::Read).await?;
-    p.step(Stage::Send).await?;
-    assert_eq!(writes(&log), 1);
-    let id = fresh_proposal(&p, 3).await?;
+    assert!(queue::claim(&p.app).await?.is_none());
     assert!(drafted(&p, id).await?);
-    assert_eq!(writes(&log), 1);
+    assert_eq!(writes(&log), 0);
     Ok(())
 }
 

@@ -947,21 +947,31 @@ impl Slack for Client {
             Err(_) => Delivery::Uncertain,
         }
     }
-    async fn approval_dm(&self, user: &str) -> Option<String> {
-        if !valid_id(user, "UW") {
+    async fn waiting_line(&self, job: &Job, ts: Option<&str>, text: &str) -> Option<String> {
+        if job.team_id != self.config.team_id
+            || job.generation != self.config.generation
+            || !valid_id(&job.channel, "C")
+            || !timestamp(&job.root)
+        {
             return None;
         }
-        let data = read(self.api_post("conversations.open").json(&json!({
-            "users":user,"return_im":true
-        })))
-        .await
-        .ok()?;
-        let channel = &data["channel"];
-        let id = channel["id"].as_str()?;
-        // Request the complete DM object so a response for a different
-        // participant (or a public / multi-person conversation) is rejected.
-        (valid_id(id, "D") && channel["is_im"] == true && channel["user"] == user)
-            .then(|| id.to_owned())
+        let mut body =
+            json!({"channel":job.channel,"text":text,"unfurl_links":false,"unfurl_media":false});
+        let method = match ts {
+            Some(ts) => {
+                body["ts"] = json!(ts);
+                "chat.update"
+            }
+            None => {
+                body["thread_ts"] = json!(job.root);
+                "chat.postMessage"
+            }
+        };
+        let (status, data) = request(self.api_post(method).json(&body)).await.ok()?;
+        match delivery(status, &data, &job.channel) {
+            Delivery::Sent(ts) => Some(ts),
+            _ => None,
+        }
     }
     async fn personal_reply(&self, channel: &str, text: &str) -> Result<()> {
         ensure!(valid_id(channel, "D"), "invalid direct message");
@@ -1102,22 +1112,17 @@ impl Slack for Client {
         read(self.api_post("chat.postEphemeral").json(&body)).await?;
         Ok(())
     }
-    async fn choice_prompt(&self, job: &Job, dm: &str, blocks: &Value) -> Delivery {
-        if !valid_id(&job.channel, "C") || !valid_id(dm, "D") || !timestamp(&job.root) {
+    async fn choice_prompt(&self, job: &Job, blocks: &Value) -> Delivery {
+        if !valid_id(&job.channel, "C") || !timestamp(&job.root) || !blocks.is_array() {
             return Delivery::Rejected;
         }
-        let Some(mut blocks) = blocks.as_array().cloned() else {
-            return Delivery::Rejected;
-        };
-        let root = job.root.replace('.', "");
-        blocks.push(json!({"type":"context","elements":[{"type":"mrkdwn",
-            "text":format!("<https://app.slack.com/archives/{}/p{root}|Original request>",job.channel)}]}));
-        let send = self.api_post("chat.postMessage").json(&json!({
-            "channel":dm,"text":"Hoot needs your choice to continue.","unfurl_links":false,
+        let send = self.api_post("chat.postEphemeral").json(&json!({
+            "channel":job.channel,"user":job.actor,"thread_ts":job.root,
+            "text":"Hoot needs your choice to continue.","unfurl_links":false,
             "unfurl_media":false,"blocks":blocks
         }));
         match request(send).await {
-            Ok((status, body)) => delivery(status, &body, dm),
+            Ok((status, body)) => private_delivery(status, &body, &job.channel),
             Err(_) => Delivery::Uncertain,
         }
     }
@@ -1493,28 +1498,14 @@ impl Slack for Client {
             );
             return Delivery::Rejected;
         };
-        let mut dm = None;
         if let Some(proposal) = &job.proposal {
-            dm = proposal["approval_dm"]
-                .as_str()
-                .filter(|id| valid_id(id, "D"));
-            if let Some(channel) = dm {
-                body["channel"] = json!(channel);
-                body.as_object_mut().unwrap().remove("thread_ts");
-                let root = job.root.replace('.', "");
-                body["blocks"].as_array_mut().unwrap().push(json!({
-                    "type":"context","elements":[{"type":"mrkdwn",
-                    "text":format!("<https://app.slack.com/archives/{}/p{root}|Original request>", job.channel)}]
-                }));
-            } else {
-                body["user"] = json!(job.actor);
-            }
+            body["user"] = json!(job.actor);
             body.as_object_mut().unwrap().remove("reply_broadcast");
             body["text"] = json!(markdown::escaped(text));
             body["parse"] = json!("none");
             add_controls(&mut body, job.id, proposal);
         }
-        let ephemeral = job.proposal.is_some() && dm.is_none();
+        let ephemeral = job.proposal.is_some();
         let req = self
             .api_post(if ephemeral {
                 "chat.postEphemeral"
@@ -1533,7 +1524,7 @@ impl Slack for Client {
                 let delivery = if ephemeral {
                     private_delivery(status, &data, &job.channel)
                 } else {
-                    delivery(status, &data, dm.unwrap_or(&job.channel))
+                    delivery(status, &data, &job.channel)
                 };
                 let (outcome, reason) = match &delivery {
                     Delivery::Sent(_) if truncated => ("sent", "truncated"),

@@ -508,11 +508,11 @@ async fn network_restrictions_gate_broker_transport_and_channel_deny_wins(
     Ok(())
 }
 
-async fn assert_dm_choice_waiting(db: &PgPool, id: uuid::Uuid) -> Result<()> {
+async fn assert_choice_waiting(db: &PgPool, id: uuid::Uuid) -> Result<()> {
     let waiting: bool = sqlx::query_scalar(
         "SELECT stage='read' AND token IS NULL AND ready_at>now()
             AND mcp_ticket IS NOT NULL AND mcp_choice IS NULL AND mcp_selected IS NULL
-            AND mcp_delivery_channel='DU1' AND mcp_message_ts='123.000999'
+            AND mcp_delivery_channel='C1' AND mcp_message_ts='123.000999'
          FROM queue_runs WHERE id=$1",
     )
     .bind(id)
@@ -520,7 +520,7 @@ async fn assert_dm_choice_waiting(db: &PgPool, id: uuid::Uuid) -> Result<()> {
     .await?;
     assert!(
         waiting,
-        "the original ready time, requester and DM receipt must remain pinned"
+        "the original ready time, requester and receipt must remain pinned"
     );
     Ok(())
 }
@@ -532,25 +532,24 @@ async fn requester_choice_continues_same_run_but_does_not_approve_the_write(
 ) -> Result<()> {
     let (p, _, log) = fixture(db.clone()).await?;
     p.slack.supports_choices.store(true, Ordering::Relaxed);
-    p.slack.durable_approvals.store(true, Ordering::Relaxed);
     choose(&p, "http_fixture_choose_team", json!({"project":"p1"}));
     let mut event = question(1, "U1", "Create a Queue item for a team");
     event.mention = true;
     assert!(queue::admit(&p.app, &event).await?);
     let first = p.take(Stage::Read).await?;
     worker::process(&p.app, &first).await?;
-    assert_dm_choice_waiting(&db, first.id).await?;
+    assert_choice_waiting(&db, first.id).await?;
     let (channel, actor, root, blocks) = p.slack.choice_cards.lock().unwrap()[0].clone();
     assert_eq!(
         (&channel, &actor, &root),
-        (&format!("D{}", first.actor), &first.actor, &first.root)
+        (&first.channel, &first.actor, &first.root)
     );
     assert_eq!(blocks[1]["elements"][0]["options"][1]["value"], "1");
     assert!(!blocks.to_string().contains("\"p1\""));
     assert!(p.slack.sent.lock().unwrap().is_empty());
     let mut click = json!({
         "type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":"U2"},
-        "container":{"type":"message","is_ephemeral":false,"channel_id":"DU1","message_ts":"123.000999"},
+        "container":{"type":"message","is_ephemeral":true,"channel_id":"C1","message_ts":"123.000999"},
         "actions":[{"type":"static_select","action_id":"hoot_choose","block_id":blocks[1]["block_id"],"selected_option":{"value":"1"}}]
     });
     crate::slack::commit(
@@ -558,30 +557,30 @@ async fn requester_choice_continues_same_run_but_does_not_approve_the_write(
         &json!({"type":"interactive","envelope_id":"choice","payload":click}),
     )
     .await?;
-    assert_dm_choice_waiting(&db, first.id).await?;
+    assert_choice_waiting(&db, first.id).await?;
     click["user"]["id"] = json!("U1");
-    click["container"]["channel_id"] = json!("C1");
+    click["container"]["channel_id"] = json!("C2");
     crate::slack::commit(
         &p.app,
         &json!({"type":"interactive","envelope_id":"channel-click","payload":click}),
     )
     .await?;
-    assert_dm_choice_waiting(&db, first.id).await?;
+    assert_choice_waiting(&db, first.id).await?;
     assert_eq!(
         sqlx::query_as::<_, (String, String)>("SELECT mcp_delivery_channel,mcp_message_ts FROM queue_runs WHERE id=$1 AND token IS NULL")
             .bind(first.id).fetch_one(&db).await?,
-        ("DU1".into(),"123.000999".into())
+        ("C1".into(),"123.000999".into())
     );
     // There is no dependency on an open Slack window or in-memory card state.
     p.slack.choice_cards.lock().unwrap().clear();
-    click["container"]["channel_id"] = json!("DU1");
+    click["container"]["channel_id"] = json!("C1");
     click["container"]["message_ts"] = json!("123.000998");
     crate::slack::commit(
         &p.app,
         &json!({"type":"interactive","envelope_id":"choice","payload":click}),
     )
     .await?;
-    assert_dm_choice_waiting(&db, first.id).await?;
+    assert_choice_waiting(&db, first.id).await?;
     click["container"]["message_ts"] = json!("123.000999");
     click["actions"][0]["selected_option"]["value"] = json!("p1");
     crate::slack::commit(
@@ -589,7 +588,7 @@ async fn requester_choice_continues_same_run_but_does_not_approve_the_write(
         &json!({"type":"interactive","envelope_id":"choice","payload":click}),
     )
     .await?;
-    assert_dm_choice_waiting(&db, first.id).await?;
+    assert_choice_waiting(&db, first.id).await?;
     click["actions"][0]["selected_option"]["value"] = json!("1");
     sqlx::query(
         "UPDATE queue_runs SET mcp_until=clock_timestamp()-interval '1 second' WHERE id=$1",
@@ -658,7 +657,7 @@ async fn requester_choice_continues_same_run_but_does_not_approve_the_write(
     assert_eq!(*log.lock().unwrap(), ["/v1/projects/p1/teams"]);
     // A fresh confirmation, not the option click, authorizes the write.
     p.step(Stage::Send).await?;
-    p.confirm_private_proposal(first.id, "U1", "DU1").await?;
+    p.confirm_private_proposal(first.id, "U1").await?;
     assert_eq!(
         *log.lock().unwrap(),
         ["/v1/projects/p1/teams", "/v1/projects/p1/items"]

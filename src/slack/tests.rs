@@ -1329,7 +1329,7 @@ async fn edit_errors_have_safe_causes_and_honor_retry_after() -> Result<()> {
 }
 
 #[tokio::test]
-async fn approval_dm_uses_the_verified_one_to_one_conversation_and_durable_post() -> Result<()> {
+async fn a_choice_is_private_and_the_waiting_line_is_not() -> Result<()> {
     use axum::{Json, Router, routing::post};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let mut client = new(
@@ -1339,49 +1339,49 @@ async fn approval_dm_uses_the_verified_one_to_one_conversation_and_durable_post(
     client.test_api = Some(format!("http://{}", listener.local_addr()?));
     let router = Router::new()
         .route(
-            "/conversations.open",
+            "/chat.postEphemeral",
             post(|Json(body): Json<Value>| async move {
-                assert_eq!(body["return_im"], true);
-                Json(match body["users"].as_str() {
-                    Some("U2") => json!({"ok":true,"channel":{"id":"D2","is_im":true,"user":"U2"}}),
-                    Some("U3") => json!({"ok":true,"channel":{"id":"D2","is_im":true,"user":"U2"}}),
-                    Some("U4") => json!({"ok":false,"error":"missing_scope"}),
-                    _ => json!({"ok":true,"channel":{"id":"C2","is_im":false,"user":"U1"}}),
-                })
+                assert_eq!(
+                    (&body["channel"], &body["user"]),
+                    (&json!("C1"), &json!("U2"))
+                );
+                assert_eq!(body["thread_ts"], ROOT);
+                assert!(body.to_string().contains("Select a project"));
+                Json(json!({"ok":true,"message_ts":TS}))
             }),
         )
         .route(
             "/chat.postMessage",
             post(|Json(body): Json<Value>| async move {
-                assert_eq!(body["channel"], "D2");
-                assert!(body.get("thread_ts").is_none() && body.get("user").is_none());
-                if body["text"] == "Hoot needs your choice to continue." {
-                    assert!(body.to_string().contains("Select a project"));
-                } else {
-                    assert!(body["text"].as_str().unwrap().contains("proposal details"));
-                    assert!(body.to_string().contains("hoot_confirm"));
-                }
-                assert!(body.to_string().contains("Original request"));
-                assert_eq!(body["unfurl_links"], false);
-                Json(json!({"ok":true,"channel":"D2","ts":TS}))
+                assert_eq!(body["thread_ts"], ROOT);
+                Json(json!({"ok":true,"channel":"C1","ts":TS}))
+            }),
+        )
+        .route(
+            "/chat.update",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["ts"], TS);
+                Json(json!({"ok":true,"channel":"C1","ts":TS}))
             }),
         );
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
-    let dm = client.approval_dm("U2").await.unwrap();
-    assert!(client.approval_dm("U3").await.is_none());
-    assert!(client.approval_dm("U4").await.is_none());
-    assert!(client.approval_dm("U1").await.is_none());
     let mut job = crate::fixtures::job(ROOT);
-    job.proposal = Some(json!({"action":{"Plugin":{}},"ephemeral":true,"approval_dm":dm}));
-    assert!(
-        matches!(client.post(&job, "Proposed action\nproposal details").await, Delivery::Sent(ts) if ts == TS)
-    );
     let blocks = json!([{"type":"section","text":{"type":"plain_text","text":"Select a project"}}]);
-    assert!(matches!(client.choice_prompt(&job,"D2",&blocks).await,Delivery::Sent(ts) if ts == TS));
+    assert!(matches!(client.choice_prompt(&job, &blocks).await, Delivery::Sent(ts) if ts == TS));
+    let line = client.waiting_line(&job, None, "Waiting").await.unwrap();
+    assert_eq!(line, TS);
+    assert!(
+        client
+            .waiting_line(&job, Some(&line), "Answered")
+            .await
+            .is_some()
+    );
+    job.channel = "D2".into();
     assert!(matches!(
-        client.choice_prompt(&job, "C2", &blocks).await,
+        client.choice_prompt(&job, &blocks).await,
         Delivery::Rejected
     ));
+    assert!(client.waiting_line(&job, None, "Waiting").await.is_none());
     server.abort();
     Ok(())
 }

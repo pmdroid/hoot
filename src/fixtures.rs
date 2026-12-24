@@ -62,8 +62,8 @@ pub struct FakeSlack {
     pub roots: Mutex<std::collections::HashMap<String, Value>>,
     pub thread_page: Mutex<Option<Value>>,
     pub thread_reads: AtomicUsize,
-    pub durable_approvals: AtomicBool,
-    pub approval_dms: Mutex<Vec<(String, String)>>,
+    /// The visible lines of waiting threads, posted and changed.
+    pub waiting: Mutex<Vec<String>>,
     pub paws_notices: Mutex<Vec<(String, String)>>,
     pub invitations: Mutex<Vec<(String, String)>>,
     pub acknowledgements: Mutex<Vec<(String, String)>>,
@@ -195,20 +195,19 @@ impl Slack for FakeSlack {
             .push((user.into(), text.into()));
         Delivery::Sent("12345.001".into())
     }
-    async fn approval_dm(&self, user: &str) -> Option<String> {
-        self.durable_approvals
-            .load(Ordering::Relaxed)
-            .then(|| format!("D{user}"))
+    async fn waiting_line(&self, _: &Job, ts: Option<&str>, text: &str) -> Option<String> {
+        self.waiting.lock().unwrap().push(text.into());
+        Some(ts.unwrap_or("150.000001").into())
     }
     async fn personal_reply(&self, channel: &str, text: &str) -> Result<()> {
         self.ephemeral(channel, "", None, text).await
     }
-    async fn choice_prompt(&self, job: &Job, dm: &str, blocks: &Value) -> Delivery {
+    async fn choice_prompt(&self, job: &Job, blocks: &Value) -> Delivery {
         if !self.supports_choices.load(Ordering::Relaxed) {
             return Delivery::Rejected;
         }
         self.choice_cards.lock().unwrap().push((
-            dm.to_owned(),
+            job.channel.clone(),
             job.actor.clone(),
             job.root.clone(),
             blocks.clone(),
@@ -417,12 +416,6 @@ impl Slack for FakeSlack {
     async fn post(&self, j: &Job, text: &str) -> Delivery {
         if self.rate_limit.swap(false, Ordering::Relaxed) {
             return Delivery::Retry;
-        }
-        if let Some(dm) = j.proposal.as_ref().and_then(|p| p["approval_dm"].as_str()) {
-            self.approval_dms
-                .lock()
-                .unwrap()
-                .push((j.actor.clone(), dm.into()));
         }
         let text = j
             .slack_parts

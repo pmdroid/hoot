@@ -34,7 +34,7 @@ Follow the [installation guide](installation.md) to migrate PostgreSQL and set t
 | `assistant:write` | Optional App Agent scope. Add it if Slack asks for it for your installation’s native assistant status. |
 | `files:write` | Optional. Post written files, and requested mockups and diagrams as images. |
 | `im:history` | Optional. Receive `message.im` events for private DM memory. |
-| `im:write` | Send durable, requester-only approval cards and **Download HTML** files in direct messages. Without this scope, approval cards fall back to ephemeral thread replies. |
+| `im:write` | Send **Download HTML** files in direct messages. |
 
 For an installation where Slack specifically asks for the App Agent scope, add `assistant:write` to the existing list rather than replacing its other scopes. The equivalent addition in a Slack app manifest is:
 
@@ -86,7 +86,9 @@ To enable private DM memory, enable the Messages tab and user messages in **App 
 
 ### Approving a change
 
-With `im:write`, Hoot sends the approval card as a persistent direct message to the requester and links to the original thread. The channel does not receive the proposed details. If the app cannot open the requester’s DM, Hoot uses a requester-only ephemeral message in the original thread instead. Hoot does not fall back after an uncertain send.
+Hoot shows the approval card in the thread where you asked, as a message only you can see. The same goes for choices and sign-in requests. Before it, Hoot posts one short line that everyone sees, such as “⏳ Waiting for @you”. The line notifies you, never contains the proposed details, and changes once you answer or the request expires.
+
+Slack does not keep a message only you can see: it is gone after a reload, and it does not appear on your other devices. If the card is gone, ask Hoot again in the thread.
 
 Hoot writes the card for an app's write itself, from the call that is waiting: the app and tool, every argument, the target Hoot resolved and, where it is known before approval, the request that will be sent. Long values are clipped with a visible marker and a count, and extra fields are counted, never dropped silently. Text an app supplies appears only under **Note from the app (not verified by Hoot)**. Slack shows the card as plain text, so nothing in it renders as formatting, a link or a mention.
 
@@ -94,11 +96,11 @@ The card is bound to a fingerprint of that call. When the requester approves, Ho
 
 Only the requester can approve or cancel within ten minutes. Hoot verifies the original workspace, channel, thread, access and exact card receipt on every decision. Another person in the thread, including an admin, cannot approve on the requester’s behalf. An admin who requested an action may still use the channel policy controls on their own private card, when available.
 
-The first accepted decision removes the controls. Hoot updates a durable DM card in place. For ephemeral fallback, it uses Slack’s encrypted, short-lived response URL when available, otherwise it sends a separate private receipt. It never posts proposal details or results publicly as part of approval delivery. A verified issue creation includes the approved title and issue link. A start receipt means the task has started. If access or the proposal changed, review a fresh proposal. If Hoot could not verify the outcome, check the service before requesting another change. Hoot can retry the Slack edit without repeating the operation.
+The first accepted decision removes the controls. Hoot replaces the card through Slack’s short-lived response URL, which it stores encrypted, or sends a separate private receipt when there is none. It never posts proposal details or results publicly as part of approval delivery. A verified issue creation includes the approved title and issue link. A start receipt means the task has started. If access or the proposal changed, review a fresh proposal. If Hoot could not verify the outcome, check the service before requesting another change. Hoot can retry the Slack edit without repeating the operation.
 
 ### Expiry and interrupted approvals
 
-After ten minutes the approval becomes invalid, the working status is cleared, and the durable DM says **Approval expired. Ask again to request a new approval.** Ephemeral fallback messages can disappear on reload or when you’re offline. If yours disappears, ask Hoot for a fresh proposal. No click is needed to expire a proposal. A decision accepted before the deadline can finish later. Extra clicks have no effect.
+After ten minutes the approval becomes invalid, the working status is cleared, and only you see **Approval expired. Ask again to request a new approval.** The buttons of the old card stop working. No click is needed to expire a proposal. A decision accepted before the deadline can finish later. Extra clicks have no effect.
 
 After a restart, workers recover interrupted approvals from saved receipts. Without a definitive receipt, Hoot reports an unverified outcome. Check the service before starting another request. Restarting a worker never repeats the write. If the requester or service loses access, the replacement can show just the status, without a name, title or link.
 
