@@ -575,6 +575,7 @@ where
     }
     let recalled = scope.clone();
     budget.recall = recall_scope;
+    budget.native_offer = tools.then(|| offer.clone());
     let saved = match continuing {
         Some(saved) => Some(
             saved

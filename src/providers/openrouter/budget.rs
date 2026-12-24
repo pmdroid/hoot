@@ -290,6 +290,7 @@ pub(crate) struct Budget {
     closing_time: Duration,
     pub(super) tools: bool,
     stats: Arc<agent::Stats>,
+    pub(crate) native_offer: Option<Arc<agent::plugin::Offer>>,
     pub(crate) recall: Option<Arc<(crate::App, crate::Job)>>,
     /// The run's mark for content the requester did not type.
     pub(crate) behavior_guidance: Option<String>,
@@ -311,6 +312,7 @@ impl Budget {
             artifact_requested: false,
             visual: None,
             supplied: false,
+            native_offer: None,
             closing_time: (deadline.saturating_duration_since(Instant::now()) / 10)
                 .clamp(FINAL_TIME[0], FINAL_TIME[1]),
             deadline,
@@ -1020,9 +1022,13 @@ impl Budget {
                         if offered.contains(&name) {
                             continue;
                         }
-                        if let Some(alias) = agent::tool_alias(name)
-                            && offered.contains(&alias)
-                        {
+                        let alias = agent::tool_alias(name)
+                            .filter(|alias| offered.contains(alias))
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                self.native_offer.as_ref()?.native_tool_name(name, &offered)
+                            });
+                        if let Some(alias) = alias {
                             call["function"]["name"] = json!(alias);
                         }
                     }
