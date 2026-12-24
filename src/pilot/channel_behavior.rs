@@ -1322,7 +1322,7 @@ async fn github_app_installation_and_admin_oauth_share_repository_tools(db: PgPo
         }))
         .route("/repos/owner/repo/tarball/{commit}", get(
             |axum::extract::Path(commit): axum::extract::Path<String>, headers: HeaderMap| async move {
-                let token = match commit.as_str().as_bytes()[0] {
+                let token = match commit.as_bytes()[0] {
                     b'a' => "Bearer fixture_installation_token",
                     b'b' => "Bearer fixture_oauth_token",
                     _ => panic!("unexpected repository commit"),
