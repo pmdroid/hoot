@@ -1385,6 +1385,30 @@ async fn github_app_installation_and_admin_oauth_share_repository_tools(db: PgPo
     ).await;
     assert_eq!(status, StatusCode::OK, "{saved}");
 
+    let (status, listed, _) = call(
+        &p.app,
+        &admin,
+        Method::POST,
+        "/api/apps/setup/github_code_app/repositories",
+        Some(json!({"page":1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(
+        listed["repositories"],
+        json!(["owner/repo", "owner/blocked"])
+    );
+    let member = auth::test_headers(&p.app, "U2").await;
+    let (status, _, _) = call(
+        &p.app,
+        &member,
+        Method::POST,
+        "/api/apps/setup/github_code_app/repositories",
+        Some(json!({"page":1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
     let callback = crate::broker::oauth::redirect_uri(&p.app.config.public_url, oauth);
     let (status, connect, _) = call(
         &p.app,
@@ -1451,6 +1475,16 @@ async fn github_app_installation_and_admin_oauth_share_repository_tools(db: PgPo
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{selected}");
+    let (status, policy, _) = call(
+        &p.app,
+        &admin,
+        Method::GET,
+        "/api/channels/C1/github-cache",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{policy}");
+    assert_eq!(policy, selected);
 
     for (index, provider, commit) in [(1, app, "a"), (2, oauth, "b")] {
         p.providers.choices.lock().unwrap().extend([

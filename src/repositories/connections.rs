@@ -24,18 +24,8 @@ pub(crate) async fn connections(app: &App, job: &Job) -> Option<Connections> {
     let mut providers = Vec::new();
     let bundled = broker::Registry::bundled();
     for declaration in bundled.declarations() {
-        if let Some(source) = &declaration.repository
-            && let Ok(Some(stamp)) =
-                stamp(app, &declaration.plugin, broker::SHARED, oauth(declaration)).await
-        {
-            providers.push(Provider {
-                id: declaration.plugin.clone(),
-                connection: broker::SHARED.into(),
-                stamp,
-                source: source.clone(),
-                installed: None,
-                oauth: oauth(declaration),
-            });
+        if let Ok(Some(provider)) = bundled_provider(app, declaration).await {
+            providers.push(provider);
         }
     }
     if !job.pinned_grants().is_empty()
@@ -114,6 +104,25 @@ impl Connections {
     }
 }
 
+pub(super) async fn bundled_provider(
+    app: &App,
+    declaration: &broker::manifest::Declaration,
+) -> sqlx::Result<Option<Provider>> {
+    let Some(source) = &declaration.repository else {
+        return Ok(None);
+    };
+    let oauth = oauth(declaration);
+    let stamp = stamp(app, &declaration.plugin, broker::SHARED, oauth).await?;
+    Ok(stamp.map(|stamp| Provider {
+        id: declaration.plugin.clone(),
+        connection: broker::SHARED.into(),
+        stamp,
+        source: source.clone(),
+        installed: None,
+        oauth,
+    }))
+}
+
 fn oauth(declaration: &broker::manifest::Declaration) -> bool {
     matches!(
         declaration.credential,
@@ -158,11 +167,12 @@ impl Provider {
     pub(super) fn broker(
         &self,
         app: &App,
-        job: &Job,
-        setting: &channels::repositories::Setting,
+        channel: Option<(&Job, &channels::repositories::Setting)>,
     ) -> broker::Broker {
         let broker = match &self.installed {
-            Some(installed) => installed.broker(app, &self.id, Some((job, Access::Read))),
+            Some(installed) => {
+                installed.broker(app, &self.id, channel.map(|(job, _)| (job, Access::Read)))
+            }
             None => broker::Broker::new(
                 broker::Registry::bundled(),
                 Arc::new(settings::grants::PgStore(app.clone())),
@@ -176,9 +186,8 @@ impl Provider {
         };
         broker.guarded(Guard {
             app: app.clone(),
-            job: job.clone(),
+            channel: channel.map(|(job, setting)| (job.clone(), setting.clone())),
             provider: self.clone(),
-            setting: setting.clone(),
         })
     }
 
@@ -189,25 +198,31 @@ impl Provider {
 
 struct Guard {
     app: App,
-    job: Job,
+    channel: Option<(Job, channels::repositories::Setting)>,
     provider: Provider,
-    setting: channels::repositories::Setting,
 }
 
 #[async_trait::async_trait]
 impl broker::Guard for Guard {
     async fn check(&self) -> Result<()> {
-        let (app, job, provider) = (&self.app, &self.job, &self.provider);
-        worker::authorized(app, job, &[Operation::ModelInput])
-            .await
-            .map_err(|_| super::Unavailable::Scope)?;
-        let live = channels::repositories::offered(app, job).await;
+        let (app, provider) = (&self.app, &self.provider);
+        if let Some((job, setting)) = &self.channel {
+            worker::authorized(app, job, &[Operation::ModelInput])
+                .await
+                .map_err(|_| super::Unavailable::Scope)?;
+            let live = channels::repositories::offered(app, job).await;
+            if live.as_ref() != Some(setting) {
+                return Err(super::Unavailable::Scope.into());
+            }
+        }
         let credential = stamp(app, &provider.id, &provider.connection, provider.oauth).await?;
-        if live.as_ref() != Some(&self.setting) || credential.as_ref() != Some(&provider.stamp) {
+        if credential.as_ref() != Some(&provider.stamp) {
             return Err(super::Unavailable::Scope.into());
         }
         self.check_origin(&provider.source.origin).await?;
-        if let Some(origin) = &provider.source.redirect_origin {
+        if self.channel.is_some()
+            && let Some(origin) = &provider.source.redirect_origin
+        {
             self.check_origin(origin).await?;
         }
         Ok(())
@@ -220,13 +235,17 @@ impl broker::Guard for Guard {
 
 impl Guard {
     async fn check_origin(&self, origin: &str) -> Result<()> {
-        let (app, job) = (&self.app, &self.job);
-        if channels::network_allowed(app, &job.team_id, job.generation, &job.channel, origin)
-            .await?
-        {
+        let app = &self.app;
+        if let Some((job, _)) = &self.channel {
+            if channels::network_allowed(app, &job.team_id, job.generation, &job.channel, origin)
+                .await?
+            {
+                return Ok(());
+            }
+            let _ = channels::audit_network_denied(app, job, "destination_restricted").await;
+        } else if channels::workspace_network_allowed(app, origin).await? {
             return Ok(());
         }
-        let _ = channels::audit_network_denied(app, job, "destination_restricted").await;
         Err(super::Unavailable::Network.into())
     }
 }

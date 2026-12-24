@@ -74,6 +74,7 @@ pub fn routes() -> Router<App> {
         .route("/api/apps/setup", get(describe))
         .route("/api/apps/setup/{plugin}", get(describe_plugin))
         .route("/api/apps/setup/{plugin}/options", post(options))
+        .route("/api/apps/setup/{plugin}/repositories", post(repositories))
         .route(
             "/api/apps/setup/{plugin}/mcp-skills/list",
             post(mcp_skills::list),
@@ -227,6 +228,32 @@ async fn describe_plugin(
             .describe_plugin(&plugin, &connection)
             .await?,
     ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowseRepositories {
+    page: u32,
+}
+
+async fn repositories(
+    State(app): State<App>,
+    Path(plugin): Path<String>,
+    headers: HeaderMap,
+    body: Body<BrowseRepositories>,
+) -> Result<Json<crate::repositories::RepositoryPage>, ApiError> {
+    use store::Store;
+    let session = auth::require(&app, &headers, true).await?;
+    let request = parse(body)?;
+    if request.page == 0 {
+        return Err(ApiError::bad("Enter a positive repository page number."));
+    }
+    if !store::Pg(app.clone()).allow_read(&who(&session)).await? {
+        return Err(Error::Limited.into());
+    }
+    let page = crate::repositories::browse(&app, &plugin, request.page).await?;
+    auth::require_read(&app, &headers).await?;
+    Ok(Json(page))
 }
 
 #[derive(Deserialize)]

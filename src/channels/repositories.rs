@@ -81,6 +81,16 @@ fn selected(repositories: Vec<String>) -> Result<Vec<String>, ApiError> {
     Ok(names)
 }
 
+pub(super) async fn get(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(channel): Path<String>,
+) -> Result<Json<Setting>, ApiError> {
+    let session = auth::require_read(&app, &headers).await?;
+    authorized_row(&app, &session.actor, &channel).await?;
+    Ok(Json(state(&app, &channel).await?))
+}
+
 pub(super) async fn save(
     State(app): State<App>,
     headers: HeaderMap,

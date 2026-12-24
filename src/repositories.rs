@@ -277,7 +277,7 @@ pub(crate) async fn run(
         Ok(entry) => entry,
         Err(reason) => return reason.result(),
     };
-    let broker = provider.broker(app, job, &connections.setting);
+    let broker = provider.broker(app, Some((job, &connections.setting)));
     let mut result = entry
         .read(&broker, provider, &repo.name, query, read_deadline(job))
         .await
@@ -306,53 +306,117 @@ pub(crate) async fn list(
     let Some(provider) = connections.provider(args.provider.as_deref(), true) else {
         return Unavailable::Source.result();
     };
-    let broker = provider.broker(app, job, &connections.setting);
+    let broker = provider.broker(app, Some((job, &connections.setting)));
     let page = args.page.unwrap_or(1);
-    let result = tokio::time::timeout_at(read_deadline(job), async {
-        let listing = provider
-            .source
-            .listing
-            .as_ref()
-            .ok_or(Unavailable::Source)?;
-        let response = broker
-            .repository_listing(
-                &provider.id,
-                provider.connection(),
-                page,
-                REPOSITORIES_PER_PAGE,
-            )
-            .await
-            .map_err(Unavailable::from_broker)?;
-        let response = provider_response(response)?;
-        if response.status() != StatusCode::OK {
-            return Err(Unavailable::Provider);
+    let result =
+        tokio::time::timeout_at(read_deadline(job), repository_page(&broker, provider, page)).await;
+    let mut result = match result.unwrap_or(Err(Unavailable::Timeout)) {
+        Ok(page) => {
+            let repositories: Vec<_> = page
+                .repositories
+                .into_iter()
+                .filter(|name| connections.setting.assignment(name).is_some())
+                .collect();
+            json!({"status":"ready","repositories":repositories,"next_page":page.next_page})
         }
-        let bytes = body(response, 512 * 1024, Unavailable::Size).await?;
-        let value = serde_json::from_slice(&bytes).map_err(|_| Unavailable::Provider)?;
-        let items = listing.items(&value).ok_or(Unavailable::Provider)?;
-        let mut seen = std::collections::BTreeSet::new();
-        let repositories: Vec<_> = items
-            .iter()
-            .take(REPOSITORIES_PER_PAGE)
-            .filter_map(|item| item.pointer(&listing.name_pointer)?.as_str())
-            .filter_map(|name| connections.setting.assignment(name).map(|repo| repo.name))
-            .filter(|name| seen.insert(name.clone()))
-            .collect();
-        broker
-            .verify_repository()
-            .await
-            .map_err(Unavailable::from_broker)?;
-        let next = (items.len() >= REPOSITORIES_PER_PAGE)
-            .then(|| page.checked_add(1))
-            .flatten();
-        Ok(json!({"status":"ready","repositories":repositories,"next_page":next}))
-    })
-    .await;
-    let mut result = result
-        .unwrap_or(Err(Unavailable::Timeout))
-        .unwrap_or_else(Unavailable::result);
+        Err(reason) => reason.result(),
+    };
     result["provider"] = json!(provider.id);
     result
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct RepositoryPage {
+    repositories: Vec<String>,
+    next_page: Option<u32>,
+}
+
+pub(crate) async fn browse(
+    app: &App,
+    plugin: &str,
+    page: u32,
+) -> Result<RepositoryPage, crate::ApiError> {
+    use crate::ApiError;
+    let registry = broker::Registry::bundled();
+    let declaration = registry
+        .get(plugin)
+        .map_err(|_| ApiError::bad("Unknown repository provider."))?;
+    let provider = connections::bundled_provider(app, declaration)
+        .await?
+        .filter(|provider| provider.source.listing.is_some())
+        .ok_or_else(|| {
+            ApiError::bad("Connect this repository provider to browse its repositories.")
+        })?;
+    let broker = provider.broker(app, None);
+    match tokio::time::timeout(DEADLINE, repository_page(&broker, &provider, page))
+        .await
+        .unwrap_or(Err(Unavailable::Timeout))
+    {
+        Ok(page) => Ok(page),
+        Err(Unavailable::Network) => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Workspace network rules block access to this repository provider.",
+        )),
+        Err(Unavailable::Scope) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "The repository connection changed. Reload its settings.",
+        )),
+        Err(Unavailable::RateLimited) => Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "The repository provider is rate limited. Try again shortly.",
+        )),
+        Err(_) => Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "Hoot could not list repositories through this connection.",
+        )),
+    }
+}
+
+async fn repository_page(
+    broker: &broker::Broker,
+    provider: &Provider,
+    page: u32,
+) -> Result<RepositoryPage, Unavailable> {
+    let listing = provider
+        .source
+        .listing
+        .as_ref()
+        .ok_or(Unavailable::Source)?;
+    let response = broker
+        .repository_listing(
+            &provider.id,
+            provider.connection(),
+            page,
+            REPOSITORIES_PER_PAGE,
+        )
+        .await
+        .map_err(Unavailable::from_broker)?;
+    let response = provider_response(response)?;
+    if response.status() != StatusCode::OK {
+        return Err(Unavailable::Provider);
+    }
+    let bytes = body(response, 512 * 1024, Unavailable::Size).await?;
+    let value = serde_json::from_slice(&bytes).map_err(|_| Unavailable::Provider)?;
+    let items = listing.items(&value).ok_or(Unavailable::Provider)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let repositories = items
+        .iter()
+        .take(REPOSITORIES_PER_PAGE)
+        .filter_map(|item| item.pointer(&listing.name_pointer)?.as_str())
+        .filter(|name| valid_repository(name))
+        .map(str::to_ascii_lowercase)
+        .filter(|name| seen.insert(name.clone()))
+        .collect();
+    broker
+        .verify_repository()
+        .await
+        .map_err(Unavailable::from_broker)?;
+    Ok(RepositoryPage {
+        repositories,
+        next_page: (items.len() >= REPOSITORIES_PER_PAGE)
+            .then(|| page.checked_add(1))
+            .flatten(),
+    })
 }
 
 impl Entry {

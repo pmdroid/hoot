@@ -50,7 +50,10 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/channels/{id}/participation", post(update_behavior))
         .route("/api/channels/{id}/locks", post(update_behavior))
         .route("/api/channels/{id}/access", get(access))
-        .route("/api/channels/{id}/github-cache", post(repositories::save))
+        .route(
+            "/api/channels/{id}/github-cache",
+            get(repositories::get).post(repositories::save),
+        )
         .route("/api/channels/{id}/quick-checks", post(quick_checks::save))
         .route("/api/channels/{id}/mockups", post(mockups::save))
         .route("/api/channels/{id}/image-generation", post(images::save))
@@ -2180,6 +2183,7 @@ fn declared_network_origins(app: &App) -> BTreeSet<String> {
         if let Some(source) = &declaration.repository {
             origins.insert(source.origin.clone());
             origins.extend(source.redirect_origin.clone());
+            origins.extend(declaration.origins.iter().cloned());
         }
         for operation in declaration.operations.values() {
             if let Some(origin) = canonical_network_origin(&operation.origin) {
@@ -2222,6 +2226,24 @@ async fn approved_network_origins(app: &App) -> Result<BTreeSet<String>, sqlx::E
             .filter_map(|origin| canonical_network_origin(origin)),
     );
     Ok(origins)
+}
+
+pub(crate) async fn workspace_network_allowed(
+    app: &App,
+    origin: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM workspace_network_rules WHERE team_id=$1 AND generation=$2
+         ) OR EXISTS (
+             SELECT 1 FROM workspace_network_rules WHERE team_id=$1 AND generation=$2 AND origin=$3
+         )",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(origin)
+    .fetch_one(&app.db)
+    .await
 }
 
 pub(crate) async fn network_allowed(
