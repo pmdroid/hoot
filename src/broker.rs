@@ -30,6 +30,7 @@ pub(crate) mod oauth;
 pub(crate) mod personal_oauth;
 pub(crate) mod policy;
 pub(crate) mod principal;
+pub(crate) mod repository;
 pub(crate) mod scoped;
 pub(crate) mod store;
 

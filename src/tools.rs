@@ -26,6 +26,65 @@ macro_rules! args {
     }
 }
 args!(Empty {});
+args!(RepoList {
+    #[schemars(length(min = 1, max = 48))]
+    provider: Option<String>,
+    #[schemars(range(min = 1))]
+    page: Option<u32>
+});
+args!(RepoClone {
+    #[schemars(length(min = 3, max = 140))]
+    repository: String,
+    #[schemars(length(min = 1, max = 48))]
+    provider: Option<String>
+});
+args!(RepoSearch {
+    #[schemars(length(min = 3, max = 140))]
+    repository: String,
+    #[schemars(length(min = 1, max = 48))]
+    provider: Option<String>,
+    #[schemars(length(min = 1, max = 160))]
+    pattern: String,
+    #[serde(default = "default_regex")]
+    regex: bool,
+    #[schemars(length(min = 1, max = 384))]
+    path_prefix: Option<String>,
+    #[schemars(length(min = 1, max = 160))]
+    glob: Option<String>
+});
+args!(RepoFindFiles {
+    #[schemars(length(min = 3, max = 140))]
+    repository: String,
+    #[schemars(length(min = 1, max = 48))]
+    provider: Option<String>,
+    #[schemars(length(min = 1, max = 384))]
+    path: Option<String>,
+    #[schemars(length(min = 1, max = 160))]
+    glob: Option<String>,
+    #[schemars(length(min = 1, max = 384))]
+    after_path: Option<String>
+});
+args!(RepoFile {
+    #[schemars(length(min = 3, max = 140))]
+    repository: String,
+    #[schemars(length(min = 1, max = 48))]
+    provider: Option<String>,
+    #[schemars(length(min = 1, max = 384))]
+    path: String,
+    #[serde(default = "first_line")]
+    #[schemars(range(min = 1, max = 131072))]
+    start_line: u32,
+    #[schemars(range(min = 1, max = 131072))]
+    end_line: Option<u32>
+});
+
+fn default_regex() -> bool {
+    true
+}
+
+fn first_line() -> u32 {
+    1
+}
 args!(Schedule {
     /// Seconds after approval, from 1 to 2592000. Omit for absolute time.
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -412,6 +471,11 @@ pub enum Action {
     /// A Linear issue the requester's own linked account creates and
     /// delegates to Paws in the administrator-configured destination.
     Handoff(Handoff),
+    RepoList(RepoList),
+    RepoClone(RepoClone),
+    RepoSearch(RepoSearch),
+    RepoFindFiles(RepoFindFiles),
+    RepoFile(RepoFile),
 }
 impl Action {
     pub fn provider(&self) -> &'static str {
@@ -437,6 +501,11 @@ impl Action {
             Self::Plugin(_) => "plugin",
             Self::Native(_) => "native_mcp",
             Self::Handoff(_) => "linear_handoff",
+            Self::RepoList(_)
+            | Self::RepoClone(_)
+            | Self::RepoSearch(_)
+            | Self::RepoFindFiles(_)
+            | Self::RepoFile(_) => "repository_cache",
         }
     }
     pub fn preview(&self) -> bool {
@@ -492,6 +561,36 @@ impl Action {
             Self::Plugin(i) => i.valid(),
             Self::Native(w) => w.valid(),
             Self::Handoff(h) => h.valid(),
+            Self::RepoList(a) => {
+                crate::repositories::valid_provider(a.provider.as_deref()) && a.page != Some(0)
+            }
+            Self::RepoClone(a) => {
+                crate::repositories::valid_target(&a.repository, a.provider.as_deref())
+            }
+            Self::RepoSearch(s) => {
+                crate::repositories::valid_target(&s.repository, s.provider.as_deref())
+                    && !s.pattern.trim().is_empty()
+                    && s.pattern.len() <= 160
+                    && !s.pattern.chars().any(char::is_control)
+                    && crate::repositories::valid_filter(
+                        s.path_prefix.as_deref(),
+                        s.glob.as_deref(),
+                    )
+            }
+            Self::RepoFindFiles(f) => {
+                crate::repositories::valid_target(&f.repository, f.provider.as_deref())
+                    && crate::repositories::valid_filter(f.path.as_deref(), f.glob.as_deref())
+                    && f.after_path
+                        .as_deref()
+                        .is_none_or(crate::repositories::valid_path)
+            }
+            Self::RepoFile(f) => {
+                crate::repositories::valid_target(&f.repository, f.provider.as_deref())
+                    && crate::repositories::valid_path(&f.path)
+                    && (1..=131072).contains(&f.start_line)
+                    && f.end_line
+                        .is_none_or(|end| (f.start_line..=131072).contains(&end))
+            }
         }
     }
 }

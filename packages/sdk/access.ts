@@ -472,6 +472,16 @@ export const credential = {
 
 export type Credential = ReturnType<(typeof credential)[keyof typeof credential]>;
 
+export interface RepositorySource {
+  origin: string;
+  revisionRoute: string;
+  archiveRoute: string;
+  revisionPointer?: string;
+  revisionAccept?: string;
+  redirectOrigin?: string;
+  listing?: { route: string; itemsPointer?: string; namePointer: string };
+}
+
 export interface AccessDeclaration<
   Ops extends Record<string, Operation> = Record<string, Operation>,
 > {
@@ -480,6 +490,7 @@ export interface AccessDeclaration<
   /** One administrator-supplied HTTPS origin, shared by the fixed HTTP operations. */
   destination?: { label: string };
   credential: Credential;
+  repository?: RepositorySource;
   operations: Ops;
   /** Required public setup fields bound by the host to same-named path segments. */
   routeFields?: string[];
@@ -513,6 +524,7 @@ const ACCESS_KEYS = [
   "connection",
   "routeFields",
   "noteLinks",
+  "repository",
 ];
 
 /** Declare a plugin's network access. Every operation must use a listed origin. */
@@ -702,10 +714,78 @@ export function defineAccess<const Ops extends Record<string, Operation>>(
       checkExchangeExtra(c.exchange_body, extra);
     }
   }
+  if (declaration.repository !== undefined)
+    checkRepository(declaration.repository, declaration, origins);
   const exchange =
     declaration.credential.kind === "private_key" ? declaration.credential.exchange : null;
   if (exchange && !origins.includes(exchange.origin)) fail("exchange origin is not listed");
   return Object.freeze({ version: ACCESS_VERSION, ...declaration, origins: [...origins] });
+}
+
+function checkRepository(
+  repository: RepositorySource,
+  declaration: AccessDeclaration,
+  origins: string[],
+) {
+  const fields = (route: string) => {
+    if (
+      typeof route !== "string" ||
+      route.length > 256 ||
+      !/^\/(?:[a-zA-Z0-9_.~-]+|\{[a-z][a-z0-9_]*\})(?:\/(?:[a-zA-Z0-9_.~-]+|\{[a-z][a-z0-9_]*\}))*$/.test(
+        route,
+      ) ||
+      route.split("/").some((part) => part === "." || part === "..")
+    )
+      fail("repository route");
+    return (route.match(/\{[a-z][a-z0-9_]*\}/g) ?? []).sort().join(",");
+  };
+  if (
+    !object(repository) ||
+    Object.keys(repository).some(
+      (key) =>
+        ![
+          "origin",
+          "revisionRoute",
+          "archiveRoute",
+          "revisionPointer",
+          "revisionAccept",
+          "redirectOrigin",
+          "listing",
+        ].includes(key),
+    ) ||
+    declaration.destination ||
+    !(
+      declaration.credential.kind === "api_key" ||
+      (declaration.credential.kind === "private_key" && declaration.credential.exchange) ||
+      (declaration.credential.kind === "oauth2" &&
+        !declaration.credential.resource &&
+        !declaration.credential.write_scopes.length &&
+        !("allow_write_without_scope" in declaration.credential))
+    ) ||
+    !origins.includes(repository.origin) ||
+    (repository.redirectOrigin !== undefined && !origins.includes(repository.redirectOrigin)) ||
+    fields(repository.revisionRoute) !== "{owner},{repo}" ||
+    fields(repository.archiveRoute) !== "{owner},{repo},{revision}" ||
+    (repository.revisionPointer !== undefined &&
+      (typeof repository.revisionPointer !== "string" ||
+        !/^\/[a-zA-Z0-9/_~-]{0,99}$/.test(repository.revisionPointer))) ||
+    (repository.revisionAccept !== undefined &&
+      (typeof repository.revisionAccept !== "string" ||
+        !/^application\/[a-zA-Z0-9/+._-]{0,68}$/.test(repository.revisionAccept)))
+  )
+    fail("repository source");
+  const listing = repository.listing;
+  const pointer = (value: unknown) =>
+    typeof value === "string" && /^\/[a-zA-Z0-9/_~-]{0,99}$/.test(value);
+  if (
+    listing !== undefined &&
+    (!object(listing) ||
+      Object.keys(listing).some((key) => !["route", "itemsPointer", "namePointer"].includes(key)) ||
+      fields(listing.route) !== "" ||
+      !pointer(listing.namePointer) ||
+      (listing.itemsPointer !== undefined && !pointer(listing.itemsPointer)))
+  )
+    fail("repository listing");
 }
 
 export type AccessManifest = ReturnType<typeof defineAccess>;

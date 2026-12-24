@@ -1,1 +1,6 @@
-{}
+{
+  "ui/src/AppSetup.tsx": 2,
+  "ui/src/Connections.tsx": 8,
+  "ui/src/InstallApps.tsx": 2,
+  "ui/src/githubCode.ts": 5
+}

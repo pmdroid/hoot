@@ -134,6 +134,7 @@ struct Credentials {
     secret: Option<Zeroizing<String>>,
     resource: Option<String>,
     binding: Option<String>,
+    repository_binding: Option<String>,
 }
 
 impl Credentials {
@@ -147,7 +148,7 @@ impl Credentials {
 
     // Bind the single-use state to the reviewed destination across replicas.
     fn state(&self, nonce: &str) -> String {
-        if let Some(binding) = &self.binding {
+        if let Some(binding) = self.repository_binding.as_ref().or(self.binding.as_ref()) {
             return format!(
                 "{nonce}.{}",
                 state_digest(&format!(
@@ -174,11 +175,22 @@ async fn secrets(
     spec: &Client<'_>,
 ) -> Result<Credentials> {
     let plugin = &declaration.plugin;
-    let fields = broker
-        .store()?
-        .fields(plugin, connection)
-        .await?
-        .context("configure the OAuth client first")?;
+    let store = broker.store()?;
+    let (fields, repository_binding) = if declaration.repository.is_some() {
+        let (fields, binding) = store
+            .oauth_client(plugin, connection)
+            .await?
+            .context("configure the OAuth client first")?;
+        (fields, Some(binding))
+    } else {
+        (
+            store
+                .fields(plugin, connection)
+                .await?
+                .context("configure the OAuth client first")?,
+            None,
+        )
+    };
     let binding = if fields.contains_key("registration_binding") {
         let runtime = broker
             .runtime
@@ -209,6 +221,7 @@ async fn secrets(
     };
     Ok(Credentials {
         binding,
+        repository_binding,
         id: text(&fields, "client_id")?.to_owned(),
         secret: if spec.public_client {
             None
@@ -312,10 +325,16 @@ pub(crate) async fn finish(
     );
     let data = broker.token(spec.token_url, &form, None).await?;
     let token = Token::parse(&data, pending.writes, None, credentials.resource)?;
-    broker
-        .store()?
-        .save_grant(plugin, &pending.connection, &token.encode()?)
-        .await
+    let store = broker.store()?;
+    let value = token.encode()?;
+    match credentials.repository_binding.as_deref() {
+        Some(binding) => {
+            store
+                .save_checked_grant(plugin, &pending.connection, &value, Some(binding))
+                .await
+        }
+        None => store.save_grant(plugin, &pending.connection, &value).await,
+    }
 }
 
 /// The Authorization header for a request, refreshing near expiry.
@@ -353,6 +372,11 @@ pub(super) async fn authorization(
         credentials.resource.as_deref() == expected,
         "OAuth settings changed"
     );
+    if declaration.repository.is_some() {
+        broker
+            .check_target(&super::manifest::endpoint(spec.token_url)?)
+            .await?;
+    }
     let lock = broker.store()?.lock_grant(plugin, connection).await?;
     let current = Token::decode(lock.current().context("connection has no grant")?)?;
     ensure!(

@@ -235,7 +235,9 @@ export function defineTools<const Operation extends string, const Name extends s
     !Array.isArray(tools) ||
     tools.length > LIMITS.tools ||
     (tools.length === 0 &&
-      (operations.size > 0 || instructions !== undefined || writeInstructions !== undefined)) ||
+      ([...operations].some((operation) => !operation.startsWith("setup_")) ||
+        instructions !== undefined ||
+        writeInstructions !== undefined)) ||
     (tools.length > 0 && operations.size === 0)
   )
     fail(`${id} tool list`);
@@ -416,6 +418,12 @@ function canonical(value: unknown): unknown {
     return out;
   }
   return value;
+}
+
+export function defineRepositoryTools<const Operation extends string>(
+  options: Omit<ProviderOptions<Operation>, "tools">,
+): ProviderTools & { readonly skills: readonly [] } {
+  return Object.freeze({ ...defineTools({ ...options, tools: [] }), skills: [] as const });
 }
 
 /**

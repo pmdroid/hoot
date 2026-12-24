@@ -171,7 +171,9 @@ impl Shape {
             Value::Object(fields) => {
                 for (key, value) in fields {
                     partial |= MORE.contains(&key.as_str()) && value == &Value::Bool(true);
-                    partial |= key == "next_cursor" && value.is_string();
+                    partial |= matches!(key.as_str(), "next_cursor" | "next_after_path")
+                        && value.is_string();
+                    partial |= key == "next_page" && value.is_u64();
                     match value {
                         Value::Array(items) => lists.push(items.len()),
                         Value::Object(inner) => {
@@ -465,6 +467,12 @@ mod tests {
                 true,
             ),
             (json!({"issues": [1], "more": true}), Some(1), true),
+            (
+                json!({"entries":[1],"next_after_path":"src/main.rs"}),
+                Some(1),
+                true,
+            ),
+            (json!({"repositories":[],"next_page":2}), Some(0), true),
             (
                 json!({"projects": {"nodes": [], "pageInfo": {"hasNextPage": false}}}),
                 Some(0),

@@ -60,6 +60,16 @@ pub(crate) trait Store: Send + Sync {
     /// Admin-configured credential fields for a plugin connection.
     async fn settings(&self, plugin: &str, connection: &str) -> Result<serde_json::Value>;
     async fn fields(&self, plugin: &str, connection: &str) -> Result<Option<Fields>>;
+    async fn oauth_client(
+        &self,
+        plugin: &str,
+        connection: &str,
+    ) -> Result<Option<(Fields, String)>> {
+        Ok(self
+            .fields(plugin, connection)
+            .await?
+            .map(|fields| (fields, String::new())))
+    }
     async fn put_state(&self, digest: &str, pending: Pending) -> Result<()>;
     /// Atomically remove and return an unexpired state minted for `plugin`
     /// and `session`. A state is never returned twice.
@@ -71,7 +81,17 @@ pub(crate) trait Store: Send + Sync {
         now: i64,
     ) -> Result<Option<Pending>>;
     async fn grant(&self, plugin: &str, connection: &str) -> Result<Option<Zeroizing<String>>>;
-    async fn save_grant(&self, plugin: &str, connection: &str, value: &str) -> Result<()>;
+    async fn save_grant(&self, plugin: &str, connection: &str, value: &str) -> Result<()> {
+        self.save_checked_grant(plugin, connection, value, None)
+            .await
+    }
+    async fn save_checked_grant(
+        &self,
+        plugin: &str,
+        connection: &str,
+        value: &str,
+        binding: Option<&str>,
+    ) -> Result<()>;
     /// Lock the grant row. Other lockers wait until this one is released.
     async fn lock_grant(&self, plugin: &str, connection: &str) -> Result<Box<dyn GrantLock>>;
     /// Record a write before sending it. Fails if the receipt already exists,
@@ -189,7 +209,13 @@ pub(crate) mod memory {
                 .clone()
                 .map(Zeroizing::new))
         }
-        async fn save_grant(&self, plugin: &str, connection: &str, value: &str) -> Result<()> {
+        async fn save_checked_grant(
+            &self,
+            plugin: &str,
+            connection: &str,
+            value: &str,
+            _binding: Option<&str>,
+        ) -> Result<()> {
             *self.slot(plugin, connection).lock().await = Some(value.into());
             Ok(())
         }
