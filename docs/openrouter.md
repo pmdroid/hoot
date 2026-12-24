@@ -61,7 +61,7 @@ For tool-enabled questions Hoot asks the selected model to choose Quick, Investi
 
 | Effort | Calls | Seconds | Model requests | Serialized request |
 | --- | ---: | ---: | ---: | ---: |
-| Quick | 10 | 60 | 11 | 192 KiB |
+| Quick | 20 | 60 | 21 | 192 KiB |
 | Investigation | 25 | 180 | 26 | 256 KiB |
 | Deep dive | 50 | 480 | 51 | 512 KiB |
 

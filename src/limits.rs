@@ -134,7 +134,7 @@ impl Policy {
         };
         let policy = Self {
             profiles: [
-                profile("HOOT_EFFORT_QUICK", [10, 60, 196608, 1800])?,
+                profile("HOOT_EFFORT_QUICK", [20, 60, 196608, 1800])?,
                 profile("HOOT_EFFORT_INVESTIGATION", [25, 180, 262144, 1800])?,
                 profile("HOOT_EFFORT_DEEP", [50, 480, 524288, 5000])?,
             ],
@@ -341,7 +341,7 @@ mod tests {
         );
         assert_eq!(raised.chat_timeout, Duration::from_secs(45));
         for (text, calls, seconds) in [
-            ("hello", 10, 60),
+            ("hello", 20, 60),
             ("investigation", 25, 180),
             ("deep dive", 50, 480),
         ] {
