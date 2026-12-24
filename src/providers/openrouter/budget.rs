@@ -1423,7 +1423,7 @@ fn opening(model: &str, question: &str) -> Value {
     let mut body = routing();
     body["model"] = json!(model);
     body["messages"] = json!([
-        {"role":"system","content":INSTRUCTIONS},
+        {"role":"system","content":format!("{SLACK_VOICE}\\n\\n{INSTRUCTIONS}")},
         {"role":"user","content":question}
     ]);
     body

@@ -412,7 +412,10 @@ async fn investigate_with_context(
         return Ok(explain(job, Gap::Size, None));
     }
     if !job.scheduled && initial.missing && !queue::history::project::direct(&job.text) {
-        return Ok(Read::notice("I couldn't read the original Slack post. Could you paste the alert or share the incident time window?".into()));
+        return Ok(Read::notice(
+            "I can't see the original post. Can you paste the alert or tell me when it happened?"
+                .into(),
+        ));
     }
     let mock_requested = crate::visuals::page_requested(&job.text)
         && !job.scheduled
@@ -869,9 +872,7 @@ async fn read_with_limits(
                     "Smart mode needs clarification"
                 );
                 acknowledge_message(app, job).await;
-                return Ok(Read::notice(
-                    "Would you like me to take action on that? If so, what should I do?".into(),
-                ));
+                return Ok(Read::notice("Want me to take this one?".into()));
             }
             Ok(Ok(Engagement::Answer)) => {
                 if follow_up(job) {

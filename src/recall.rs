@@ -3,6 +3,10 @@ use crate::{App, Job, notes};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+// Room for the built-in Slack and tool instructions, reviewed provider notes
+// and both workspace and channel guidance. Small windows scale all three targets.
+pub(crate) const DEFAULT_SYSTEM_TOKENS: usize = 8192;
+
 #[derive(Clone, Copy)]
 pub(crate) struct Targets {
     pub system: usize,
@@ -20,9 +24,7 @@ fn env(name: &str, default: usize) -> usize {
 
 impl Targets {
     pub(crate) fn for_model(context: usize, reserved: usize) -> Self {
-        // The built-in instructions take about 2,000 tokens, so the default
-        // leaves room for provider notes and workspace and channel guidance.
-        let system = env("HOOT_CONTEXT_SYSTEM_TOKENS", 4096);
+        let system = env("HOOT_CONTEXT_SYSTEM_TOKENS", DEFAULT_SYSTEM_TOKENS);
         let memory = env("HOOT_CONTEXT_MEMORY_TOKENS", 4096);
         let history = env("HOOT_CONTEXT_HISTORY_TOKENS", 8192);
         let total = system + memory + history;

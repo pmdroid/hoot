@@ -978,7 +978,7 @@ impl Slack for Client {
     }
 
     async fn invite(&self, channel: &str, url: &str) -> Result<()> {
-        let body = json!({"channel":channel,"text":format!("Thanks for inviting Hoot! A Hoot admin can <{url}|set up this channel>. I’ll wait for approval before answering questions."),"unfurl_links":false,"unfurl_media":false});
+        let body = json!({"channel":channel,"text":format!("Hi, I'm Hoot. A Hoot admin can <{url}|set up this channel>. I'll stay quiet until then."),"unfurl_links":false,"unfurl_media":false});
         let req = self
             .http
             .post(format!("{}/chat.postMessage", self.api()))

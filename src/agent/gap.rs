@@ -52,7 +52,7 @@ impl Gap {
         match self {
             Self::Context => (
                 "missing_context",
-                "Which service or incident should I check, and for what time period?",
+                "Which service should I check, and when did you see the problem?",
             ),
             Self::Arguments => (
                 "invalid_arguments",
@@ -60,11 +60,11 @@ impl Gap {
             ),
             Self::Memory => (
                 "memory_arguments",
-                "I couldn't complete the memory change. To try again, ask me to save it again.",
+                "I couldn't complete the memory change. I didn't save this edit.",
             ),
             Self::Repeated => (
                 "repeated_call",
-                "I stopped a duplicate request. Please specify which check is still needed.",
+                "I stopped a duplicate request. Which check do you still need?",
             ),
             Self::Renderer => ("renderer_failed", crate::visuals::RENDER_FAILED),
             Self::Mockups => ("mockups_off", crate::visuals::MOCKUPS_OFF),
@@ -80,11 +80,11 @@ impl Gap {
             ),
             Self::Calls => (
                 "call_limit",
-                "I reached the tool call limit. Ask about one remaining check.",
+                "I hit the tool call limit. Which check should I try next?",
             ),
             Self::Size => (
                 "context_limit",
-                "The investigation exceeded the text limit. Try a smaller request.",
+                "I hit the text limit. Try one part of the question at a time.",
             ),
             Self::Incomplete => (
                 "incomplete_reply",
@@ -96,7 +96,7 @@ impl Gap {
             ),
             Self::VisualUnfinished => (
                 "visual_unfinished",
-                "The mock was too large to finish. Try a smaller change.",
+                "The mockup was too large to finish. Try one section at a time.",
             ),
             Self::Denied => (
                 "access_denied",
@@ -108,7 +108,7 @@ impl Gap {
             ),
             Self::Empty => (
                 "empty_result",
-                "The lookup returned no matches. Try a different filter or time range.",
+                "I didn't find a match. Try a different filter or time range.",
             ),
             Self::Upstream => (
                 "upstream_unavailable",

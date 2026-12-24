@@ -180,6 +180,10 @@ Hoot does not refresh Slack tokens automatically. If you enable [Slack token rot
 
 ## Reading answers
 
+Hoot gives the result first. Ask "Did the rerun help?" and you might hear "The tests passed this time. The deploy still needs a review." Hoot can play along with a joke, but keeps incident reports and approvals direct.
+
+In Smart mode, "I'm stuck on the checkout build" can get a reply without a mention. If Hoot can read the failed job, it can check the log and point to the failure. "I'm already looking into the build" and "Fixed it, thanks" should get silence. Reporting a problem doesn't ask Hoot to rerun a job or change code.
+
 Hoot formats short headings, bold and italic text, lists, inline code and fenced code for Slack. Ask for a specific issue or pull request link when you need it. Hoot places requested or essential links inline after checking the current investigation’s evidence. It omits routine source lists and explains missing information when it affects the answer. Approval previews keep the exact text of the proposed action.
 
 ## Work in a shared channel

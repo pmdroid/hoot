@@ -1821,9 +1821,9 @@ fn channel_behavior_text_shows_prior_mode_without_showing_instructions() {
 fn mode_scope_text(mode: &str) -> &'static str {
     match mode {
         "mentions" => "Hoot replies only when mentioned.",
-        "smart" => "Hoot selectively triages eligible human messages, always awake.",
+        "smart" => "I'll read eligible messages even without a mention and reply when I can help.",
         "smart_sleeping" => {
-            "Hoot selectively triages until inactivity puts it to sleep; a mention wakes it."
+            "While awake, I'll read eligible messages even without a mention and reply when I can help. Mention me to wake me up."
         }
         "every_conversation" => {
             "Every eligible top-level human message starts a conversation; replies follow active threads."
