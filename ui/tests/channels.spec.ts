@@ -1149,6 +1149,53 @@ test("artifact details stay in the selected channel", async ({ page }) => {
   );
 });
 
+test("an admin opens a debug transcript on demand", async ({ page }) => {
+  let requests = 0;
+  const path = "**/api/channels/C123/activity";
+  await page.route(path, (route) =>
+    route.fulfill({
+      json: {
+        admin: true,
+        groups: [
+          {
+            root: "100.000001",
+            requests: [
+              { id: "one", reference: "first", transcript: true },
+              { id: "two", reference: "second", transcript: false },
+            ],
+          },
+        ],
+      },
+    }),
+  );
+  await page.route(path + "/one/transcript", (route) => {
+    requests++;
+    return route.fulfill({
+      json: {
+        question: "Find my issue",
+        answer: "<img src=x> No issue found.",
+        tools: [{ tool: "ListIssues", outcome: "unavailable", error: "timeout" }],
+        error: "tool_budget",
+      },
+    });
+  });
+  await page.goto("/?channel=C123&tab=activity&test-mode=admin");
+  const view = page.getByRole("button", { name: "View transcript" });
+  await expect(view).toHaveCount(1);
+  expect(requests).toBe(0);
+  await view.click();
+  const transcript = page.getByRole("region", { name: "Debug transcript" });
+  await expect(transcript).toContainText("Find my issue");
+  await expect(transcript).toContainText("ListIssues");
+  await expect(transcript).toContainText("timeout");
+  await expect(transcript).toContainText("tool_budget");
+  await expect(transcript).toContainText("<img src=x> No issue found.");
+  await expect(transcript.locator("img")).toHaveCount(0);
+  await page.getByRole("button", { name: "Hide transcript" }).click();
+  await expect(transcript).toHaveCount(0);
+  expect(requests).toBe(1);
+});
+
 test("a missing history capability has an explanatory state", async ({ page }) => {
   await page.route("**/api/channels/C123/activity", (route) =>
     route.fulfill({ status: 404, json: { error: "Not found." } }),

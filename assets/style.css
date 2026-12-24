@@ -858,6 +858,11 @@ body:has(.app-shell) { padding: 0 }
 .channel-stream-card h2 { font-size: 17px; }
 .channel-stream-card .channel-stream-feed { gap: 8px; }
 .channel-stream-feed > ul { gap: 0; }
+.channel-stream-feed button[aria-expanded] { justify-self: start; margin-top: 6px; }
+.debug-transcript { overflow-wrap: anywhere; }
+.debug-transcript p { white-space: pre-wrap; }
+.debug-transcript ol { padding-left: 24px; }
+.debug-transcript li + li { margin-top: 6px; }
 .channel-stream-feed > ul > .panel {
   border: 0;
   border-top: 1px solid var(--line);
