@@ -280,7 +280,7 @@ async fn smart_clarification_and_short_reply(db: PgPool) -> Result<()> {
         assert!(
             messages.contains("you do it")
                 && messages.contains("Christmas wishes")
-                && messages.contains("Would you like me to take action")
+                && messages.contains("Want me to take this one?")
                 && messages.contains("Hoot")
         );
         prompts.clear();

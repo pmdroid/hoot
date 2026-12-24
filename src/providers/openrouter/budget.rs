@@ -1400,10 +1400,10 @@ fn stop_reason(gap: &str) -> &'static str {
 /// What the closing turn is told about why it is the last one.
 fn closing(gap: &str, failed_reads: &[String], ran: bool) -> String {
     let mut note = if gap == "memory_arguments" {
-        "The optional MEMORY.md change could not be validated and no rejected call ran. Answer the user's substantive request from the question, the conversation and general knowledge where appropriate. Do not invent external facts or completed actions. Do not claim that you changed memory. Hoot will disclose that separately. If the user only requested a memory change, do not pretend it happened.".to_owned()
+        "The optional MEMORY.md change could not be validated and no rejected call ran. Answer the user's substantive request from the question, the conversation and general knowledge where appropriate. Do not invent external facts or completed actions. Do not claim that you changed memory. The app will disclose that separately. If the user only requested a memory change, do not pretend it happened.".to_owned()
     } else {
         let shown = if matches!(gap, "token_limit" | "token_budget" | "deadline") {
-            "Hoot displays this reason separately. Omit budget commentary."
+            "The app displays this reason separately. Omit budget commentary."
         } else {
             "State that reason accurately."
         };
@@ -1423,10 +1423,17 @@ fn opening(model: &str, question: &str) -> Value {
     let mut body = routing();
     body["model"] = json!(model);
     body["messages"] = json!([
-        {"role":"system","content":INSTRUCTIONS},
+        {"role":"system","content":format!("{INSTRUCTIONS}\n{SLACK_VOICE}")},
         {"role":"user","content":question}
     ]);
     body
+}
+
+#[test]
+fn opening_separates_the_instructions_and_voice_with_a_blank_line() {
+    let body = opening("model", "question");
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert_eq!(system, [INSTRUCTIONS.trim_end(), SLACK_VOICE].join("\n\n"));
 }
 
 /// Whether a request forbids new tool calls.

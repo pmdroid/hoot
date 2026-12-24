@@ -339,13 +339,13 @@ pub(crate) async fn stage_run(
 fn thread_behavior_text(quiet: bool, applied: bool) -> &'static str {
     match (quiet, applied) {
         (true, _) => {
-            "This thread only: I’ll reply only when mentioned. To undo, mention Hoot and say `resume` in this thread."
+            "I'll stay quiet in this thread unless you mention me. Say `@Hoot resume` here to bring me back."
         }
         (false, false) => {
-            "This thread only: I’ll follow the channel’s reply mode again. To undo, mention Hoot and say `quiet` in this thread."
+            "I'll follow the channel's reply mode again in this thread. Say `@Hoot quiet` here to pause me."
         }
         (false, true) => {
-            "This thread only: I’m following the channel’s reply mode again. To undo, mention Hoot and say `quiet` in this thread."
+            "I'm back. This thread follows the channel's reply mode again. Say `@Hoot quiet` here to pause me."
         }
     }
 }
@@ -367,12 +367,12 @@ fn thread_settings_name_scope_effect_and_inverse() {
     for applied in [false, true] {
         let quiet = thread_behavior_text(true, applied);
         let resume = thread_behavior_text(false, applied);
-        assert!(quiet.starts_with("This thread only:"));
-        assert!(quiet.contains("only when mentioned"));
-        assert!(quiet.contains("`resume` in this thread"));
-        assert!(resume.starts_with("This thread only:"));
-        assert!(resume.contains("channel’s reply mode"));
-        assert!(resume.contains("`quiet` in this thread"));
+        assert!(quiet.contains("in this thread unless you mention me"));
+        assert!(quiet.contains("`@Hoot resume`"));
+        assert!(resume.contains("thread"));
+        assert!(resume.contains("channel's reply mode"));
+        assert!(resume.contains("`@Hoot quiet`"));
+        assert_eq!(resume.starts_with("I'm back."), applied);
     }
 }
 

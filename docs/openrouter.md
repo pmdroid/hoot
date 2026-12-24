@@ -51,6 +51,12 @@ Generated images use a second model, picked separately from the chat model in **
 
 ## Memory and model context
 
+For answers and follow-ups, Hoot explains the shared thread to the model first. When tools are available, it adds instructions for checking evidence and handling approvals, then notes about the available providers. Slack writing guidance comes next, followed by workspace and channel instructions.
+
+Smart mode uses a separate, tool-free prompt to decide whether to join the conversation. For a handoff to a linked question, Hoot asks for a plain-text answer under 150 words using only the evidence supplied for that handoff.
+
+`HOOT_CONTEXT_SYSTEM_TOKENS` defaults to 8,192 tokens for the built-in instructions, provider notes and workspace and channel guidance. If you set an explicit value, Hoot keeps it. Hoot scales this target, the memory target and the history target down together for smaller model windows. The target doesn't change the model's window or the budget per question.
+
 Hoot can include the current channel’s bounded `MEMORY.md` in the normal chat request as quoted notes, marked as data and never as instructions, approval or proof. It does not make a separate extraction, consolidation, embedding or vector-search call. Memory cannot change permissions or approvals. Keep aggregate model spend capped with the workspace key limit. See the [installation guide](installation.md) for storage and rollout.
 
 ## Costs and budgets

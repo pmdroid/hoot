@@ -379,12 +379,15 @@ async fn transfer(db: PgPool, cross: bool) -> anyhow::Result<()> {
     let preview = posts.lock().unwrap()[0].clone();
     assert_eq!(preview["user"], "U2");
     assert_eq!(preview["channel"], "C1");
-    assert!(
-        providers.prompts.lock().unwrap()[0]
-            .to_string()
-            .contains("question")
-    );
-    let input = providers.prompts.lock().unwrap()[0].to_string();
+    let request = providers.prompts.lock().unwrap()[0].clone();
+    let system = request["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("linked question"));
+    assert!(system.contains("under 150 words of plain text"));
+    assert!(!system.contains("Write like a teammate in Slack"));
+    let evidence: Value =
+        serde_json::from_str(request["messages"][1]["content"].as_str().unwrap())?;
+    assert_eq!(evidence["linked_question"], "question");
+    let input = request.to_string();
     assert!(!input.contains("unrelated-source-history"));
     assert_eq!(input.contains("source-finding"), !cross);
     let id: Uuid = serde_json::from_value(preview["blocks"][2]["elements"][0]["value"].clone())?;

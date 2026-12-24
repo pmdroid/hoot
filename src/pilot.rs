@@ -1402,7 +1402,7 @@ async fn smart_routes_requests_and_clarifies_without_running_a_tool(db: PgPool) 
     assert!(queue::admit(&p.app, &e).await?);
     p.step(Stage::Read).await?;
     let send = p.take(Stage::Send).await?;
-    assert!(send.answer.as_deref().unwrap().contains("take action"));
+    assert_eq!(send.answer.as_deref(), Some("Want me to take this one?"));
     assert!(send.proposal.is_none());
     let prompts = p.providers.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 6);
@@ -1423,11 +1423,12 @@ async fn smart_selects_helpful_turns_before_any_visible_work(db: PgPool) -> Resu
         smart_reply("maybe"),
         batch(&[("slack_set_response_mode", json!({"mode":"mentions"}))]),
         smart_reply("ANSWER"),
-        smart_reply("Looking at checkout."),
+        smart_reply("The checkout test is missing its fixture."),
         smart_reply("SILENT"),
     ]);
-    for n in 1..=3 {
-        let mut e = question(n, "U2", "good morning");
+    let blocker = "Still stuck on the checkout build.";
+    for (n, message) in [(1, blocker), (2, "good morning"), (3, "good morning")] {
+        let mut e = question(n, "U2", message);
         e.mention = false;
         assert!(queue::admit(&p.app, &e).await?);
         p.step(Stage::Read).await?;
@@ -1441,7 +1442,8 @@ async fn smart_selects_helpful_turns_before_any_visible_work(db: PgPool) -> Resu
             .fetch_one(&p.app.db)
             .await?
     );
-    let mut e = question(4, "U2", "Why is checkout failing?");
+    let log = "checkout_test failed to open fixtures/checkout.json (file not found)";
+    let mut e = question(4, "U2", &format!("{blocker} {log}"));
     e.root = e.ts.clone();
     assert!(queue::admit(&p.app, &e).await?);
     p.step(Stage::Read).await?;
@@ -1457,8 +1459,22 @@ async fn smart_selects_helpful_turns_before_any_visible_work(db: PgPool) -> Resu
     assert_eq!(prompts.len(), 6);
     assert!(prompts[0].get("tools").is_none());
     assert_eq!(prompts[0]["provider"]["data_collection"], "deny");
+    let triage: Value =
+        serde_json::from_str(prompts[0]["messages"][1]["content"].as_str().unwrap())?;
+    assert_eq!(triage["current"], blocker);
+    assert_eq!(triage["connected_plugins"], json!([]));
+    assert!(
+        prompts[3]["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains(log)
+    );
     assert!(prompts[4].get("tools").is_some());
-    assert!(prompts[5].to_string().contains("Looking at checkout."));
+    assert!(
+        prompts[5]
+            .to_string()
+            .contains("The checkout test is missing its fixture.")
+    );
     assert!(!prompts[5].to_string().contains("good morning"));
     Ok(())
 }
@@ -1569,7 +1585,7 @@ async fn slack_channel_read_request_uses_native_behavior_tool_and_button(db: PgP
         send.answer
             .as_deref()
             .unwrap()
-            .contains("selectively triages eligible human messages")
+            .contains("even without a mention")
     );
     worker::process(&p.app, &send).await?;
     assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");

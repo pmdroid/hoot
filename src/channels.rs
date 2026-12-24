@@ -1820,16 +1820,14 @@ fn channel_behavior_text_shows_prior_mode_without_showing_instructions() {
 
 fn mode_scope_text(mode: &str) -> &'static str {
     match mode {
-        "mentions" => "Hoot replies only when mentioned.",
-        "smart" => "Hoot selectively triages eligible human messages, always awake.",
+        "mentions" => "I'll only reply when you mention me.",
+        "smart" => "I'll read messages here even without a mention and chime in when I can help.",
         "smart_sleeping" => {
-            "Hoot selectively triages until inactivity puts it to sleep; a mention wakes it."
+            "While awake, I'll read messages here even without a mention and chime in when I can help. Mention me to wake me up."
         }
-        "every_conversation" => {
-            "Every eligible top-level human message starts a conversation; replies follow active threads."
-        }
-        "threads" => "Hoot follows replies in active threads.",
-        "all" => "Hoot answers every eligible message and reply.",
+        "every_conversation" => "I'll answer each new post and follow replies in active threads.",
+        "threads" => "I'll answer mentions and follow replies in active threads.",
+        "all" => "I'll answer every message and reply here.",
         _ => "",
     }
 }
