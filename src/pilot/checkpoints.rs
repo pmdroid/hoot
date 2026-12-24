@@ -115,19 +115,23 @@ async fn rolling_checkpoint_survives_queue_expiry_and_restart(db: PgPool) -> Res
         .unwrap()
         .push_back(smart_reply("PR 72"));
     worker::process(&p.app, &job).await?;
-    let prompt = p
-        .providers
-        .prompts
-        .lock()
-        .unwrap()
-        .last()
-        .unwrap()
-        .to_string();
-    assert!(
-        prompt.len() < 32000 && prompt.contains(updated) && prompt.contains("Plan the rollout")
-    );
-    assert_eq!(prompt.matches("answer-60").count(), 1);
-    assert!(!prompt.contains("answer-56"));
+    {
+        let calls = p.providers.prompts.lock().unwrap();
+        let request = calls.last().unwrap();
+        assert!(request.to_string().len() <= p.app.config.limits.run().bytes);
+
+        // Measure the checkpoint and recent turns separately from the system
+        // instructions and tool definitions, which don't grow with the thread.
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "system");
+        let history = serde_json::to_string(&messages[1..messages.len() - 1])?;
+        assert!(history.len() < 4096, "history took {} bytes", history.len());
+        assert!(history.contains(updated) && history.contains("Plan the rollout"));
+        assert_eq!(history.matches("answer-").count(), 4);
+        for i in 57..=60 {
+            assert!(history.contains(&format!("answer-{i}")));
+        }
+    }
     let mut foreign = question(62, "U2", "another thread");
     foreign.root = foreign.ts.clone();
     foreign.mention = true;
