@@ -1883,6 +1883,27 @@ mod schema {
                     let names: Vec<&str> = types.iter().filter_map(Value::as_str).collect();
                     match names.as_slice() {
                         [t, "null"] | ["null", t] if *t != "null" && types.len() == 2 => (*t, true),
+                        kinds
+                            if native
+                                && (2..=4).contains(&kinds.len())
+                                && kinds.len() == types.len()
+                                && kinds.iter().all(|kind| {
+                                    matches!(*kind, "string" | "number" | "integer" | "boolean")
+                                }) =>
+                        {
+                            let mut scalar = spec.clone();
+                            let shapes = kinds
+                                .iter()
+                                .map(|kind| {
+                                    scalar.insert("type".into(), Value::from(*kind));
+                                    Self::node(&Value::Object(scalar.clone()), depth, native)
+                                })
+                                .collect::<Result<Vec<_>>>()?;
+                            return Ok(Self {
+                                kind: Node::AnyOf(shapes),
+                                nullable: false,
+                            });
+                        }
                         _ => bail!("unsupported type list"),
                     }
                 }

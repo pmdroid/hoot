@@ -593,3 +593,26 @@ fn native_aliases_are_stable_and_distinct_across_connections() {
     let long = native_alias(alpha, &"x".repeat(64));
     assert_eq!(long.len(), "mcp_native_".len() + 36 + 1 + 12);
 }
+
+#[test]
+fn native_mcp_schema_validates_github_issue_field_values() {
+    let schema = json!({
+        "type":"object",
+        "properties":{"issue_fields":{"type":"array","items":{
+            "type":"object",
+            "properties":{
+                "field_name":{"type":"string"},
+                "value":{"type":["string","number","boolean"]}
+            },
+            "required":["field_name"]
+        }}}
+    });
+    assert!(native_tool_usable(&schema));
+    let args = |value| json!({"issue_fields":[{"field_name":"priority","value":value}]});
+    for valid in [json!("fast"), json!(1.5), json!(true)] {
+        assert!(valid_native_tool_args(&schema, &args(valid)));
+    }
+    for invalid in [json!(null), json!([]), json!({"unexpected":1})] {
+        assert!(!valid_native_tool_args(&schema, &args(invalid)));
+    }
+}
