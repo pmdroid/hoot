@@ -51,7 +51,9 @@ Generated images use a second model, picked separately from the chat model in **
 
 ## Memory and model context
 
-Hoot uses the same Slack writing guidance for answers, follow-ups and linked questions. A run with tools also gets instructions for finding the right operation, checking evidence and handling approvals. Smart mode uses a separate, tool-free prompt to decide whether to join the conversation.
+For answers and follow-ups, Hoot explains the shared thread to the model first. When tools are available, it adds instructions for checking evidence and handling approvals, then notes about the available providers. Slack writing guidance comes next, followed by workspace and channel instructions.
+
+Smart mode uses a separate, tool-free prompt to decide whether to join the conversation. For a handoff to a linked question, Hoot asks for a plain-text answer under 150 words using only the evidence supplied for that handoff.
 
 `HOOT_CONTEXT_SYSTEM_TOKENS` defaults to 8,192 tokens for the built-in instructions, provider notes and workspace and channel guidance. If you set an explicit value, Hoot keeps it. Hoot scales this target, the memory target and the history target down together for smaller model windows. The target doesn't change the model's window or the budget per question.
 

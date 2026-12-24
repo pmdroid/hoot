@@ -10,9 +10,8 @@ pub(crate) struct Ran {
     pub(crate) search: bool,
 }
 
-pub(crate) const REPLACED: &str = "Hoot did run tools for this request.";
-pub(crate) const EMPTY: &str =
-    "Hoot ran tools for this request, but couldn't summarize their results.";
+pub(crate) const REPLACED: &str = "I used tools for this request.";
+pub(crate) const EMPTY: &str = "I used tools but couldn't summarize the results.";
 
 type Pattern = &'static [&'static [&'static str]];
 
@@ -268,9 +267,7 @@ mod tests {
             let text = format!("Exa lists two releases. {claim} Version 2 is newest.");
             assert_eq!(
                 correct(&text, ran).as_deref(),
-                Some(
-                    "Exa lists two releases. Hoot did run tools for this request. Version 2 is newest."
-                ),
+                Some("Exa lists two releases. I used tools for this request. Version 2 is newest."),
                 "{claim}"
             );
         }
@@ -281,7 +278,7 @@ mod tests {
         let text = "No search ran.\nResult: v2.\nI do not have any tools.";
         assert_eq!(
             correct(text, ALL).as_deref(),
-            Some("Hoot did run tools for this request.\nResult: v2.")
+            Some("I used tools for this request.\nResult: v2.")
         );
         assert_eq!(
             correct("No tools are available, so I can't answer.", ALL).as_deref(),
@@ -319,7 +316,7 @@ mod tests {
         // A plan update ran, but no search: only the tool denial is wrong.
         assert_eq!(
             correct(text, local).as_deref(),
-            Some("No search was run. Hoot did run tools for this request.")
+            Some("No search was run. I used tools for this request.")
         );
         let search = Ran {
             tools: false,
@@ -327,7 +324,7 @@ mod tests {
         };
         assert_eq!(
             correct(text, search).as_deref(),
-            Some("Hoot did run tools for this request. No tools are available.")
+            Some("I used tools for this request. No tools are available.")
         );
     }
 }

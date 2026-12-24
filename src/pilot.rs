@@ -1430,8 +1430,9 @@ async fn smart_selects_helpful_turns_before_any_visible_work(db: PgPool) -> Resu
         smart_reply("The checkout test is missing its fixture."),
         smart_reply("SILENT"),
     ]);
-    for n in 1..=3 {
-        let mut e = question(n, "U2", "good morning");
+    let blocker = "Still stuck on the checkout build.";
+    for (n, message) in [(1, blocker), (2, "good morning"), (3, "good morning")] {
+        let mut e = question(n, "U2", message);
         e.mention = false;
         assert!(queue::admit(&p.app, &e).await?);
         p.step(Stage::Read).await?;
@@ -1445,7 +1446,8 @@ async fn smart_selects_helpful_turns_before_any_visible_work(db: PgPool) -> Resu
             .fetch_one(&p.app.db)
             .await?
     );
-    let mut e = question(4, "U2", "Still stuck on the checkout build.");
+    let log = "checkout_test failed to open fixtures/checkout.json (file not found)";
+    let mut e = question(4, "U2", &format!("{blocker} {log}"));
     e.root = e.ts.clone();
     assert!(queue::admit(&p.app, &e).await?);
     p.step(Stage::Read).await?;
@@ -1461,6 +1463,16 @@ async fn smart_selects_helpful_turns_before_any_visible_work(db: PgPool) -> Resu
     assert_eq!(prompts.len(), 6);
     assert!(prompts[0].get("tools").is_none());
     assert_eq!(prompts[0]["provider"]["data_collection"], "deny");
+    let triage: Value =
+        serde_json::from_str(prompts[0]["messages"][1]["content"].as_str().unwrap())?;
+    assert_eq!(triage["current"], blocker);
+    assert_eq!(triage["connected_plugins"], json!([]));
+    assert!(
+        prompts[3]["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains(log)
+    );
     assert!(prompts[4].get("tools").is_some());
     assert!(
         prompts[5]

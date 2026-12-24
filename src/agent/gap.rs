@@ -58,10 +58,7 @@ impl Gap {
                 "invalid_arguments",
                 "I couldn't find the right tool or validate its inputs. Which app should I use?",
             ),
-            Self::Memory => (
-                "memory_arguments",
-                "I couldn't complete the memory change. I didn't save this edit.",
-            ),
+            Self::Memory => ("memory_arguments", "I couldn't save that memory change."),
             Self::Repeated => (
                 "repeated_call",
                 "I stopped a duplicate request. Which check do you still need?",

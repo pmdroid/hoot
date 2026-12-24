@@ -860,7 +860,7 @@ async fn repeated_memory_schema_errors_still_answer_the_question() {
     .await
     .unwrap();
     assert!(answer.text.contains("A cache keeps"));
-    assert!(answer.text.contains("couldn't complete the memory change"));
+    assert!(answer.text.contains("couldn't save that memory change"));
     assert!(!answer.notes.memory_saved);
     assert_eq!(answer.notes.gap, Some(crate::agent::Gap::Memory));
     let requests = requests.lock().unwrap();
