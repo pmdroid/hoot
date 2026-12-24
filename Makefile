@@ -71,7 +71,7 @@ test: require-database bun-version
 check: require-database format-check lint test
 
 test-db: require-database
-	cargo test --locked --all-features -- --ignored
+	cargo test --locked --all-features -- --ignored --skip pilot::evals::live_product_scenarios
 
 # Rebuild every committed .hoot archive from its sources and fail when the
 # bytes differ. Needs the pinned Bun and npm ci in packages/sdk.
@@ -80,3 +80,10 @@ check-archives:
 
 test-ui:
 	npm --prefix ui test
+
+.PHONY: eval-agent
+# Real free inference, explicitly opted in. The regular test suite stays offline.
+eval-agent: require-database
+	@test -n "$$HOOT_EVAL_OPENROUTER_KEY" || (echo "Set the dedicated HOOT_EVAL_OPENROUTER_KEY"; exit 1)
+	@test -n "$$HOOT_EVAL_MODEL" || (echo "Set HOOT_EVAL_MODEL to an exact :free model"; exit 1)
+	cargo test --locked --all-features --lib pilot::evals::live_product_scenarios -- --ignored --exact --nocapture

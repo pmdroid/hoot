@@ -299,5 +299,5 @@ jobs:
         # Seven ignored renderer tests run a stand-in browser in its own user
         # and network namespace.
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Run every ignored Rust test against PostgreSQL (make test-db)
+      - name: Run offline ignored Rust tests against PostgreSQL (make test-db)
         run: make test-db
