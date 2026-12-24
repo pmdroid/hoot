@@ -124,7 +124,7 @@ impl Offer {
                 let Some(parameters) = native_tool_schema(&tool.input_schema) else {
                     continue;
                 };
-                let Ok(shape) = schema::Shape::compile(&parameters) else {
+                let Ok(shape) = schema::Shape::compile_native(&parameters) else {
                     continue;
                 };
                 tools.push(Native {
@@ -520,12 +520,104 @@ fn native_schemas_of_common_servers_are_usable_without_undeclared_arguments() {
     ));
     for unsupported in [
         json!({"type":"object","properties":{"a":{"$ref":"#/$defs/A"}},"$defs":{"A":{}}}),
-        json!({"type":"object","properties":{"a":{"anyOf":[{"type":"string"},{"type":"integer"}]}}}),
+        json!({"type":"object","properties":{"a":{"allOf":[{"type":"string"},{"type":"integer"}]}}}),
         json!({"type":"object","properties":{},"additionalProperties":true}),
         json!({"type":"object","properties":{"a":{}}}),
     ] {
         assert!(!native_tool_usable(&unsupported), "{unsupported}");
     }
+}
+
+#[test]
+fn native_mcp_schema_validates_linear_patch_variants() {
+    let schema = json!({
+        "$schema":"https://json-schema.org/draft/2020-12/schema",
+        "type":"object",
+        "additionalProperties":false,
+        "properties":{
+            "patch":{
+                "type":"array",
+                "items":{"oneOf":[
+                    {
+                        "type":"object",
+                        "properties":{"op":{"type":"string","const":"append"},"text":{"type":"string"}},
+                        "required":["op","text"]
+                    },
+                    {
+                        "type":"object",
+                        "properties":{"op":{"type":"string","const":"replace"},"old_string":{"type":"string"},"new_string":{"type":"string"}},
+                        "required":["op","old_string","new_string"]
+                    }
+                ]}
+            }
+        }
+    });
+    assert!(native_tool_usable(&schema));
+    assert!(valid_native_tool_args(
+        &schema,
+        &json!({"patch":[{"op":"append","text":"draft"}]})
+    ));
+    assert!(valid_native_tool_args(
+        &schema,
+        &json!({"patch":[{"op":"replace","old_string":"a","new_string":"b"}]})
+    ));
+    for invalid in [
+        json!({"patch":[{"op":"delete","text":"draft"}]}),
+        json!({"patch":[{"op":"replace","text":"draft"}]}),
+        json!({"patch":[{"op":"append","text":"draft","other":"extra"}]}),
+    ] {
+        assert!(!valid_native_tool_args(&schema, &invalid));
+    }
+    let mut overlapping = schema.clone();
+    let branches = overlapping["properties"]["patch"]["items"]["oneOf"]
+        .as_array_mut()
+        .unwrap();
+    branches[1] = branches[0].clone();
+    assert!(!valid_native_tool_args(
+        &overlapping,
+        &json!({"patch":[{"op":"append","text":"draft"}]})
+    ));
+}
+
+#[test]
+fn native_mcp_schema_validates_a_string_or_bounded_array() {
+    let schema = json!({
+        "type":"object","required":["files"],"additionalProperties":false,
+        "properties":{"files":{"anyOf":[
+            {"type":"string","minLength":1},
+            {"type":"array","items":{"type":"string"},"minItems":1,"maxItems":2}
+        ]}}
+    });
+    assert!(valid_native_tool_args(&schema, &json!({"files":"one"})));
+    assert!(valid_native_tool_args(
+        &schema,
+        &json!({"files":["one","two"]})
+    ));
+    assert!(!valid_native_tool_args(&schema, &json!({"files":[]})));
+    assert!(!valid_native_tool_args(
+        &schema,
+        &json!({"files":["one","two","three"]})
+    ));
+    assert!(!valid_native_tool_args(
+        &schema,
+        &json!({"files":["one",2]})
+    ));
+}
+
+#[test]
+fn native_mcp_schema_preserves_fields_that_have_routing_annotations() {
+    let raw = json!({
+        "type":"object","properties":{
+            "repo":{"type":"string","x-mcp-header":"Repo"}
+        },"required":["repo"]
+    });
+    let projected = native_tool_schema(&raw).unwrap();
+    assert!(projected["properties"]["repo"]["x-mcp-header"].is_null());
+    assert!(valid_native_tool_args(&raw, &json!({"repo":"project"})));
+    assert!(!valid_native_tool_args(&raw, &json!({"repo":42})));
+    let mut invalid = raw;
+    invalid["properties"]["repo"]["x-mcp-header"] = json!("bad:header");
+    assert!(!native_tool_usable(&invalid));
 }
 
 #[test]
@@ -603,4 +695,27 @@ fn stored_names_follow_the_connection_not_the_visible_name() {
         offer.offered_name("sentry_issue").as_deref(),
         Some("sentry_issue")
     );
+}
+
+#[test]
+fn native_mcp_schema_validates_github_issue_field_values() {
+    let schema = json!({
+        "type":"object",
+        "properties":{"issue_fields":{"type":"array","items":{
+            "type":"object",
+            "properties":{
+                "field_name":{"type":"string"},
+                "value":{"type":["string","number","boolean"]}
+            },
+            "required":["field_name"]
+        }}}
+    });
+    assert!(native_tool_usable(&schema));
+    let args = |value| json!({"issue_fields":[{"field_name":"priority","value":value}]});
+    for valid in [json!("fast"), json!(1.5), json!(true)] {
+        assert!(valid_native_tool_args(&schema, &args(valid)));
+    }
+    for invalid in [json!(null), json!([]), json!({"unexpected":1})] {
+        assert!(!valid_native_tool_args(&schema, &args(invalid)));
+    }
 }

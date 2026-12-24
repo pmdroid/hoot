@@ -2,10 +2,11 @@
 //! Discovery cannot call tools. Runtime sends one exact approved read, or one
 //! exact approved write whose outcome is classified once the frame is sent.
 use super::{
-    catalog_review::{self, PageSource, Tool},
+    catalog_review::{self, MAX_CATALOG_BYTES, PageSource, Tool},
     hosted::{HootClient, LATEST, PREVIOUS},
     native_draft::PinnedTarget,
     native_policy::{NativePolicy, ReadPolicy},
+    routing,
     skill_review::MAX_RESPONSE,
 };
 use crate::{agent::plugin::valid_native_tool_args, broker::Guard};
@@ -60,13 +61,11 @@ pub(crate) async fn list(
     tokio::time::timeout(TIMEOUT, async {
         check(guard.as_ref(), endpoint).await?;
         let transport =
-            target.transport_with(credentials.clone(), TIMEOUT, MAX_RESPONSE, |http| {
-                GuardedHttp {
-                    http,
-                    endpoint: endpoint.clone(),
-                    guard: guard.clone(),
-                    read: None,
-                }
+            target.transport_with(credentials.clone(), TIMEOUT, |http| GuardedHttp {
+                http,
+                endpoint: endpoint.clone(),
+                guard: guard.clone(),
+                read: None,
             })?;
         let tools = list_on(transport, endpoint, &credentials, guard.as_ref()).await?;
         let fingerprint = fingerprint(&tools, id, revision, endpoint)?;
@@ -120,13 +119,11 @@ pub(crate) async fn invoke_read(
     tokio::time::timeout(TIMEOUT, async {
         check(guard.as_ref(), endpoint).await?;
         let transport =
-            target.transport_with(credentials.clone(), TIMEOUT, MAX_RESPONSE, |http| {
-                GuardedHttp {
-                    http,
-                    endpoint: endpoint.clone(),
-                    guard: guard.clone(),
-                    read: Some(frame.clone()),
-                }
+            target.transport_with(credentials.clone(), TIMEOUT, |http| GuardedHttp {
+                http,
+                endpoint: endpoint.clone(),
+                guard: guard.clone(),
+                read: Some(frame.clone()),
             })?;
         invoke_on(
             transport,
@@ -184,6 +181,7 @@ pub(crate) fn prepare_write(
     policy.check_arguments(&arguments)?;
     Ok(Arc::new(ReadFrame {
         name: approval.tool.name.clone(),
+        routing: routing::headers(&approval.tool.input_schema, &arguments)?,
         arguments,
         policy,
         state: AtomicU8::new(0),
@@ -200,7 +198,7 @@ pub(crate) async fn invoke_write(
     frame: Arc<ReadFrame>,
 ) -> WriteOutcome {
     let endpoint = target.endpoint();
-    let transport = match target.transport_with(credentials.clone(), TIMEOUT, MAX_RESPONSE, {
+    let transport = match target.transport_with(credentials.clone(), TIMEOUT, {
         let (endpoint, guard, frame) = (endpoint.clone(), guard.clone(), frame.clone());
         move |http| GuardedHttp {
             http,
@@ -300,6 +298,7 @@ fn prepare_read(approval: &NativeReadApproval<'_>, arguments: Value) -> Result<A
     policy.check_arguments(&arguments)?;
     Ok(Arc::new(ReadFrame {
         name: approval.tool.name.clone(),
+        routing: routing::headers(&approval.tool.input_schema, &arguments)?,
         arguments,
         policy,
         state: AtomicU8::new(0),
@@ -364,6 +363,7 @@ async fn invoke_on(
 pub(crate) struct ReadFrame {
     name: String,
     arguments: Value,
+    routing: Headers,
     policy: ReadPolicy,
     // 0: no live snapshot verified, 1: armed, 2: consumed at transport.
     state: AtomicU8,
@@ -391,13 +391,21 @@ impl ReadFrame {
     }
 
     fn take(&self, call: &Value, headers: &Headers) -> bool {
+        let standard = headers
+            .get(&HeaderName::from_static("mcp-protocol-version"))
+            .is_some_and(|value| value == LATEST.as_str());
         call["params"]["name"] == self.name
             && call["params"]["arguments"] == self.arguments
+            && (!standard
+                || self
+                    .routing
+                    .iter()
+                    .all(|(name, value)| headers.get(name) == Some(value)))
             && headers.iter().all(|(name, value)| match name.as_str() {
                 "mcp-method" => value == "tools/call",
                 "mcp-name" => value == self.name.as_str(),
                 "mcp-protocol-version" => value == LATEST.as_str() || value == PREVIOUS.as_str(),
-                _ => false,
+                _ => standard && self.routing.get(name) == Some(value),
             })
             && self
                 .state
@@ -543,9 +551,8 @@ impl StreamableHttpClient for GuardedHttp {
         let request = serde_json::to_value(&message)?;
         self.allowed(&uri, auth_header.as_deref()).await?;
         let ceiling = match request["method"].as_str() {
-            Some("server/discover" | "initialize" | "notifications/initialized" | "tools/list") => {
-                MAX_RESPONSE
-            }
+            Some("tools/list") => MAX_CATALOG_BYTES,
+            Some("server/discover" | "initialize" | "notifications/initialized") => MAX_RESPONSE,
             Some("tools/call") => match self.read.as_ref() {
                 Some(frame) if frame.take(&request, &custom_headers) => frame.ceiling(),
                 _ => {
@@ -935,8 +942,8 @@ mod tests {
                 read,
             },
             StreamableHttpClientTransportConfig::with_uri(endpoint.as_str())
-                .max_json_response_size(MAX_RESPONSE)
-                .max_sse_event_size(MAX_RESPONSE)
+                .max_json_response_size(MAX_CATALOG_BYTES)
+                .max_sse_event_size(MAX_CATALOG_BYTES)
                 .max_error_response_size(0)
                 .reinit_on_expired_session(false),
         )
@@ -996,7 +1003,7 @@ mod tests {
                                 }
                                 Json(reply(json!({"tools":[{
                                     "name":"fixture_tool","inputSchema":{"type":"object"},
-                                    "description":if echo {"reflected fixture-token-local"} else {"Plain fixture metadata"}
+                                    "description":if echo {"reflected fixture-token-local".into()} else {"note ".repeat(MAX_RESPONSE / 2)}
                                 }]}))).into_response()
                             }
                             other => panic!("unexpected discovery request {other}"),
@@ -1031,6 +1038,7 @@ mod tests {
                 let tools = serde_json::to_value(result.unwrap()).unwrap();
                 assert_eq!(tools[0]["name"], "fixture_tool");
                 assert_eq!(tools[0]["input_schema"]["type"], "object");
+                assert!(tools[0]["description"].as_str().unwrap().len() > 2 * MAX_RESPONSE);
             }
             let seen = seen.lock().unwrap();
             assert_eq!(
@@ -1150,6 +1158,7 @@ mod tests {
         let frame = ReadFrame {
             name: "web_search_fixture".into(),
             arguments: json!({"query":"public docs"}),
+            routing: Headers::new(),
             policy: ReadPolicy::default(),
             state: AtomicU8::new(0),
         };
@@ -1168,6 +1177,101 @@ mod tests {
             &json!({"params":{"name":frame.name,"arguments":{"query":"other"}}}),
             &headers
         ));
+        assert!(frame.take(&request, &headers));
+        assert!(!frame.take(&request, &headers));
+    }
+
+    #[tokio::test]
+    async fn native_read_mirrors_only_reviewed_arguments_into_routing_headers() {
+        let app = Router::new().route("/mcp", any(|headers: Incoming, Json(request): Json<Value>| async move {
+            let result = match request["method"].as_str().unwrap() {
+                "server/discover" => json!({
+                    "resultType":"complete","capabilities":{"tools":{}},
+                    "ttlMs":1,"cacheScope":"private","acceptedVersion":"2026-07-28",
+                    "supportedVersions":["2026-07-28"]
+                }),
+                "tools/list" => json!({"tools":[{
+                    "name":"get_file_contents","description":"Read fixture files",
+                    "annotations":{"readOnlyHint":true},
+                    "inputSchema":{"type":"object","required":["owner","repo"],"additionalProperties":false,
+                        "properties":{
+                            "owner":{"type":"string","x-mcp-header":"owner"},
+                            "repo":{"type":"string","x-mcp-header":"repo"},
+                            "path":{"type":"string"}
+                        }
+                    }
+                }]}),
+                "tools/call" => {
+                    assert_eq!(headers["mcp-param-owner"], "fixture");
+                    assert_eq!(headers["mcp-param-repo"], "source");
+                    assert!(!headers.contains_key("mcp-param-path"));
+                    json!({"content":[{"type":"text","text":"fixture source"}]})
+                }
+                method => panic!("unexpected MCP method {method}"),
+            };
+            Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+        }));
+        let (endpoint, server) = serve(app).await;
+        let guard = Arc::new(Active(AtomicBool::new(true)));
+        let headers = credentials();
+        let tools = list_on(
+            test_transport(&endpoint, headers.clone(), guard.clone()),
+            &endpoint,
+            &headers,
+            guard.as_ref(),
+        )
+        .await
+        .unwrap();
+        let approval = NativeReadApproval {
+            tool: &tools[0],
+            read_only: true,
+            policy: &NativePolicy::default(),
+        };
+        let frame = prepare_read(
+            &approval,
+            json!({"owner":"fixture","repo":"source","path":"README.md"}),
+        )
+        .unwrap();
+        let response = invoke_on(
+            test_transport_with(
+                &endpoint,
+                headers.clone(),
+                guard.clone(),
+                Some(frame.clone()),
+            ),
+            &endpoint,
+            &headers,
+            guard.as_ref(),
+            approval,
+            frame,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["text"], json!(["fixture source"]));
+        server.abort();
+    }
+
+    #[test]
+    fn runtime_frame_checks_routing_header_values_before_arming_the_send() {
+        let name = HeaderName::from_static("mcp-param-repo");
+        let frame = ReadFrame {
+            name: "get_file_contents".into(),
+            arguments: json!({"repo":"source"}),
+            routing: Headers::from([(name.clone(), HeaderValue::from_static("source"))]),
+            policy: ReadPolicy::default(),
+            state: AtomicU8::new(0),
+        };
+        frame.arm().unwrap();
+        let request =
+            json!({"method":"tools/call","params":{"name":frame.name,"arguments":frame.arguments}});
+        let mut headers = Headers::from([(
+            HeaderName::from_static("mcp-protocol-version"),
+            HeaderValue::from_static("2026-07-28"),
+        )]);
+        assert!(!frame.take(&request, &headers));
+        headers.insert(name.clone(), HeaderValue::from_static("different-repo"));
+        assert!(!frame.take(&request, &headers));
+        headers.insert(name, HeaderValue::from_static("source"));
         assert!(frame.take(&request, &headers));
         assert!(!frame.take(&request, &headers));
     }

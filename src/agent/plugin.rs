@@ -1417,14 +1417,15 @@ fn native_tool_schema(raw: &Value) -> Option<Value> {
     {
         return None;
     }
-    simplify(&mut fields, 0);
+    crate::broker::mcp::routing::headers(raw, &Value::Null).ok()?;
+    simplify(&mut fields, 0, true);
     Some(Value::Object(fields))
 }
 
 /// Rewrite what servers commonly send into the subset [`schema::Shape`]
 /// knows. This only drops notes and value rules that the server enforces
 /// itself. It never admits an argument the server did not declare.
-fn simplify(spec: &mut serde_json::Map<String, Value>, depth: usize) {
+fn simplify(spec: &mut serde_json::Map<String, Value>, depth: usize, routing: bool) {
     if depth > 8 {
         return;
     }
@@ -1452,6 +1453,16 @@ fn simplify(spec: &mut serde_json::Map<String, Value>, depth: usize) {
             spec.remove(key);
             for (name, value) in inner {
                 spec.entry(name).or_insert(value);
+            }
+        }
+    }
+    if routing && depth > 0 {
+        spec.remove("x-mcp-header");
+    }
+    for keyword in ["oneOf", "anyOf"] {
+        if let Some(Value::Array(variants)) = spec.get_mut(keyword) {
+            for variant in variants.iter_mut().filter_map(Value::as_object_mut) {
+                simplify(variant, depth + 1, false);
             }
         }
     }
@@ -1509,7 +1520,7 @@ fn simplify(spec: &mut serde_json::Map<String, Value>, depth: usize) {
         }
         if let Some(Value::Object(properties)) = spec.get_mut("properties") {
             for field in properties.values_mut().filter_map(Value::as_object_mut) {
-                simplify(field, depth + 1);
+                simplify(field, depth + 1, routing);
             }
         }
     }
@@ -1517,19 +1528,19 @@ fn simplify(spec: &mut serde_json::Map<String, Value>, depth: usize) {
         let most = spec.get("maxItems").and_then(Value::as_u64);
         spec.insert("maxItems".into(), json!(most.unwrap_or(1000).min(1000)));
         if let Some(Value::Object(items)) = spec.get_mut("items") {
-            simplify(items, depth + 1);
+            simplify(items, depth + 1, false);
         }
     }
 }
 
 /// Whether Hoot can offer a hosted tool with this input schema.
 pub(crate) fn native_tool_usable(schema: &Value) -> bool {
-    native_tool_schema(schema).is_some_and(|schema| schema::Shape::compile(&schema).is_ok())
+    native_tool_schema(schema).is_some_and(|schema| schema::Shape::compile_native(&schema).is_ok())
 }
 
 pub(crate) fn valid_native_tool_args(schema: &Value, args: &Value) -> bool {
     native_tool_schema(schema)
-        .and_then(|schema| crate::agent::plugin::schema::Shape::compile(&schema).ok())
+        .and_then(|schema| schema::Shape::compile_native(&schema).ok())
         .is_some_and(|shape| shape.check(args))
 }
 
@@ -1809,6 +1820,8 @@ mod schema {
 
     #[derive(Clone)]
     enum Node {
+        AnyOf(Vec<Shape>),
+        OneOf(Vec<Shape>),
         Object {
             fields: Vec<(String, Shape)>,
             required: Vec<String>,
@@ -1823,7 +1836,15 @@ mod schema {
 
     impl Shape {
         pub(super) fn compile(schema: &Value) -> Result<Self> {
-            let shape = Self::node(schema, 0)?;
+            Self::strict_object(schema, false)
+        }
+
+        pub(super) fn compile_native(schema: &Value) -> Result<Self> {
+            Self::strict_object(schema, true)
+        }
+
+        fn strict_object(schema: &Value, native: bool) -> Result<Self> {
+            let shape = Self::node(schema, 0, native)?;
             ensure!(
                 matches!(shape.kind, Node::Object { .. }) && !shape.nullable,
                 "output must be an object"
@@ -1831,15 +1852,60 @@ mod schema {
             Ok(shape)
         }
 
-        fn node(schema: &Value, depth: usize) -> Result<Self> {
+        fn node(schema: &Value, depth: usize, native: bool) -> Result<Self> {
             ensure!(depth <= 6, "output schema too deep");
             let spec = schema.as_object().context("schema must be an object")?;
+            if native
+                && let Some((key, variants)) = ["oneOf", "anyOf"]
+                    .into_iter()
+                    .find_map(|key| spec.get(key).map(|variants| (key, variants)))
+            {
+                only(spec, &[key, "description"])?;
+                let variants = variants
+                    .as_array()
+                    .filter(|v| (2..=8).contains(&v.len()))
+                    .context("MCP schema union requires between two and eight branches")?;
+                let shapes = variants
+                    .iter()
+                    .map(|variant| Self::node(variant, depth + 1, native))
+                    .collect::<Result<Vec<_>>>()?;
+                let kind = if key == "oneOf" {
+                    Node::OneOf(shapes)
+                } else {
+                    Node::AnyOf(shapes)
+                };
+                return Ok(Self {
+                    kind,
+                    nullable: false,
+                });
+            }
             let (kind, nullable) = match spec.get("type") {
                 Some(Value::String(t)) => (t.as_str(), false),
                 Some(Value::Array(types)) => {
                     let names: Vec<&str> = types.iter().filter_map(Value::as_str).collect();
                     match names.as_slice() {
                         [t, "null"] | ["null", t] if *t != "null" && types.len() == 2 => (*t, true),
+                        kinds
+                            if native
+                                && (2..=4).contains(&kinds.len())
+                                && kinds.len() == types.len()
+                                && kinds.iter().all(|kind| {
+                                    matches!(*kind, "string" | "number" | "integer" | "boolean")
+                                }) =>
+                        {
+                            let mut scalar = spec.clone();
+                            let shapes = kinds
+                                .iter()
+                                .map(|kind| {
+                                    scalar.insert("type".into(), Value::from(*kind));
+                                    Self::node(&Value::Object(scalar.clone()), depth, native)
+                                })
+                                .collect::<Result<Vec<_>>>()?;
+                            return Ok(Self {
+                                kind: Node::AnyOf(shapes),
+                                nullable: false,
+                            });
+                        }
                         _ => bail!("unsupported type list"),
                     }
                 }
@@ -1868,7 +1934,7 @@ mod schema {
                     ensure!(properties.len() <= 32, "too many fields");
                     let fields = properties
                         .iter()
-                        .map(|(k, v)| Ok((k.clone(), Self::node(v, depth + 1)?)))
+                        .map(|(k, v)| Ok((k.clone(), Self::node(v, depth + 1, native)?)))
                         .collect::<Result<Vec<_>>>()?;
                     let required: Vec<String> = match spec.get("required") {
                         None => Vec::new(),
@@ -1891,6 +1957,7 @@ mod schema {
                         items: Box::new(Self::node(
                             spec.get("items").context("missing items")?,
                             depth + 1,
+                            native,
                         )?),
                         min: size(spec.get("minItems"))?.unwrap_or(0),
                         max,
@@ -1942,6 +2009,15 @@ mod schema {
                 return self.nullable;
             }
             match &self.kind {
+                Node::AnyOf(choices) => choices.iter().any(|shape| shape.check(value)),
+                Node::OneOf(choices) => {
+                    choices
+                        .iter()
+                        .filter(|shape| shape.check(value))
+                        .take(2)
+                        .count()
+                        == 1
+                }
                 Node::Object { fields, required } => value.as_object().is_some_and(|o| {
                     required.iter().all(|r| o.contains_key(r))
                         && o.iter().all(|(k, v)| {
