@@ -544,8 +544,11 @@ impl Guard for LiveGuard {
         } else {
             live(app, job, self.scope.grant, false).await?
         }
-        .context("native MCP grant revoked")?;
-        ensure!(next.scope() == self.scope, "native MCP connection changed");
+        .context(crate::broker::mcp::native_policy::ReadFailure::Access)?;
+        ensure!(
+            next.scope() == self.scope,
+            crate::broker::mcp::native_policy::ReadFailure::Access
+        );
         if let Some((name, pin, access)) = &self.guarded_tool {
             let snapshot = next.snapshot(app)?;
             ensure!(
@@ -599,26 +602,29 @@ pub(crate) async fn invoke(
 }
 
 async fn read(run: Arc<(App, Job)>, scope: Scope, name: &str, arguments: Value) -> Result<Value> {
+    use crate::broker::mcp::native_policy::ReadFailure;
     tokio::time::timeout(Duration::from_secs(12), async {
         let (app, job) = &*run;
-        policy(app, job, &scope.endpoint).await?;
+        policy(app, job, &scope.endpoint)
+            .await
+            .context(ReadFailure::Access)?;
         let live = live(app, job, scope.grant, true)
             .await?
-            .context("native MCP grant revoked")?;
-        ensure!(live.scope() == scope, "native MCP connection changed");
+            .context(ReadFailure::Access)?;
+        ensure!(live.scope() == scope, ReadFailure::Access);
         let sealed = live.snapshot(app)?;
         let live_list = live.approval_id;
         let tool = sealed
             .entry(name)
             .filter(|entry| sealed.configured_access(entry) == Access::Read)
-            .context("MCP tool is not a read")?;
+            .context(ReadFailure::Access)?;
         ensure!(
             serde_json::to_vec(&arguments)?.len() <= 16384
                 && crate::agent::plugin::valid_native_tool_args(
                     &tool.tool.input_schema,
                     &arguments
                 ),
-            "MCP schema or arguments changed"
+            ReadFailure::Changed
         );
         // Deny before resolving or contacting the server. Checked again
         // when the exact frame is prepared.
@@ -678,8 +684,10 @@ async fn read(run: Arc<(App, Job)>, scope: Scope, name: &str, arguments: Value) 
                 tools::refresh_outdated(app, live_list);
             }
         })?;
-        guard.check().await?;
-        policy(app, job, &scope.endpoint).await?;
+        guard.check().await.context(ReadFailure::Access)?;
+        policy(app, job, &scope.endpoint)
+            .await
+            .context(ReadFailure::Access)?;
         let stored: bool =
             sqlx::query_scalar("SELECT public.hoot_native_mcp_record_read($1,$2,$3)")
                 .bind(job.id)
@@ -687,10 +695,7 @@ async fn read(run: Arc<(App, Job)>, scope: Scope, name: &str, arguments: Value) 
                 .bind(scope.grant)
                 .fetch_one(&app.db)
                 .await?;
-        ensure!(
-            stored,
-            "native MCP grant revoked before releasing tool result"
-        );
+        ensure!(stored, ReadFailure::Access);
         Ok(result)
     })
     .await

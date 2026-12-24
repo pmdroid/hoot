@@ -293,9 +293,11 @@ impl Offer {
                             &route.name,
                             args,
                         )
-                        .await
-                        .ok();
-                        let evidence = native_evidence(result);
+                        .await;
+                        let evidence = match result {
+                            Ok(reply) => native_evidence(Some(reply)),
+                            Err(error) => native_failure(&error),
+                        };
                         if let Ok(mut activity) = offer.native_activity.lock() {
                             activity.record(&route.name, &evidence);
                         }
@@ -374,6 +376,71 @@ fn model_names(tools: &[(&str, &str)], taken: impl Fn(&str) -> bool) -> Vec<Stri
             .find(|name| free(name));
     }
     names.into_iter().flatten().collect()
+}
+
+fn native_failure(error: &anyhow::Error) -> ToolOutput {
+    use crate::broker::mcp::{native_discovery::ToolChanged, native_policy::ReadFailure};
+    let failure = if error.is::<tokio::time::error::Elapsed>() {
+        ReadFailure::Timeout
+    } else if error.is::<ToolChanged>() {
+        ReadFailure::Changed
+    } else {
+        error
+            .downcast_ref::<ReadFailure>()
+            .copied()
+            .unwrap_or(ReadFailure::Unavailable)
+    };
+    let (reason, hint) = match failure {
+        ReadFailure::Denied => (
+            "policy_denied",
+            "The connection policy forbids these arguments. Stay within the permitted resources.",
+        ),
+        ReadFailure::Access => (
+            "permission_denied",
+            "Access was denied. Ask an admin to check the connection and channel permissions.",
+        ),
+        ReadFailure::TooLarge => (
+            "response_too_large",
+            "Request fewer results, a smaller range or fewer fields.",
+        ),
+        ReadFailure::Timeout => (
+            "timeout",
+            "The request timed out. Try a narrower request or retry later.",
+        ),
+        ReadFailure::Tool => (
+            "tool_error",
+            "The server reported a tool error. Check the requested resource and inputs.",
+        ),
+        ReadFailure::Changed => (
+            "tool_changed",
+            "The tool definition changed. Search again after the catalog refreshes.",
+        ),
+        ReadFailure::Unavailable => (
+            "provider_failed",
+            "The provider returned no usable evidence. Try again later.",
+        ),
+    };
+    ToolOutput::json(
+        json!({"operation_failed":true,"reason":reason,"note":format!("Native MCP read unavailable. {hint}")}),
+    )
+}
+
+#[test]
+fn native_failures_only_expose_host_owned_guidance() {
+    use crate::broker::mcp::native_policy::ReadFailure;
+    for (failure, reason) in [
+        (ReadFailure::Denied, "policy_denied"),
+        (ReadFailure::Access, "permission_denied"),
+        (ReadFailure::TooLarge, "response_too_large"),
+        (ReadFailure::Timeout, "timeout"),
+        (ReadFailure::Tool, "tool_error"),
+    ] {
+        let error = anyhow::anyhow!("private provider content").context(failure);
+        let out = native_failure(&error);
+        let data = out.as_json().unwrap();
+        assert_eq!(data["reason"], reason);
+        assert!(!data.to_string().contains("private provider content"));
+    }
 }
 
 const EVIDENCE_BYTES: usize = 8192;
