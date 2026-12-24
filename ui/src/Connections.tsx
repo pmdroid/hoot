@@ -177,6 +177,7 @@ export function connectionRows(
       key: "plugin:" + GITHUB_CODE,
       plugin: GITHUB_CODE,
       name: "GitHub Code",
+      page: "app:github_code",
       summary: states.find(({ setup }) => setup.id === GITHUB_CODE)?.setup.summary ?? row.summary,
       channels: null,
       connectLabel: "Connect",
@@ -443,6 +444,9 @@ export function Connections() {
     setDrawer(new URLSearchParams(location.search).get("connection") ?? undefined);
   });
   useEffect(() => {
+    if (drawer === "plugin:" + GITHUB_CODE) navigate("app:github_code");
+  }, [drawer, navigate]);
+  useEffect(() => {
     if ((!drawer || drawer.startsWith("mcp:")) && !adding) return;
     function handleKey(event: KeyboardEvent) {
       if (event.key === "Escape" && !busy) {
@@ -474,7 +478,7 @@ export function Connections() {
     return () => document.removeEventListener("keydown", handleKey);
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- Close the current drawer; URL state is the source.
   }, [drawer, adding, busy]);
-  const drawerRow = rows.find((row) => row.key === drawer);
+  const drawerRow = rows.find((row) => row.key === drawer && !row.page);
   const savedGrants = drawerRow
     ? settings.plugins?.find(
         (plugin) =>
@@ -786,7 +790,9 @@ export function Connections() {
                         key={row.key}
                         type="button"
                         className="button connections-service"
-                        onClick={() => select(row.key, addButton.current)}
+                        onClick={() =>
+                          row.page ? navigate(row.page) : select(row.key, addButton.current)
+                        }
                       >
                         <PluginMark name={row.name} icon={row.icon} />
                         <span>{row.name}</span>

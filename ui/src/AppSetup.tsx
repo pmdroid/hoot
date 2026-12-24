@@ -1,7 +1,9 @@
 import { McpToolCatalog } from "./McpToolCatalog";
 import { McpSkillsReview } from "./McpSkillsReview";
 import { AppDetailsDialog } from "./AppDetailsDialog";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { GitHubRepositoryAccess } from "./GitHubRepositoryAccess";
+import { GuardContext } from "./guard";
+import { useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import { RegistrationDetails } from "./RegistrationDetails";
 import { ApiError } from "./api";
 import { SelectRow } from "./controls";
@@ -105,6 +107,7 @@ export function AppSetup({ id, compact = false }: { id: string; compact?: boolea
   const apps = useApps();
   const { busy, navigate } = useDashboard();
   const [method, setMethod] = useState<string>();
+  const guard = useContext(GuardContext);
   if (apps.loading) return <p role="status">Loading app settings…</p>;
   if (apps.error)
     return (
@@ -166,7 +169,10 @@ export function AppSetup({ id, compact = false }: { id: string; compact?: boolea
           <SelectRow
             label="Connection method"
             value={selected.id}
-            onChange={setMethod}
+            onChange={(value) => {
+              if (!guard?.dirty || window.confirm("Discard unsaved repository access changes?"))
+                setMethod(value);
+            }}
             disabled={busy}
             options={methods.map(({ id, label, state }) => ({
               value: id,
@@ -181,11 +187,18 @@ export function AppSetup({ id, compact = false }: { id: string; compact?: boolea
       )}
       {(!entry.notification_setup || entry.auth.length > 0 || entry.sections.length > 0) && (
         <SetupForm
-          key={entry.id}
+          key={"setup:" + entry.id}
           state={state!}
           entry={entry}
           connection={connection}
           compact={compact || !!selected}
+        />
+      )}
+      {selected && !compact && (
+        <GitHubRepositoryAccess
+          key={"repositories:" + entry.id}
+          provider={entry.id}
+          connected={!!connection}
         />
       )}
       {state?.mcp_tool_preview && connection && !connection.needs_review && (
@@ -828,22 +841,13 @@ function SetupForm({
             ))}
           </ol>
         </section>
-        {!notificationOnly(entry) && (
+        {!repositoryProvider && !notificationOnly(entry) && (
           <section className="panel pad stack" aria-labelledby="app-channels">
             <h2 id="app-channels">Channel access</h2>
             <p>
-              {repositoryProvider ? (
-                <>
-                  Unrestricted channels can read repositories this connection can access. Set a
-                  channel's policy under Tools &amp; access → Repository cache.
-                </>
-              ) : (
-                <>
-                  Saving never shares {entry.display_name} with a channel. Everyone in an approved
-                  channel can ask about what this connection can read, so approve each channel in
-                  Activation.
-                </>
-              )}
+              Saving never shares {entry.display_name} with a channel. Everyone in an approved
+              channel can ask about what this connection can read, so approve each channel in
+              Activation.
             </p>
             <button
               type="button"

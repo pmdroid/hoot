@@ -13,12 +13,14 @@ export function GitHubCache({
   state,
   admin,
   onChanged,
+  repositoryChoices,
 }: {
   csrf: string;
   channel: string;
   state: GitHubCacheState;
   admin: boolean;
-  onChanged: () => void;
+  onChanged: (state: GitHubCacheState) => void;
+  repositoryChoices?: string[];
 }) {
   const originalMode =
     state.repositories === null ? "any" : state.repositories.length ? "selected" : "off";
@@ -29,19 +31,23 @@ export function GitHubCache({
   const [failure, setFailure] = useState<unknown>();
   const dirty =
     mode !== originalMode || (mode === "selected" && repositoryText !== originalRepositories);
+  const selected = repositoryText.split(/[\s,]+/).filter(Boolean);
+  const choices = repositoryChoices && [
+    ...new Set([...repositoryChoices, ...(mode === "selected" ? selected : [])]),
+  ];
   useUnsavedChanges(dirty);
 
   async function save() {
     if (pending || !dirty) return;
     setPending(true);
     setFailure(undefined);
-    const repositories = mode === "selected" ? repositoryText.split(/[\s,]+/).filter(Boolean) : [];
+    const repositories = mode === "selected" ? selected : [];
     try {
-      await client(new AbortController().signal, csrf)(
+      const updated = await client(new AbortController().signal, csrf)<GitHubCacheState>(
         "channels/" + encodeURIComponent(channel) + "/github-cache",
         { revision: state.revision, mode, repositories },
       );
-      onChanged();
+      onChanged(updated);
     } catch (error) {
       setFailure(error);
     } finally {
@@ -49,8 +55,8 @@ export function GitHubCache({
     }
   }
 
-  return (
-    <Section title="Repository cache">
+  const form = (
+    <>
       {admin ? (
         <>
           <label className="field">
@@ -66,12 +72,42 @@ export function GitHubCache({
             </select>
           </label>
           {mode === "any" && (
-            <p>
-              Hoot can share source from any public repository or any private repository the server
-              token can read.
-            </p>
+            <p>Hoot can share source from any repository its connected providers can read.</p>
           )}
-          {mode === "selected" && (
+          {choices &&
+            choices.length > 0 &&
+            (mode === "selected" ? (
+              <fieldset className="stack" disabled={pending}>
+                <legend>Choose repositories for this channel</legend>
+                {choices.map((name) => (
+                  <label key={name} className="choice">
+                    <input
+                      type="checkbox"
+                      checked={selected.includes(name)}
+                      disabled={selected.length >= 32 && !selected.includes(name)}
+                      onChange={(event) =>
+                        setRepositoryText(
+                          (event.target.checked
+                            ? [...selected, name]
+                            : selected.filter((item) => item !== name)
+                          )
+                            .sort()
+                            .join("\n"),
+                        )
+                      }
+                    />
+                    {name}
+                  </label>
+                ))}
+              </fieldset>
+            ) : (
+              <ul>
+                {choices.map((name) => (
+                  <li key={name}>{name}</li>
+                ))}
+              </ul>
+            ))}
+          {mode === "selected" && !choices && (
             <>
               <label className="field">
                 <span>Allowed repositories</span>
@@ -101,6 +137,11 @@ export function GitHubCache({
               setFailure(undefined);
             }}
             saveLabel="Save repository access"
+            blocked={
+              choices && mode === "selected" && !selected.length
+                ? "Choose at least one repository."
+                : undefined
+            }
           />
         </>
       ) : state.repositories?.length ? (
@@ -112,6 +153,7 @@ export function GitHubCache({
       ) : (
         <p>{state.repositories === null ? "Any accessible repository" : "Off"}</p>
       )}
-    </Section>
+    </>
   );
+  return repositoryChoices ? form : <Section title="Repository cache">{form}</Section>;
 }
