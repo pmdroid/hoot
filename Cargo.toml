@@ -17,11 +17,13 @@ chrono = { version = "0.4", features = ["serde"] }
 flate2 = "1"
 tar = "0.4"
 futures-util = "0.3"
+globset = "0.4"
 hmac = "0.12"
 jsonwebtoken = "9.3"
 libc = "0.2"
 pulldown-cmark = { version = "0.13", default-features = false }
 rand = "0.8"
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "stream"] }
 ring = "0.17"
 # The parts of Rig that Hoot uses. The `rig` facade crate would also lock every

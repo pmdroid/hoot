@@ -1075,6 +1075,7 @@ async fn github_cache_repository_is_admin_managed_and_live_on_each_replica(
             repository: "owner/unlisted".into(),
             path: "README.md".into(),
             start_line: 1,
+            end_line: None,
         }),
     )
     .await;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::tools::{RepoFile, RepoSearch};
+use crate::tools::{RepoFile, RepoFindFiles, RepoSearch};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn file() -> Read {
@@ -7,6 +7,7 @@ fn file() -> Read {
         repository: "owner/private".into(),
         path: "src/example.rs".into(),
         start_line: 1,
+        end_line: None,
     })
 }
 
@@ -140,6 +141,8 @@ fn archive_reads_text_and_never_follows_entries() {
         Read::Search(RepoSearch {
             repository: "owner/repo".into(),
             query: "example".into(),
+            regex: false,
+            glob: None,
             path_prefix: Some("src/".into()),
         }),
     );
@@ -185,4 +188,104 @@ fn credentials_are_sensitive_and_redirects_stay_on_the_archive_origin() {
         headers.insert(header::LOCATION, header::HeaderValue::from_static(url));
         assert_eq!(archive_url(&headers).is_some(), allowed, "{url}");
     }
+}
+
+#[test]
+fn grep_supports_regex_globs_and_literal_queries() {
+    let snapshot = Snapshot {
+        commit: "a".repeat(40),
+        files: BTreeMap::from([
+            (
+                "app/api/users.rs".into(),
+                "first\nfn add_user() {}\n".into(),
+            ),
+            ("app/api/guide.txt".into(), "fn remove_user() {}\n".into()),
+            ("app/api/notes.rs".into(), "literal: add|remove\n".into()),
+        ]),
+    };
+    let mut args = RepoSearch {
+        repository: "owner/repo".into(),
+        query: "fn (add|remove)_user".into(),
+        regex: true,
+        path_prefix: Some("app/".into()),
+        glob: Some("*.rs".into()),
+    };
+    let result = snapshot.query("owner/repo", Read::Search(args.clone()));
+    assert_eq!(result["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(result["matches"][0]["path"], "app/api/users.rs");
+    assert_eq!(result["matches"][0]["line"], 2);
+
+    args.query = "[".into();
+    let result = snapshot.query("owner/repo", Read::Search(args.clone()));
+    assert_eq!(result["reason"], "invalid_regex");
+    args.regex = false;
+    args.query = "add|remove".into();
+    let result = snapshot.query("owner/repo", Read::Search(args));
+    assert_eq!(result["matches"][0]["path"], "app/api/notes.rs");
+}
+
+#[test]
+fn file_discovery_uses_globs_and_paginates_without_repeating_paths() {
+    let snapshot = Snapshot {
+        commit: "b".repeat(40),
+        files: (0..22)
+            .map(|n| (format!("src/path{n:02}.rs"), String::new()))
+            .collect(),
+    };
+    let mut args = RepoFindFiles {
+        repository: "owner/repo".into(),
+        path_prefix: Some("src/".into()),
+        glob: Some("**/*.rs".into()),
+        after_path: None,
+    };
+    let first = snapshot.query("owner/repo", Read::FindFiles(args.clone()));
+    assert_eq!(first["paths"].as_array().unwrap().len(), 20);
+    assert_eq!(first["next_after_path"], "src/path19.rs");
+    args.after_path = first["next_after_path"].as_str().map(str::to_owned);
+    let second = snapshot.query("owner/repo", Read::FindFiles(args));
+    assert_eq!(second["paths"], json!(["src/path20.rs", "src/path21.rs"]));
+    assert!(second["next_after_path"].is_null());
+}
+
+#[test]
+fn file_read_respects_inclusive_bounds_and_continues_after_budget_limits() {
+    let text = (1..=130).map(|n| format!("line {n}\n")).collect();
+    let mut snapshot = Snapshot {
+        commit: "a".repeat(40),
+        files: BTreeMap::from([("src/example.rs".into(), text)]),
+    };
+    let mut args = RepoFile {
+        repository: "owner/repo".into(),
+        path: "src/example.rs".into(),
+        start_line: 3,
+        end_line: Some(5),
+    };
+    let exact = snapshot.query("owner/repo", Read::File(args.clone()));
+    assert_eq!(exact["lines"], json!(["line 3", "line 4", "line 5"]));
+    assert_eq!(exact["end_line"], 5);
+    assert!(exact["next_line"].is_null());
+
+    args.end_line = Some(85);
+    let chunk = snapshot.query("owner/repo", Read::File(args.clone()));
+    assert_eq!(chunk["end_line"], 82);
+    assert_eq!(chunk["next_line"], 83);
+    args.start_line = 83;
+    assert_eq!(
+        snapshot.query("owner/repo", Read::File(args.clone()))["lines"],
+        json!(["line 83", "line 84", "line 85"])
+    );
+
+    let long = "à".repeat(1900);
+    snapshot
+        .files
+        .insert(args.path.clone(), format!("{long}\n{long}\nshort\n"));
+    args.start_line = 1;
+    let chunk = snapshot.query("owner/repo", Read::File(args.clone()));
+    assert_eq!(chunk["lines"], json!([long]));
+    assert_eq!(chunk["next_line"], 2);
+    args.start_line = 2;
+    assert_eq!(
+        snapshot.query("owner/repo", Read::File(args))["lines"],
+        json!([long, "short"])
+    );
 }

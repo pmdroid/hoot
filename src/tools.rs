@@ -31,9 +31,22 @@ args!(RepoSearch {
     repository: String,
     #[schemars(length(min = 1, max = 160))]
     query: String,
-    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[serde(default)]
+    regex: bool,
     #[schemars(length(min = 1, max = 384))]
-    path_prefix: Option<String>
+    path_prefix: Option<String>,
+    #[schemars(length(min = 1, max = 160))]
+    glob: Option<String>
+});
+args!(RepoFindFiles {
+    #[schemars(length(min = 3, max = 140))]
+    repository: String,
+    #[schemars(length(min = 1, max = 384))]
+    path_prefix: Option<String>,
+    #[schemars(length(min = 1, max = 160))]
+    glob: Option<String>,
+    #[schemars(length(min = 1, max = 384))]
+    after_path: Option<String>
 });
 args!(RepoFile {
     #[schemars(length(min = 3, max = 140))]
@@ -42,7 +55,9 @@ args!(RepoFile {
     path: String,
     #[serde(default = "first_line")]
     #[schemars(range(min = 1, max = 131072))]
-    start_line: u32
+    start_line: u32,
+    #[schemars(range(min = 1, max = 131072))]
+    end_line: Option<u32>
 });
 
 fn first_line() -> u32 {
@@ -421,6 +436,7 @@ pub enum Action {
     /// delegates to Paws in the administrator-configured destination.
     Handoff(Handoff),
     RepoSearch(RepoSearch),
+    RepoFindFiles(RepoFindFiles),
     RepoFile(RepoFile),
 }
 impl Action {
@@ -446,7 +462,7 @@ impl Action {
             Self::Plugin(_) => "plugin",
             Self::Native(_) => "native_mcp",
             Self::Handoff(_) => "linear_handoff",
-            Self::RepoSearch(_) | Self::RepoFile(_) => "github_cache",
+            Self::RepoSearch(_) | Self::RepoFindFiles(_) | Self::RepoFile(_) => "github_cache",
         }
     }
     pub fn preview(&self) -> bool {
@@ -499,14 +515,27 @@ impl Action {
                     && !s.query.trim().is_empty()
                     && s.query.len() <= 160
                     && !s.query.chars().any(char::is_control)
-                    && s.path_prefix.as_deref().is_none_or(|path| {
-                        crate::github_cache::valid_path(path.strip_suffix('/').unwrap_or(path))
-                    })
+                    && crate::github_cache::valid_filter(
+                        s.path_prefix.as_deref(),
+                        s.glob.as_deref(),
+                    )
+            }
+            Self::RepoFindFiles(f) => {
+                crate::github_cache::valid_repository(&f.repository)
+                    && crate::github_cache::valid_filter(
+                        f.path_prefix.as_deref(),
+                        f.glob.as_deref(),
+                    )
+                    && f.after_path
+                        .as_deref()
+                        .is_none_or(crate::github_cache::valid_path)
             }
             Self::RepoFile(f) => {
                 crate::github_cache::valid_repository(&f.repository)
                     && crate::github_cache::valid_path(&f.path)
                     && (1..=131072).contains(&f.start_line)
+                    && f.end_line
+                        .is_none_or(|end| (f.start_line..=131072).contains(&end))
             }
         }
     }

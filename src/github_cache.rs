@@ -15,9 +15,10 @@ pub(crate) const API: &str = "https://api.github.com";
 pub(crate) const ARCHIVES: &str = "https://codeload.github.com";
 pub(crate) const SEARCH: &str = "github_cache_search";
 pub(crate) const FILE: &str = "github_cache_read_file";
+pub(crate) const FIND_FILES: &str = "github_cache_find_files";
 
 pub(crate) fn is_tool(name: &str) -> bool {
-    matches!(name, SEARCH | FILE)
+    matches!(name, SEARCH | FILE | FIND_FILES)
 }
 
 const ARCHIVE_BYTES: usize = 24 * 1024 * 1024;
@@ -25,9 +26,6 @@ const UNPACKED_BYTES: u64 = 192 * 1024 * 1024;
 const TEXT_BYTES: usize = 40 * 1024 * 1024;
 const FILE_BYTES: u64 = 128 * 1024;
 const PATH_BYTES: usize = 384;
-const MATCHES: usize = 12;
-const LINES: usize = 24;
-const LINE_BYTES: usize = 240;
 const DEADLINE: Duration = Duration::from_secs(15);
 const REPOSITORIES: usize = 4;
 
@@ -281,6 +279,7 @@ impl Cache {
 
 pub(crate) enum Read {
     Search(crate::tools::RepoSearch),
+    FindFiles(crate::tools::RepoFindFiles),
     File(crate::tools::RepoFile),
 }
 
@@ -292,6 +291,7 @@ pub(crate) async fn run(
 ) -> Value {
     let repository = match &query {
         Read::Search(args) => &args.repository,
+        Read::FindFiles(args) => &args.repository,
         Read::File(args) => &args.repository,
     };
     let Some(setting) = setting else {
@@ -464,45 +464,8 @@ fn read_archive(data: &[u8]) -> io::Result<BTreeMap<String, String>> {
     Ok(files)
 }
 
-fn clip(text: &str) -> &str {
-    let mut end = text.len().min(LINE_BYTES);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
-impl Snapshot {
-    fn query(&self, repo: &str, query: Read) -> Value {
-        match query {
-            Read::Search(args) => {
-                let query = &args.query;
-                let matches = self.files.iter()
-                    .filter(|(path, _)| args.path_prefix.as_ref().is_none_or(|prefix| path.starts_with(prefix)))
-                    .flat_map(|(path, text)| text.lines().enumerate().filter_map(move |(index, line)| {
-                        let found = line.find(query)?;
-                        Some(json!({"path":path,"line":index + 1,"text":clip(&line[found..]),"column":line[..found].chars().count() + 1}))
-                    }))
-                    .take(MATCHES + 1)
-                    .collect::<Vec<_>>();
-                json!({"status":"ready","repository":repo,"commit":self.commit,
-                    "matches":&matches[..matches.len().min(MATCHES)],"more":matches.len()>MATCHES})
-            }
-            Read::File(args) => {
-                let Some(text) = self.files.get(&args.path) else {
-                    return json!({"status":"file_unavailable","repository":repo,"commit":self.commit,"path":args.path});
-                };
-                let mut lines = text.lines().skip(args.start_line as usize - 1);
-                let excerpt: Vec<_> = lines.by_ref().take(LINES).map(clip).collect();
-                let next = lines
-                    .next()
-                    .map(|_| args.start_line as usize + excerpt.len());
-                json!({"status":"ready","repository":repo,"commit":self.commit,"path":args.path,
-                    "start_line":args.start_line,"lines":excerpt,"next_line":next})
-            }
-        }
-    }
-}
+mod query;
+pub(crate) use query::valid_filter;
 
 #[cfg(test)]
 mod tests;
