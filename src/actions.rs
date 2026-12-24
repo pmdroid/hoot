@@ -114,7 +114,10 @@ pub(crate) async fn local(
                 .into_iter()
                 .map(|name| json!({"app":name,"status":crate::registry::retired::moved(name)}))
                 .collect::<Vec<_>>();
-            json!({"model":w.model,"reply_mode":w.reply_mode,"apps":apps,"replaced":replaced})
+            let mcp_servers = settings::native_mcp_channel::connection_inventory(app, j)
+                .await
+                .map_err(|_| Failure::Revoked)?;
+            json!({"model":w.model,"reply_mode":w.reply_mode,"apps":apps,"mcp_servers":mcp_servers,"replaced":replaced})
         }
         Behavior(m) if matches!(m.mode.as_str(), "quiet" | "resume") => {
             json!({"preview_text": thread_behavior_text(m.mode == "quiet", false)})

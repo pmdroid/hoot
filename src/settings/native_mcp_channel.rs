@@ -465,6 +465,18 @@ async fn network(app: &App, job: &Job, endpoint: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn connection_inventory(app: &App, job: &Job) -> Result<Vec<Value>> {
+    let mut servers = Vec::new();
+    for live in live_all(app, job).await? {
+        if network(app, job, &live.endpoint).await.is_err() || live.snapshot(app).is_err() {
+            continue;
+        }
+        let writes_allowed = live.writes(app, job).await?;
+        servers.push(json!({"name":live.display_name,"writes_allowed":writes_allowed}));
+    }
+    Ok(servers)
+}
+
 /// The tools a run may be offered: the connection's reads and, where the
 /// channel has writes on, its writes. Never a tool an admin removed.
 pub(crate) struct Offered {

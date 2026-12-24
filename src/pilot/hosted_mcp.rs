@@ -217,7 +217,10 @@ async fn hosted_mcp_lists_sorts_and_calls_only_reads_of_a_shared_connection(
 
     let prompt_before_search = p.providers.prompts.lock().unwrap().len();
     p.providers.choices.lock().unwrap().extend([
-        batch(&[(&search, json!({"query":QUERY}))]),
+        batch(&[
+            (&search, json!({"query":QUERY})),
+            ("hoot_list_connections", json!({})),
+        ]),
         smart_reply("The synthetic search found focus guidance."),
     ]);
     let search_run = p
@@ -229,6 +232,20 @@ async fn hosted_mcp_lists_sorts_and_calls_only_reads_of_a_shared_connection(
         .await?;
     {
         let requests = p.providers.prompts.lock().unwrap();
+        let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+        let inventory = messages
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .filter_map(|message| serde_json::from_str::<Value>(message["content"].as_str()?).ok())
+            .find(|result| result["mcp_servers"].is_array())
+            .expect("the model receives the hosted MCP inventory");
+        assert_eq!(inventory["apps"], json!({}));
+        assert_eq!(
+            inventory["mcp_servers"],
+            json!([{"name":"Fixture Search","writes_allowed":true}])
+        );
+        assert!(!inventory.to_string().contains(ENDPOINT));
+        assert!(!inventory.to_string().contains(KEY));
         let offered = requests[prompt_before_search..]
             .iter()
             .find(|request| request["tools"].to_string().contains(&search))
