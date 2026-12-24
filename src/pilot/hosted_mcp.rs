@@ -215,6 +215,29 @@ async fn hosted_mcp_lists_sorts_and_calls_only_reads_of_a_shared_connection(
         .await?;
     assert_eq!(grant["grant"]["connection"], json!(connection));
 
+    sqlx::query("UPDATE channel_settings SET reply_mode='smart'")
+        .execute(&p.app.db)
+        .await?;
+    let mut ambient = question(98, "U2", "Still blocked on search.");
+    ambient.mention = false;
+    ambient.root = ambient.ts.clone();
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("SILENT"));
+    assert!(queue::admit(&p.app, &ambient).await?);
+    p.step(Stage::Read).await?;
+    {
+        let requests = p.providers.prompts.lock().unwrap();
+        let prompt = requests.last().unwrap();
+        let triage: Value =
+            serde_json::from_str(prompt["messages"][1]["content"].as_str().unwrap())?;
+        assert_eq!(triage["connected_plugins"], json!(["fixture_search"]));
+        assert_eq!(triage["write_capable"], false);
+        assert!(prompt.get("tools").is_none());
+        assert!(!prompt.to_string().contains(KEY));
+    }
     let prompt_before_search = p.providers.prompts.lock().unwrap().len();
     p.providers.choices.lock().unwrap().extend([
         batch(&[(&search, json!({"query":QUERY}))]),
@@ -239,6 +262,11 @@ async fn hosted_mcp_lists_sorts_and_calls_only_reads_of_a_shared_connection(
             .expect("the model receives the retrieved native read")["tools"]
             .clone();
         assert!(offered.to_string().contains(&search));
+        assert!(
+            offered
+                .to_string()
+                .contains("Search public web sources for relevant articles")
+        );
         assert!(
             !offered.to_string().contains(&removed),
             "a removed tool is never offered"

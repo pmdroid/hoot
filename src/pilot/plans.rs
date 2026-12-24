@@ -116,6 +116,25 @@ async fn fast_and_slow_plan_publication_and_privacy(db: PgPool) -> Result<()> {
 fn plan_snapshot_validation_and_waiting_render_are_plain_public_text() {
     let good: PlanSnapshot = serde_json::from_value(plan("Investigate")).unwrap();
     assert!(good.validate().is_ok());
+    for title in [
+        "Investigate OAuth token refresh",
+        "Rotate password and API key credentials",
+        "Review secret handling",
+    ] {
+        let mut snapshot = good.clone();
+        snapshot.title = title.into();
+        assert!(snapshot.validate().is_ok());
+    }
+    for title in [
+        "token = example",
+        "api_key: example",
+        "Use sk-or-example",
+        "credentials: example",
+    ] {
+        let mut snapshot = good.clone();
+        snapshot.title = title.into();
+        assert_eq!(snapshot.validate(), Err("invalid_title"));
+    }
     for bad in [
         json!({"title": "x", "tasks": [{"id": "a", "title": "one", "status": "pending"}]}),
         json!({"title": "x", "tasks": [
