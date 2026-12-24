@@ -752,7 +752,14 @@ function checkRepository(
         ].includes(key),
     ) ||
     declaration.destination ||
-    declaration.credential.kind !== "api_key" ||
+    !(
+      declaration.credential.kind === "api_key" ||
+      (declaration.credential.kind === "private_key" && declaration.credential.exchange) ||
+      (declaration.credential.kind === "oauth2" &&
+        !declaration.credential.resource &&
+        !declaration.credential.write_scopes.length &&
+        !("allow_write_without_scope" in declaration.credential))
+    ) ||
     !origins.includes(repository.origin) ||
     (repository.redirectOrigin !== undefined && !origins.includes(repository.redirectOrigin)) ||
     fields(repository.revisionRoute) !== "{owner},{repo}" ||

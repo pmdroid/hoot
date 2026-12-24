@@ -1125,17 +1125,7 @@ async fn github_code_setup_enables_repository_tools_and_disconnect_revokes_them(
 ) -> Result<()> {
     use axum::{Router, routing::get};
     let mut p = Pilot::new(db).await?;
-    let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
-        Vec::new(),
-        flate2::Compression::fast(),
-    ));
-    let text = b"hello\nfrom the fixture repository\n";
-    let mut file = tar::Header::new_gnu();
-    file.set_size(text.len() as u64);
-    file.set_mode(0o644);
-    file.set_cksum();
-    archive.append_data(&mut file, "fixture/README.md", text.as_slice())?;
-    let archive = archive.into_inner()?.finish()?;
+    let archive = github_repository_archive()?;
     let mock =
         Router::new()
             .route(
@@ -1266,6 +1256,204 @@ async fn github_code_setup_enables_repository_tools_and_disconnect_revokes_them(
         crate::repositories::connections(&p.app, &job)
             .await
             .is_none()
+    );
+    server.abort();
+    Ok(())
+}
+
+fn github_repository_archive() -> Result<Vec<u8>> {
+    let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    let text = b"hello\nfrom the fixture repository\n";
+    let mut file = tar::Header::new_gnu();
+    file.set_size(text.len() as u64);
+    file.set_mode(0o644);
+    file.set_cksum();
+    archive.append_data(&mut file, "fixture/README.md", text.as_slice())?;
+    Ok(archive.into_inner()?.finish()?)
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn github_app_installation_and_admin_oauth_share_repository_tools(db: PgPool) -> Result<()> {
+    use axum::{
+        Form, Router,
+        routing::{get, post},
+    };
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
+    use std::collections::HashMap;
+
+    let mut p = Pilot::new(db).await?;
+    let archive = github_repository_archive()?;
+    let mock = Router::new()
+        .route("/app/installations/42/access_tokens", post(|headers: HeaderMap| async move {
+            assert!(headers[header::AUTHORIZATION].to_str().unwrap().starts_with("Bearer ey"));
+            axum::Json(json!({"token":"fixture_installation_token"}))
+        }))
+        .route("/installation/repositories", get(|headers: HeaderMap| async move {
+            assert_eq!(headers[header::AUTHORIZATION], "Bearer fixture_installation_token");
+            axum::Json(json!({"repositories":[{"full_name":"owner/repo"}]}))
+        }))
+        .route("/login/oauth/access_token", post(|Form(form): Form<HashMap<String, String>>| async move {
+            assert_eq!(form["client_id"], "fixture_app_client");
+            assert_eq!(form["client_secret"], "fixture_app_secret");
+            match form["grant_type"].as_str() {
+                "authorization_code" => {
+                    assert_eq!(form["code"], "fixture_code");
+                    assert!(form["code_verifier"].len() >= 43);
+                    axum::Json(json!({"access_token":"will_expire","refresh_token":"fixture_refresh_token","expires_in":3600,"scope":"","token_type":"bearer"}))
+                }
+                "refresh_token" => {
+                    assert_eq!(form["refresh_token"], "fixture_refresh_token");
+                    axum::Json(json!({"access_token":"fixture_oauth_token","refresh_token":"replacement","expires_in":3600,"scope":"","token_type":"bearer"}))
+                }
+                _ => panic!("unexpected grant type"),
+            }
+        }))
+        .route("/repos/owner/repo/commits/HEAD", get(|headers: HeaderMap| async move {
+            match headers[header::AUTHORIZATION].to_str().unwrap() {
+                "Bearer fixture_installation_token" => "a".repeat(40),
+                "Bearer fixture_oauth_token" => "b".repeat(40),
+                _ => panic!("unexpected repository credential"),
+            }
+        }))
+        .route("/repos/owner/repo/tarball/{commit}", get(
+            |axum::extract::Path(commit): axum::extract::Path<String>, headers: HeaderMap| async move {
+                let token = match commit.as_str().as_bytes()[0] {
+                    b'a' => "Bearer fixture_installation_token",
+                    b'b' => "Bearer fixture_oauth_token",
+                    _ => panic!("unexpected repository commit"),
+                };
+                assert_eq!(headers[header::AUTHORIZATION], token);
+                (StatusCode::FOUND, [(header::LOCATION, "https://codeload.github.com/signed-archive")])
+            },
+        ))
+        .route("/signed-archive", get(move |headers: HeaderMap| {
+            let archive = archive.clone();
+            async move {
+                assert!(!headers.contains_key(header::AUTHORIZATION));
+                archive
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut setup = crate::settings::setup::Setup::bundled()?;
+    setup.endpoint = Some(format!("http://{}", listener.local_addr()?));
+    p.app.setup = Arc::new(setup);
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let admin = auth::test_headers(&p.app, "U1").await;
+    let job = fixtures::job("100.000001");
+    let app = "github_code_app";
+    let oauth = "github_code_oauth";
+    let schema = |id| p.app.setup.registry.entry(id).unwrap().revision.clone();
+    let pem = rsa::PrivateKey::new(&mut rand10::rng(), 2048)?.to_pkcs1_pem(LineEnding::LF)?;
+    let (status, tested, _) = call(
+        &p.app, &admin, Method::POST, "/api/apps/setup/github_code_app/test",
+        Some(json!({"schema_revision":schema(app),"auth":app,
+            "fields":{"issuer":"123","installation":"42","private_key":STANDARD.encode(pem.as_bytes())}})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{tested}");
+    let (status, saved, _) = call(
+        &p.app, &admin, Method::POST, "/api/apps/setup/github_code_app/save",
+        Some(json!({"revision":0,"schema_revision":schema(app),"auth":app,"values":{},"candidate":tested["candidate"]})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+
+    let callback = crate::broker::oauth::redirect_uri(&p.app.config.public_url, oauth);
+    let (status, connect, _) = call(
+        &p.app,
+        &admin,
+        Method::POST,
+        "/api/apps/setup/github_code_oauth/connect",
+        Some(
+            json!({"revision":0,"schema_revision":schema(oauth),"auth":oauth,"callback":callback,
+            "fields":{"client_id":"fixture_app_client","client_secret":"fixture_app_secret"}}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{connect}");
+    let offered = crate::repositories::connections(&p.app, &job)
+        .await
+        .unwrap();
+    assert!(!offered.description().contains(oauth));
+
+    let (status, _, headers) = call(
+        &p.app,
+        &admin,
+        Method::GET,
+        connect["location"].as_str().unwrap(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let login = url::Url::parse(headers[header::LOCATION].to_str()?)?;
+    assert_eq!(login.origin().ascii_serialization(), "https://github.com");
+    let params: HashMap<_, _> = login.query_pairs().into_owned().collect();
+    assert_eq!(params["scope"], "offline_access");
+    assert_eq!(params["code_challenge_method"], "S256");
+    assert_eq!(params["redirect_uri"], callback);
+    let (status, _, headers) = call(
+        &p.app,
+        &admin,
+        Method::GET,
+        &format!(
+            "/auth/plugins/{oauth}/callback?code=fixture_code&state={}",
+            params["state"]
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        headers[header::LOCATION],
+        "/?app=github_code_oauth&connect=connected"
+    );
+
+    use crate::broker::store::Store;
+    let store = crate::settings::grants::PgStore(p.app.clone());
+    let lock = store.lock_grant(oauth, "shared").await?;
+    let mut token: Value = serde_json::from_str(lock.current().unwrap())?;
+    token["expires"] = json!(0);
+    lock.replace(&token.to_string()).await?;
+
+    for (index, provider, commit) in [(1, app, "a"), (2, oauth, "b")] {
+        p.providers.choices.lock().unwrap().extend([
+            batch(&[("clone_repo", json!({"repository":"owner/repo","provider":provider}))]),
+            batch(&[("read_file", json!({"repository":"owner/repo","provider":provider,"path":"README.md","start_line":2}))]),
+            smart_reply("Read the repository."),
+        ]);
+        p.ask(index, "U1", "Read the fixture repository").await?;
+        let prompts = p.providers.prompts.lock().unwrap();
+        assert!(prompts.iter().any(|prompt| {
+            let rendered = prompt.to_string();
+            rendered.contains("from the fixture repository")
+                && rendered.contains(&commit.repeat(40))
+        }));
+        assert!(
+            prompts
+                .iter()
+                .all(|prompt| !prompt.to_string().contains("fixture_oauth_token"))
+        );
+    }
+
+    let (status, disconnected, _) = call(
+        &p.app,
+        &admin,
+        Method::POST,
+        "/api/apps/setup/github_code_oauth/disconnect",
+        Some(json!({"revision":1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{disconnected}");
+    let offered = crate::repositories::connections(&p.app, &job)
+        .await
+        .unwrap();
+    assert_eq!(
+        offered.description(),
+        "Connected providers are github_code_app."
     );
     server.abort();
     Ok(())

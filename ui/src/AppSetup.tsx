@@ -185,6 +185,10 @@ function SetupForm({
     () => entry.auth.find((a) => a.id === connection?.auth) ?? entry.auth[0],
   );
   const shared = state.connected !== undefined;
+  const repositoryProvider = ["github_code", "github_code_app", "github_code_oauth"].includes(entry.id);
+  const storedFields =
+    auth?.kind === "apiKey" ||
+    (auth?.kind === "githubApp" && auth.fields.some((field) => field.name === "installation"));
   const config = state.forms?.find((f) => f.id === auth?.id);
   const configured = !!config && config.source !== "none";
   const [values, setValues] = useState<Draft>(() => initialValues(entry, connection));
@@ -393,7 +397,7 @@ function SetupForm({
       )
     )
       return;
-    const redirect = auth.kind !== "apiKey" && !!action(entry, "connect");
+    const redirect = !storedFields && !!action(entry, "connect");
     try {
       const updated = await write(async () => {
         if (redirect) return connect(state.settings.revision);
@@ -415,7 +419,7 @@ function SetupForm({
       if (redirect || signal.aborted) return;
       navigate(
         ("app:" + entry.id) as `app:${string}`,
-        entry.id === "github_code"
+        repositoryProvider
           ? "GitHub Code connected. Repository access follows each channel's policy."
           : entry.display_name + " settings saved. Review channel access in Activation.",
         updated || undefined,
@@ -448,7 +452,9 @@ function SetupForm({
       if (!signal.aborted)
         navigate(
           ("app:" + entry.id) as `app:${string}`,
-          entry.display_name + " disconnected. Review activation before resuming channel access.",
+          repositoryProvider
+            ? entry.display_name + " disconnected."
+            : entry.display_name + " disconnected. Review activation before resuming channel access.",
           updated,
         );
     } catch (error) {
@@ -565,6 +571,9 @@ function SetupForm({
             ) : (
               <small>Callback URL · {config.callback}</small>
             ))}
+          {state.callback && !auth?.oauth && !config && (
+            <small>Callback URL · {state.callback}</small>
+          )}
           {config?.source === "environment" && <small>Using server credentials</small>}
           {outdated && (
             <Notice message="This app's settings changed since they were saved. Review them and save again." />
@@ -652,12 +661,12 @@ function SetupForm({
             </div>
           )}
           <div className="actions">
-            {testAction && auth && (auth.kind === "apiKey" || (connection && !editing)) && (
+            {testAction && auth && (storedFields || (connection && !editing)) && (
               <button type="button" className="button" disabled={busy} onClick={() => void test()}>
                 {testAction.label}
               </button>
             )}
-            {connection && !editing && connectAction && auth && auth.kind !== "apiKey" && (
+            {connection && !editing && connectAction && auth && !storedFields && (
               <button
                 type="button"
                 className="button"
@@ -746,9 +755,11 @@ function SetupForm({
           <button type="submit" className="button primary" disabled={busy || !auth}>
             {auth?.oauth
               ? "Connect"
+              : repositoryProvider && auth?.kind === "oauth2"
+                ? connectAction?.label
               : connection
                 ? "Save changes"
-                : auth && auth.kind !== "apiKey" && connectAction
+                : auth && !storedFields && connectAction
                   ? "Save and " + connectAction.label.toLowerCase()
                   : (connectAction?.label ?? "Save")}
           </button>
@@ -780,7 +791,7 @@ function SetupForm({
           <section className="panel pad stack" aria-labelledby="app-channels">
             <h2 id="app-channels">Channel access</h2>
             <p>
-              {entry.id === "github_code" ? (
+              {repositoryProvider ? (
                 <>
                   Unrestricted channels can read repositories this connection can access. Set a
                   channel's policy under Tools &amp; access → Repository cache.

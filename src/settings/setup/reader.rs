@@ -99,13 +99,17 @@ impl Reads for Pg {
         let limit = options.get("limit").and_then(Value::as_u64).unwrap_or(50);
         ensure!((1..=100).contains(&limit), "invalid limit");
         if self.plans(plugin, operation) {
+            ensure!(
+                credentials.is_some() || settings::grants::bundled_repository_oauth(plugin),
+                "missing credential"
+            );
             return broker
                 .setup_read(
                     plugin,
                     broker::SHARED,
                     operation,
                     Value::Object(options.clone()),
-                    Some(credentials.context("missing token")?),
+                    credentials,
                 )
                 .await;
         }

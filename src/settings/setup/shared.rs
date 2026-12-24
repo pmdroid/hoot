@@ -227,7 +227,7 @@ pub(super) async fn connect(
     Host::current(entry, &req.schema_revision)?;
     let choice = entry
         .choice(&req.auth)
-        .filter(|c| c.kind != manifest::AuthKind::ApiKey)
+        .filter(|c| !c.stored_fields())
         .ok_or(ApiError::bad("Unknown connection method."))?;
     use super::store::Store;
     let saved = store.load(entry, "shared").await?;
@@ -237,7 +237,8 @@ pub(super) async fn connect(
     let checked = values::validate(entry, &saved, Some(&req.auth), req.values, BTreeMap::new())
         .await
         .map_err(|_| ApiError::bad("Check the account settings."))?;
-    if app.setup.registry.revisions.contains_key(&plugin) {
+    let repository_oauth = settings::grants::bundled_repository_oauth(&plugin);
+    if repository_oauth || app.setup.registry.revisions.contains_key(&plugin) {
         if choice.kind != manifest::AuthKind::Oauth2 {
             return Err(Error::Inactive.into());
         }
@@ -250,13 +251,17 @@ pub(super) async fn connect(
         {
             return Err(settings::stale());
         }
-        let view = crate::registry::load(&app, None).await?;
-        let release = view
-            .installed
-            .get(&plugin)
-            .filter(|p| Some(&p.revision) == app.setup.registry.revisions.get(&plugin))
-            .ok_or_else(settings::stale)?;
-        let broker = release.broker(&app, &plugin, None);
+        let broker = if repository_oauth {
+            settings::grants::broker(&app, &plugin).await?
+        } else {
+            let view = crate::registry::load(&app, None).await?;
+            let release = view
+                .installed
+                .get(&plugin)
+                .filter(|p| Some(&p.revision) == app.setup.registry.revisions.get(&plugin))
+                .ok_or_else(settings::stale)?;
+            release.broker(&app, &plugin, None)
+        };
         #[cfg(test)]
         let broker = match &app.broker_endpoint {
             Some(url) => broker.with_rewrite(url),

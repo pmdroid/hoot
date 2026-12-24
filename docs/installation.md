@@ -867,9 +867,13 @@ The broker checks the actual outbound origin before every send and allowed text 
 
 ## GitHub code cache
 
-Open **Connections → GitHub Code** and add a fine-grained GitHub token with repository **Contents** read access. Test the connection and save it. GitHub Code has its own credential, alongside any GitHub MCP connections. Scope the token to repositories you are willing to share with unrestricted channels.
+Choose a GitHub Code connection in **Connections**. These credentials are separate from GitHub MCP.
 
-In **Channels → Tools & access → Repository cache**, admins can select **Only selected repositories** and enter one `owner/repo` per line, or select **Off**. **Any accessible repository** is the default. If outbound rules are restricted, allow `https://api.github.com` and `https://codeload.github.com` for GitHub Code.
+- **GitHub Code** accepts a fine-grained token with repository **Contents** read access. Test the connection and save it.
+- **GitHub Code · App installation** uses the repositories selected during installation of a GitHub App with **Contents** read access. Enter the App ID and installation ID, upload the app's PEM key, then test and save.
+- **GitHub Code · Admin OAuth** uses the intersection of the authorizing GitHub account's access and the GitHub App's installation and permissions. Add the displayed callback URL to the same GitHub App, enter its OAuth client ID and secret, then authorize it from Hoot as a workspace admin.
+
+In **Channels → Tools & access → Repository cache**, admins can select **Only selected repositories** and enter one `owner/repo` per line, or select **Off**. **Any accessible repository** is the default, so share only repositories you intend unrestricted channels to access. If a channel restricts outbound traffic, allow `https://api.github.com` and `https://codeload.github.com`. Admin OAuth also uses `https://github.com` to refresh its token.
 
 Hoot offers `clone_repo`, `grep`, `list_dir`, and `read_file` when a repository provider is configured. Installed repository plugins use their channel read grant and connection. Workers share in-memory snapshots within a process and verify access before serving each read. Results identify the provider, repository and commit.
 

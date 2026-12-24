@@ -23,6 +23,20 @@ pub(crate) struct Source {
 
 impl Source {
     pub(super) fn validate(&self, plugin: &manifest::Declaration) -> Result<()> {
+        use manifest::Credential;
+        let authorized = match &plugin.credential {
+            Credential::ApiKey { .. }
+            | Credential::PrivateKey {
+                exchange: Some(_), ..
+            } => true,
+            Credential::Oauth2 {
+                resource: None,
+                write_scopes,
+                allow_write_without_scope: false,
+                ..
+            } => write_scopes.is_empty(),
+            _ => false,
+        };
         ensure!(
             plugin.origins.contains(&self.origin)
                 && self
@@ -30,8 +44,8 @@ impl Source {
                     .as_ref()
                     .is_none_or(|origin| plugin.origins.contains(origin))
                 && plugin.destination.is_none()
-                && matches!(plugin.credential, manifest::Credential::ApiKey { .. }),
-            "repository source requires reviewed origins and API key authentication"
+                && authorized,
+            "repository source requires reviewed origins and supported authentication"
         );
         fn fields(route: &str) -> Result<BTreeSet<&str>> {
             Ok(manifest::placeholders(route)?.into_iter().collect())

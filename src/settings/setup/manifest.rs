@@ -59,6 +59,14 @@ pub(crate) struct AuthChoice {
     pub fields: Vec<AuthField>,
 }
 
+impl AuthChoice {
+    pub(super) fn stored_fields(&self) -> bool {
+        self.kind == AuthKind::ApiKey
+            || (self.kind == AuthKind::GithubApp
+                && self.fields.iter().any(|f| f.name == "installation"))
+    }
+}
+
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(untagged)]
 pub(crate) enum Scalar {

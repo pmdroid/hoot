@@ -398,7 +398,7 @@ Patterns use exact HTTPS origins and slash-separated paths. A placeholder matche
 
 ## Repository providers
 
-Use `defineAccess` to declare a `repository` source alongside the approved origins and an API key credential. Hoot uses the saved plugin connection and its channel read grant to run the repository tools. A repository-only plugin can export `defineRepositoryTools` from its `tools.ts` and keep its setup operations under the `setup_` prefix.
+Use `defineAccess` to declare a `repository` source alongside the approved origins and an API key or read-only OAuth credential. Hoot uses the saved plugin connection and its channel read grant to run the repository tools. A repository-only plugin can export `defineRepositoryTools` from its `tools.ts` and keep its setup operations under the `setup_` prefix.
 
 ```ts
 repository: {

@@ -408,7 +408,8 @@ impl Host<'_> {
     /// Credentials the reader should use for this choice, if the host holds them.
     fn stored(entry: &Entry, saved: &Saved, choice: Option<&str>) -> Option<Fields> {
         let choice = entry.choice(choice?)?;
-        (choice.kind == AuthKind::ApiKey)
+        choice
+            .stored_fields()
             .then(|| saved.credentials.get(&choice.id))
             .flatten()
             .map(|f| f.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
@@ -630,7 +631,7 @@ impl Host<'_> {
                 super::reader::supplement(keys, &checked);
             }
         }
-        if choice.kind == AuthKind::ApiKey && credentials.is_none() {
+        if choice.stored_fields() && credentials.is_none() {
             return Err(Error::Bad("Enter credentials to test."));
         }
         if !self.store.allow_read(who).await? {
@@ -803,7 +804,7 @@ impl Host<'_> {
                 .await
                 .map_err(|_| Error::Bad("Check the highlighted settings and try again."))?;
         let choice = validated.choice.as_deref().and_then(|c| entry.choice(c));
-        let api_key = choice.filter(|c| c.kind == AuthKind::ApiKey);
+        let stored_choice = choice.filter(|c| c.stored_fields());
         let (credential, consume, credentials) = match (req.candidate, req.credentials) {
             (Some(id), None | Some(Credentials::Keep)) => {
                 let c = self.candidate(who, entry, connection, id).await?;
@@ -830,14 +831,14 @@ impl Host<'_> {
                 Self::stored(entry, &saved, validated.choice.as_deref()),
             ),
             (None, Some(Credentials::Replace { fields })) => {
-                let c = api_key.ok_or(Error::Bad("Use the sign-in flow for this method."))?;
+                let c = stored_choice.ok_or(Error::Bad("Use the sign-in flow for this method."))?;
                 let f = values::credentials(c, fields)
                     .map_err(|_| Error::Bad("Check all credential fields and their sizes."))?;
                 let copy = f.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                 (Credential::Replace(c.id.clone(), f), None, Some(copy))
             }
             (None, Some(Credentials::Clear)) => {
-                let c = api_key.ok_or(Error::Bad("Use the sign-in flow for this method."))?;
+                let c = stored_choice.ok_or(Error::Bad("Use the sign-in flow for this method."))?;
                 (Credential::Clear(c.id.clone()), None, None)
             }
         };
@@ -847,7 +848,7 @@ impl Host<'_> {
                 Some(Kind::DynamicSelect { host: false, .. })
             )
         });
-        if api_key.is_some() && credentials.is_none() && reads {
+        if stored_choice.is_some() && credentials.is_none() && reads {
             return Err(Error::Bad("Connect before choosing options."));
         }
         if super::shared::bundled(entry) {

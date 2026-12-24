@@ -12,6 +12,7 @@ pub(super) struct Provider {
     stamp: (i64, String),
     pub(super) source: broker::repository::Source,
     installed: Option<Arc<registry::Portable>>,
+    oauth: bool,
 }
 
 #[derive(Clone)]
@@ -26,7 +27,8 @@ pub(crate) async fn connections(app: &App, job: &Job) -> Option<Connections> {
     let bundled = broker::Registry::bundled();
     for declaration in bundled.declarations() {
         if let Some(source) = &declaration.repository
-            && let Ok(Some(stamp)) = stamp(app, &declaration.plugin, broker::SHARED).await
+            && let Ok(Some(stamp)) =
+                stamp(app, &declaration.plugin, broker::SHARED, oauth(declaration)).await
         {
             providers.push(Provider {
                 id: declaration.plugin.clone(),
@@ -34,6 +36,7 @@ pub(crate) async fn connections(app: &App, job: &Job) -> Option<Connections> {
                 stamp,
                 source: source.clone(),
                 installed: None,
+                oauth: oauth(declaration),
             });
         }
     }
@@ -60,13 +63,16 @@ pub(crate) async fn connections(app: &App, job: &Job) -> Option<Connections> {
             let Some(source) = &declaration.repository else {
                 continue;
             };
-            if let Ok(Some(stamp)) = stamp(app, &grant.plugin, &grant.connection).await {
+            if let Ok(Some(stamp)) =
+                stamp(app, &grant.plugin, &grant.connection, oauth(declaration)).await
+            {
                 providers.push(Provider {
                     id: grant.plugin.clone(),
                     connection: grant.connection.clone(),
                     stamp,
                     source: source.clone(),
                     installed: Some(plugin.clone()),
+                    oauth: oauth(declaration),
                 });
             }
         }
@@ -106,19 +112,35 @@ impl Connections {
     }
 }
 
-async fn stamp(app: &App, plugin: &str, connection: &str) -> sqlx::Result<Option<(i64, String)>> {
+fn oauth(declaration: &broker::manifest::Declaration) -> bool {
+    matches!(
+        declaration.credential,
+        broker::manifest::Credential::Oauth2 { .. }
+    )
+}
+
+async fn stamp(
+    app: &App,
+    plugin: &str,
+    connection: &str,
+    oauth: bool,
+) -> sqlx::Result<Option<(i64, String)>> {
     sqlx::query_as(
         "SELECT i.revision,encode(sha256(convert_to(jsonb_agg(jsonb_build_array(c.field_name,c.key_id,encode(c.nonce,'hex'))
              ORDER BY c.field_name)::text,'UTF8')),'hex')
          FROM plugin_installations i JOIN workspace w USING(team_id)
          JOIN plugin_credentials c USING(team_id,plugin_id)
          WHERE i.team_id=$1 AND w.generation=$2 AND i.plugin_id=$3 AND c.connection_id=$4 AND i.state='enabled'
+           AND (NOT $5 OR EXISTS (SELECT FROM plugin_grants g
+                                  WHERE g.team_id=i.team_id AND g.plugin_id=i.plugin_id
+                                    AND g.connection_id=c.connection_id))
          GROUP BY i.revision HAVING min(c.revision)=max(c.revision)",
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
     .bind(plugin)
     .bind(connection)
+    .bind(oauth)
     .fetch_optional(&app.db)
     .await
 }
@@ -175,7 +197,7 @@ impl broker::Guard for Guard {
         let live = channels::repositories::offered(app, job)
             .await
             .and_then(|setting| setting.assignment(&self.assignment.name));
-        let credential = stamp(app, &provider.id, &provider.connection).await?;
+        let credential = stamp(app, &provider.id, &provider.connection, provider.oauth).await?;
         if live.as_ref() != Some(&self.assignment) || credential.as_ref() != Some(&provider.stamp) {
             return Err(super::Unavailable::Scope.into());
         }
