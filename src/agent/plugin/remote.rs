@@ -282,21 +282,17 @@ async fn native_reads_used_earlier_stay_offered_for_an_unrelated_followup() {
     {
         let mut native = offer.native.lock().unwrap();
         for (id, name) in [
-            ("mcp_native_crawl", "crawling_exa"),
-            ("mcp_native_search", "web_search_exa"),
-            ("mcp_native_code", "get_code_context_exa"),
+            ("crawl_tool", "crawling_exa"),
+            ("search_tool", "web_search_exa"),
+            ("code_tool", "get_code_context_exa"),
         ] {
             native.insert(id.into(), Arc::new(native::Native::fixture("Exa", name)));
         }
     }
     // The thread also used a tool that this channel no longer offers.
-    *offer.remote_recent.lock().unwrap() = [
-        "mcp_native_search",
-        "mcp_native_removed",
-        "mcp_native_crawl",
-    ]
-    .map(String::from)
-    .to_vec();
+    *offer.remote_recent.lock().unwrap() = ["search_tool", "removed_tool", "crawl_tool"]
+        .map(String::from)
+        .to_vec();
     offer
         .remote_selected
         .lock()
@@ -314,17 +310,12 @@ async fn native_reads_used_earlier_stay_offered_for_an_unrelated_followup() {
     // The explicit selection comes first; both prior reads follow by recency.
     assert_eq!(
         ids(index.top_n_ids(request("and then?")).await.unwrap()),
-        ["explicit", "mcp_native_search", "mcp_native_crawl"]
+        ["explicit", "search_tool", "crawl_tool"]
     );
     // BM25 still fills the remaining slots.
     assert_eq!(
         ids(index.top_n_ids(request("code context")).await.unwrap()),
-        [
-            "explicit",
-            "mcp_native_search",
-            "mcp_native_crawl",
-            "mcp_native_code"
-        ]
+        ["explicit", "search_tool", "crawl_tool", "code_tool"]
     );
 }
 

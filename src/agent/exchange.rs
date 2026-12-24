@@ -5,7 +5,10 @@ use super::{extra, memory, plugin};
 use crate::providers::openrouter::compact::evidence;
 use rig_agent::completion::{
     Message,
-    message::{AssistantContent, AssistantMessage, ToolCall, ToolResultContent, UserContent},
+    message::{
+        AssistantContent, AssistantMessage, ToolCall, ToolFunction, ToolName, ToolResultContent,
+        UserContent,
+    },
 };
 use std::sync::Arc;
 
@@ -17,7 +20,7 @@ const ARGUMENTS: usize = 2 * 1024;
 
 /// Only reads of connected apps are kept. Slack is read live, `MEMORY.md` is
 /// attached fresh, and guides, visuals and Hoot's own tools belong to one run.
-fn kept(name: &str) -> bool {
+pub(super) fn kept(name: &str) -> bool {
     !(extra::host_owned(name)
         || memory::owned(name)
         || name == super::LOAD_SKILL
@@ -38,8 +41,8 @@ fn unlink(value: &mut serde_json::Value) {
 }
 
 /// The tool calls and results after the current question, newest first until the turn's
-/// room is used, then in their original order.
-pub(super) fn capture(messages: &[Arc<Message>]) -> Vec<Message> {
+/// room is used, then in their original order. `stored` gives the name each tool is kept under.
+pub(super) fn capture(messages: &[Arc<Message>], stored: &dyn Fn(&str) -> String) -> Vec<Message> {
     let asked = messages
         .iter()
         .rposition(|m| matches!(&**m, Message::User { .. }) && m.results().next().is_none());
@@ -75,7 +78,7 @@ pub(super) fn capture(messages: &[Arc<Message>]) -> Vec<Message> {
         };
         left = room;
         // Provider metadata belongs to the turn that made the call.
-        let call = ToolCall::new(call.id.clone(), call.function.clone());
+        let call = ToolCall::new(call.id.clone(), renamed(&call.function, stored));
         let result = call.result(vec![ToolResultContent::text(text)]);
         pairs.push((call, result));
     }
@@ -93,12 +96,34 @@ pub(super) fn capture(messages: &[Arc<Message>]) -> Vec<Message> {
         .collect()
 }
 
+fn renamed(function: &ToolFunction, name: &dyn Fn(&str) -> String) -> ToolFunction {
+    let mut function = function.clone();
+    if let Ok(name) = ToolName::new(name(function.name.as_str())) {
+        function.name = name;
+    }
+    function
+}
+
+/// Give every tool call in a conversation the name `name` returns.
+pub(super) fn rename(messages: &mut [Message], name: &dyn Fn(&str) -> String) {
+    for message in messages {
+        if let Message::Assistant(turn) = message {
+            for part in &mut turn.content {
+                if let AssistantContent::ToolCall(call) = part {
+                    call.function = renamed(&call.function, name);
+                }
+            }
+        }
+    }
+}
+
 /// Models reuse call IDs between runs. Give stored calls IDs of their own,
-/// and drop calls of tools this run is not offered, with their results.
+/// the names this run offers the tools under, and drop calls of tools it is not
+/// offered, with their results.
 pub(crate) fn renumber(
     messages: Vec<Message>,
     turn: usize,
-    offered: &impl Fn(&str) -> bool,
+    offered: &impl Fn(&str) -> Option<String>,
 ) -> Vec<Message> {
     let mut n = 0;
     let mut id = None;
@@ -107,11 +132,10 @@ pub(crate) fn renumber(
         .filter_map(|message| match message {
             Message::Assistant(old) => {
                 id = None;
-                let call = old
-                    .tool_calls()
-                    .next()
-                    .filter(|call| offered(call.function.name.as_str()))?;
-                let call = ToolCall::from_wire(format!("past_{turn}_{n}"), call.function.clone());
+                let call = old.tool_calls().next()?;
+                let name = offered(call.function.name.as_str())?;
+                let function = renamed(&call.function, &|_| name.clone());
+                let call = ToolCall::from_wire(format!("past_{turn}_{n}"), function);
                 n += 1;
                 id = Some(call.id.clone());
                 Some(Message::Assistant(AssistantMessage::new(vec![
@@ -137,7 +161,6 @@ pub(crate) fn renumber(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rig_agent::completion::message::{ToolFunction, ToolName};
     use serde_json::json;
 
     fn call(id: &str, name: &str, args: serde_json::Value, result: &str) -> [Arc<Message>; 2] {
@@ -173,17 +196,19 @@ mod tests {
         {
             messages.extend(call(&n.to_string(), name, json!({}), result));
         }
-        let stored = capture(&messages);
+        let stored = capture(&messages, &str::to_owned);
         assert_eq!(stored.len(), 4);
         let wire = serde_json::to_string(&stored).unwrap();
         assert!(!wire.contains("PLANTED"), "{wire}");
         assert!(wire.contains("Timeout") && wire.contains("Pull request 72"));
         assert!(wire.find("Timeout") < wire.find("Pull request 72"));
         let again: Vec<Message> = serde_json::from_str(&wire).unwrap();
-        let some = renumber(again.clone(), 1, &|name| name != "sentry_issue");
+        let some = renumber(again.clone(), 1, &|name| {
+            (name != "sentry_issue").then(|| name.to_owned())
+        });
         assert!(rig_core::conversation::pairing::validate(&some).is_ok());
         assert!(some.len() == 2 && !serde_json::to_string(&some).unwrap().contains("Timeout"));
-        let replay = renumber(again, 3, &|_| true);
+        let replay = renumber(again, 3, &|name| Some(name.to_owned()));
         let wire = serde_json::to_string(&replay).unwrap();
         assert_eq!(wire.matches("past_3_0").count(), 2, "{wire}");
         assert_eq!(wire.matches("past_3_1").count(), 2);
@@ -202,7 +227,7 @@ mod tests {
                 )
             })
             .collect();
-        let stored = capture(&messages);
+        let stored = capture(&messages, &str::to_owned);
         let wire = serde_json::to_string(&stored).unwrap();
         assert!(wire.len() < 2 * TURN, "{}", wire.len());
         assert!(stored.len() >= 6 && stored.len() < 80);

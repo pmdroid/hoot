@@ -679,9 +679,9 @@ impl Budget {
         })
     }
 
-    /// A review uses the parent generation ledger and has no path through
+    /// A council member uses the parent generation ledger and has no path through
     /// history attachment, Rig tool dispatch, repairs, retries, or fallback.
-    pub(crate) async fn review_exchange<F, M>(
+    pub(crate) async fn council_exchange<F, M>(
         &self,
         mut body: Value,
         window: (Option<usize>, Option<u64>),
@@ -691,8 +691,8 @@ impl Budget {
         F: Fn(Value) -> M,
         M: Future<Output = Result<Value, Failure>>,
     {
-        const OUTPUT: u64 = 900;
-        const INPUT_BYTES: usize = 12 * 1024;
+        const OUTPUT: u64 = 4_000;
+        const INPUT_BYTES: usize = 40 * 1024;
         let model = body["model"]
             .as_str()
             .filter(|m| valid_model(m))
@@ -707,7 +707,7 @@ impl Budget {
             .unwrap_or(self.limits.context)
             .min(self.limits.context);
         let debit = tokens(input).saturating_add(output as usize);
-        // The reviewer is another model, so its price is the route's ceiling.
+        // The council may use another model, so its price is the route's ceiling.
         let price = Limits {
             price_nanos: None,
             ..self.limits
@@ -763,7 +763,7 @@ impl Budget {
         }
         let text = msg["content"]
             .as_str()
-            .filter(|s| s.len() <= 6_000)
+            .filter(|s| s.len() <= 16_000)
             .ok_or(Failure::Model)?;
         state.spent_micros = state
             .spent_micros
@@ -1857,7 +1857,7 @@ async fn resumed_runs_cannot_replay_writes_and_revoked_evidence_is_never_summari
 }
 
 #[tokio::test]
-async fn independent_review_debits_parent_ledger_and_reserves_final_generation() {
+async fn the_council_debits_parent_ledger_and_reserves_final_generation() {
     let mut limits = crate::limits::Policy::default().run();
     limits.attempts = 2;
     let budget = Budget::new(
@@ -1881,13 +1881,13 @@ async fn independent_review_debits_parent_ledger_and_reserves_final_generation()
         json!({"model":"example/reviewer","messages":[{"role":"user","content":"objective"}]});
     assert_eq!(
         budget
-            .review_exchange(request.clone(), (None, None), &send)
+            .council_exchange(request.clone(), (None, None), &send)
             .await
             .unwrap(),
         "review"
     );
     assert_eq!(
-        budget.review_exchange(request, (None, None), &send).await,
+        budget.council_exchange(request, (None, None), &send).await,
         Err(Failure::Model)
     );
     assert_eq!(*sent.lock().unwrap(), 1);
@@ -1903,7 +1903,7 @@ async fn independent_review_debits_parent_ledger_and_reserves_final_generation()
 }
 
 #[tokio::test]
-async fn independent_review_rejects_tool_responses_and_model_substitution() {
+async fn the_council_rejects_tool_responses_and_model_substitution() {
     let limits = crate::limits::Policy::default().run();
     let budget = Budget::new(
         limits,
@@ -1926,7 +1926,7 @@ async fn independent_review_rejects_tool_responses_and_model_substitution() {
         });
         assert_eq!(
             budget
-                .review_exchange(request.clone(), (None, None), &|_| std::future::ready(Ok(
+                .council_exchange(request.clone(), (None, None), &|_| std::future::ready(Ok(
                     reply.clone()
                 )))
                 .await,
@@ -1949,11 +1949,8 @@ async fn native_evidence_survives_synthesis_and_unavailable_is_not_a_finding() {
     let native = native_evidence(Some(json!({
         "text": ["Verified public fixture", "🦉".repeat(3000)]
     })));
-    budget.record("mcp_native_web_search_exa_example", native.render());
-    budget.record(
-        "mcp_native_web_fetch_example",
-        native_evidence(None).render(),
-    );
+    budget.record("web_search_exa", native.render());
+    budget.record("web_fetch_exa", native_evidence(None).render());
     budget.record("plain_notice", "This is not provider evidence.".into());
     let requests = Mutex::new(Vec::new());
     let send = |request: Value| {
@@ -1976,7 +1973,7 @@ async fn native_evidence_survives_synthesis_and_unavailable_is_not_a_finding() {
         .join("\n");
     assert!(visible.contains("Verified public fixture"));
     assert!(visible.contains(r#""truncated":true"#));
-    assert!(visible.contains("Failed operations: [\"mcp_native_web_fetch_example\"]"));
+    assert!(visible.contains("Failed operations: [\"web_fetch_exa\"]"));
     assert!(!visible.contains("This is not provider evidence."));
     assert!(answer.contains("Completed checks (1)"));
     assert!(!answer.contains("couldn't verify any new results"));

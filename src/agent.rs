@@ -16,7 +16,7 @@ pub(crate) mod wait;
 #[cfg(test)]
 pub(crate) use plugin::tests::manifest as fixture_manifest;
 pub(crate) use plugin::{Catalog, Offer, skills::NAME as LOAD_SKILL};
-use std::{collections::BTreeMap, sync::Mutex};
+use std::sync::Mutex;
 pub(crate) use trace::Stats;
 #[derive(Default)]
 pub(crate) struct Notes {
@@ -29,7 +29,6 @@ pub(crate) struct Notes {
     completed: Vec<crate::tools::Action>,
     /// Only successful authorized reads populate this run’s ID-to-URL map.
     pub links: std::collections::BTreeMap<String, String>,
-    review_sources: BTreeMap<String, Value>,
     pub setup: bool,
     /// The conversation as of the newest model request.
     messages: Vec<Arc<rig_agent::completion::Message>>,
@@ -68,29 +67,15 @@ impl Notes {
     }
 
     fn summary(&mut self, summary: crate::providers::apps::Summary) -> String {
-        self.summary_projection(summary, false)
-    }
-
-    fn summary_projection(
-        &mut self,
-        summary: crate::providers::apps::Summary,
-        reviewable: bool,
-    ) -> String {
         let mut data = summary.data;
         if let Some(rows) = data.as_object_mut() {
             for row in rows.values_mut().filter_map(Value::as_array_mut).flatten() {
-                if let Some(obj) = row.as_object_mut() {
-                    if reviewable {
-                        obj.remove("evidence_id");
-                    }
-                    if let Some(Value::String(link)) = obj.remove("citation") {
-                        obj.insert("evidence_id".into(), json!(self.register(link)));
-                    }
+                if let Some(obj) = row.as_object_mut()
+                    && let Some(Value::String(link)) = obj.remove("citation")
+                {
+                    obj.insert("evidence_id".into(), json!(self.register(link)));
                 }
             }
-        }
-        if reviewable && let Some(object) = data.as_object_mut() {
-            object.remove("evidence_id");
         }
         if let Some(id) = self.register(summary.link) {
             if !data.is_object() {
@@ -98,11 +83,12 @@ impl Notes {
             }
             data["evidence_id"] = Value::String(id);
         }
-        if reviewable {
-            crate::review::capture(&data, &mut self.review_sources);
-        }
         data.to_string()
     }
+}
+/// Names a hosted server's tool can never take: Hoot's own, and stored ones.
+fn reserved(name: &str) -> bool {
+    !exchange::kept(name) || name.starts_with(plugin::native::STORED)
 }
 type Shared = Arc<Mutex<Notes>>;
 
@@ -608,8 +594,8 @@ where
             // Memory tools only draft. The requester approves the exact change.
             let writable = !resuming && crate::notes::can_write_job(&scope.1);
             builder = memory::register(builder, scope.clone(), notes.clone(), writable);
-            let review = (!resuming
-                && crate::review::model_for(&scope.0, &scope.1.model)
+            let council = (!resuming
+                && crate::council::model_for(&scope.0, &scope.1.model)
                     .await
                     .ok()
                     .flatten()
@@ -642,7 +628,7 @@ where
                 notes: notes.clone(),
                 failure: failure.clone(),
                 plan: None,
-                review,
+                council,
                 checks,
                 waits,
                 images,
@@ -669,7 +655,13 @@ where
             .history
             .map(|h| h.remote.as_slice())
             .unwrap_or_default(),
-        input.history.map(|h| h.recent_tools()).unwrap_or_default(),
+        input
+            .history
+            .map(|h| h.recent_tools())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|name| offer.offered_name(name))
+            .collect(),
     );
     if let (Some(history), Some(scope)) = (input.history, &recalled) {
         question = history.question(&scope.1, &question);
@@ -679,7 +671,7 @@ where
         .map(|h| {
             // Results of a hosted server stay out of the model once an admin
             // removes the server or the tool from the channel.
-            let offered = |name: &str| !name.starts_with("mcp_native_") || offer.native_tool(name);
+            let offered = |name: &str| offer.offered_name(name);
             match &recalled {
                 Some(scope) => h.conversation(&scope.1, budget.window(), tools, offered),
                 None => Vec::new(),
@@ -767,7 +759,8 @@ where
     let text = budget.ground(text);
     let mut collected = std::mem::take(&mut *notes.lock().unwrap());
     if let Some(host) = &owner {
-        *host.1.exchange.lock().unwrap() = exchange::capture(&collected.messages);
+        *host.1.exchange.lock().unwrap() =
+            exchange::capture(&collected.messages, &|name| offer.stored_name(name));
     }
     if let Some(host) = owner
         && paused

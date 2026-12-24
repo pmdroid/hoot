@@ -9,11 +9,7 @@ pub(crate) enum ProgressPhase {
     Reviewing,
     Researching,
     Preparing,
-    #[allow(
-        dead_code,
-        reason = "only emitted by an actual independent review adapter"
-    )]
-    IndependentReview,
+    Council,
     /// A bounded `wait` inside one turn. The label never carries the duration.
     Waiting,
     /// One image request. The label never carries the prompt.
@@ -28,7 +24,7 @@ impl ProgressPhase {
             Self::Reviewing => "is reviewing the question and evidence…",
             Self::Researching => "is checking sources…",
             Self::Preparing => "is preparing the requested change…",
-            Self::IndependentReview => "is running an independent review…",
+            Self::Council => "is asking the council for feedback…",
             Self::Waiting => "is waiting before checking again…",
             Self::Drawing => "is generating the picture…",
             Self::Writing => "is writing the answer…",
@@ -41,7 +37,7 @@ pub(super) struct Progress {
     pub phase: ProgressPhase,
     reads: u8,
     preparation: bool,
-    independent_review: bool,
+    council: bool,
 }
 
 impl Progress {
@@ -51,14 +47,14 @@ impl Progress {
         match phase {
             ProgressPhase::Researching => self.reads = self.reads.saturating_add(1).min(2),
             ProgressPhase::Preparing => self.preparation = true,
-            ProgressPhase::IndependentReview => self.independent_review = true,
+            ProgressPhase::Council => self.council = true,
             _ => (),
         }
         *self != previous
     }
 
     pub fn checklist(self) -> Option<PlanSnapshot> {
-        if self.reads < 2 && !self.preparation && !self.independent_review {
+        if self.reads < 2 && !self.preparation && !self.council {
             return None;
         }
         use PlanStatus::*;
@@ -69,9 +65,7 @@ impl Progress {
             tasks.push(task(
                 "sources",
                 "Check available sources",
-                if self.phase == Researching
-                    || (reviewing && !self.preparation && !self.independent_review)
-                {
+                if self.phase == Researching || (reviewing && !self.preparation && !self.council) {
                     InProgress
                 } else {
                     Complete
@@ -82,18 +76,18 @@ impl Progress {
             tasks.push(task(
                 "preparation",
                 "Prepare the requested change",
-                if self.phase == Preparing || (reviewing && !self.independent_review) {
+                if self.phase == Preparing || (reviewing && !self.council) {
                     InProgress
                 } else {
                     Complete
                 },
             ));
         }
-        if self.independent_review {
+        if self.council {
             tasks.push(task(
-                "review",
-                "Run an independent review",
-                if self.phase == IndependentReview || reviewing {
+                "council",
+                "Ask the council for feedback",
+                if self.phase == Council || reviewing {
                     InProgress
                 } else {
                     Complete
@@ -139,7 +133,7 @@ mod tests {
         let research = work.checklist().unwrap();
         assert_eq!(research.tasks[1].status, PlanStatus::InProgress);
         assert_eq!(research.tasks[1].title, "Check available sources");
-        work.observe(ProgressPhase::IndependentReview);
+        work.observe(ProgressPhase::Council);
         let review = work.checklist().unwrap();
         assert_eq!(review.tasks[1].status, PlanStatus::Complete);
         assert_eq!(review.tasks[2].status, PlanStatus::InProgress);

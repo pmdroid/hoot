@@ -54,7 +54,7 @@ do not copy production credentials or data.
    receive events from the second project. A projectless event or one without a matching
    verified local origin (same project and issue UUID) **must not send a Slack message**.
    For the positive recipient path, use the [personal Linear smoke test](personal-linear-handoff-staging.md).
-   Verify an effective independent reviewer different from the primary model before filing.
+   Verify that the council is on before filing.
    A blocking question already answered by the time Hoot processes it should not send a DM
    if both events are received. The seeded PostgreSQL test exercises signed events and a fake Slack adapter:
    ```sh

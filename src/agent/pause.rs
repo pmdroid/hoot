@@ -55,7 +55,11 @@ impl Saved {
         notes.reads.restore(policy, self.reads);
         notes.links = self.links;
         notes.completed = self.completed;
-        Some(self.messages)
+        let mut messages = self.messages;
+        exchange::rename(&mut messages, &|name| {
+            offer.offered_name(name).unwrap_or_else(|| name.to_owned())
+        });
+        Some(messages)
     }
 }
 
@@ -185,9 +189,12 @@ pub(super) fn seal(
     }
     let limits = input.limits;
     let (action, _) = notes.draft.as_ref()?;
+    // The names this run used may belong to other tools when it continues.
+    let mut messages = std::mem::take(&mut notes.stopped);
+    exchange::rename(&mut messages, &|name| offer.stored_name(name));
     let saved = Saved {
         call: notes.pending.take()?,
-        messages: std::mem::take(&mut notes.stopped),
+        messages,
         action: action.clone(),
         completed: notes.completed.clone(),
         declined: false,
@@ -239,7 +246,7 @@ pub(crate) async fn resume(
     }
     let tool = match &saved.action {
         Action::Plugin(call) => call.tool.clone(),
-        Action::Native(call) => plugin::native::native_alias(call.connection, &call.tool),
+        Action::Native(call) => call.tool.clone(),
         _ => return Err("invalid_call"),
     };
     saved.declined = data.is_none();
@@ -261,6 +268,7 @@ pub(crate) async fn resume(
             .cloned()
             .map(Arc::new)
             .collect::<Vec<_>>(),
+        &str::to_owned,
     );
     let question = saved.question.clone();
     let mut job = j.clone();

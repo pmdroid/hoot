@@ -1060,13 +1060,13 @@ test("workspace network changes require an explicit mode and a preview", async (
   await expect(network.getByRole("button", { name: "Save workspace rules" })).toHaveCount(0);
 });
 
-test("operator-configured independent reviewer is visible without changing the primary model", async ({
+test("the operator's council model is visible without changing the primary model", async ({
   page,
   api,
 }) => {
   api.settings = {
     ...live,
-    independent_review: {
+    council: {
       mode: "inherit",
       model: null,
       effective_model: "example/reviewer",
@@ -1076,9 +1076,9 @@ test("operator-configured independent reviewer is visible without changing the p
   api.expectPost("models", {}, { models });
   await page.setViewportSize(desktopViewport);
   await page.goto("/?settings=intelligence");
-  const review = page.getByRole("region", { name: "Independent review" });
-  await expect(review.getByText(/Currently using/)).toContainText("example/reviewer");
-  await expect(review.getByRole("combobox", { name: "Review mode" })).toHaveValue("inherit");
+  const council = page.getByRole("region", { name: "Council" });
+  await expect(council.getByText(/Currently using/)).toContainText("example/reviewer");
+  await expect(council.getByRole("combobox", { name: "Council" })).toHaveValue("inherit");
   await expect(page.getByText("Currently saved: " + flash.id, { exact: true })).toBeVisible();
 });
 
@@ -1112,32 +1112,29 @@ test("an admin picks the image model and sees the spend limits", async ({ page, 
   await expect(images.getByText(/Currently using/)).toContainText("maker/painter");
 });
 
-test("independent reviewer is off by default", async ({ page, api }) => {
+test("the council uses the chat model by default", async ({ page, api }) => {
   api.settings = {
     ...live,
-    independent_review: {
+    council: {
       mode: "inherit",
       model: null,
-      effective_model: null,
+      effective_model: flash.id,
       default_model: null,
     },
   };
   api.serveModelCatalog = true;
   await page.goto("/?settings=intelligence");
-  const review = page.getByRole("region", { name: "Independent review" });
-  await expect(review.getByText("Currently off.", { exact: true })).toBeVisible();
-  await expect(review.getByText("No operator model set.")).toBeVisible();
+  const council = page.getByRole("region", { name: "Council" });
+  await expect(council.getByText(/Currently using/)).toContainText(flash.id);
+  await expect(council.getByText("The default is your chat model.")).toBeVisible();
 });
 
-test("workspace admins can turn independent review off and choose a separate model", async ({
-  page,
-  api,
-}) => {
+test("workspace admins can turn the council off and choose its model", async ({ page, api }) => {
   api.role = "admin";
   api.serveModelCatalog = true;
   const inherited = {
     ...live,
-    independent_review: {
+    council: {
       mode: "inherit" as const,
       model: null,
       effective_model: "example/reviewer",
@@ -1147,8 +1144,8 @@ test("workspace admins can turn independent review off and choose a separate mod
   const off = {
     ...inherited,
     revision: 5,
-    independent_review: {
-      ...inherited.independent_review,
+    council: {
+      ...inherited.council,
       mode: "off" as const,
       effective_model: null,
     },
@@ -1156,44 +1153,40 @@ test("workspace admins can turn independent review off and choose a separate mod
   const selected = {
     ...off,
     revision: 6,
-    independent_review: {
-      ...off.independent_review,
+    council: {
+      ...off.council,
       mode: "selected" as const,
       model: chat.id,
       effective_model: chat.id,
     },
   };
   api.settings = inherited;
-  api.expectPost("settings/independent-review", { revision: 4, mode: "off" }, off);
-  api.expectPost(
-    "settings/independent-review",
-    { revision: 5, mode: "selected", model: chat.id },
-    selected,
-  );
+  api.expectPost("settings/council", { revision: 4, mode: "off" }, off);
+  api.expectPost("settings/council", { revision: 5, mode: "selected", model: chat.id }, selected);
 
   await page.setViewportSize(desktopViewport);
   await page.goto("/?settings=intelligence");
-  const review = page.getByRole("region", { name: "Independent review" });
-  const mode = review.getByRole("combobox", { name: "Review mode" });
-  const save = review.getByRole("button", { name: "Save independent review" });
+  const council = page.getByRole("region", { name: "Council" });
+  const mode = council.getByRole("combobox", { name: "Council" });
+  const save = council.getByRole("button", { name: "Save council" });
   await mode.selectOption("off");
   await save.click();
-  await expect(review.getByText("Currently off.", { exact: true })).toBeVisible();
+  await expect(council.getByText("Currently off.", { exact: true })).toBeVisible();
   await expect(mode).toHaveValue("off");
   await mode.selectOption("selected");
   await expect(save).toBeDisabled();
-  await review.getByRole("button", { name: "Load models" }).click();
-  await expect(review.getByRole("button", { name: /DeepSeek R1/ })).toBeVisible();
-  await expect(review.getByRole("button", { name: /Gemini Flash/ })).toHaveCount(0);
-  await review.getByRole("button", { name: /DeepSeek R1/ }).click();
+  await council.getByRole("button", { name: "Load models" }).click();
+  await expect(council.getByRole("button", { name: /DeepSeek R1/ })).toBeVisible();
+  await expect(council.getByRole("button", { name: /Gemini Flash/ })).toBeVisible();
+  await council.getByRole("button", { name: /DeepSeek R1/ }).click();
   await save.click();
-  await expect(review.getByText(/Currently using/)).toContainText(chat.id);
+  await expect(council.getByText(/Currently using/)).toContainText(chat.id);
   await expect(mode).toHaveValue("selected");
-  await expect(review.getByText(/Use explicit commands/)).toHaveCount(0);
+  await expect(council.getByText(/Use explicit commands/)).toHaveCount(0);
   await expect(page.getByText("Currently saved: " + flash.id, { exact: true })).toBeVisible();
   await expect(save).toBeDisabled();
-  if (process.env.HOOT_REVIEW_SCREENSHOT) {
-    await review.scrollIntoViewIfNeeded();
-    await page.screenshot({ path: process.env.HOOT_REVIEW_SCREENSHOT });
+  if (process.env.HOOT_COUNCIL_SCREENSHOT) {
+    await council.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: process.env.HOOT_COUNCIL_SCREENSHOT });
   }
 });

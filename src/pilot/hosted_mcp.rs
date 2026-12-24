@@ -1,7 +1,6 @@
 //! Generic hosted MCP path using synthetic Slack, model, PostgreSQL, and MCP.
 use super::*;
 use axum::{Json, Router, http::Method, response::IntoResponse, routing::any};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     sync::{Mutex, atomic::AtomicUsize},
@@ -15,11 +14,6 @@ const FETCH: &str = "fixture_web_fetch";
 const WRITE: &str = "fixture_remote_write";
 const QUERY: &str = "W3C keyboard focus appearance";
 const SITE: &str = "https://public.example.org/focus";
-
-fn alias(connection: Uuid, name: &str) -> String {
-    let digest = format!("{:x}", Sha256::digest(format!("{connection}/{name}")));
-    format!("mcp_native_{name}_{}", &digest[..12])
-}
 
 async fn channel_grant(
     p: &Pilot,
@@ -132,9 +126,9 @@ async fn hosted_mcp_lists_sorts_and_calls_only_reads_of_a_shared_connection(
     })).await?;
     assert!(!saved.to_string().contains(KEY));
     let connection: Uuid = serde_json::from_value(saved["connection"]["id"].clone())?;
-    let search = alias(connection, SEARCH);
-    let fetch = alias(connection, FETCH);
-    let removed = alias(connection, WRITE);
+    let search = SEARCH.to_owned();
+    let fetch = FETCH.to_owned();
+    let removed = WRITE.to_owned();
     let discover = format!("{base}/{connection}/discover");
     let tools_path = format!("{base}/{connection}/tools");
     let preview = p.post(&discover, json!({"revision":1})).await?;
@@ -206,7 +200,7 @@ async fn hosted_mcp_lists_sorts_and_calls_only_reads_of_a_shared_connection(
         )
         .await?;
     let no_grant_tool = p.providers.prompts.lock().unwrap().last().unwrap()["tools"].to_string();
-    assert!(!no_grant_tool.contains("mcp_native_"));
+    assert!(!no_grant_tool.contains(SEARCH));
     let (status, before_grant) = channel_grant(&p, grant_route, None).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(before_grant["grants"], json!([]));
@@ -252,7 +246,7 @@ async fn hosted_mcp_lists_sorts_and_calls_only_reads_of_a_shared_connection(
             .filter(|tool| {
                 tool["function"]["name"]
                     .as_str()
-                    .is_some_and(|name| name.starts_with("mcp_native_"))
+                    .is_some_and(|name| [SEARCH, FETCH, WRITE].contains(&name))
             })
             .count();
         assert!((1..=2).contains(&exposed));
@@ -336,7 +330,7 @@ async fn hosted_mcp_lists_sorts_and_calls_only_reads_of_a_shared_connection(
     assert!(
         !p.providers.prompts.lock().unwrap().last().unwrap()["tools"]
             .to_string()
-            .contains("mcp_native_")
+            .contains(SEARCH)
     );
     assert_eq!(calls.lock().unwrap().len(), 2);
     let id_rows: Vec<Uuid> = sqlx::query_scalar(
@@ -550,7 +544,7 @@ async fn hosted_mcp_writes_run_as_the_shared_account_under_the_channel_setting(
     let base = "/api/apps/mcp-connections";
     let route = "/api/channels/C1/native-mcp";
     let (connection, list, grant) = share_notes(&p).await?;
-    let note = alias(connection, NOTE);
+    let note = NOTE.to_owned();
     let tools = format!("{base}/{connection}/tools");
     let set = |setting: Value| {
         let (p, tools) = (&p, tools.clone());
@@ -728,7 +722,7 @@ async fn hosted_mcp_writes_run_as_the_shared_account_under_the_channel_setting(
     assert!(!conversation.contains("AAAA") && !conversation.contains(KEY));
 
     // A look-up and then a create in the same turn both run.
-    let lookup = alias(connection, LOOKUP);
+    let lookup = LOOKUP.to_owned();
     let read_then_write = |n: u32, args: Value| {
         let (p, lookup, note) = (&p, lookup.clone(), note.clone());
         async move {
@@ -998,10 +992,13 @@ async fn hosted_mcp_channel_shares_several_independent_connections(db: PgPool) -
         assert_eq!(status, StatusCode::CONFLICT);
     }
 
-    // Both connections are offered at once, under distinct and stable names,
-    // although both servers call the tool the same thing.
-    let (alpha_lookup, beta_lookup) = (alias(alpha, SHARED_LOOKUP), alias(beta, SHARED_LOOKUP));
-    let alpha_summary = alias(alpha, ALPHA_ONLY);
+    // Both connections are offered at once, each under its server's name,
+    // because both servers call the tool the same thing.
+    let (alpha_lookup, beta_lookup) = (
+        format!("alpha_docs_{SHARED_LOOKUP}"),
+        format!("beta_tracker_{SHARED_LOOKUP}"),
+    );
+    let alpha_summary = ALPHA_ONLY.to_owned();
     assert_ne!(alpha_lookup, beta_lookup);
     let before = p.providers.prompts.lock().unwrap().len();
     p.providers.choices.lock().unwrap().clear();
@@ -1071,7 +1068,7 @@ async fn hosted_mcp_channel_shares_several_independent_connections(db: PgPool) -
     // A write through one connection runs with that connection's credential
     // only, after the requester confirms the exact call.
     calls.lock().unwrap().clear();
-    let beta_create = alias(beta, CREATE);
+    let beta_create = format!("beta_tracker_{CREATE}");
     p.providers.choices.lock().unwrap().clear();
     p.providers.choices.lock().unwrap().extend([
         batch(&[(&beta_create, json!({"title":"Synthetic"}))]),
@@ -1176,9 +1173,13 @@ async fn hosted_mcp_channel_shares_several_independent_connections(db: PgPool) -
     )
     .await?;
     {
-        let tools = p.providers.prompts.lock().unwrap()[before]["tools"].to_string();
+        let request = p.providers.prompts.lock().unwrap()[before].clone();
+        let tools = request["tools"].to_string();
         assert!(!tools.contains(&alpha_lookup) && !tools.contains(&alpha_summary));
-        assert!(tools.contains(&beta_lookup));
+        // Nothing shares the name any more, so the tool has the server's own.
+        assert!(tools.contains(SHARED_LOOKUP) && !tools.contains(&beta_lookup));
+        let messages = request["messages"].to_string();
+        assert!(messages.contains("BETA-1") && !messages.contains("ALPHA-1"));
     }
 
     // Delivery rechecks every connection the answer used: data from one that
@@ -1232,7 +1233,7 @@ async fn hosted_mcp_tool_lists_follow_the_server_by_themselves(db: PgPool) -> Re
     let task = serve_notes(&mut p, writes.clone(), mode.clone()).await?;
     let (connection, list, _) = share_notes(&p).await?;
     let tools = format!("/api/apps/mcp-connections/{connection}/tools");
-    let (extra, lookup) = (alias(connection, EXTRA_TOOL), alias(connection, LOOKUP));
+    let (extra, lookup) = (EXTRA_TOOL.to_owned(), LOOKUP.to_owned());
     let ask = |n: u32, text: &'static str| {
         let (p, lookup) = (&p, lookup.clone());
         async move {
