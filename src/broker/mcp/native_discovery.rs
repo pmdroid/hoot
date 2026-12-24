@@ -1003,7 +1003,7 @@ mod tests {
                                 }
                                 Json(reply(json!({"tools":[{
                                     "name":"fixture_tool","inputSchema":{"type":"object"},
-                                    "description":if echo {"reflected fixture-token-local".into()} else {"note ".repeat(MAX_RESPONSE / 4)}
+                                    "description":if echo {"reflected fixture-token-local".into()} else {"note ".repeat(MAX_RESPONSE / 2)}
                                 }]}))).into_response()
                             }
                             other => panic!("unexpected discovery request {other}"),
@@ -1038,7 +1038,7 @@ mod tests {
                 let tools = serde_json::to_value(result.unwrap()).unwrap();
                 assert_eq!(tools[0]["name"], "fixture_tool");
                 assert_eq!(tools[0]["input_schema"]["type"], "object");
-                assert!(tools[0]["description"].as_str().unwrap().len() > MAX_RESPONSE);
+                assert!(tools[0]["description"].as_str().unwrap().len() > 2 * MAX_RESPONSE);
             }
             let seen = seen.lock().unwrap();
             assert_eq!(

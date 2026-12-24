@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const PAGES: u32 = 16;
 const TOOLS: usize = 512;
-pub(super) const MAX_CATALOG_BYTES: usize = 2 * MAX_RESPONSE;
+pub(super) const MAX_CATALOG_BYTES: usize = 4 * MAX_RESPONSE;
 
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
