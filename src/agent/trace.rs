@@ -13,9 +13,40 @@ use std::{
 use super::*;
 use crate::diag::{Shape, ms};
 
+#[derive(Default, serde::Serialize)]
+pub(crate) struct Transcript {
+    tools: Vec<ToolEvent>,
+    error: Option<&'static str>,
+}
+
+#[derive(serde::Serialize)]
+struct ToolEvent {
+    tool: String,
+    outcome: &'static str,
+    error: Option<&'static str>,
+}
+
+impl Stats {
+    pub(crate) fn record_tool(
+        &self,
+        name: &str,
+        outcome: &'static str,
+        error: Option<&'static str>,
+    ) {
+        if let Some(trace) = &self.transcript {
+            trace.lock().unwrap().tools.push(ToolEvent {
+                tool: name.to_owned(),
+                outcome,
+                error,
+            });
+        }
+    }
+}
+
 /// Counters shared by the transport, the hook and the run summary.
 #[derive(Default)]
 pub(crate) struct Stats {
+    pub(super) transcript: Option<Arc<Mutex<Transcript>>>,
     offered: AtomicUsize,
     rounds: AtomicUsize,
     calls: AtomicUsize,
@@ -166,8 +197,20 @@ fn result(text: Option<&str>) -> (&'static str, Option<&'static str>, Shape) {
             Shape::default(),
         );
     };
-    if value["status"] == "draft" {
-        return ("drafted", None, Shape::default());
+    match value["status"].as_str() {
+        Some("draft") => return ("drafted", None, Shape::default()),
+        Some("uncertain") => return ("uncertain", Some("unconfirmed_write"), Shape::default()),
+        Some("failed") => return ("error", Some("tool_failed"), Shape::default()),
+        Some("not_run" | "not_added" | "unavailable") => {
+            return ("skipped", Some("not_run"), Shape::default());
+        }
+        _ => {}
+    }
+    if value["generated"] == false || value["rendered"] == false {
+        return ("rejected", Some("visual_unavailable"), Shape::default());
+    }
+    if value["refused"].is_string() || value["ok"] == false {
+        return ("rejected", Some("tool_refused"), Shape::default());
     }
     if value["saved"] == false {
         return ("rejected", Some("memory_rejected"), Shape::default());
@@ -176,6 +219,12 @@ fn result(text: Option<&str>) -> (&'static str, Option<&'static str>, Shape) {
         // A provider failure the model may explain. Never an empty result.
         let reason = match value["reason"].as_str() {
             Some("denied") => "denied",
+            Some("permission_denied") => "permission_denied",
+            Some("policy_denied") => "policy_denied",
+            Some("response_too_large") => "response_too_large",
+            Some("tool_error") => "tool_error",
+            Some("tool_changed") => "tool_changed",
+            Some("timeout") => "timeout",
             Some("not_found") => "not_found",
             Some("rate_limited") => "rate_limited",
             _ => "provider_failed",
@@ -212,6 +261,7 @@ impl AgentHook for Trace {
                 let structured = r.output().as_json().map(Value::to_string);
                 let (outcome, reason, shape) =
                     result(r.output().as_text().or(structured.as_deref()));
+                self.stats.record_tool(tool, outcome, reason);
                 if reason.is_some() {
                     tracing::warn!(
                         event = "tool.call",
@@ -242,6 +292,7 @@ impl AgentHook for Trace {
                     .get()
                     .map(|f| f.label())
                     .unwrap_or(("tool_error", None));
+                self.stats.record_tool(tool, "error", Some(reason));
                 tracing::warn!(
                     event = "tool.call",
                     tool,
@@ -276,6 +327,8 @@ impl AgentHook for Trace {
             .find(|t| **t == event.tool_name)
             .map(String::as_str);
         self.stats.invalid();
+        self.stats
+            .record_tool(tool.unwrap_or("unknown"), "rejected", Some(reason));
         tracing::warn!(
             event = "tool.rejected",
             tool,
@@ -295,6 +348,21 @@ pub(super) fn finish(
     tools: Result<(), &'static str>,
     result: &Result<Answer, Failure>,
 ) {
+    if let Some(trace) = &stats.transcript {
+        trace.lock().unwrap().error = stats
+            .terminal
+            .get()
+            .or(stats.partial.get())
+            .copied()
+            .or_else(|| match result {
+                Err(failure) => Some(failure.label().0),
+                Ok(answer) => answer
+                    .notes
+                    .gap
+                    .filter(|gap| *gap != Gap::Empty)
+                    .map(|gap| gap.description().0),
+            });
+    }
     let offered = stats.offered.load(Ordering::Relaxed);
     let calls = stats.calls.load(Ordering::Relaxed);
     let rounds = stats.rounds.load(Ordering::Relaxed);
@@ -422,6 +490,26 @@ mod tests {
         );
         assert_eq!(result(Some(r#"{"name":"x"}"#)).0, "ok");
         assert_eq!(result(None).0, "ok");
+        for (raw, expected) in [
+            (
+                r#"{"generated":false,"reason":"private"}"#,
+                "visual_unavailable",
+            ),
+            (
+                r#"{"status":"uncertain","note":"private"}"#,
+                "unconfirmed_write",
+            ),
+            (
+                r#"{"operation_failed":true,"reason":"response_too_large"}"#,
+                "response_too_large",
+            ),
+            (
+                r#"{"operation_failed":true,"reason":"private"}"#,
+                "provider_failed",
+            ),
+        ] {
+            assert_eq!(result(Some(raw)).1, Some(expected));
+        }
     }
 }
 

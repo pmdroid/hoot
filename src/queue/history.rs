@@ -730,7 +730,7 @@ async fn erase(db: &mut PgConnection, s: &Scope, thread: Option<(&str, i64)>) ->
         summary_run=NULL,project_version=gen_random_uuid(),project_data=NULL,project_state=NULL,
         project_scope=NULL,project_until=NULL,project_started=NULL,active_until='-infinity'
         WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision)",
-        "UPDATE queue_runs SET exchange=NULL WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision) AND exchange IS NOT NULL",
+        "UPDATE queue_runs SET exchange=NULL,debug_transcript=NULL WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision) AND (exchange IS NOT NULL OR debug_transcript IS NOT NULL)",
         "DELETE FROM mcp_context c USING queue_runs r WHERE c.run_id=r.id AND r.team_id=$1 AND r.generation=$2 AND r.channel=$3 AND r.root=coalesce($4,r.root) AND r.scope_revision=coalesce($5,r.scope_revision)",
         "DELETE FROM thread_turns WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision)"]{
         sqlx::query(stmt).bind(&s.team_id).bind(s.generation).bind(&s.channel).bind(root).bind(revision)

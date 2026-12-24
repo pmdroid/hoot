@@ -11,6 +11,7 @@ fn config() -> Config {
     Config {
         threads: Default::default(),
         audit_days: crate::config::AUDIT_DAYS,
+        debug_transcripts: false,
         limits: Default::default(),
         council_model: None,
         team_id: "T1".into(),

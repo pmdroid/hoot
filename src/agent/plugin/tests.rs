@@ -572,6 +572,7 @@ fn scope(tools: Arc<Catalog>, live: &Workspace) -> Arc<(App, Job)> {
         audience: Default::default(),
         recalled: Default::default(),
         exchange: Default::default(),
+        transcript: Default::default(),
         id: uuid::Uuid::new_v4(),
         token: uuid::Uuid::new_v4(),
         team_id: "T1".into(),

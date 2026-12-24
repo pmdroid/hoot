@@ -17,7 +17,7 @@ pub(crate) mod wait;
 pub(crate) use plugin::tests::manifest as fixture_manifest;
 pub(crate) use plugin::{Catalog, Offer, skills::NAME as LOAD_SKILL};
 use std::sync::Mutex;
-pub(crate) use trace::Stats;
+pub(crate) use trace::{Stats, Transcript};
 #[derive(Default)]
 pub(crate) struct Notes {
     /// The call that waits for approval, and the conversation Rig returned.
@@ -340,7 +340,11 @@ where
     T: Future<Output = Result<Evidence, Failure>> + Send + 'static,
 {
     let start = std::time::Instant::now();
-    let stats = Arc::<Stats>::default();
+    let mut stats = Stats::default();
+    if let Some(host) = scope.as_ref().filter(|s| s.0.config.debug_transcripts) {
+        stats.transcript = Some(host.1.transcript.clone());
+    }
+    let stats = Arc::new(stats);
     let model = input.model.to_owned();
     let mut tools = Err("not_started");
     let result = investigate(input, scope, snapshot, complete, lookup, &stats, &mut tools).await;

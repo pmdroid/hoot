@@ -761,12 +761,19 @@ pub(crate) async fn complete_with_files(
     let parts = crate::slack::multipart(job, answer, &app.config.public_url).map(sqlx::types::Json);
     let recalled = job.recalled.lock().unwrap().clone();
     let exchange = history::seal_exchange(app, job)?;
+    let transcript = (app.config.debug_transcripts
+        && !job.scheduled
+        && job.watch_parent.is_none()
+        && job.edit_of.is_none()
+        && crate::slack::timestamp(&job.ts))
+    .then(|| serde_json::to_value(&*job.transcript.lock().unwrap()))
+    .transpose()?;
     let mut tx = app.db.begin().await?;
     let updated = sqlx::query(
         "WITH owned AS MATERIALIZED (
             SELECT id,lease_until FROM queue_runs WHERE id=$1 AND token=$2 FOR UPDATE
          )
-         UPDATE queue_runs r SET stage='send', slack_parts=CASE WHEN r.proposal IS NULL THEN $6::jsonb END, answer=$3, handoff_evidence=$4, recalled=$5, exchange=$7, token=NULL, lease_until=NULL,
+         UPDATE queue_runs r SET stage='send', slack_parts=CASE WHEN r.proposal IS NULL THEN $6::jsonb END, answer=$3, handoff_evidence=$4, recalled=$5, exchange=$7, debug_transcript=CASE WHEN r.proposal IS NULL THEN $8::jsonb END, token=NULL, lease_until=NULL,
             attempts=0, ready_at=now()
          FROM owned, channel_workspace w WHERE r.id=owned.id AND r.token=$2 AND r.stage='read'
             AND owned.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
@@ -780,6 +787,7 @@ pub(crate) async fn complete_with_files(
     .bind(sqlx::types::Json(recalled))
     .bind(parts)
     .bind(exchange)
+    .bind(transcript)
     .execute(&mut *tx)
     .await?;
     ensure!(updated.rows_affected() == 1, "read lease or scope lost");

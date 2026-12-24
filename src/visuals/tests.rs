@@ -50,6 +50,7 @@ pub(crate) fn job(text: &str, mention: bool, ts: &str) -> Job {
         audience: Default::default(),
         recalled: Default::default(),
         exchange: Default::default(),
+        transcript: Default::default(),
         id: Uuid::new_v4(),
         token: Uuid::new_v4(),
         team_id: "T1".into(),
