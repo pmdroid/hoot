@@ -234,6 +234,22 @@ args!(Wait {
 fn wait_seconds(_: &mut rig_core::schemars::SchemaGenerator) -> rig_core::schemars::Schema {
     rig_core::schemars::json_schema!({"type":"integer","minimum":1,"maximum":60})
 }
+args!(React {
+    /// Emoji name without colons, such as white_check_mark, eyes or tada.
+    #[schemars(length(min = 1, max = 60))]
+    emoji: String,
+    /// Slack ts of a message in this thread. Omit for the current message.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[schemars(with="String",length(min=1,max=32))]
+    message: Option<String>
+});
+args!(File {
+    /// File name with its ending, such as report.csv or notes.md.
+    #[schemars(length(min = 1, max = 80))]
+    name: String,
+    /// The complete text of the file.
+    content: String
+});
 args!(Memory {
     /// The MEMORY.md revision the drafted change was made from. The change
     /// itself stays encrypted in the proposal target.
@@ -386,6 +402,10 @@ pub enum Action {
     Check(Check),
     /// A bounded pause inside the current turn.
     Wait(Wait),
+    /// An emoji on a message of this thread.
+    React(React),
+    /// A text file posted with the answer.
+    File(File),
     /// A change the model drafted for this channel's MEMORY.md. Always a
     /// proposal: only the requester's approval saves it.
     Memory(Memory),
@@ -417,6 +437,8 @@ impl Action {
             | Self::Council(_)
             | Self::Check(_)
             | Self::Wait(_)
+            | Self::React(_)
+            | Self::File(_)
             | Self::Memory(_)
             | Self::Image(_) => "local",
             Self::Plugin(_) => "plugin",
@@ -448,6 +470,15 @@ impl Action {
             Self::Council(request) => request.valid(),
             Self::Check(check) => check.valid(),
             Self::Wait(wait) => (1..=crate::agent::wait::MAX_SECONDS).contains(&wait.seconds),
+            Self::React(r) => {
+                (1..=60).contains(&r.emoji.len())
+                    && r.emoji.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"_+-'".contains(&b)
+                    })
+                    && r.message.as_deref().is_none_or(crate::slack::timestamp)
+            }
+            // A bad name or size comes back as data with the reason.
+            Self::File(_) => true,
             Self::Memory(m) => (0..9_007_199_254_740_991).contains(&m.revision),
             Self::Image(picture) => picture.valid(),
             Self::Schedule(s) => text(&s.prompt, 500) && s.at.as_ref().is_none_or(|v| text(v, 48)),

@@ -38,6 +38,8 @@ pub(crate) struct Notes {
     pub gap: Option<Gap>,
     pub clarification: Option<String>,
     pub draft: Option<(crate::tools::Action, Value)>,
+    /// Text files posted with the answer.
+    pub files: Vec<crate::files::Written>,
     pub unavailable: Vec<&'static str>,
     pub evidence: Vec<Evidence>,
     /// The model's latest page, before rendering.
@@ -88,7 +90,7 @@ impl Notes {
 }
 /// Names a hosted server's tool can never take: Hoot's own, and stored ones.
 fn reserved(name: &str) -> bool {
-    !exchange::kept(name) || name.starts_with(plugin::native::STORED)
+    !exchange::kept(name) || extra::host_owned(name) || name.starts_with(plugin::native::STORED)
 }
 type Shared = Arc<Mutex<Notes>>;
 
@@ -631,6 +633,7 @@ where
                 council,
                 checks,
                 waits,
+                people: interactive,
                 images,
                 handoff,
             };

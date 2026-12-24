@@ -17,15 +17,18 @@ use std::sync::Arc;
 const RESULT: usize = 6 * 1024;
 const TURN: usize = 24 * 1024;
 const ARGUMENTS: usize = 2 * 1024;
+/// A file the agent wrote, so that the next question can change it.
+const FILE: usize = 12 * 1024;
 
-/// Only reads of connected apps are kept. Slack is read live, `MEMORY.md` is
+/// Reads of connected apps and written files are kept. Slack is read live, `MEMORY.md` is
 /// attached fresh, and guides, visuals and Hoot's own tools belong to one run.
 pub(super) fn kept(name: &str) -> bool {
-    !(extra::host_owned(name)
-        || memory::owned(name)
-        || name == super::LOAD_SKILL
-        || name == plugin::LOAD_IMPORTED_SKILL
-        || name.starts_with("hoot_"))
+    name == crate::files::TOOL
+        || !(extra::host_owned(name)
+            || memory::owned(name)
+            || name == super::LOAD_SKILL
+            || name == plugin::LOAD_IMPORTED_SKILL
+            || name.starts_with("hoot_"))
 }
 
 /// A link reference is valid only in the run that registered it.
@@ -59,7 +62,12 @@ pub(super) fn capture(messages: &[Arc<Message>], stored: &dyn Fn(&str) -> String
         let Some(result) = results.iter().find(|r| r.call == call.id) else {
             continue;
         };
-        if !kept(call.function.name.as_str()) || result.is_error || arguments > ARGUMENTS {
+        let room = if call.function.name.as_str() == crate::files::TOOL {
+            FILE
+        } else {
+            ARGUMENTS
+        };
+        if !kept(call.function.name.as_str()) || result.is_error || arguments > room {
             continue;
         }
         let mut text = result

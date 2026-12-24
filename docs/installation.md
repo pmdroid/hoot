@@ -77,7 +77,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     visual_artifacts, image_generations, plugin_oauth_state, plugin_oauth_clients, plugin_grants,
     plugin_write_receipts, plugin_workers, memory_documents, memory_dm_receipts,
     memory_changes, mcp_context, mcp_skill_snapshots, channel_budgets,
-    channel_costs TO hoot_app;
+    channel_costs, run_files TO hoot_app;
 
 GRANT SELECT, INSERT ON plugin_provenance, plugin_notices, plugin_versions,
     plugin_history, plugin_pins TO hoot_app;
@@ -250,6 +250,10 @@ Each `channel_grants` row grants one channel read or write access to one plugin 
 ### Inline visuals
 
 Each version of a requested mockup or diagram is stored in `visual_artifacts`, with the request, HTML and PNG encrypted under the installation key. Rows expire with their queue run after 24 hours. Posting images and **Download HTML** files needs the optional `files:write` and `im:write` scopes described in the [Slack guide](slack.md). Without them, Hoot explains that the scope is missing.
+
+### Files
+
+A file Hoot writes for an answer waits in `run_files`, encrypted under the installation key, and is deleted just before it is sent to Slack. A file that is never sent expires with its queue run after 24 hours. Files need the `files:write` scope.
 
 ### Image generation
 

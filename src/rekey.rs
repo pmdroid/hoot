@@ -93,6 +93,12 @@ const EXPIRING: &[Expiring] = &[
         filter: "t.team_id=$1 AND t.generation=$2 AND t.expires_at>clock_timestamp()",
         lifetime: "1 day",
     },
+    Expiring {
+        table: "run_files",
+        key_id: "key_id",
+        filter: "t.team_id=$1 AND t.generation=$2 AND t.expires_at>clock_timestamp()",
+        lifetime: "1 day",
+    },
 ];
 
 /// Values that carry no key ID and expire with their question. They cannot be

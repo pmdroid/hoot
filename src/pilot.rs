@@ -17,6 +17,7 @@ mod channel_behavior;
 mod checkpoints;
 mod costs;
 mod council;
+mod expression;
 mod hosted_mcp;
 mod idle;
 mod mcp_reads;

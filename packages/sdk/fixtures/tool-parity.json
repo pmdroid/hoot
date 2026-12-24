@@ -16,7 +16,9 @@
     "artifact_render_png",
     "artifact_revise",
     "update_plan",
-    "wait"
+    "wait",
+    "slack_react",
+    "file_write"
   ],
   "removed": [
     "artifact_upload",

@@ -480,6 +480,9 @@ async fn investigate_with_context(
     match result {
         Ok(answer) => {
             let notes = answer.notes;
+            if !notes.files.is_empty() {
+                crate::files::save(app, job, &notes.files).await?;
+            }
             if notes.render_failed {
                 // A channel without the Mockups permission is not a failure
                 // of the renderer, and the log says which of the two it was.
@@ -1275,6 +1278,7 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 finish("cancelled", "delivery_denied", started);
                 return Ok(());
             }
+            crate::files::deliver(app, job).await?;
             if let Some(visual) = crate::visuals::stored(app, job).await? {
                 return crate::visuals::deliver(app, job, visual, started).await;
             }

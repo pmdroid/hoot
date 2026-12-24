@@ -105,6 +105,7 @@ Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare trace
 | Memory | `memory_read`. When a person asks, `memory_write`, `memory_append` and `memory_edit` draft a change that the requester approves |
 | Threads | `update_plan`, `thread_project`, `schedule_thread` |
 | Skills | `load_skill` for plugin guides, `hoot_load_imported_skill` for imported MCP skills |
+| Files and reactions | `file_write` posts text files such as CSV or Markdown with the answer, `slack_react` adds an emoji to a message in the thread |
 | Visuals | `artifact_create_html`, `artifact_render_png`, `artifact_revise`, and `image_generate` where a Hoot admin picked an image model and turned image generation on for the channel |
 | Building | `wait`, and `check_run` where a Hoot admin turned quick checks on for the channel |
 | Feedback | `ask_council` asks the [council](docs/openrouter.md#council) for feedback on a draft plan or research |

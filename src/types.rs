@@ -354,6 +354,8 @@ pub trait Slack: Send + Sync {
     ) -> Result<String, FileError>;
     /// Send a file to the user's direct message with the bot.
     async fn send_private(&self, user: &str, name: &str, data: Vec<u8>) -> Result<(), FileError>;
+    /// Post a file in the job's thread.
+    async fn share_file(&self, job: &Job, name: &str, data: Vec<u8>) -> Result<(), FileError>;
     async fn post_visual(&self, job: &Job, visual: &VisualPost) -> Delivery;
     async fn login_prompt(&self, job: &Job, text: &str, _ticket: uuid::Uuid) -> anyhow::Result<()> {
         self.ephemeral(&job.channel, &job.actor, Some(&job.root), text)
@@ -383,6 +385,9 @@ pub trait Slack: Send + Sync {
     async fn channels(&self) -> anyhow::Result<Vec<Channel>>;
     /// True if Slack added the reaction, false if it was already present.
     async fn acknowledge(&self, job: &Job) -> anyhow::Result<bool>;
+    /// Add an emoji to a message of the job's channel. The error is safe to
+    /// show to the model.
+    async fn react(&self, job: &Job, ts: &str, emoji: &str) -> Result<(), &'static str>;
     /// Remove only this bot's own receipt reaction for a cancelled message.
     async fn withdraw_acknowledgement(&self, _job: &Job) -> anyhow::Result<()> {
         Ok(())

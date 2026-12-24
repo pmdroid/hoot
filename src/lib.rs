@@ -15,6 +15,7 @@ mod costs;
 mod council;
 pub(crate) mod diag;
 mod egress;
+mod files;
 mod images;
 pub mod init;
 pub mod keyring;
