@@ -14,6 +14,7 @@ type Tool = {
   hint: Hint;
   /** False when Hoot cannot check the tool's input, so it is never offered. */
   usable: boolean;
+  review?: string | null;
   access: Access;
   /** An admin's choice. Null follows the server. */
   setting: Access | null;
@@ -51,6 +52,8 @@ export function toolList(input: unknown, revision: number): ToolList | null {
       typeof tool.description !== "string" ||
       !oneOf(hints, tool.hint) ||
       typeof tool.usable !== "boolean" ||
+      (tool.review != null &&
+        (typeof tool.review !== "string" || !/^[0-9a-f]{64}$/.test(tool.review))) ||
       !oneOf(accesses, tool.access) ||
       !(tool.setting === null || oneOf(accesses, tool.setting))
     )
@@ -95,7 +98,8 @@ export function McpTools({
   /** Shown with the advanced settings. */
   children?: ReactNode;
 }) {
-  const { request, write, busy } = useDashboard();
+  const { request, write, busy, session } = useDashboard();
+  const admin = session.role === "owner" || session.role === "admin";
   const [list, setList] = useState<ToolList | null>();
   const [failed, setFailed] = useState(false);
   const [reload, setReload] = useState(0);
@@ -150,8 +154,8 @@ export function McpTools({
         )}
       </div>
       <p className="muted">
-        Everything is on and sorted by the server’s own marks. Reads run right away. Writes follow
-        each channel’s write setting.
+        Automatic tools follow the server’s read and write marks. Tools that need review start off.
+        Writes follow each channel’s write setting.
       </p>
       {notice && <p role="status">{notice}</p>}
       {failed && (
@@ -191,8 +195,8 @@ export function McpTools({
                 {tool.usable ? (
                   <select
                     aria-label={"Use of " + tool.name}
-                    value={tool.setting ?? "automatic"}
-                    disabled={busy}
+                    value={tool.review ? tool.access : (tool.setting ?? "automatic")}
+                    disabled={busy || !admin}
                     onChange={(event) => {
                       const setting = event.target.value;
                       save(
@@ -200,20 +204,36 @@ export function McpTools({
                           tool: {
                             name: tool.name,
                             setting: setting === "automatic" ? null : setting,
+                            ...(tool.review ? { review: tool.review } : {}),
                           },
                         },
                         `${tool.name} saved.`,
                       );
                     }}
                   >
-                    <option value="automatic">{automatic(tool.hint)}</option>
-                    <option value="read">Read</option>
-                    <option value="write">Write</option>
-                    <option value="always">Write, never asks</option>
-                    <option value="off">Off</option>
+                    {tool.review ? (
+                      <>
+                        <option value="off">Off · Needs admin review</option>
+                        {tool.hint === "read_only" ? (
+                          <option value="read">Enable read</option>
+                        ) : (
+                          <option value="write">Enable write</option>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <option value="automatic">{automatic(tool.hint)}</option>
+                        <option value="read">Read</option>
+                        <option value="write">Write</option>
+                        <option value="always">Write, never asks</option>
+                        <option value="off">Off</option>
+                      </>
+                    )}
                   </select>
                 ) : (
-                  <small className="muted">Not supported by Hoot yet</small>
+                  <small className="muted">
+                    Unavailable · Hoot can’t validate this tool’s inputs
+                  </small>
                 )}
               </div>
             ))}
