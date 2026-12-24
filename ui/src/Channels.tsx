@@ -4,6 +4,7 @@ import { useNavigate } from "react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { ApiError, client } from "./api";
+import { NetworkDomain } from "./NetworkDomain";
 import { Memory } from "./Memory";
 import { NativeMcpChannelAccess } from "./NativeMcpChannelAccess";
 import { ImageGeneration, type ImageGenerationState } from "./ImageGeneration";
@@ -1768,9 +1769,6 @@ function ChannelNetwork({
   const currentMode = rules?.mode ?? (rules?.restricted ? "allowlist" : "inherit");
   const currentOrigins = rules?.origins ?? [];
   const workspaceOrigins = policy.workspace?.origins ?? [];
-  const candidateOrigins = (policy.available_origins ?? []).filter(
-    (origin) => !policy.workspace?.restricted || workspaceOrigins.includes(origin),
-  );
   const endpoints = destinations.map((destination) => {
     const origin =
       destination.origin ??
@@ -1790,6 +1788,9 @@ function ChannelNetwork({
   const blockedCount = endpoints.filter(({ allowed }) => allowed === false).length;
   const [mode, setMode] = useState<ChannelNetworkMode>(currentMode);
   const [selected, setSelected] = useState(currentOrigins);
+  const candidateOrigins = policy.workspace?.restricted
+    ? workspaceOrigins
+    : [...new Set([...(policy.available_origins ?? []), ...selected])].sort();
   const [filter, setFilter] = useState("");
   const [preview, setPreview] = useState<{
     effective_origins?: string[];
@@ -1931,6 +1932,18 @@ function ChannelNetwork({
                 <h3>Workspace-approved destinations</h3>
                 <p className="muted">Add the destinations allowed in this channel.</p>
               </div>
+              <NetworkDomain
+                selected={selected}
+                allowed={policy.workspace?.restricted ? workspaceOrigins : undefined}
+                disabled={busy || stale}
+                onAdd={(origin) => {
+                  onEditing();
+                  setSelected([...selected, origin]);
+                  setFilter("");
+                  setPreview(undefined);
+                  setError(undefined);
+                }}
+              />
               {candidateOrigins.length > 0 && (
                 <label className="tight">
                   Filter destinations
@@ -2031,6 +2044,7 @@ function ChannelNetwork({
             <div className="stack preview-scope" role="status">
               <strong>Review channel network rules</strong>
               <p>{channelNetworkHelp[mode]}</p>
+              {mode === "allowlist" && <p>Allow only {selected.map(originLabel).join(", ")}</p>}
               {preview.effective_origins && endpoints.length > 0 && (
                 <p>
                   {
