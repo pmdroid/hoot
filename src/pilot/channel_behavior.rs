@@ -1122,8 +1122,64 @@ async fn repository_policy_is_admin_managed_and_live_on_each_replica(db: PgPool)
 async fn github_code_setup_enables_repository_tools_and_disconnect_revokes_them(
     db: PgPool,
 ) -> Result<()> {
-    use axum::{Router, routing::get};
     let mut p = Pilot::new(db).await?;
+    let (server, saved) = repository_fixture(&mut p).await?;
+    let admin = auth::test_headers(&p.app, "U1").await;
+    let job = fixtures::job("100.000001");
+    let setup_path = "/api/apps/setup/github_code";
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("list_repositories", json!({}))]),
+        batch(&[("clone_repo", json!({"repository":"owner/repo"}))]),
+        batch(&[(
+            "read_file",
+            json!({"repository":"owner/repo","path":"README.md","start_line":2,"end_line":2}),
+        )]),
+        smart_reply("Read the fixture repository."),
+    ]);
+    p.ask(1, "U1", "Read the second line of owner/repo README.md")
+        .await?;
+    {
+        let prompts = p.providers.prompts.lock().unwrap();
+        assert!(prompts.iter().any(|prompt| {
+            let reply = prompt.to_string();
+            reply.contains("repositories")
+                && reply.contains("next_page")
+                && reply.contains("owner/repo")
+        }));
+        assert!(
+            prompts
+                .iter()
+                .any(|prompt| prompt.to_string().contains("from the fixture repository"))
+        );
+        assert!(
+            prompts
+                .iter()
+                .all(|prompt| !prompt.to_string().contains("fixture_repository_token"))
+        );
+    }
+
+    let (status, result, _) = call(
+        &p.app,
+        &admin,
+        Method::POST,
+        &format!("{setup_path}/disconnect"),
+        Some(json!({"revision":saved["settings"]["revision"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(
+        crate::repositories::connections(&p.app, &job)
+            .await
+            .is_none()
+    );
+    server.abort();
+    Ok(())
+}
+
+pub(super) async fn repository_fixture(
+    p: &mut Pilot,
+) -> Result<(tokio::task::JoinHandle<()>, Value)> {
+    use axum::{Router, routing::get};
     let archive = github_repository_archive()?;
     let mock =
         Router::new()
@@ -1229,53 +1285,7 @@ async fn github_code_setup_enables_repository_tools_and_disconnect_revokes_them(
             .is_some()
     );
 
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[("list_repositories", json!({}))]),
-        batch(&[("clone_repo", json!({"repository":"owner/repo"}))]),
-        batch(&[(
-            "read_file",
-            json!({"repository":"owner/repo","path":"README.md","start_line":2,"end_line":2}),
-        )]),
-        smart_reply("Read the fixture repository."),
-    ]);
-    p.ask(1, "U1", "Read the second line of owner/repo README.md")
-        .await?;
-    {
-        let prompts = p.providers.prompts.lock().unwrap();
-        assert!(prompts.iter().any(|prompt| {
-            let reply = prompt.to_string();
-            reply.contains("repositories")
-                && reply.contains("next_page")
-                && reply.contains("owner/repo")
-        }));
-        assert!(
-            prompts
-                .iter()
-                .any(|prompt| prompt.to_string().contains("from the fixture repository"))
-        );
-        assert!(
-            prompts
-                .iter()
-                .all(|prompt| !prompt.to_string().contains("fixture_repository_token"))
-        );
-    }
-
-    let (status, result, _) = call(
-        &p.app,
-        &admin,
-        Method::POST,
-        &format!("{setup_path}/disconnect"),
-        Some(json!({"revision":saved["settings"]["revision"]})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{result}");
-    assert!(
-        crate::repositories::connections(&p.app, &job)
-            .await
-            .is_none()
-    );
-    server.abort();
-    Ok(())
+    Ok((server, saved))
 }
 
 fn github_repository_archive() -> Result<Vec<u8>> {

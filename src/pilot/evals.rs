@@ -11,6 +11,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod flows;
+
 const MAX_CALLS: usize = 36;
 
 struct LiveModel {
@@ -19,6 +21,8 @@ struct LiveModel {
     model: Model,
     budget: ModelBudget,
     calls: AtomicUsize,
+    fixture: Arc<FakeProviders>,
+    pace: tokio::sync::Mutex<Option<Instant>>,
     successful: AtomicUsize,
     trace: Mutex<Vec<Value>>,
     prompts: Mutex<Vec<Value>>,
@@ -86,6 +90,8 @@ impl LiveModel {
             model,
             budget,
             calls: AtomicUsize::new(0),
+            fixture: Arc::new(FakeProviders::default()),
+            pace: tokio::sync::Mutex::new(None),
             successful: AtomicUsize::new(0),
             trace: Mutex::new(Vec::new()),
             prompts: Mutex::new(Vec::new()),
@@ -108,7 +114,7 @@ impl Providers for LiveModel {
         _: &crate::tools::Action,
         _: Option<&Value>,
     ) -> Result<crate::providers::apps::Summary> {
-        bail!("external providers unavailable in memory eval")
+        bail!("external providers unavailable in agent eval")
     }
     async fn models(&self, _: &str) -> Result<Vec<Model>> {
         Ok(vec![self.model.clone()])
@@ -131,10 +137,10 @@ impl Providers for LiveModel {
         self.selected(&model.id)
     }
     async fn discover_binding(&self, _: &str, _: &str, _: &str) -> Result<u64> {
-        bail!("external providers unavailable in memory eval")
+        bail!("external providers unavailable in agent eval")
     }
     async fn oauth_token(&self, _: &str, _: &[(&str, &str)]) -> Result<Value> {
-        bail!("external providers unavailable in memory eval")
+        bail!("external providers unavailable in agent eval")
     }
     async fn read_external(
         &self,
@@ -142,7 +148,22 @@ impl Providers for LiveModel {
         _: &crate::providers::apps::Target,
         _: Option<&str>,
     ) -> Result<crate::providers::apps::Summary> {
-        bail!("external providers unavailable in memory eval")
+        bail!("external providers unavailable in agent eval")
+    }
+
+    // Image generation exercises the real host tool and delivery, never a paid route.
+    async fn image_models(&self, key: &str) -> Result<Vec<crate::ImageModel>> {
+        self.fixture.image_models(key).await
+    }
+    async fn image_route(&self, key: &str, model: &str, bytes: usize) -> Result<crate::ImageRoute> {
+        self.fixture.image_route(key, model, bytes).await
+    }
+    async fn image(
+        &self,
+        key: &str,
+        request: &crate::ImageRequest<'_>,
+    ) -> Result<crate::ImageMade> {
+        self.fixture.image(key, request).await
     }
 
     async fn chat(&self, _: &str, request: &Value) -> Result<Value> {
@@ -153,9 +174,15 @@ impl Providers for LiveModel {
             bail!("eval request cap reached");
         }
         self.prompts.lock().unwrap().push(body.clone());
-        // Stay below the free-tier per-minute limit, including retries.
-        if n != 0 {
-            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        // Council reviewers may call concurrently. Pace starts globally, not
+        // independently per future, and bound every attempt including retries.
+        {
+            let mut last = self.pace.lock().await;
+            if let Some(at) = *last {
+                tokio::time::sleep(std::time::Duration::from_secs(4).saturating_sub(at.elapsed()))
+                    .await;
+            }
+            *last = Some(Instant::now());
         }
         let tool_results = body["messages"]
             .as_array()
@@ -471,11 +498,12 @@ async fn memory_lifecycle(
 #[ignore = "requires explicit free-model eval key and disposable PostgreSQL"]
 async fn live_product_scenarios(db: PgPool) -> Result<()> {
     let start = Instant::now();
+    let suite = flows::selected()?;
     let live = match LiveModel::new().await {
         Ok(model) => Arc::new(model),
         Err(error) => {
             write_report(
-                &json!({"suite":"hoot_agent_product","outcome":"provider_or_configuration_failed","elapsed_ms":start.elapsed().as_millis(),"failure":error.to_string()}),
+                &json!({"suite":suite,"outcome":"provider_or_configuration_failed","elapsed_ms":start.elapsed().as_millis(),"failure":error.to_string()}),
             )?;
             return Err(error);
         }
@@ -485,7 +513,22 @@ async fn live_product_scenarios(db: PgPool) -> Result<()> {
     p.configure(json!({"provider":"openrouter","key":"fixture-secret-or","model":live.model.id}))
         .await?;
     let mut steps = Vec::new();
-    let result = memory_lifecycle(&mut p, &live, &mut steps).await;
+    let result = async { flows::run(suite, p, &live, &mut steps).await };
+    // Old fixture helpers use assertions. Preserve a report on their failures
+    // too, without uploading arbitrary panic payloads.
+    use futures_util::FutureExt;
+    let result = std::panic::AssertUnwindSafe(result)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("fixture or scenario assertion failed")));
+    let coverage = flows::coverage(suite, &live);
+    let result = result.and_then(|()| {
+        ensure!(
+            coverage.iter().all(|entry| entry["requested"] == true),
+            "one or more assigned tools were never requested by the model"
+        );
+        Ok(())
+    });
     let failures = live.failures.lock().unwrap().clone();
     let guard_failed = failures.iter().any(|f| {
         matches!(
@@ -503,9 +546,9 @@ async fn live_product_scenarios(db: PgPool) -> Result<()> {
         "provider_or_route_failed"
     };
     let report = json!({
-        "suite":"hoot_agent_product","model":live.model.id,
+        "suite":suite,"model":live.model.id,
         "outcome":outcome,"elapsed_ms":start.elapsed().as_millis(),
-        "steps":steps,"calls":live.calls.load(Ordering::Relaxed),
+        "steps":steps,"tool_coverage":coverage,"calls":live.calls.load(Ordering::Relaxed),
         "successful_calls":live.successful.load(Ordering::Relaxed),
         "provider_failures": failures,"trace":live.trace.lock().unwrap().clone(),
         "failure": result.as_ref().err().map(|e| e.to_string()),

@@ -1007,8 +1007,9 @@ async fn mixed_batch_approval_keeps_read_and_resumes_once(db: PgPool) -> Result<
 /// issue and then loses the successful mutation response, so the host must
 /// read the claimed UUID and never resubmit. Returns the observed issue and
 /// the mutation count.
-async fn handoff_linear(
+pub(super) async fn handoff_linear(
     p: &mut Pilot,
+    exact: bool,
 ) -> Result<(
     std::sync::Arc<std::sync::Mutex<Option<Value>>>,
     std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -1042,8 +1043,13 @@ async fn handoff_linear(
                     "users":{"nodes":[{"id":delegate,"app":true,"active":true}]}})
             } else if op.contains("HootLinearDelegationCreate") {
                 let input=&body["variables"]["input"];
-                assert_eq!(input["title"],"Synthetic Linear handoff");
-                assert_eq!(input["description"],"Test only");
+                if exact {
+                    assert_eq!(input["title"],"Synthetic Linear handoff");
+                    assert_eq!(input["description"],"Test only");
+                } else {
+                    assert!(input["title"].as_str().is_some_and(|s| !s.is_empty()));
+                    assert!(input["description"].as_str().is_some_and(|s| !s.is_empty()));
+                }
                 assert_eq!(input["assigneeId"],json!(human));
                 assert_eq!(input["delegateId"],json!(delegate));
                 assert_eq!(input["teamId"],json!(team));
@@ -1089,7 +1095,7 @@ async fn staged_linear_handoff_uses_personal_actor_and_records_verified_origin(
         crate::paws_webhooks::paired_origin_fixture_for_linear(&p.app).await;
     crate::settings::personal_oauth::handoff::fixture(&mut p.app, binding, workspace, project)
         .await?;
-    let (issue_state, writes, task) = handoff_linear(&mut p).await?;
+    let (issue_state, writes, task) = handoff_linear(&mut p, true).await?;
     let human = Uuid::from_u128(105);
     let org = Uuid::from_u128(101);
     p.providers.choices.lock().unwrap().push_back(batch(&[(
@@ -1232,7 +1238,7 @@ async fn linear_handoff_asks_even_where_the_channel_allows_all_writes(db: PgPool
     crate::settings::personal_oauth::handoff::fixture(&mut p.app, binding, workspace, project)
         .await?;
     // The fake endpoint replaces every provider origin, so start it last.
-    let (_, writes, task) = handoff_linear(&mut p).await?;
+    let (_, writes, task) = handoff_linear(&mut p, true).await?;
     p.providers.choices.lock().unwrap().push_back(batch(&[(
         "linear_delegate_to_paws",
         json!({"title":"Synthetic Linear handoff","description":"Test only"}),

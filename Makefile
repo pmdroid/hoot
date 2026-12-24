@@ -87,3 +87,17 @@ eval-agent: require-database
 	@test -n "$$HOOT_EVAL_OPENROUTER_KEY" || (echo "Set the dedicated HOOT_EVAL_OPENROUTER_KEY"; exit 1)
 	@test -n "$$HOOT_EVAL_MODEL" || (echo "Set HOOT_EVAL_MODEL to an exact :free model"; exit 1)
 	cargo test --locked --all-features --lib pilot::evals::live_product_scenarios -- --ignored --exact --nocapture
+
+.PHONY: eval-agent-all
+# Individual suites get independent disposable databases and reports. Continue
+# after a failure so a broken feature does not hide regressions in other suites.
+eval-agent-all: require-database
+	@set -eu; \
+		test -n "$$HOOT_EVAL_OPENROUTER_KEY"; \
+		test -n "$$HOOT_EVAL_MODEL"; \
+		mkdir -p "$${HOOT_EVAL_REPORT_DIR:-/tmp/hoot-agent-evals}"; \
+		failed=0; \
+		for suite in memory memory_tools conversation work artifacts approvals mcp repository handoff plugin recovery; do \
+			HOOT_EVAL_SUITE="$$suite" HOOT_EVAL_REPORT="$${HOOT_EVAL_REPORT_DIR:-/tmp/hoot-agent-evals}/$$suite.json" $(MAKE) eval-agent || failed=1; \
+			sleep 4; \
+		done; exit $$failed

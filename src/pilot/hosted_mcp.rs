@@ -402,7 +402,7 @@ const EXTRA_TOOL: &str = "fixture_list_notebooks";
 
 /// The synthetic notes server of the write tests: one read (`LOOKUP`) and
 /// one write (`NOTE`), behind the shared `KEY`.
-async fn serve_notes(
+pub(super) async fn serve_notes(
     p: &mut Pilot,
     writes: Arc<Mutex<Vec<Value>>>,
     mode: Arc<std::sync::atomic::AtomicU8>,
@@ -500,7 +500,7 @@ async fn serve_notes(
 
 /// Save and share the notes connection with C1. The administrator pins the
 /// team every write may target.
-async fn share_notes(p: &Pilot) -> Result<(Uuid, Uuid, Value)> {
+pub(super) async fn share_notes(p: &Pilot) -> Result<(Uuid, Uuid, Value)> {
     let base = "/api/apps/mcp-connections";
     let saved = p.post(base, json!({
         "display_name":"Fixture Notes", "endpoint":ENDPOINT, "auth":{"kind":"headers","names":["x-api-key"]},

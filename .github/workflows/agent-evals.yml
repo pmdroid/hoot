@@ -8,6 +8,23 @@ on:
         description: Exact OpenRouter :free tool-capable model (optional)
         type: string
         required: false
+      suite:
+        description: Product behavior suite (all runs every scenario sequentially)
+        type: choice
+        default: all
+        options:
+          - all
+          - memory
+          - memory_tools
+          - conversation
+          - work
+          - artifacts
+          - approvals
+          - mcp
+          - repository
+          - handoff
+          - plugin
+          - recovery
   schedule:
     - cron: "15 10 * * *"
 
@@ -19,9 +36,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  memory:
+  product:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 180
     # Store the dedicated key in this protected environment. Restrict it to
     # main and individually reviewed branches in the repository settings.
     environment: hoot-agent-evals
@@ -37,7 +54,8 @@ jobs:
       DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
       CARGO_PROFILE_TEST_DEBUG: 0
       HOOT_EVAL_MODEL: ${{ inputs.model || vars.HOOT_EVAL_MODEL || 'z-ai/glm-5.3:free' }}
-      HOOT_EVAL_REPORT: ${{ runner.temp }}/hoot-agent-eval.json
+      HOOT_EVAL_REPORT_DIR: ${{ runner.temp }}/hoot-agent-evals
+      HOOT_EVAL_SUITE: ${{ inputs.suite || vars.HOOT_EVAL_NIGHTLY_SUITE || 'all' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -55,11 +73,22 @@ jobs:
       - name: Agent-driven product scenarios (free models only)
         env:
           HOOT_EVAL_OPENROUTER_KEY: ${{ secrets.HOOT_EVAL_OPENROUTER_KEY }}
-        run: make eval-agent
+        run: |
+          mkdir -p "$HOOT_EVAL_REPORT_DIR"
+          if [ "$HOOT_EVAL_SUITE" = all ]; then
+            make eval-agent-all
+          elif [ "$HOOT_EVAL_SUITE" = rotate ]; then
+            suites=(memory memory_tools conversation work artifacts approvals mcp repository handoff plugin recovery)
+            days=$(( $(date -u +%s) / 86400 ))
+            export HOOT_EVAL_SUITE="${suites[$((days % ${#suites[@]}))]}"
+            HOOT_EVAL_REPORT="$HOOT_EVAL_REPORT_DIR/$HOOT_EVAL_SUITE.json" make eval-agent
+          else
+            HOOT_EVAL_REPORT="$HOOT_EVAL_REPORT_DIR/selected.json" make eval-agent
+          fi
       - name: Retain evaluation results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92c48b6f43607fa02 # v4.6.2
         with:
           name: hoot-agent-eval
-          path: ${{ runner.temp }}/hoot-agent-eval.json
+          path: ${{ runner.temp }}/hoot-agent-evals/*.json
           if-no-files-found: warn
