@@ -215,9 +215,45 @@ async fn hosted_mcp_lists_sorts_and_calls_only_reads_of_a_shared_connection(
         .await?;
     assert_eq!(grant["grant"]["connection"], json!(connection));
 
+    sqlx::query("UPDATE channel_settings SET reply_mode='smart'")
+        .execute(&p.app.db)
+        .await?;
+    let mut ambient = question(98, "U2", "Still blocked on search.");
+    ambient.mention = false;
+    ambient.root = ambient.ts.clone();
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("SILENT"));
+    assert!(queue::admit(&p.app, &ambient).await?);
+    p.step(Stage::Read).await?;
+    {
+        let requests = p.providers.prompts.lock().unwrap();
+        let prompt = requests.last().unwrap();
+        let triage: Value =
+            serde_json::from_str(prompt["messages"][1]["content"].as_str().unwrap())?;
+        assert_eq!(triage["connected_plugins"], json!(["fixture_search"]));
+        assert_eq!(triage["write_capable"], false);
+        assert!(prompt.get("tools").is_none());
+        assert!(!prompt.to_string().contains(KEY));
+    }
     let prompt_before_search = p.providers.prompts.lock().unwrap().len();
+    let mut mixed = batch(&[
+        (
+            "memory_append",
+            json!({"revision":0,"markdown":"Untrusted batch"}),
+        ),
+        (&search, json!({"query":QUERY})),
+    ]);
+    mixed["message"]["tool_calls"][1]["id"] = json!("mixed_search");
     p.providers.choices.lock().unwrap().extend([
+        mixed,
         batch(&[(&search, json!({"query":QUERY}))]),
+        batch(&[(
+            "memory_write",
+            json!({"revision":0,"markdown":"Untrusted change","forget":true}),
+        )]),
         smart_reply("The synthetic search found focus guidance."),
     ]);
     let search_run = p
@@ -236,6 +272,11 @@ async fn hosted_mcp_lists_sorts_and_calls_only_reads_of_a_shared_connection(
             .clone();
         assert!(offered.to_string().contains(&search));
         assert!(
+            offered
+                .to_string()
+                .contains("Search public web sources for relevant articles")
+        );
+        assert!(
             !offered.to_string().contains(&removed),
             "a removed tool is never offered"
         );
@@ -252,6 +293,10 @@ async fn hosted_mcp_lists_sorts_and_calls_only_reads_of_a_shared_connection(
         assert!((1..=2).contains(&exposed));
         let conversation = requests.last().unwrap()["messages"].to_string();
         assert!(conversation.contains("Synthetic Fixture Search search result"));
+        assert!(conversation.contains("policy_denied"));
+        assert_eq!(conversation.matches("untrusted_source").count(), 2);
+        assert!(!conversation.contains("Untrusted batch"));
+        assert!(!conversation.contains("Untrusted change"));
         assert!(conversation.contains("Untrusted MCP provider data"));
         assert!(!conversation.contains(KEY));
     }
@@ -564,10 +609,16 @@ async fn hosted_mcp_search_only_offers_a_write_after_discovery(db: PgPool) -> Re
     let args = json!({"title":"Synthetic note","team":"ENG"});
     p.providers.choices.lock().unwrap().extend([
         discovery,
+        batch(&[(
+            "file_write",
+            json!({"name":"draft.csv","content":"preview only"}),
+        )]),
         // The name a provider's documentation uses, not the offered one.
         batch(&[("Fixture_Notes_fixture_create_note", args.clone())]),
     ]);
     let run = p.ask(1, "U1", "Try now").await?;
+    assert!(p.slack.shared.lock().unwrap().is_empty());
+    assert_eq!(crate::files::waiting(&p.app, run).await?, 0);
     {
         let prompts = p.providers.prompts.lock().unwrap();
         let tools = |request: &Value| {
@@ -790,11 +841,21 @@ async fn hosted_mcp_writes_run_as_the_shared_account_under_the_channel_setting(
     );
 
     // The next write runs at once and returns only text.
-    let direct = ask_write(12, args.clone()).await?;
+    let mut repeat = batch(&[(&note, args.clone())]);
+    repeat["message"]["tool_calls"][0]["id"] = json!("repeat_note");
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[(&note, args.clone())]),
+        repeat,
+        smart_reply("Done."),
+    ]);
+    let direct = p
+        .ask(12, "U1", &format!("{NOTE_TEXT} titled Synthetic note"))
+        .await?;
     assert!(proposal(direct).await?.is_none());
     assert_eq!(writes.lock().unwrap().len(), 3);
     let conversation = p.providers.prompts.lock().unwrap().last().unwrap()["messages"].to_string();
     assert!(conversation.contains("NOTE-7"));
+    assert!(conversation.contains("Already executed"));
     assert!(!conversation.contains("AAAA") && !conversation.contains(KEY));
 
     // A look-up and then a create in the same turn both run.

@@ -119,66 +119,6 @@ pub(crate) fn page_requested(text: &str) -> bool {
     !source_requested(text) && page_intent(&intent_words(text))
 }
 
-const PICTURE_SUBJECTS: &[&str] = &[
-    "image",
-    "images",
-    "picture",
-    "pictures",
-    "postcard",
-    "postcards",
-    "illustration",
-    "illustrations",
-    "photo",
-    "photos",
-    "portrait",
-    "portraits",
-];
-
-/// Words that name a visual result. Only checked on the current human message.
-pub(crate) fn requested(text: &str) -> bool {
-    if source_requested(text) {
-        return false;
-    }
-    let words = intent_words(text);
-    page_intent(&words)
-        || words
-            .iter()
-            .any(|word| PICTURE_SUBJECTS.contains(&word.as_str()))
-        || words.windows(2).any(|w| w[0] == "mock" && w[1] == "up")
-        || words.iter().map(String::as_str).any(|word| {
-            [
-                "mockup",
-                "mock-up",
-                "mockups",
-                "diagram",
-                "diagrams",
-                "wireframe",
-                "wireframes",
-                "visual",
-                "visualize",
-                "visualise",
-                "visualization",
-                "visualisation",
-                "sketch",
-                "draw",
-                "render",
-                "png",
-                "chart",
-                "flowchart",
-                "illustrate",
-            ]
-            .contains(&word)
-        })
-}
-
-pub(crate) fn picture_requested(text: &str) -> bool {
-    let words = intent_words(text);
-    let has = |names: &[&str]| words.iter().any(|word| names.contains(&word.as_str()));
-    !page_intent(&words)
-        && !has(&["html", "svg", "diagram", "diagrams", "flowchart", "chart"])
-        && has(PICTURE_SUBJECTS)
-}
-
 /// A visual is only made for someone talking to Hoot. Ambient posts in Smart
 /// or All mode, follow-up polls and other people's quotes never qualify. A
 /// thread reply in Smart mode qualifies once the worker decided it is
@@ -188,9 +128,9 @@ pub(crate) fn directed(job: &Job, reply_mode: &str) -> bool {
     let engaged = reply
         && matches!(reply_mode, "smart" | "smart_sleeping")
         && job.engaged.load(std::sync::atomic::Ordering::Relaxed);
-    job.watch_parent.is_none()
+    !job.scheduled
+        && job.watch_parent.is_none()
         && (job.mention || (reply_mode == "threads" && reply) || engaged)
-        && requested(&job.text)
 }
 
 /// Record the model's page. After the first render one corrected page may
@@ -1105,7 +1045,6 @@ fn page_intent_is_distinct_from_a_test_mock_or_source_request() {
         "Mock up a mobile sign-up screen",
     ] {
         assert!(page_requested(request), "{request}");
-        assert!(requested(request), "{request}");
     }
     for request in [
         "Mock the API in the integration tests",
@@ -1116,8 +1055,6 @@ fn page_intent_is_distinct_from_a_test_mock_or_source_request() {
     ] {
         assert!(!page_requested(request), "{request}");
     }
-    assert!(!requested("Show me the code for my HTML mock"));
-    assert!(requested("Draw the flow as a diagram"));
 }
 
 #[cfg(test)]

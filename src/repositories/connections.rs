@@ -85,12 +85,12 @@ impl Connections {
         matches.next().is_none().then_some(provider)
     }
 
+    pub(crate) fn provider_ids(&self) -> impl Iterator<Item = &str> {
+        self.providers.iter().map(|provider| provider.id.as_str())
+    }
+
     pub(crate) fn description(&self) -> String {
-        let mut ids: Vec<_> = self
-            .providers
-            .iter()
-            .map(|provider| provider.id.as_str())
-            .collect();
+        let mut ids: Vec<_> = self.provider_ids().collect();
         ids.sort_unstable();
         ids.dedup();
         let mut text = format!("Connected providers are {}.", ids.join(", "));

@@ -9,8 +9,12 @@ pub(super) enum NativeInput {
 
 impl NativeInput {
     pub(super) fn portable(raw: &Value) -> Option<(Value, Self)> {
-        let parameters = native_tool_schema(raw)?;
-        let shape = schema::Shape::compile_native(&parameters).ok()?;
+        let projected = native_tool_schema(raw, false)?;
+        let shape = schema::Shape::compile_native(&projected).ok()?;
+        let parameters = native_tool_schema(raw, true)?;
+        if parameters != projected {
+            return Self::standard(&parameters);
+        }
         Some((parameters, Self::Portable(shape)))
     }
 

@@ -69,8 +69,12 @@ pub(crate) fn write(files: &mut Vec<Written>, request: crate::tools::File) -> Va
 }
 
 /// Keep the files until the answer goes out.
-pub(crate) async fn save(app: &App, job: &Job, files: &[Written]) -> Result<()> {
-    let mut tx = app.db.begin().await?;
+pub(crate) async fn save(
+    tx: &mut sqlx::PgConnection,
+    app: &App,
+    job: &Job,
+    files: &[Written],
+) -> Result<()> {
     // A recovered run writes its files again.
     sqlx::query("DELETE FROM run_files WHERE run_id=$1")
         .bind(job.id)
@@ -80,12 +84,10 @@ pub(crate) async fn save(app: &App, job: &Job, files: &[Written]) -> Result<()> 
         let sealed = visuals::seal(&app.config, job.id, &file.name, file.content.as_bytes())?;
         let saved = sqlx::query(
             "INSERT INTO run_files(run_id,name,position,team_id,generation,key_id,sealed,expires_at)
-             SELECT id,$3,$4,team_id,generation,$5,$6,expires_at FROM queue_runs
-             WHERE id=$1 AND token=$2 AND stage='read'
-               AND lease_until>clock_timestamp() AND expires_at>clock_timestamp()",
+             SELECT id,$2,$3,team_id,generation,$4,$5,expires_at FROM queue_runs
+             WHERE id=$1 AND stage='send' AND proposal IS NULL AND handoff_evidence",
         )
         .bind(job.id)
-        .bind(job.token)
         .bind(&file.name)
         .bind(position)
         .bind(&app.config.key_id)
@@ -94,7 +96,6 @@ pub(crate) async fn save(app: &App, job: &Job, files: &[Written]) -> Result<()> 
         .await?;
         ensure!(saved.rows_affected() == 1, "read lease lost");
     }
-    tx.commit().await?;
     Ok(())
 }
 
@@ -106,7 +107,7 @@ pub(crate) async fn deliver(app: &App, job: &Job) -> Result<()> {
     loop {
         let next: Option<(String, String, Vec<u8>)> = sqlx::query_as(
             "DELETE FROM run_files f USING queue_runs r
-             WHERE r.id=$1 AND r.token=$2 AND r.stage='send' AND r.lease_until>clock_timestamp()
+             WHERE r.id=$1 AND r.token=$2 AND r.stage='send' AND r.handoff_evidence AND r.proposal IS NULL AND r.lease_until>clock_timestamp()
                AND f.run_id=r.id AND f.expires_at>clock_timestamp()
                AND f.position=(SELECT min(position) FROM run_files WHERE run_id=$1)
              RETURNING f.name,f.key_id,f.sealed",
@@ -119,7 +120,25 @@ pub(crate) async fn deliver(app: &App, job: &Job) -> Result<()> {
             break;
         };
         let sent = match visuals::open(&app.config, &key, job.id, &name, &sealed) {
-            Ok(data) => queue::guard(app, job, app.slack.share_file(job, &name, data)).await?,
+            Ok(data) => {
+                queue::guard(app, job, async {
+                    for delay in [1, 2] {
+                        let result = app.slack.share_file(job, &name, data.clone()).await;
+                        if result != Err(FileError::Retry) {
+                            return result;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                        if crate::worker::authorized(app, job, &[crate::Operation::Deliver])
+                            .await
+                            .is_err()
+                        {
+                            return Err(FileError::Failed);
+                        }
+                    }
+                    app.slack.share_file(job, &name, data).await
+                })
+                .await?
+            }
             Err(_) => Err(FileError::Failed),
         };
         tracing::info!(

@@ -5,7 +5,7 @@ use super::{
     catalog_review::{self, MAX_CATALOG_BYTES, PageSource, Tool},
     hosted::{HootClient, LATEST, PREVIOUS},
     native_draft::PinnedTarget,
-    native_policy::{NativePolicy, ReadPolicy},
+    native_policy::{NativePolicy, ReadFailure, ReadPolicy},
     routing,
     skill_review::MAX_RESPONSE,
 };
@@ -185,6 +185,7 @@ pub(crate) fn prepare_write(
         arguments,
         policy,
         state: AtomicU8::new(0),
+        failure: Default::default(),
     }))
 }
 
@@ -302,6 +303,7 @@ fn prepare_read(approval: &NativeReadApproval<'_>, arguments: Value) -> Result<A
         arguments,
         policy,
         state: AtomicU8::new(0),
+        failure: Default::default(),
     }))
 }
 
@@ -313,9 +315,19 @@ async fn invoke_on(
     approval: NativeReadApproval<'_>,
     frame: Arc<ReadFrame>,
 ) -> Result<Value> {
-    let peer = connect(transport, endpoint, credentials, guard).await?;
+    let classify = |error: anyhow::Error| {
+        if let Some(failure) = frame.failure.get() {
+            return error.context(*failure);
+        }
+        error
+    };
+    let peer = connect(transport, endpoint, credentials, guard)
+        .await
+        .map_err(classify)?;
     let result = async {
-        let tools = list_peer(&peer, endpoint, credentials, guard).await?;
+        let tools = list_peer(&peer, endpoint, credentials, guard)
+            .await
+            .map_err(classify)?;
         ensure!(tools.iter().any(|tool| tool == approval.tool), ToolChanged);
         check(guard, endpoint).await?;
         let request = serde_json::from_value::<ClientRequest>(json!({
@@ -327,11 +339,14 @@ async fn invoke_on(
             "invalid approved MCP read"
         );
         frame.arm()?;
-        let result = peer
-            .peer()
-            .send_request(request)
-            .await
-            .map_err(|_| anyhow::anyhow!("MCP read request failed"))?;
+        let result = peer.peer().send_request(request).await.map_err(|error| {
+            let fallback = if matches!(error, rmcp::service::ServiceError::McpError(_)) {
+                ReadFailure::Tool
+            } else {
+                ReadFailure::Unavailable
+            };
+            frame.failure.get().copied().unwrap_or(fallback)
+        })?;
         check(guard, endpoint).await?;
         let ServerResult::CallToolResult(result) = result else {
             anyhow::bail!("MCP read returned an unsupported result");
@@ -343,7 +358,7 @@ async fn invoke_on(
         );
         ensure!(
             payload["isError"].is_null() || payload["isError"] == false,
-            "MCP read failed"
+            ReadFailure::Tool
         );
         // Check the raw payload before any shaping can hide an echo.
         ensure!(
@@ -367,6 +382,7 @@ pub(crate) struct ReadFrame {
     policy: ReadPolicy,
     // 0: no live snapshot verified, 1: armed, 2: consumed at transport.
     state: AtomicU8,
+    failure: std::sync::OnceLock<ReadFailure>,
 }
 
 impl ReadFrame {
@@ -580,6 +596,28 @@ impl StreamableHttpClient for GuardedHttp {
                 limits,
             )
             .await
+            .inspect_err(|err| {
+                if let Some(frame) = &self.read {
+                    let failure = match err {
+                        StreamableHttpError::ResponseBodyTooLarge { .. } => ReadFailure::TooLarge,
+                        StreamableHttpError::Client(err) if err.is_timeout() => {
+                            ReadFailure::Timeout
+                        }
+                        StreamableHttpError::Client(err)
+                            if err
+                                .status()
+                                .is_some_and(|s| matches!(s.as_u16(), 401 | 403)) =>
+                        {
+                            ReadFailure::Access
+                        }
+                        StreamableHttpError::HttpStatus(err) if matches!(err.status, 401 | 403) => {
+                            ReadFailure::Access
+                        }
+                        _ => return,
+                    };
+                    let _ = frame.failure.set(failure);
+                }
+            })
     }
 
     async fn delete_session(
@@ -1161,6 +1199,7 @@ mod tests {
             routing: Headers::new(),
             policy: ReadPolicy::default(),
             state: AtomicU8::new(0),
+            failure: Default::default(),
         };
         let request =
             json!({"method":"tools/call","params":{"name":frame.name,"arguments":frame.arguments}});
@@ -1260,6 +1299,7 @@ mod tests {
             routing: Headers::from([(name.clone(), HeaderValue::from_static("source"))]),
             policy: ReadPolicy::default(),
             state: AtomicU8::new(0),
+            failure: Default::default(),
         };
         frame.arm().unwrap();
         let request =
@@ -1554,9 +1594,23 @@ mod tests {
 
     #[tokio::test]
     async fn native_read_policy_windows_large_text_only_when_configured() {
+        let (failed, calls) = policy_read(
+            json!({}),
+            json!({}),
+            json!({"isError":true,"content":[{"type":"text","text":"private error"}]}),
+        )
+        .await;
+        assert_eq!(
+            failed.unwrap_err().downcast::<ReadFailure>().unwrap(),
+            ReadFailure::Tool
+        );
+        assert_eq!(calls, 1);
         let large = json!({"content":[{"type":"text","text":"line\n".repeat(12_000)}]});
         let (released, calls) = policy_read(json!({}), json!({}), large.clone()).await;
-        assert!(released.is_err());
+        assert_eq!(
+            released.unwrap_err().downcast::<ReadFailure>().unwrap(),
+            ReadFailure::TooLarge
+        );
         assert_eq!(calls, 1);
         let windowed = json!({"tools":{"get_file_contents":{"result":{"max_text_bytes":20000}}}});
         let (released, calls) = policy_read(windowed, json!({}), large).await;

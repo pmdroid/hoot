@@ -448,6 +448,13 @@ impl Budget {
             // Plain-text notices (including drafts) are not observations.
             return;
         };
+        if name == "wait"
+            && data["waited_seconds"]
+                .as_u64()
+                .is_some_and(|seconds| seconds > 0)
+        {
+            state.ledger.after_wait();
+        }
         if data["operation_failed"] == true {
             state.failed_reads.push(name.to_owned());
             return;
@@ -634,7 +641,7 @@ impl Budget {
         }
         if reserve > 0 && !answer_retry {
             let report = format!(
-                "Remaining budget: ${:.2}, {} s, {calls} tool calls. Never repeat identical calls.",
+                "Remaining budget: ${:.2}, {} s, {calls} tool calls. Repeat a status read only after a successful wait.",
                 available as f64 / 1_000_000.0,
                 time.saturating_sub(self.closing_time).as_secs(),
             );
@@ -1032,7 +1039,23 @@ impl Budget {
                             call["function"]["name"] = json!(alias);
                         }
                     }
-                    let decision = state.ledger.prepare(batch, &offered, check, self.limits)?;
+                    let includes_native = self.native_offer.as_ref().is_some_and(|offer| {
+                        batch.iter().any(|call| {
+                            call["function"]["name"]
+                                .as_str()
+                                .is_some_and(|name| offer.native_tool(name))
+                        })
+                    });
+                    let validate = |name: &str, raw: &str| {
+                        if includes_native && agent::memory_write_tool(name) {
+                            Some(agent::Effect::BlockedBySource)
+                        } else {
+                            check(name, raw)
+                        }
+                    };
+                    let decision = state
+                        .ledger
+                        .prepare(batch, &offered, &validate, self.limits)?;
                     state.batches += 1;
                     if matches!(decision, repair::Decision::Refuse(_)) {
                         // Assistant prose, reasoning and provider metadata can
@@ -1067,7 +1090,9 @@ impl Budget {
                             Some(&data),
                             tool,
                         );
-                        stats.invalid();
+                        if r.reason != "policy_denied" {
+                            stats.invalid();
+                        }
                         return Ok(data);
                     }
                     Err(r) => {
@@ -2089,7 +2114,7 @@ async fn visual_artifact_length_retry_keeps_tools_and_accepts_valid_html_dispatc
         true,
         Arc::default(),
     );
-    budget.artifact_requested = crate::visuals::requested("Build a mockup of the dashboard");
+    budget.artifact_requested = crate::visuals::page_requested("Build a mockup of the dashboard");
     let body = json!({
         "model":"provider/test",
         "messages":[{"role":"system","content":"test"},{"role":"user","content":"Build a mockup of the dashboard"}],

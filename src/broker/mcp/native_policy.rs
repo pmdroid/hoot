@@ -31,6 +31,33 @@ const MAX_WINDOW: usize = 30_000;
 // Fixed messages: never echo an argument value, pointer or pattern.
 const DENIED: &str = "MCP arguments are not allowed by the connection policy";
 const UNRELEASABLE: &str = "MCP read response cannot be released";
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum ReadFailure {
+    Denied,
+    Access,
+    TooLarge,
+    Timeout,
+    Tool,
+    Changed,
+    Unavailable,
+}
+
+impl std::fmt::Display for ReadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Denied => DENIED,
+            Self::Access => "MCP access denied",
+            Self::TooLarge => UNRELEASABLE,
+            Self::Timeout => "MCP read timed out",
+            Self::Tool => "MCP tool failed",
+            Self::Changed => "MCP tool changed",
+            Self::Unavailable => "MCP read unavailable",
+        })
+    }
+}
+
+impl std::error::Error for ReadFailure {}
+
 const BINARY: &str = "MCP read returned binary or control characters";
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -428,11 +455,11 @@ impl ReadPolicy {
     pub(crate) fn check_arguments(&self, arguments: &Value) -> Result<()> {
         for rule in &self.arguments {
             let found = resolve(arguments, &rule.pointer);
-            ensure!(!(found.is_empty() && rule.required), DENIED);
+            ensure!(!(found.is_empty() && rule.required), ReadFailure::Denied);
             if !rule.one_of.is_empty() {
                 ensure!(
                     found.iter().all(|value| rule.one_of.contains(value)),
-                    DENIED
+                    ReadFailure::Denied
                 );
             }
             if !rule.deny.is_empty() {
@@ -455,7 +482,7 @@ impl ReadPolicy {
                             .all(|item| item.as_str().is_some_and(|text| !denied(text, &patterns))),
                         _ => false,
                     };
-                    ensure!(ok, DENIED);
+                    ensure!(ok, ReadFailure::Denied);
                 }
             }
         }
@@ -468,7 +495,7 @@ impl ReadPolicy {
         let rule = &self.result;
         ensure!(
             serde_json::to_vec(payload)?.len() <= rule.ceiling(),
-            UNRELEASABLE
+            ReadFailure::TooLarge
         );
         let mut structured = payload["structuredContent"].clone();
         let mut texts: Vec<String> = payload["content"]
@@ -519,7 +546,7 @@ impl ReadPolicy {
         let released = json!({"structured_content": structured, "text": texts});
         ensure!(
             serde_json::to_vec(&released)?.len() <= MAX_READ_RESPONSE,
-            UNRELEASABLE
+            ReadFailure::TooLarge
         );
         Ok(released)
     }

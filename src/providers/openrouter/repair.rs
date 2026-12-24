@@ -10,6 +10,10 @@ pub(super) struct Ledger {
     bounded: HashMap<String, usize>,
     ids: HashSet<String>,
     reads: HashSet<(String, Value)>,
+    #[serde(default)]
+    refreshable: HashSet<String>,
+    #[serde(default)]
+    web_search: bool,
     effects: HashSet<Effect>,
     unclassified_local_effect: bool,
     repairs: usize,
@@ -30,11 +34,13 @@ pub(super) enum Decision {
 impl Ledger {
     /// Dispatched calls, and whether a dispatched read is named a search.
     pub(super) fn dispatched(&self) -> (usize, bool) {
-        let search = self
-            .reads
-            .iter()
-            .any(|(name, _)| name.to_ascii_lowercase().contains("search"));
-        (self.provider_reads + self.local_calls, search)
+        (self.provider_reads + self.local_calls, self.web_search)
+    }
+
+    pub(super) fn after_wait(&mut self) {
+        self.reads
+            .retain(|(name, _)| !self.refreshable.contains(name));
+        self.refreshable.clear();
     }
 
     /// The host's answer to a call that must not run.
@@ -75,6 +81,7 @@ impl Ledger {
         let mut local_calls = self.local_calls;
         let mut unclassified_local_effect = self.unclassified_local_effect;
         let mut reads = HashSet::new();
+        let mut refreshable = HashSet::new();
         let mut effects = HashSet::new();
         let mut fresh = Vec::new();
         let mut causes = Vec::new();
@@ -113,6 +120,20 @@ impl Ledger {
                 causes.push(Some(cause));
                 continue;
             };
+            let denial = match effect {
+                Effect::BlockedBySource => Some("untrusted_source"),
+                Effect::BlockedOnResume => Some("approval_followup"),
+                _ => None,
+            };
+            if let Some(cause) = denial {
+                invalid.get_or_insert(Rejection {
+                    tool: Some(name),
+                    cause: Some(cause),
+                    ..refuse("policy_denied")
+                });
+                causes.push(Some(cause));
+                continue;
+            }
             causes.push(None);
             if let Effect::BoundedLocal(max) = effect {
                 // Repeated local operations must recheck authorization before cache access.
@@ -132,6 +153,9 @@ impl Ledger {
                 // references share a run with an unclassified local effect.
                 unclassified_local_effect |= effect == Effect::Local && name != "memory_read";
                 let args = serde_json::from_str(&raw).map_err(|_| refuse("malformed_call"))?;
+                if effect == Effect::Read {
+                    refreshable.insert(name.clone());
+                }
                 let key = (name, args);
                 if self.reads.contains(&key) || !reads.insert(key) {
                     continue;
@@ -176,10 +200,12 @@ impl Ledger {
             return Err(refuse("imported_reference_requires_read_only"));
         }
         if let Some(rejection) = invalid {
-            if self.repairs == MAX_REPAIRS {
-                return Err(rejection);
+            if rejection.reason != "policy_denied" {
+                if self.repairs == MAX_REPAIRS {
+                    return Err(rejection);
+                }
+                self.repairs += 1;
             }
-            self.repairs += 1;
             self.refuse(batch, causes);
             return Ok(Decision::Refuse(Some(rejection)));
         }
@@ -193,6 +219,11 @@ impl Ledger {
         self.provider_reads = provider_reads;
         self.local_calls = local_calls;
         self.unclassified_local_effect = unclassified_local_effect;
+        self.web_search |= refreshable.iter().any(|name| {
+            let name = name.to_ascii_lowercase();
+            name.contains("web_search") || name.contains("search_web") || name.contains("websearch")
+        });
+        self.refreshable.extend(refreshable);
         self.reads.extend(reads);
         self.effects.extend(effects);
         *batch = fresh;
@@ -207,6 +238,14 @@ impl Ledger {
             let id = call["id"].as_str().unwrap_or_default().to_owned();
             let name = call["function"]["name"].take();
             let answer = match cause {
+                Some(code @ ("untrusted_source" | "approval_followup")) => {
+                    let hint = if code == "untrusted_source" {
+                        "This action cannot run with external MCP data. Continue without it. A separate user request is required."
+                    } else {
+                        "This action is unavailable during an approval follow-up. Continue without it."
+                    };
+                    json!({"error":"policy_denied","tool":name,"reason":code,"hint":hint,"batch_skipped":true})
+                }
                 Some(code) => {
                     json!({"error":"invalid_arguments","tool":name,"reason":code,"hint":agent::argument_hint(code),
                     "batch_skipped":true,"retry":"Correct the batch with new call IDs. Nothing ran."})
@@ -315,6 +354,35 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn waiting_refreshes_reads_and_preserves_local_writes() {
+        let mut ledger = Ledger::default();
+        let check = |name: &str, _: &str| {
+            Some(if name == "memory_write" {
+                Effect::Local
+            } else {
+                Effect::Read
+            })
+        };
+        let offered = ["slack_search_messages", "memory_write"];
+        let limits = crate::limits::Policy::default().run();
+        for (turn, expected) in [(0, 2), (1, 0), (2, 1)] {
+            if turn == 2 {
+                ledger.after_wait();
+            }
+            let mut batch = offered.iter().map(|name| json!({"id":format!("{turn}_{name}"),"type":"function","function":{"name":name,"arguments":"{}"}})).collect();
+            let decision = ledger
+                .prepare(&mut batch, &offered, &check, limits)
+                .unwrap();
+            assert_eq!(matches!(decision, Decision::Dispatch), expected > 0);
+            if expected > 0 {
+                assert_eq!(batch.len(), expected);
+                assert_eq!(batch[0]["function"]["name"], offered[0]);
+            }
+        }
+        assert_eq!(ledger.dispatched(), (3, false));
     }
 
     #[test]

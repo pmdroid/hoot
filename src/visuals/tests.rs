@@ -111,7 +111,7 @@ fn markup_is_detected_without_flagging_links_or_mentions() {
 }
 
 #[test]
-fn only_an_explicit_request_addressed_to_hoot_can_render() {
+fn only_a_directed_interactive_turn_can_render() {
     for text in [
         "Draw a diagram of the Rulecheck pipeline",
         "can you mock up the settings page?",
@@ -119,7 +119,6 @@ fn only_an_explicit_request_addressed_to_hoot_can_render() {
         "Please render a wireframe",
         "visualize the release flow",
     ] {
-        assert!(requested(text), "{text}");
         assert!(directed(&job(text, true, "100.000001"), "mentions"));
     }
     for text in [
@@ -128,7 +127,7 @@ fn only_an_explicit_request_addressed_to_hoot_can_render() {
         "the drawer animation is broken",
         "renderer crashed again",
     ] {
-        assert!(!requested(text), "{text}");
+        assert!(!page_requested(text), "{text}");
     }
     let ask = "Draw a diagram of the Rulecheck pipeline";
     // Ambient posts in Smart and All mode are never addressed to Hoot.
@@ -162,10 +161,10 @@ fn only_an_explicit_request_addressed_to_hoot_can_render() {
         poll.engaged
             .store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(!directed(&poll, mode));
-        let chat = job("thanks, looks good", false, "100.000004");
+        let chat = job("Mach den Button blau", false, "100.000004");
         chat.engaged
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(!directed(&chat, mode));
+        assert!(directed(&chat, mode));
     }
 }
 

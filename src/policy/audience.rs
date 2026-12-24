@@ -34,6 +34,11 @@ struct Verified {
 }
 
 impl Audience {
+    #[cfg(test)]
+    pub(crate) async fn expire(&self) {
+        *self.verified.lock().await = None;
+    }
+
     pub(crate) fn limited(&self) -> bool {
         self.limited.load(Ordering::Acquire)
     }

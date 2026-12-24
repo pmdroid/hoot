@@ -428,7 +428,7 @@ pub(crate) async fn should_engage(
     // Only expose identifiers authorized for this live, pinned run. No
     // credentials, resource names, plugin instructions or executable tools.
     let mut write_capable = false;
-    let connected = workspace
+    let mut connected = workspace
         .approved()
         .filter(|g| {
             if !job.tools || !crate::diag::trusted_id(&g.plugin) {
@@ -439,8 +439,36 @@ pub(crate) async fn should_engage(
             decision.allowed && decision.revision == job.scope_revision
         })
         .inspect(|g| write_capable |= g.operation == crate::Access::Write)
-        .map(|g| g.plugin.as_str())
+        .map(|g| g.plugin.clone())
         .collect::<std::collections::BTreeSet<_>>();
+    if job.tools && !job.scheduled && job.watch_parent.is_none() {
+        if let Ok(offers) = settings::native_mcp_channel::offer(app, job).await {
+            for offer in offers {
+                if offer.reads.is_empty() && offer.writes.is_empty() {
+                    continue;
+                }
+                write_capable |= !offer.writes.is_empty();
+                let id = offer.display.to_ascii_lowercase().replace(' ', "_");
+                connected.insert(if crate::diag::trusted_id(&id) {
+                    id
+                } else {
+                    "native_mcp".into()
+                });
+            }
+        }
+        if let Some(repositories) = crate::repositories::connections(app, job).await {
+            connected.extend(
+                repositories
+                    .provider_ids()
+                    .filter(|id| crate::diag::trusted_id(id))
+                    .map(str::to_owned),
+            );
+        }
+        if settings::personal_oauth::handoff::offered(app, job) {
+            connected.insert("linear_delegate_to_paws".into());
+            write_capable = true;
+        }
+    }
     let connected = connected.into_iter().take(24).collect::<Vec<_>>();
     let mut body = triage_request(
         &job.model,
