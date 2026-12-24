@@ -45,6 +45,12 @@ pub(crate) async fn connections(app: &App, job: &Job) -> Option<Connections> {
             .iter()
             .filter(|grant| grant.operation == Access::Read)
         {
+            if !grant
+                .capabilities
+                .contains(&broker::repository::read_capability(&grant.plugin))
+            {
+                continue;
+            }
             let Some(plugin) = snapshot.installed.get(&grant.plugin) else {
                 continue;
             };

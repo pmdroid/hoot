@@ -6,6 +6,10 @@ use serde::Deserialize;
 use std::collections::BTreeSet;
 use url::Url;
 
+pub(crate) fn read_capability(plugin: &str) -> String {
+    format!("{plugin}.repository")
+}
+
 #[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Source {

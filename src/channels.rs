@@ -1028,7 +1028,7 @@ async fn access(
                     .collect()
             })
             .unwrap_or_default();
-        let operations: Vec<String> = if matching.is_empty() {
+        let mut operations: Vec<String> = if matching.is_empty() {
             declared
                 .map(|d| {
                     d.operations
@@ -1041,6 +1041,16 @@ async fn access(
         } else {
             matching.iter().map(|(name, _)| (*name).clone()).collect()
         };
+        if access == crate::broker::manifest::Access::Read
+            && declared.is_some_and(|d| d.repository.is_some())
+            && grant
+                .capabilities
+                .contains(&crate::broker::repository::read_capability(
+                    &grant.plugin_id,
+                ))
+        {
+            operations.push("repository".into());
+        }
         let capability_ok = grant
             .capabilities
             .iter()

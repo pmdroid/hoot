@@ -136,6 +136,9 @@ impl Selection {
                     );
                 }
             }
+            if operation == "read" && declaration.repository.is_some() {
+                caps.push(crate::broker::repository::read_capability(&self.id));
+            }
             caps.sort();
             caps.dedup();
             if caps.is_empty() {
