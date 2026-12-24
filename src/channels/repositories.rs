@@ -26,7 +26,7 @@ impl Setting {
 
 pub(super) async fn state(app: &App, channel: &str) -> sqlx::Result<Setting> {
     sqlx::query_as(
-        "SELECT github_repositories AS repositories, github_repository_revision AS revision
+        "SELECT repository_allowlist AS repositories, repository_policy_revision AS revision
          FROM channel_settings WHERE team_id=$1 AND generation=$2 AND channel=$3",
     )
     .bind(&app.config.team_id)
@@ -109,9 +109,9 @@ pub(super) async fn save(
     let mut tx = app.db.begin().await?;
     let setting = sqlx::query_as(
         "UPDATE channel_settings
-         SET github_repositories=$4, github_repository_revision=github_repository_revision+1
-         WHERE team_id=$1 AND generation=$2 AND channel=$3 AND github_repository_revision=$5
-         RETURNING github_repositories AS repositories, github_repository_revision AS revision",
+         SET repository_allowlist=$4, repository_policy_revision=repository_policy_revision+1
+         WHERE team_id=$1 AND generation=$2 AND channel=$3 AND repository_policy_revision=$5
+         RETURNING repository_allowlist AS repositories, repository_policy_revision AS revision",
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
@@ -121,7 +121,7 @@ pub(super) async fn save(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(conflict)?;
-    audit(&mut tx, &app.config.team_id, &actor, "channel.github_cache").await?;
+    audit(&mut tx, &app.config.team_id, &actor, "channel.repositories").await?;
     tx.commit().await?;
     Ok(Json(setting))
 }
