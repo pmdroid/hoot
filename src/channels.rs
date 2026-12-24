@@ -1,10 +1,10 @@
 //! Membership-scoped Slack channel directory, versioned behavior service,
 //! effective access read model and read-only channel tabs.
+mod costs;
 pub(crate) mod images;
 pub(crate) mod mockups;
 mod queue;
 pub(crate) mod quick_checks;
-mod request_limits;
 use crate::{ApiError, App, Job, audit, auth};
 use axum::{
     Json, Router,
@@ -27,9 +27,10 @@ pub(crate) fn routes() -> Router<App> {
     Router::new()
         .route("/api/channels", get(list))
         .route(
-            "/api/workspace/request-limits",
-            get(request_limits::get_limits).post(request_limits::save_limits),
+            "/api/workspace/costs",
+            get(costs::overview).post(costs::save_workspace),
         )
+        .route("/api/channels/{id}/budget", post(costs::save_channel))
         .route("/api/workspace/queue", get(queue::overview))
         .route(
             "/api/channels/workspace-guidance",

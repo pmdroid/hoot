@@ -660,7 +660,7 @@ async fn exchange_in(
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = requests.clone();
     let input = Input {
-        limits: crate::limits::Policy::default().resolve("quick"),
+        limits: crate::limits::Policy::default().run(),
         deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(90),
         model: "google/flash",
         tools: model_tools,
@@ -829,7 +829,7 @@ async fn repeated_memory_schema_errors_still_answer_the_question() {
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = requests.clone();
     let input = Input {
-        limits: crate::limits::Policy::default().resolve("quick"),
+        limits: crate::limits::Policy::default().run(),
         deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(90),
         model: "google/flash",
         tools: true,
@@ -981,7 +981,7 @@ async fn offered_to(
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = requests.clone();
     let input = Input {
-        limits: crate::limits::Policy::default().resolve("quick"),
+        limits: crate::limits::Policy::default().run(),
         deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(90),
         model: "google/flash",
         tools: true,

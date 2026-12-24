@@ -33,7 +33,7 @@ pub(super) async fn check(
             &p.app,
             &job,
             tokio::time::Instant::now(),
-            p.app.config.limits.resolve(&job.text),
+            p.app.config.limits.run(),
         )
         .instrument(span)
         .await?
@@ -109,7 +109,7 @@ async fn classified_investigations(db: PgPool) -> Result<()> {
     replies(vec![
         batch(&vec![
             ("http_fixture_items", json!({"project":"p1"}));
-            p.app.config.limits.resolve(question).calls + 1
+            p.app.config.limits.run().calls + 1
         ]),
         cut.clone(),
     ]);

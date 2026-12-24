@@ -76,7 +76,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     plugin_credentials, plugin_settings, plugin_setup_candidates, plugin_setup_reads,
     visual_artifacts, image_generations, plugin_oauth_state, plugin_oauth_clients, plugin_grants,
     plugin_write_receipts, plugin_workers, memory_documents, memory_dm_receipts,
-    memory_changes, mcp_context, mcp_skill_snapshots TO hoot_app;
+    memory_changes, mcp_context, mcp_skill_snapshots, channel_budgets,
+    channel_costs TO hoot_app;
 
 GRANT SELECT, INSERT ON plugin_provenance, plugin_notices, plugin_versions,
     plugin_history, plugin_pins TO hoot_app;
@@ -423,7 +424,7 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 
 Repeated failures in background loops (`slack.socket`, `queue.claim`, `queue.cleanup`, `slack.invitation`) are logged once a minute at most, with the number of `suppressed` repeats.
 
-**Worker recovery.** PostgreSQL grants a 30-second lease. Workers renew every 10 seconds during long calls. Each attempt has an eight-minute ceiling and ends earlier if the job expires. The [OpenRouter limits](openrouter.md) can shorten an attempt. Restart after changing them. Invalid combinations prevent startup. On shutdown workers stop taking new jobs and have up to eight seconds to finish active work.
+**Worker recovery.** PostgreSQL grants a 30-second lease. Workers renew every 10 seconds during long calls. Each attempt has a 30-minute ceiling and ends earlier if the job expires. The [budget](openrouter.md) can shorten an attempt. Restart after changing them. Invalid combinations prevent startup. On shutdown workers stop taking new jobs and have up to eight seconds to finish active work.
 
 If renewal takes longer than five seconds or fails, check PostgreSQL connectivity and lock contention. After a crash another worker can claim eligible work when the last lease expires. Hoot records delivery uncertainty before contacting Slack. Leave those runs in `reconcile` so a verified echo can confirm the post. Never reset a consumed confirmation or resend an uncertain action.
 

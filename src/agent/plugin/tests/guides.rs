@@ -116,7 +116,7 @@ async fn rig_loads_only_selected_guides_before_model_failure() {
     let builder = openrouter::builder(
         "google/flash",
         Arc::new(openrouter::Budget::new(
-            crate::limits::Policy::default().resolve("quick"),
+            crate::limits::Policy::default().run(),
             tokio::time::Instant::now() + std::time::Duration::from_secs(90),
             true,
             Arc::default(),
@@ -162,7 +162,7 @@ async fn rig_loads_only_selected_guides_before_model_failure() {
     );
     assert!(initial.contains(ALERT) && initial.contains(MEMO));
     let next = requests[1].to_string();
-    assert!(next.contains("6 tool calls (6 reads, 6 local), 10 model requests"));
+    assert!(next.contains("196 tool calls"));
     for marker in [
         "Check firing monitors",
         "Identify the affected service",
@@ -260,7 +260,7 @@ async fn scripted(
     let builder = openrouter::builder(
         "google/flash",
         Arc::new(openrouter::Budget::new(
-            crate::limits::Policy::default().resolve("quick"),
+            crate::limits::Policy::default().run(),
             tokio::time::Instant::now() + std::time::Duration::from_secs(90),
             true,
             Arc::default(),
@@ -674,7 +674,7 @@ async fn rig_retrieves_bounded_matches_from_all_pages() -> Result<()> {
     let builder = openrouter::builder(
         "google/flash",
         Arc::new(openrouter::Budget::new(
-            crate::limits::Policy::default().resolve("quick"),
+            crate::limits::Policy::default().run(),
             tokio::time::Instant::now() + std::time::Duration::from_secs(90),
             true,
             Arc::default(),

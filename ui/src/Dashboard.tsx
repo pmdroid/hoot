@@ -47,6 +47,7 @@ function content(page: Page) {
       return <Admins />;
     case "settings":
     case "intelligence":
+    case "costs":
     case "administrators":
     case "security":
     case "advanced":
@@ -87,6 +88,7 @@ export function Dashboard({
   const workspaceSettings = [
     "settings",
     "intelligence",
+    "costs",
     "administrators",
     "security",
     "advanced",
@@ -110,6 +112,7 @@ export function Dashboard({
     admins: ["Hoot admins", session.team + " · Dashboard roles"],
     settings: ["Settings", session.team + " · Workspace defaults"],
     intelligence: ["Intelligence", session.team + " · Chat model and request controls"],
+    costs: ["Costs", session.team + " · Spending and budgets"],
     administrators: ["Administrators", session.team + " · Dashboard roles"],
     security: ["Security", session.team + " · Approvals and retention"],
     advanced: ["Advanced", session.team + " · Operational controls"],

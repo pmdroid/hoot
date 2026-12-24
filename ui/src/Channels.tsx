@@ -1,3 +1,4 @@
+import { ChannelCosts } from "./Costs";
 import { useBrowserTraversal } from "./navigation";
 import { useNavigate } from "react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -1409,6 +1410,7 @@ function General({
             />
           </div>
         </form>
+        {isAdmin && <ChannelCosts csrf={csrf} channel={detail.id} />}
       </div>
     </section>
   );

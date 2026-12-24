@@ -20,7 +20,7 @@ async fn ask(replies: Vec<Result<Value, Failure>>) -> (Capture, Result<Answer, F
     let requests = Arc::new(std::sync::Mutex::new(0));
     let seen = requests.clone();
     let input = Input {
-        limits: crate::limits::Policy::default().resolve("quick"),
+        limits: crate::limits::Policy::default().run(),
         deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(90),
         model: "google/flash",
         tools: true,
@@ -120,8 +120,8 @@ async fn issue_search_rejected_for_invalid_arguments() {
             "cause=schema",
             "tool=graphql_fixture_search_issues",
             "tool_calls=1",
-            "requests_left=10",
-            "calls_left=9",
+            "requests_left=200",
+            "calls_left=199",
         ],
     );
     assert!(log.lines("tool.call").is_empty());
@@ -141,8 +141,8 @@ async fn issue_search_rejected_for_invalid_arguments() {
 }
 
 #[tokio::test]
-async fn an_eleventh_call_is_a_call_limit_not_a_model_error() {
-    let calls: Vec<_> = (0..11)
+async fn a_call_over_the_limit_is_a_call_limit_not_a_model_error() {
+    let calls: Vec<_> = (0..201)
         .map(|i| {
             (
                 "graphql_fixture_search_issues",
@@ -165,7 +165,7 @@ async fn an_eleventh_call_is_a_call_limit_not_a_model_error() {
             "outcome=rejected",
             "reason=tool_budget",
             "finish=tool_calls",
-            "tool_calls=11",
+            "tool_calls=201",
             "calls_left=0",
         ],
     );
@@ -174,8 +174,8 @@ async fn an_eleventh_call_is_a_call_limit_not_a_model_error() {
         &one(&log, "agent.budget"),
         &[
             "limit=tool_calls",
-            "used=11",
-            "max=10",
+            "used=201",
+            "max=200",
             "outcome=synthesizing",
             "requests=1",
         ],
@@ -337,7 +337,7 @@ async fn tracker_projects_called_and_returned_zero_projects() {
     let agent = crate::providers::openrouter::builder(
         "google/flash",
         Arc::new(crate::providers::openrouter::Budget::new(
-            crate::limits::Policy::default().resolve("quick"),
+            crate::limits::Policy::default().run(),
             tokio::time::Instant::now() + std::time::Duration::from_secs(90),
             true,
             stats.clone(),

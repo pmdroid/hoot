@@ -26,7 +26,6 @@ pub(crate) struct Saved {
     reads: Value,
     discovery: Value,
     limits: Limits,
-    spare_time: std::time::Duration,
     question: String,
     model: String,
     links: std::collections::BTreeMap<String, String>,
@@ -54,7 +53,6 @@ impl Saved {
         offer.restore_discovery(self.discovery)?;
         let mut notes = notes.lock().ok()?;
         notes.reads.restore(policy, self.reads);
-        notes.spare_time = Some(self.spare_time);
         notes.links = self.links;
         notes.completed = self.completed;
         Some(self.messages)
@@ -185,8 +183,7 @@ pub(super) fn seal(
         // A paused write cannot carry externally imported text into a resumed turn.
         return None;
     }
-    let mut limits = input.limits;
-    limits.duration = input.deadline.saturating_duration_since(Instant::now());
+    let limits = input.limits;
     let (action, _) = notes.draft.as_ref()?;
     let saved = Saved {
         call: notes.pending.take()?,
@@ -198,12 +195,6 @@ pub(super) fn seal(
         reads: notes.reads.snapshot(&app.config.mcp_reads)?,
         discovery: offer.discovery_state()?,
         limits,
-        spare_time: notes.spare_time.unwrap_or_else(|| {
-            app.config
-                .limits
-                .longest()
-                .saturating_sub(input.limits.duration)
-        }),
         model: j.model.clone(),
         question: input.question.into(),
         links: notes.links.clone(),
@@ -283,9 +274,19 @@ pub(crate) async fn resume(
     crate::recall::recheck(app, &job)
         .await
         .map_err(|_| "memory_changed")?;
-    app.config
-        .limits
-        .resume(&mut saved.limits, &mut saved.spare_time);
+    // The run keeps what it already spent. A person's decision starts its
+    // time again, and the channel must still have a budget.
+    let own = crate::costs::allowance(app, &job)
+        .await
+        .map_err(|_| "model_unavailable")?;
+    if own.used_up() {
+        return Err("channel_budget");
+    }
+    saved.limits.duration = own.duration;
+    if let Some(left) = own.left {
+        let spent = saved.budget["spent_micros"].as_u64().unwrap_or_default();
+        saved.limits.micros = saved.limits.micros.min(spent.saturating_add(left));
+    }
     let limits = saved.limits;
     let deadline = (Instant::now() + limits.duration).min(outer);
     let key = Arc::new(
@@ -316,8 +317,7 @@ pub(crate) async fn resume(
                         crate::worker::authorized(&s.0, &s.1, &[crate::Operation::ModelInput])
                             .await
                             .map_err(crate::policy::audience::failure)?;
-                        s.0.providers
-                            .chat(&key, &body)
+                        crate::costs::chat(&s.0, &s.1, &key, &body)
                             .await
                             .map_err(Failure::model_error)
                     }

@@ -11,6 +11,7 @@ export function workspacePageFromSearch(search: string): Page {
   if (query.has("activation")) return "activation";
   const settings = query.get("settings");
   if (settings === "intelligence") return "intelligence";
+  if (settings === "costs") return "costs";
   if (settings === "administrators") return "administrators";
   if (settings === "security") return "security";
   if (settings === "advanced") return "advanced";
@@ -31,6 +32,7 @@ export function workspaceUrl(page: Page): string | undefined {
   if (page === "activation") return "/?activation";
   if (page === "settings") return "/?settings=general";
   if (page === "intelligence" || page === "openrouter") return "/?settings=intelligence";
+  if (page === "costs") return "/?settings=costs";
   if (page === "administrators" || page === "admins") return "/?settings=administrators";
   if (page === "security") return "/?settings=security";
   if (page === "advanced") return "/?settings=advanced";

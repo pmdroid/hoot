@@ -468,8 +468,7 @@ async fn investigate_with_context(
                 authorized(app, job, &[Operation::ModelInput])
                     .await
                     .map_err(policy::audience::failure)?;
-                app.providers
-                    .chat(&key, &request)
+                crate::costs::chat(app, job, &key, &request)
                     .await
                     .map_err(Failure::model_error)
             }
@@ -781,16 +780,12 @@ async fn read_turn(app: &App, job: &Job) -> Result<Read> {
 }
 
 async fn read_turn_inner(app: &App, job: &Job) -> Result<Read> {
-    let mut limits = app.config.limits.resolve("quick");
+    let mut limits = app.config.limits.run();
     let remaining = (job.deadline - chrono::Utc::now())
         .to_std()
         .unwrap_or_default();
     let deadline = tokio::time::Instant::now()
-        + app
-            .config
-            .limits
-            .longest()
-            .min(remaining.saturating_sub(Duration::from_secs(2)));
+        + crate::limits::LONGEST.min(remaining.saturating_sub(Duration::from_secs(2)));
     tokio::time::timeout_at(deadline, read_with_limits(app, job, deadline, &mut limits)).await?
 }
 
@@ -831,6 +826,22 @@ async fn read_with_limits(
         return result;
     }
     let started = tokio::time::Instant::now();
+    let own = crate::costs::allowance(app, job).await?;
+    if own.used_up() {
+        // Answer who called Hoot, not every message it could have joined.
+        tracing::info!(
+            event = "run.investigate",
+            outcome = "stopped",
+            reason = "channel_budget",
+            "monthly channel budget used up"
+        );
+        return Ok(if job.mention {
+            Read::notice(crate::costs::USED_UP.into())
+        } else {
+            Read::Silent("channel_budget")
+        });
+    }
+    own.apply(limits);
     let initial = tokio::time::timeout_at(deadline, initial(app, job)).await??;
     if !job.mention
         && job.watch_parent.is_none()
@@ -932,17 +943,8 @@ async fn read_with_limits(
         progress(ProgressPhase::Starting);
     }
     let investigate = async {
-        if job.watch_parent.is_none() && !job.ts.starts_with("button:") {
-            crate::providers::openrouter::effort(app, job, limits).await?;
-            let (cost, timeout) = sqlx::query_as::<_, (Option<i32>, Option<i32>)>(
-                "SELECT request_cost_micros,request_timeout_secs
-                 FROM workspace WHERE team_id=$1 AND generation=$2",
-            )
-            .bind(&job.team_id)
-            .bind(job.generation)
-            .fetch_one(&app.db)
-            .await?;
-            limits.restrict_attempts(cost, timeout);
+        if job.watch_parent.is_none() {
+            crate::costs::question(app, job).await;
         }
         let end = deadline.min(started + limits.duration);
         tokio::time::timeout_at(

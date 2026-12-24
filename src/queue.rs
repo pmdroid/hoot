@@ -405,7 +405,7 @@ pub(crate) async fn native_stop(
     }
     let targets: Vec<Job> = sqlx::query_as(
         "SELECT r.* FROM (
-           SELECT qr.*, least(qr.expires_at,clock_timestamp()+interval '8 minutes') AS deadline
+           SELECT qr.*, least(qr.expires_at,clock_timestamp()+interval '30 minutes') AS deadline
            FROM queue_runs qr
            JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
            WHERE qr.team_id=$1 AND qr.generation=$2 AND qr.channel=$3 AND qr.root=$4
@@ -538,7 +538,7 @@ pub async fn claim(app: &App) -> Result<Option<Job>> {
          FROM candidate WHERE r.id=candidate.id RETURNING r.*,
              (1000 * extract(epoch FROM clock_timestamp()-r.received_at))::bigint AS claim_ms,
              greatest(0,1000 * extract(epoch FROM r.ready_at-r.received_at))::bigint AS delay_ms,
-             least(r.expires_at,clock_timestamp() + interval '8 minutes') AS deadline",
+             least(r.expires_at,clock_timestamp() + interval '30 minutes') AS deadline",
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
@@ -1145,7 +1145,7 @@ pub(crate) async fn claim_exhausted(app: &App) -> Result<Option<Job>> {
              FROM candidate WHERE r.id=candidate.id RETURNING r.*,
                  (1000 * extract(epoch FROM clock_timestamp()-r.received_at))::bigint AS claim_ms,
                  greatest(0,1000 * extract(epoch FROM r.ready_at-r.received_at))::bigint AS delay_ms,
-                 least(r.expires_at,clock_timestamp() + interval '8 minutes') AS deadline",
+                 least(r.expires_at,clock_timestamp() + interval '30 minutes') AS deadline",
         )
         .bind(&app.config.team_id)
         .bind(app.config.generation)
@@ -1232,6 +1232,7 @@ pub async fn cleanup(app: &App) -> Result<()> {
         // The daily cap looks back 24 hours. Older rows hold no prompt and
         // are kept a month for spend questions, then go.
         "DELETE FROM image_generations WHERE team_id=$1 AND created_at < now() - interval '30 days'",
+        "DELETE FROM channel_costs WHERE team_id=$1 AND day < (now() - interval '400 days')::date",
         "DELETE FROM thread_wakes WHERE team_id=$1 AND due_at<now()-interval '24 hours'",
         "DELETE FROM queue_threads t WHERE team_id=$1 AND project_state IS NULL AND forgotten_through=0 AND active_until < now() - interval '24 hours'
          AND NOT EXISTS (SELECT FROM thread_wakes s WHERE (s.team_id,s.generation,s.channel,s.root,s.scope_revision)=(t.team_id,t.generation,t.channel,t.root,t.scope_revision))

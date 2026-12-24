@@ -11,6 +11,7 @@ export type Page =
   | "activation"
   | "settings"
   | "intelligence"
+  | "costs"
   | "administrators"
   | "security"
   | "advanced"

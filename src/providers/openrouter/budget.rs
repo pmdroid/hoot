@@ -12,13 +12,13 @@ fn reported_tokens(usage: &Value) -> u64 {
 }
 
 /// What one request may spend. `input` is its serialized size plus framing,
-/// the most tokens it can hold. `debit` uses the planning estimate.
+/// the most tokens it can hold. `micros` is its planned price.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Grant {
     pub left: usize,
     pub input: usize,
     pub output: u64,
-    pub debit: usize,
+    pub micros: u64,
     /// The term that bound `output`, logged as fixed metadata.
     pub binding: &'static str,
 }
@@ -52,13 +52,8 @@ fn output_guidance(
     retry: Option<LengthRetry>,
     artifact_pending: bool,
 ) -> String {
-    let planning = (if artifact_pending {
-        ARTIFACT_OUTPUT
-    } else {
-        MAX_OUTPUT
-    })
-    .min(limits.model_output);
-    let answer = limits.final_tokens.max(MAX_OUTPUT).min(limits.model_output);
+    let planning = PLAN_OUTPUT.min(limits.model_output);
+    let answer = ANSWER_OUTPUT.min(limits.model_output);
     // A rough English estimate, not a promise for code or other languages.
     let words = |n: u64| n.saturating_mul(3) / 4;
     let mut notice = format!(
@@ -93,14 +88,6 @@ fn append_system(prompt: &mut Value, report: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Remaining input for one planning request after its output, framing,
-/// tool schemas and the synthesis reserve, in each unit separately.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Allowance {
-    pub bytes: usize,
-    pub tokens: usize,
-}
-
 impl Limits {
     /// The largest serialized request that the byte ceiling and the model
     /// window allow.
@@ -113,125 +100,69 @@ impl Limits {
             .unwrap_or([PROMPT_USD_PER_MILLION * 1000, OUTPUT_USD_PER_MILLION * 1000])
     }
 
-    /// Answer and bounded-price planning requests must afford the output floor.
-    pub(super) fn phase_cap(self, answer: bool, synthesis: bool) -> usize {
-        let floor = MAX_OUTPUT.min(self.model_output);
+    /// The planned price of a request, in micro-USD.
+    fn price(self, bytes: usize, output: u64) -> u64 {
+        let [prompt, rate] = self.rates();
+        (tokens(bytes) as u64)
+            .saturating_mul(prompt)
+            .saturating_add(output.saturating_mul(rate))
+            .div_ceil(1000)
+    }
+
+    /// The most a request can honestly cost: one token for every byte.
+    fn bound(self, bytes: usize, output: u64) -> u64 {
+        self.price(bytes.saturating_mul(BYTES_PER_TOKEN), output)
+    }
+
+    /// The largest request that `micros` pay for with a minimal answer.
+    fn affordable(self, micros: u64) -> usize {
         let [prompt, output] = self.rates();
-        let available = self
-            .per_request
+        let floor = MAX_OUTPUT.min(self.model_output);
+        let input = micros
             .saturating_mul(1000)
             .saturating_sub(floor.saturating_mul(output));
-        let affordable = available.checked_div(prompt).unwrap_or(u64::MAX);
-        let mut cap = self.cap();
-        if answer || self.price_nanos.is_some() {
-            cap = cap.min(usize::try_from(affordable).unwrap_or(usize::MAX));
-        }
-        if synthesis {
-            // Do not reserve the entire token ledger for synthesis, even if
-            // the model can accept it on a larger or inexpensive route.
-            let held_output = self.final_tokens.max(MAX_OUTPUT).min(self.model_output) as usize;
-            let room = (self.tokens / 2).saturating_sub(held_output);
-            cap = cap.min(room.saturating_mul(BYTES_PER_TOKEN));
-        }
-        cap
+        let tokens = input.checked_div(prompt).unwrap_or(u64::MAX);
+        usize::try_from(tokens)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(BYTES_PER_TOKEN)
+            .min(self.cap())
     }
-    /// Tokens reserved for one request: its input estimate plus output.
-    pub(crate) fn debit(self, input: usize, output: u64) -> usize {
-        input
-            .saturating_add(usize::try_from(output).unwrap_or(usize::MAX))
-            .min(self.context)
+
+    /// Money kept back for the closing answer: a tenth of the budget, and
+    /// enough for a short conversation.
+    fn held(self) -> u64 {
+        let least = self.price(HELD_BYTES, MAX_OUTPUT.min(self.model_output));
+        least.max(self.micros / 10).min(self.micros / 2)
     }
-    /// The largest synthesis reservation, held back from every planning turn.
-    pub(crate) fn synthesis_debit(self) -> usize {
-        let output = self.final_tokens.max(MAX_OUTPUT).min(self.model_output);
-        self.debit(tokens(self.phase_cap(true, true)), output)
-    }
-    /// The smallest run allowance Policy::load accepts: one planning turn
-    /// as large as synthesis input, plus the held-back synthesis.
-    pub(crate) fn minimum_run_tokens(self) -> usize {
-        // Preserve the minimum startup allowance for a compact answer. A
-        // larger request-dollar cap can increase runtime input headroom, but
-        // should not make an existing smaller run-token setting invalid.
-        let baseline = Self {
-            per_request: self.per_request.min(PER_REQUEST),
-            price_nanos: None,
-            ..self
-        };
-        let input = tokens(baseline.phase_cap(true, false));
-        self.debit(input, MAX_OUTPUT).saturating_add(self.debit(
-            input,
-            self.final_tokens.max(MAX_OUTPUT).min(self.model_output),
-        ))
-    }
-    /// Remaining input after `used` run tokens, framing, schemas, output
-    /// and, for planning turns, the held-back synthesis.
-    pub(crate) fn allowance(
-        self,
-        used: usize,
-        schema_bytes: usize,
-        output: u64,
-        hold: bool,
-    ) -> Allowance {
-        let output = usize::try_from(output).unwrap_or(usize::MAX);
-        let overhead = FRAMING
-            .saturating_add(tokens(schema_bytes))
-            .saturating_add(output);
-        let held = if hold { self.synthesis_debit() } else { 0 };
-        let left = self
-            .tokens
-            .saturating_sub(used)
-            .saturating_sub(held)
-            .min(self.context)
-            .saturating_sub(overhead);
-        let bytes = self
-            .cap()
-            .min(
-                self.context
-                    .saturating_sub(output)
-                    .saturating_mul(BYTES_PER_TOKEN),
-            )
-            .saturating_sub(FRAMING.saturating_add(schema_bytes));
-        Allowance {
-            bytes,
-            tokens: left,
-        }
-    }
+
     /// Choose the output for a request of `input` serialized bytes.
-    /// Unknown-price planning keeps its existing reported-cost validation.
     fn output(
         self,
         input: usize,
-        run: usize,
+        micros: u64,
         target: (&'static str, u64),
-        priced: bool,
     ) -> Result<(u64, &'static str), &'static str> {
-        let room = |n: usize| n.checked_sub(tokens(input)).map_or(0, |n| n as u64);
-        let [prompt, output] = self.rates();
-        let remaining = self
-            .per_request
+        let context = self
+            .context
+            .checked_sub(tokens(input))
+            .map_or(0, |n| n as u64);
+        let [_, rate] = self.rates();
+        let cost = micros
+            .saturating_sub(self.price(input, 0))
             .saturating_mul(1000)
-            .checked_sub((input as u64).saturating_mul(prompt));
-        let cost = remaining.map_or(0, |n| n.checked_div(output).unwrap_or(u64::MAX));
+            .checked_div(rate)
+            .unwrap_or(u64::MAX);
         let terms = [
             target,
             ("model_output", self.model_output),
-            ("context", room(self.context)),
-            ("run_tokens", room(run)),
-            (
-                "cost",
-                if priced || self.price_nanos.is_some() {
-                    cost
-                } else {
-                    u64::MAX
-                },
-            ),
+            ("context", context),
+            ("cost", cost),
         ];
         let (binding, output) = terms.into_iter().min_by_key(|t| t.1).unwrap();
         // Never round up past a binding constraint to reach the floor.
         if output < MAX_OUTPUT.min(self.model_output) {
             return Err(match binding {
                 "cost" => "cost_limit",
-                "run_tokens" => "token_limit",
                 _ => "context_limit",
             });
         }
@@ -245,7 +176,7 @@ impl Limits {
     /// The reported tokens. A count above one token per byte, or above the
     /// model window, is not honest. One above the estimate is charged as is.
     fn check_usage(self, data: &Value, bytes: usize, output: u64) -> Result<usize, Rejection> {
-        let debit = self.debit(bytes, output);
+        let debit = bytes.saturating_add(output as usize).min(self.context);
         let input = data["usage"]["prompt_tokens"]
             .as_u64()
             .ok_or_else(|| refuse("missing_usage"))?;
@@ -264,10 +195,10 @@ impl Limits {
         Ok(total as usize)
     }
 }
-const FINAL_TIME: Duration = Duration::from_secs(13);
-const TRUNCATED_PLANNING_OUTPUT: u64 = 4000;
-const ARTIFACT_OUTPUT: u64 = 4000;
-const ARTIFACT_RETRY_OUTPUT: u64 = 8000;
+/// Time kept back for the closing answer: a tenth of the run, within these.
+const FINAL_TIME: [Duration; 2] = [Duration::from_secs(13), Duration::from_secs(60)];
+/// The conversation that the held-back money always pays for.
+const HELD_BYTES: usize = 32 * 1024;
 const ARTIFACT_CREATE: &str = "artifact_create_html";
 const ARTIFACT_RENDER: &str = "artifact_render_png";
 const ARTIFACT_REVISE: &str = "artifact_revise";
@@ -320,6 +251,7 @@ fn artifact_called(body: &Value) -> bool {
         })
 }
 
+/// The most a small helper request may cost, such as a Smart decision.
 pub(super) const PER_REQUEST: u64 = 720_000;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -328,7 +260,6 @@ struct State {
     requests: usize,
     batches: usize,
     spent_micros: u64,
-    tokens: usize,
     results: Vec<(String, String)>,
     failed_reads: Vec<String>,
     planning_retry_used: bool,
@@ -356,6 +287,7 @@ pub(crate) struct Budget {
     limits: Limits,
     state: Mutex<State>,
     deadline: Instant,
+    closing_time: Duration,
     pub(super) tools: bool,
     stats: Arc<agent::Stats>,
     pub(crate) recall: Option<Arc<(crate::App, crate::Job)>>,
@@ -379,6 +311,8 @@ impl Budget {
             artifact_requested: false,
             visual: None,
             supplied: false,
+            closing_time: (deadline.saturating_duration_since(Instant::now()) / 10)
+                .clamp(FINAL_TIME[0], FINAL_TIME[1]),
             deadline,
             tools,
             stats,
@@ -392,7 +326,7 @@ impl Budget {
     /// Bytes earlier turns may take in a request, tool results included.
     pub(crate) fn window(&self) -> (usize, usize) {
         let tokens = self.targets().history;
-        let cap = self.limits.phase_cap(!self.tools, false) / 2;
+        let cap = self.limits.affordable(self.limits.micros) / 2;
         (tokens, crate::recall::Targets::bytes(tokens).min(cap))
     }
 
@@ -405,7 +339,7 @@ impl Budget {
     }
     pub fn cutoff(&self) -> Instant {
         if self.tools {
-            self.deadline - FINAL_TIME
+            self.deadline - self.closing_time
         } else {
             self.deadline
         }
@@ -432,7 +366,7 @@ impl Budget {
     fn attempt_timeout(&self, retry: Option<LengthRetry>, output: u64) -> Duration {
         let normal = self.limits.chat_timeout;
         if matches!(retry, Some(LengthRetry::Answer(previous)) if output > previous) {
-            normal.saturating_mul(2).min(Duration::from_secs(120))
+            normal.saturating_mul(2).min(Duration::from_secs(300))
         } else {
             normal
         }
@@ -600,14 +534,6 @@ impl Budget {
         }
     }
 
-    /// The preflight input allowance for one planning turn. reserve()
-    /// derives its compaction target from the same calculation.
-    #[cfg(test)]
-    pub(crate) fn allowance(&self, schema_bytes: usize, output: u64) -> Allowance {
-        let used = self.state.lock().unwrap().tokens;
-        self.limits.allowance(used, schema_bytes, output, true)
-    }
-
     // Debit a full generation before dispatch, including retries. Only a
     // validated usage report can release the unused portion.
     fn reserve(
@@ -651,40 +577,29 @@ impl Budget {
             );
             return Err("request_limit");
         }
-        if micros < self.limits.per_request * (1 + reserve as u64) {
-            return Err("cost_limit");
-        }
-
-        let run = self.limits.tokens.saturating_sub(state.tokens);
-        // Hold back the largest synthesis before another planning turn.
-        let held = if reserve > 0 {
-            self.limits.synthesis_debit()
-        } else {
-            0
-        };
-        let available = run.checked_sub(held).ok_or("token_limit")?;
+        // Hold back the closing answer before another planning turn.
+        let held = if reserve > 0 { self.limits.held() } else { 0 };
+        let available = micros.saturating_sub(held);
         let answer = final_round || !self.tools || answer_retry;
         let artifact_pending = !answer && self.artifact_next(body).is_some();
-        let price_output = answer || length_retry.is_some() || artifact_pending;
-        let target = match (answer, time >= FINAL_TIME) {
-            (true, true) => ("final_tokens", self.limits.final_tokens.max(MAX_OUTPUT)),
+        let target = match (answer, time >= FINAL_TIME[0]) {
+            (true, true) => ("answer", ANSWER_OUTPUT),
             (true, false) => ("time", MAX_OUTPUT),
-            (false, _) if matches!(length_retry, Some(LengthRetry::Artifact(_))) => (
-                "artifact_retry",
-                self.limits.final_tokens.max(ARTIFACT_RETRY_OUTPUT),
-            ),
-            (false, _) if length_retry.is_some() => (
-                "planning_retry",
-                self.limits.final_tokens.max(TRUNCATED_PLANNING_OUTPUT),
-            ),
-            (false, true) if artifact_pending => ("artifact_planning", ARTIFACT_OUTPUT),
-            (false, _) => ("planning", MAX_OUTPUT),
+            (false, _) if length_retry.is_some() => ("retry", ANSWER_OUTPUT),
+            (false, _) => ("planning", PLAN_OUTPUT),
         };
         // Reserve the serialized overhead of the largest possible note for this
         // request before compaction. The actual cap is filled in after pricing.
         let max_output = target.1.min(self.limits.model_output);
         body["max_tokens"] = json!(max_output);
-        let cap = self.limits.phase_cap(price_output, final_round);
+        // A long run ends before its evidence is cut to save money. Only the
+        // first request and the closing answer shrink to what is left.
+        let affordable = self.limits.affordable(available);
+        let cap = if final_round || state.requests == 0 {
+            affordable
+        } else {
+            self.limits.cap()
+        };
         let closing = state.closing.clone().filter(|_| final_round);
         let guidance = |output| {
             let ceilings = output_guidance(self.limits, output, length_retry, artifact_pending);
@@ -698,25 +613,10 @@ impl Budget {
         append_system(&mut padded, &guidance(max_output))?;
         let note = padded.to_string().len() - prompt.to_string().len();
         let wire_target = cap.saturating_sub(FRAMING + note);
-        let room = self.limits.allowance(
-            state.tokens,
-            0,
-            MAX_OUTPUT.min(self.limits.model_output),
-            reserve > 0,
-        );
-        let limit = compact::Limit {
-            bytes: wire_target.min(room.bytes.saturating_sub(note)),
-            tokens: room.tokens.saturating_sub(tokens(note)),
-        };
         if !answer_retry {
             crate::worker::shed(body, wire_target);
-            crate::recall::fit(
-                body,
-                limit
-                    .bytes
-                    .min(limit.tokens.saturating_mul(BYTES_PER_TOKEN)),
-            );
-            compact::request(body, limit);
+            crate::recall::fit(body, wire_target);
+            compact::request(body, wire_target);
             if final_round && body.to_string().len() > wire_target {
                 drop_earlier(body);
             }
@@ -731,14 +631,13 @@ impl Budget {
             return Err("context_limit");
         }
         if reserve > 0 && !answer_retry {
-            let reads = calls.min(self.limits.reads - state.ledger.provider_reads);
-            let local = calls.min(self.limits.local - state.ledger.local_calls);
             let report = format!(
-                "Remaining budget: {calls} tool calls ({reads} reads, {local} local), {left} model requests including this one, {} s, {run} tokens, {micros} micro-USD. Never repeat identical calls.",
-                time.as_secs(),
+                "Remaining budget: ${:.2}, {} s, {calls} tool calls. Never repeat identical calls.",
+                available as f64 / 1_000_000.0,
+                time.saturating_sub(self.closing_time).as_secs(),
             );
             append_system(&mut body["messages"][0]["content"], &report)?;
-            compact::request(body, limit);
+            compact::request(body, wire_target);
             if body.to_string().len() > wire_target {
                 trim_system(body, wire_target);
                 if body.to_string().len() > wire_target {
@@ -747,9 +646,10 @@ impl Budget {
             }
         }
         let estimated = body.to_string().len().saturating_add(FRAMING + note);
-        let (output, binding) = self
-            .limits
-            .output(estimated, available, target, price_output)?;
+        if estimated > affordable {
+            return Err("cost_limit");
+        }
+        let (output, binding) = self.limits.output(estimated, available, target)?;
         if matches!(length_retry, Some(LengthRetry::Planning(previous) | LengthRetry::Artifact(previous)) if output <= previous)
         {
             return Err("no_larger_output_cap");
@@ -758,7 +658,7 @@ impl Budget {
         append_system(&mut body["messages"][0]["content"], &guidance(output))?;
         let input = body.to_string().len().saturating_add(FRAMING);
         debug_assert!(input <= estimated);
-        let debit = self.limits.debit(tokens(input), output);
+        let price = self.limits.price(input, output);
         // `bytes` is the serialized estimate with framing, never a token count.
         tracing::info!(
             event = "model.output",
@@ -768,14 +668,13 @@ impl Budget {
             "request envelope"
         );
         body["max_tokens"] = json!(output);
-        state.tokens = state.tokens.saturating_add(debit);
         state.requests += 1;
-        state.spent_micros = state.spent_micros.saturating_add(self.limits.per_request);
+        state.spent_micros = state.spent_micros.saturating_add(price);
         Ok(Grant {
             left: left - 1,
             input,
             output,
-            debit,
+            micros: price,
             binding,
         })
     }
@@ -808,6 +707,12 @@ impl Budget {
             .unwrap_or(self.limits.context)
             .min(self.limits.context);
         let debit = tokens(input).saturating_add(output as usize);
+        // The reviewer is another model, so its price is the route's ceiling.
+        let price = Limits {
+            price_nanos: None,
+            ..self.limits
+        }
+        .price(input, output);
         let (end, cause) = self.attempt_deadline(false);
         if size > self.limits.bytes.min(INPUT_BYTES)
             || output < 200
@@ -823,43 +728,30 @@ impl Budget {
             let mut state = self.state.lock().unwrap();
             if state.requests.saturating_add(2) > self.limits.attempts
                 || state
-                    .tokens
-                    .saturating_add(debit)
-                    .saturating_add(self.limits.synthesis_debit())
-                    > self.limits.tokens
-                || state
                     .spent_micros
-                    .saturating_add(self.limits.per_request.saturating_mul(2))
+                    .saturating_add(price)
+                    .saturating_add(self.limits.held())
                     > self.limits.micros
-                || (input as u64)
-                    .saturating_mul(PROMPT_USD_PER_MILLION)
-                    .saturating_add(output.saturating_mul(OUTPUT_USD_PER_MILLION))
-                    > self.limits.per_request
             {
                 return Err(Failure::Model);
             }
             state.requests += 1;
-            state.tokens += debit;
-            state.spent_micros += self.limits.per_request;
+            state.spent_micros += price;
         }
         self.stats.request();
         let reply = timeout_at(end, send(body.clone()))
             .await
             .unwrap_or(Err(Failure::Stopped(cause)))?;
         let usage = &reply["usage"];
-        let total = reported_tokens(usage) as usize;
         let cost = (usage["cost"].as_f64().unwrap_or_default() * 1_000_000.0).ceil() as u64;
         let mut state = self.state.lock().unwrap();
         // Malformed replies may still carry real usage. Keep their entire
         // up-front reservation and account for any provider overage.
-        state.tokens = state.tokens.saturating_add(total.saturating_sub(debit));
         state.spent_micros = state
             .spent_micros
-            .saturating_add(cost.saturating_sub(self.limits.per_request));
-        let actual =
-            validate_capped(&reply, &body, self.limits.per_request).map_err(|_| Failure::Model)?;
-        let used = self
-            .limits
+            .saturating_add(cost.saturating_sub(price));
+        let actual = validate_reply(&reply, &body).map_err(|_| Failure::Model)?;
+        self.limits
             .check_usage(&reply, input, output)
             .map_err(|_| Failure::Model)?;
         let msg = &reply["choices"][0]["message"];
@@ -873,10 +765,9 @@ impl Budget {
             .as_str()
             .filter(|s| s.len() <= 6_000)
             .ok_or(Failure::Model)?;
-        state.tokens = state.tokens.saturating_sub(debit.saturating_sub(used));
         state.spent_micros = state
             .spent_micros
-            .saturating_sub(self.limits.per_request.saturating_sub(actual));
+            .saturating_sub(price.saturating_sub(actual));
         Ok(text.to_owned())
     }
 
@@ -893,10 +784,9 @@ impl Budget {
         M: Future<Output = Result<Value, Failure>>,
     {
         let targets = self.targets();
-        let answer = final_round || !self.tools;
         let cap = self
             .limits
-            .phase_cap(answer, final_round)
+            .affordable(self.limits.micros)
             .saturating_sub(FRAMING);
         if let Some(rates) = self.limits.price_nanos {
             // Bind the cached quote to exactly the model the budget resolved.
@@ -994,10 +884,8 @@ impl Budget {
             let reserved = self.reserve(&mut request, final_round, length_retry);
             // A local limit ends tool use, not the conversation: Rig's last
             // turn answers from everything it already holds.
-            if let Err(
-                reason @ ("call_limit" | "request_limit" | "token_limit" | "cost_limit"
-                | "context_limit"),
-            ) = reserved
+            if let Err(reason @ ("call_limit" | "request_limit" | "cost_limit" | "context_limit")) =
+                reserved
                 && self.tools
                 && !final_round
                 && length_retry.is_none()
@@ -1073,15 +961,11 @@ impl Budget {
             // Even an error or malformed reply can report a larger bill.
             if let Ok(data) = &reply {
                 let usage = &data["usage"];
-                let tokens = reported_tokens(usage);
                 let cost = (usage["cost"].as_f64().unwrap_or_default() * 1_000_000.0).ceil() as u64;
                 let mut state = self.state.lock().unwrap();
-                state.tokens = state
-                    .tokens
-                    .saturating_add((tokens as usize).saturating_sub(grant.debit));
                 state.spent_micros = state
                     .spent_micros
-                    .saturating_add(cost.saturating_sub(self.limits.per_request));
+                    .saturating_add(cost.saturating_sub(grant.micros));
             }
             let err = match reply {
                 Ok(data) if transient_reply(&data) => {
@@ -1098,18 +982,15 @@ impl Budget {
                 Ok(mut data) => match validate_priced(
                     &data,
                     &request,
-                    self.limits.per_request,
+                    self.limits.bound(grant.input, grant.output),
                     self.limits.rates(),
                 )
                 .and_then(|cost| {
                     let mut state = self.state.lock().unwrap();
-                    let used = self.limits.check_usage(&data, grant.input, grant.output)?;
-                    state.tokens = state
-                        .tokens
-                        .saturating_sub(grant.debit.saturating_sub(used));
+                    self.limits.check_usage(&data, grant.input, grant.output)?;
                     state.spent_micros = state
                         .spent_micros
-                        .saturating_sub(self.limits.per_request.saturating_sub(cost));
+                        .saturating_sub(grant.micros.saturating_sub(cost));
                     if matches!(length_retry, Some(LengthRetry::Artifact(_))) {
                         let calls = &data["choices"][0]["message"]["tool_calls"];
                         let required =
@@ -1384,7 +1265,11 @@ impl Budget {
                 results: 0,
             });
             let late = &state.results[last.results.min(state.results.len())..];
-            add_late(&mut last.body, late, self.limits.phase_cap(true, true) / 3);
+            add_late(
+                &mut last.body,
+                late,
+                self.limits.affordable(self.limits.held()) / 3,
+            );
             let last = last.body.take();
             (gap, last)
         };
@@ -1650,7 +1535,10 @@ fn drop_earlier(body: &mut Value) {
 
 #[test]
 fn serialized_ceiling_and_model_window_are_independent() {
-    let limits = crate::limits::Policy::default().resolve("deep dive");
+    let limits = Limits {
+        micros: 50_000_000,
+        ..crate::limits::Policy::default().run()
+    };
     let budget = Budget::new(
         limits,
         Instant::now() + limits.duration,
@@ -1673,17 +1561,6 @@ fn serialized_ceiling_and_model_window_are_independent() {
     assert!(small.usage(&data, &request).is_err());
     // A reported count above the serialized bytes is not an honest prompt.
     assert!(limits.usage(&data, &json!({"max_tokens":1800})).is_err());
-}
-
-#[cfg(test)]
-fn policy(pairs: &[(&str, &str)]) -> crate::limits::Policy {
-    crate::limits::Policy::load(|k| {
-        pairs
-            .iter()
-            .find(|(name, _)| *name == k)
-            .map(|(_, v)| (*v).into())
-    })
-    .unwrap()
 }
 
 /// Send one request through exchange() to a fake provider and return the
@@ -1716,8 +1593,8 @@ async fn wire(
 }
 
 #[tokio::test]
-async fn only_final_requests_can_spend_the_deep_output_allowance() {
-    let deep = crate::limits::Policy::default().resolve("deep dive");
+async fn planning_and_final_requests_have_their_own_output() {
+    let deep = crate::limits::Policy::default().run();
     let sent = |limits: Limits, tools, final_round, seconds| async move {
         let budget = Budget::new(
             limits,
@@ -1730,11 +1607,11 @@ async fn only_final_requests_can_spend_the_deep_output_allowance() {
         let (request, _) = wire(&budget, body, final_round, usage, "stop").await;
         request.unwrap()["max_tokens"].as_u64().unwrap()
     };
-    assert_eq!(sent(deep, true, false, 90).await, 1800);
-    assert_eq!(sent(deep, true, true, 90).await, 5000);
-    assert_eq!(sent(deep, false, false, 90).await, 5000);
+    assert_eq!(sent(deep, true, false, 90).await, PLAN_OUTPUT);
+    assert_eq!(sent(deep, true, true, 90).await, ANSWER_OUTPUT);
+    assert_eq!(sent(deep, false, false, 90).await, ANSWER_OUTPUT);
     assert_eq!(sent(deep, true, true, 8).await, 1800);
-    // A narrow model output ceiling wins over the profile.
+    // A narrow model output ceiling wins.
     let narrow = Limits {
         model_output: 2500,
         ..deep
@@ -1745,8 +1622,6 @@ async fn only_final_requests_can_spend_the_deep_output_allowance() {
         ..deep
     };
     assert!(sent(tiny, true, true, 90).await < 4096);
-    let quick = crate::limits::Policy::default().resolve("hello");
-    assert_eq!(sent(quick, true, true, 90).await, 1800);
     let mut reply = json!({"usage":{"prompt_tokens":100,"completion_tokens":5000},"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"🦉".repeat(5000)}}]});
     let request = json!({"max_tokens":5000});
     assert!(validate_reply(&reply, &request).is_ok());
@@ -1758,46 +1633,39 @@ async fn only_final_requests_can_spend_the_deep_output_allowance() {
     );
 }
 
-// The run 594e20eb shape: a tools-disabled answer with a near-65k serialized
-// estimate and an 8,000-token profile. `binding` names the limiting term;
-// `input` is the byte estimate, `prompt_tokens` the provider-reported count.
 #[tokio::test]
-async fn near_65k_answers_keep_the_profile_output_within_every_limit() {
-    let limits = |micros: &'static str| {
-        policy(&[
-            ("HOOT_EFFORT_DEEP", "50,480,524288,8000"),
-            ("HOOT_REQUEST_MICRO_USD", micros),
-            ("HOOT_RUN_MICRO_USD", "36720000"),
-        ])
-        .resolve("deep dive")
+async fn an_answer_keeps_its_output_within_every_limit() {
+    let limits = |micros| Limits {
+        micros,
+        ..crate::limits::Policy::default().run()
     };
     let body = json!({"messages":[{"role":"system","content":"test"},
         {"role":"user","content":"x".repeat(65_700)}]});
     let budget = |l: Limits| Budget::new(l, Instant::now() + l.duration, false, Arc::default());
     let usage = json!({"prompt_tokens":65_891,"completion_tokens":10,"cost":0.01});
 
-    // Adequate cost: the wire request keeps 8,000 and the old 65,891-token
-    // rejection now fits because every configured limit allows it.
-    let b = budget(limits("3600000"));
-    let grant = b.reserve(&mut body.clone(), false, None).unwrap();
-    assert!(grant.input > 65_536);
-    assert_eq!((grant.output, grant.binding), (8000, "final_tokens"));
-    b.state.lock().unwrap().requests = 0;
-    let (sent, result) = wire(&b, body.clone(), false, usage.clone(), "stop").await;
-    assert_eq!(sent.unwrap()["max_tokens"], 8000);
+    let (sent, result) = wire(
+        &budget(limits(5_000_000)),
+        body.clone(),
+        false,
+        usage.clone(),
+        "stop",
+    )
+    .await;
+    assert_eq!(sent.unwrap()["max_tokens"], ANSWER_OUTPUT);
     assert!(result.is_ok());
 
-    // Lower affordability shrinks output to what worst-case prices allow.
-    let l = limits("1500000");
-    let grant = budget(l).reserve(&mut body.clone(), false, None).unwrap();
+    // Less money shrinks the output.
+    let grant = budget(limits(1_500_000))
+        .reserve(&mut body.clone(), false, None)
+        .unwrap();
     assert_eq!(grant.binding, "cost");
-    assert!((1800..8000).contains(&grant.output));
-    let worst = grant.input as u64 * PROMPT_USD_PER_MILLION + grant.output * OUTPUT_USD_PER_MILLION;
-    assert!(worst <= l.per_request);
+    assert!((MAX_OUTPUT..ANSWER_OUTPUT).contains(&grant.output));
+    assert!(grant.micros <= 1_500_000);
 
-    // Lowest affordability stops before transmission rather than overspend.
+    // Too little money stops before transmission rather than overspend.
     let (sent, result) = wire(
-        &budget(limits("720000")),
+        &budget(limits(700_000)),
         body.clone(),
         false,
         usage.clone(),
@@ -1810,7 +1678,7 @@ async fn near_65k_answers_keep_the_profile_output_within_every_limit() {
     // reported count above it is refused after the fact.
     let small = Limits {
         context: 32_768,
-        ..limits("3600000")
+        ..limits(5_000_000)
     };
     assert_eq!(
         budget(small).reserve(&mut body.clone(), false, None),
@@ -1818,43 +1686,40 @@ async fn near_65k_answers_keep_the_profile_output_within_every_limit() {
     );
     let data = json!({"usage":usage});
     assert!(small.usage(&data, &body).is_err());
-    assert!(limits("3600000").usage(&data, &body).is_ok());
+    assert!(limits(5_000_000).usage(&data, &body).is_ok());
 
     // A length finish is a rejection, never a successful answer.
-    let (_, result) = wire(&budget(limits("3600000")), body, false, usage, "length").await;
+    let (_, result) = wire(&budget(limits(5_000_000)), body, false, usage, "length").await;
     assert!(result.is_err());
 }
 
 #[tokio::test]
 async fn unaffordable_requests_never_reach_the_provider_and_restores_keep_spend() {
-    let quick = crate::limits::Policy::default().resolve("hello");
+    let run = crate::limits::Policy::default().run();
     let body =
         json!({"messages":[{"role":"system","content":"test"},{"role":"user","content":"q"}]});
     let usage = json!({"prompt_tokens":10,"completion_tokens":10,"cost":0.001});
     let poor = Limits {
-        micros: quick.per_request - 1,
-        ..quick
+        micros: 100_000,
+        ..run
     };
-    let budget = Budget::new(poor, Instant::now() + quick.duration, true, Arc::default());
+    let budget = Budget::new(poor, Instant::now() + run.duration, true, Arc::default());
     let (sent, result) = wire(&budget, body.clone(), true, usage, "stop").await;
     assert!(sent.is_none() && result.is_err());
 
-    // A checkpoint carries spent cost and tokens into the restarted run.
-    let two = Limits {
-        micros: 2 * quick.per_request,
-        ..quick
+    // A checkpoint carries what was spent into the restarted run.
+    let one = Limits {
+        micros: 400_000,
+        ..run
     };
-    let first = Budget::new(two, Instant::now() + quick.duration, true, Arc::default());
+    let first = Budget::new(one, Instant::now() + run.duration, true, Arc::default());
     first.reserve(&mut body.clone(), true, None).unwrap();
-    let mut restarted = Budget::new(two, Instant::now() + quick.duration, true, Arc::default());
+    let mut restarted = Budget::new(one, Instant::now() + run.duration, true, Arc::default());
     restarted.restore(first.snapshot().unwrap()).unwrap();
-    let (old, new) = (first.state.lock().unwrap(), restarted.state.lock().unwrap());
     assert_eq!(
-        (old.spent_micros, old.tokens),
-        (new.spent_micros, new.tokens)
+        first.state.lock().unwrap().spent_micros,
+        restarted.state.lock().unwrap().spent_micros
     );
-    drop((old, new));
-    // The remaining allowance no longer covers a turn plus synthesis.
     assert_eq!(
         restarted.reserve(&mut body.clone(), false, None),
         Err("cost_limit")
@@ -1862,43 +1727,24 @@ async fn unaffordable_requests_never_reach_the_provider_and_restores_keep_spend(
 }
 
 #[test]
-fn exported_allowance_shrinks_with_overhead_and_never_underflows() {
-    let quick = crate::limits::Policy::default().resolve("hello");
-    let budget = Budget::new(quick, Instant::now() + quick.duration, true, Arc::default());
-    let base = budget.allowance(0, MAX_OUTPUT);
-    let schema = budget.allowance(4096, MAX_OUTPUT);
-    assert!(schema.bytes < base.bytes && schema.tokens < base.tokens);
-    // Output costs tokens; bytes shrink only once the model window binds.
-    let longer = budget.allowance(0, 8000);
-    assert!(longer.tokens < base.tokens && longer.bytes == base.bytes);
-    let window = Limits {
-        context: quick.cap() / BYTES_PER_TOKEN + 4096,
-        ..quick
+fn money_pays_for_requests_at_the_models_price() {
+    let run = crate::limits::Policy::default().run();
+    let cheap = Limits {
+        price_nanos: Some([100, 400]),
+        ..run
     };
-    let narrow = Budget::new(
-        window,
-        Instant::now() + quick.duration,
-        true,
-        Arc::default(),
-    );
-    assert!(narrow.allowance(0, 8000).bytes < narrow.allowance(0, MAX_OUTPUT).bytes);
-    let held = quick.synthesis_debit();
-    assert_eq!(
-        base.tokens,
-        quick.tokens - held - FRAMING - MAX_OUTPUT as usize
-    );
-    assert_eq!(base.bytes, quick.cap() - FRAMING);
-    assert_eq!(
-        budget.allowance(usize::MAX, u64::MAX),
-        Allowance {
-            bytes: 0,
-            tokens: 0
-        }
-    );
-    // The token allowance is reported in tokens and also ends at zero once
-    // the run reserve is spent, independent of the byte ceiling.
-    budget.state.lock().unwrap().tokens = quick.tokens - held;
-    assert_eq!(budget.allowance(0, MAX_OUTPUT).tokens, 0);
+    assert_eq!(cheap.affordable(run.micros), cheap.cap());
+    assert_eq!(run.affordable(0), 0);
+    let bytes = run.affordable(1_000_000);
+    assert!(run.price(bytes, MAX_OUTPUT) <= 1_000_000);
+    assert!(run.price(bytes + 1024, MAX_OUTPUT) > 1_000_000);
+    // A tenth stays for the answer, and never more than half.
+    assert_eq!(run.held(), run.micros / 10);
+    let poor = Limits {
+        micros: 600_000,
+        ..run
+    };
+    assert_eq!(poor.held(), 300_000);
 }
 
 /// A budget whose ledger already holds the dispatched batches in `body`.
@@ -1924,61 +1770,50 @@ fn replayed(limits: Limits, body: &Value) -> Budget {
     budget
 }
 
-// Run 594e20eb grew 3–9k tokens per round. Eleven ~9 kB rounds stay far
-// below the byte ceiling, yet must shrink once the run's tokens bind.
 #[tokio::test]
-async fn token_pressure_below_the_byte_ceiling_compacts_before_transmission() {
-    let limits = Limits {
-        calls: 20,
-        reads: 20,
-        attempts: 30,
-        ..crate::limits::Policy::default().resolve("quick")
-    };
+async fn a_run_low_on_money_closes_with_the_held_back_answer() {
+    let limits = crate::limits::Policy::default().run();
     let body = compact::rounds(11, 3000);
     let size = body.to_string().len();
     assert!((90_000..limits.cap() - 64_000).contains(&size));
     let usage = json!({"prompt_tokens":100,"completion_tokens":10,"cost":0.001});
 
-    // Fitting both bounds passes through with only the counters appended.
+    // Evidence that fits passes through untouched.
     let budget = replayed(limits, &body);
+    budget.state.lock().unwrap().requests = 11;
     let (sent, result) = wire(&budget, body.clone(), false, usage.clone(), "stop").await;
     assert!(result.is_ok());
-    let sent = sent.unwrap();
     assert_eq!(
-        sent["messages"].as_array().unwrap()[1..],
+        sent.unwrap()["messages"].as_array().unwrap()[1..],
         body["messages"].as_array().unwrap()[1..]
     );
 
-    // The run has spent enough that only ~20k tokens remain for input.
+    // A planning turn no longer fits, so this turn answers instead. It may
+    // shorten old results to stay inside what is left.
     let budget = replayed(limits, &body);
-    let spent = limits.tokens - limits.synthesis_debit() - 20_000;
-    budget.state.lock().unwrap().tokens = spent;
-    let room = budget.allowance(0, MAX_OUTPUT).tokens * BYTES_PER_TOKEN;
-    let (sent, result) = wire(&budget, body.clone(), false, usage.clone(), "stop").await;
+    {
+        let mut state = budget.state.lock().unwrap();
+        state.requests = 11;
+        state.spent_micros = limits.micros - limits.held() - 100_000;
+    }
+    let left = limits.held() + 100_000;
+    let (sent, result) = wire(&budget, body.clone(), false, usage, "stop").await;
     assert!(result.is_ok());
     let sent = sent.unwrap();
-    assert!(sent.to_string().len() <= room && room < size);
+    assert!(tools_off(&sent) && sent.to_string().len() <= limits.affordable(left));
     assert_eq!(sent["messages"].as_array().unwrap().len(), 24);
-    assert_eq!(sent["messages"][23], body["messages"][23]);
     let text = sent.to_string();
     for kept in ["job-0", "src/budget.rs:311", "2 of 3 shards", "[truncated]"] {
         assert!(text.contains(kept), "{kept}");
     }
-    // When compaction cannot fit, the turn closes the run instead, within
-    // the room held back for it.
-    let budget = replayed(limits, &body);
-    budget.state.lock().unwrap().tokens = limits.tokens - limits.synthesis_debit() - 2_000;
-    let (sent, result) = wire(&budget, body.clone(), false, usage, "stop").await;
-    assert!(result.is_ok());
-    let sent = sent.unwrap();
-    assert!(tools_off(&sent) && sent.to_string().len() <= limits.phase_cap(true, true));
     let state = budget.state.lock().unwrap();
-    assert_eq!((state.requests, state.gap), (1, Some("token_limit")));
+    assert_eq!((state.requests, state.gap), (12, Some("cost_limit")));
+    assert!(state.spent_micros <= limits.micros);
 }
 
 #[tokio::test]
 async fn resumed_runs_cannot_replay_writes_and_revoked_evidence_is_never_summarized() {
-    let quick = crate::limits::Policy::default().resolve("quick");
+    let quick = crate::limits::Policy::default().run();
     let first = Budget::new(quick, Instant::now() + quick.duration, true, Arc::default());
     let write = |id: &str| {
         vec![json!({"id":id,"type":"function","function":{"name":"write","arguments":"{}"}})]
@@ -2023,7 +1858,7 @@ async fn resumed_runs_cannot_replay_writes_and_revoked_evidence_is_never_summari
 
 #[tokio::test]
 async fn independent_review_debits_parent_ledger_and_reserves_final_generation() {
-    let mut limits = crate::limits::Policy::default().resolve("quick");
+    let mut limits = crate::limits::Policy::default().run();
     limits.attempts = 2;
     let budget = Budget::new(
         limits,
@@ -2069,7 +1904,7 @@ async fn independent_review_debits_parent_ledger_and_reserves_final_generation()
 
 #[tokio::test]
 async fn independent_review_rejects_tool_responses_and_model_substitution() {
-    let limits = crate::limits::Policy::default().resolve("quick");
+    let limits = crate::limits::Policy::default().run();
     let budget = Budget::new(
         limits,
         Instant::now() + Duration::from_secs(60),
@@ -2104,7 +1939,7 @@ async fn independent_review_rejects_tool_responses_and_model_substitution() {
 async fn native_evidence_survives_synthesis_and_unavailable_is_not_a_finding() {
     use crate::agent::plugin::native_evidence;
 
-    let limits = crate::limits::Policy::default().resolve("quick");
+    let limits = crate::limits::Policy::default().run();
     let budget = Budget::new(
         limits,
         Instant::now() + limits.duration,
@@ -2149,9 +1984,9 @@ async fn native_evidence_survives_synthesis_and_unavailable_is_not_a_finding() {
 
 #[test]
 fn answer_output_limits_report_the_live_cost_cap_without_modifying_tool_evidence() {
-    let mut limits = crate::limits::Policy::default().resolve("deep dive");
+    let mut limits = crate::limits::Policy::default().run();
     limits.model_output = 3900;
-    limits.per_request = 320_000;
+    limits.micros = 700_000;
     let mut request = json!({"messages":[
         {"role":"system","content":"test"},
         {"role":"user","content":"q"},
@@ -2175,16 +2010,13 @@ fn answer_output_limits_report_the_live_cost_cap_without_modifying_tool_evidence
     let system = request["messages"][0]["content"].as_str().unwrap();
     assert!(system.contains("final answer 3900 tokens"));
     assert!(system.contains(&format!("This response: at most {} tokens", grant.output)));
-    assert!(
-        grant.input as u64 * PROMPT_USD_PER_MILLION + grant.output * OUTPUT_USD_PER_MILLION
-            <= limits.per_request
-    );
+    assert!(grant.micros <= limits.micros - limits.held());
 }
 
 #[tokio::test]
 async fn exact_catalog_price_allows_large_context_with_bounded_router_and_missing_cost() {
-    let mut limits = crate::limits::Policy::default().resolve("deep dive");
-    limits.final_tokens = 8000;
+    let mut limits = crate::limits::Policy::default().run();
+    limits.micros = 1_500_000;
     limits.price_nanos = Some([100, 400]);
     let body = json!({
         "model":"provider/test",
@@ -2199,7 +2031,7 @@ async fn exact_catalog_price_allows_large_context_with_bounded_router_and_missin
     let (sent, result) = wire(&budget(limits), body.clone(), true, usage.clone(), "stop").await;
     let sent = sent.expect("discounted exact-model route must reach the provider");
     assert!(result.is_ok());
-    assert_eq!(sent["max_tokens"], 8000);
+    assert_eq!(sent["max_tokens"], ANSWER_OUTPUT);
     assert_eq!(
         sent["provider"]["max_price"],
         json!({
@@ -2222,23 +2054,9 @@ async fn exact_catalog_price_allows_large_context_with_bounded_router_and_missin
     assert!(sent.is_none() && result.is_err());
 }
 
-#[test]
-fn synthesis_bound_scales_with_request_budget_and_token_reserve() {
-    let mut limits = crate::limits::Policy::default().resolve("deep dive");
-    let default = limits.phase_cap(true, true);
-    limits.per_request = 3_600_000;
-    assert!(limits.phase_cap(true, true) > default * 5);
-    limits.tokens = 100_000;
-    assert!(limits.minimum_run_tokens() <= limits.tokens);
-    limits.price_nanos = Some([100, 400]);
-    assert!(limits.synthesis_debit() <= limits.tokens / 2);
-}
-
 #[tokio::test]
 async fn visual_artifact_length_retry_keeps_tools_and_accepts_valid_html_dispatch() {
-    let mut limits = crate::limits::Policy::default().resolve("deep dive");
-    limits.per_request = 3_600_000;
-    limits.micros = limits.per_request * 3;
+    let limits = crate::limits::Policy::default().run();
     let mut budget = Budget::new(
         limits,
         Instant::now() + limits.duration,
@@ -2290,8 +2108,8 @@ async fn visual_artifact_length_retry_keeps_tools_and_accepts_valid_html_dispatc
     assert_eq!(*checked.lock().unwrap(), 1);
     let requests = sent.into_inner().unwrap();
     assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0]["max_tokens"], 4000);
-    assert_eq!(requests[1]["max_tokens"], 8000);
+    assert_eq!(requests[0]["max_tokens"], PLAN_OUTPUT);
+    assert_eq!(requests[1]["max_tokens"], ANSWER_OUTPUT);
     assert_eq!(requests[0]["tools"], requests[1]["tools"]);
     assert_eq!(
         requests[1]["tool_choice"]["function"]["name"],
@@ -2308,7 +2126,7 @@ async fn visual_artifact_length_retry_keeps_tools_and_accepts_valid_html_dispatc
 
 #[tokio::test]
 async fn long_answer_retry_timeout_is_scoped_and_clamps_to_run_deadline() {
-    let mut limits = crate::limits::Policy::default().resolve("deep dive");
+    let mut limits = crate::limits::Policy::default().run();
     limits.chat_timeout = Duration::from_secs(45);
     let budget = Budget::new(
         limits,
@@ -2351,7 +2169,7 @@ async fn long_answer_retry_timeout_is_scoped_and_clamps_to_run_deadline() {
 
 #[test]
 fn visual_artifact_retry_never_bypasses_an_offered_revision_step() {
-    let limits = crate::limits::Policy::default().resolve("deep dive");
+    let limits = crate::limits::Policy::default().run();
     let mut budget = Budget::new(
         limits,
         Instant::now() + limits.duration,
@@ -2399,9 +2217,7 @@ async fn a_revision_without_a_visual_request_keeps_the_artifact_retry() {
     // A thread reply opened the stored mock, but the run was not marked as a
     // visual request. The clipped page retries with the artifact tool, never
     // as a tool-free answer.
-    let mut limits = crate::limits::Policy::default().resolve("deep dive");
-    limits.per_request = 3_600_000;
-    limits.micros = limits.per_request * 4;
+    let limits = crate::limits::Policy::default().run();
     let budget = Budget::new(
         limits,
         Instant::now() + limits.duration,
@@ -2453,8 +2269,8 @@ async fn a_revision_without_a_visual_request_keeps_the_artifact_retry() {
     );
     let requests = sent.into_inner().unwrap();
     assert_eq!(requests.len(), 3);
-    assert_eq!(requests[1]["max_tokens"], 4000);
-    assert_eq!(requests[2]["max_tokens"], 8000);
+    assert_eq!(requests[1]["max_tokens"], PLAN_OUTPUT);
+    assert_eq!(requests[2]["max_tokens"], ANSWER_OUTPUT);
     assert_eq!(requests[1]["tools"], requests[2]["tools"]);
     assert_eq!(
         requests[2]["tool_choice"]["function"]["name"],
@@ -2464,7 +2280,7 @@ async fn a_revision_without_a_visual_request_keeps_the_artifact_retry() {
 
 #[test]
 fn an_opened_stored_visual_marks_the_run_visual() {
-    let limits = crate::limits::Policy::default().resolve("deep dive");
+    let limits = crate::limits::Policy::default().run();
     let mut budget = Budget::new(
         limits,
         Instant::now() + limits.duration,
@@ -2489,9 +2305,7 @@ fn an_opened_stored_visual_marks_the_run_visual() {
 
 #[tokio::test]
 async fn a_tool_call_in_a_tool_free_regeneration_explains_the_size() {
-    let mut limits = crate::limits::Policy::default().resolve("deep dive");
-    limits.per_request = 3_600_000;
-    limits.micros = limits.per_request * 4;
+    let limits = crate::limits::Policy::default().run();
     for visual in [false, true] {
         let mut budget = Budget::new(
             limits,
@@ -2567,7 +2381,7 @@ fn lookups() -> Value {
 
 #[tokio::test]
 async fn the_last_turn_keeps_the_conversation_and_forbids_tools() {
-    let quick = crate::limits::Policy::default().resolve("quick");
+    let quick = crate::limits::Policy::default().run();
     let usage = json!({"prompt_tokens":50,"completion_tokens":10,"cost":0.001});
     for tool_choice in [true, false] {
         let limits = Limits {
@@ -2603,7 +2417,7 @@ async fn the_last_turn_keeps_the_conversation_and_forbids_tools() {
 
 #[tokio::test]
 async fn a_tool_call_in_the_last_turn_never_runs() {
-    let mut limits = crate::limits::Policy::default().resolve("quick");
+    let mut limits = crate::limits::Policy::default().run();
     limits.tool_choice = false;
     let budget = Budget::new(
         limits,
@@ -2637,7 +2451,7 @@ async fn a_tool_call_in_the_last_turn_never_runs() {
 
 #[tokio::test]
 async fn results_the_model_never_saw_join_the_last_turn() {
-    let limits = crate::limits::Policy::default().resolve("quick");
+    let limits = crate::limits::Policy::default().run();
     let budget = Budget::new(
         limits,
         Instant::now() + limits.duration,
@@ -2668,26 +2482,25 @@ async fn results_the_model_never_saw_join_the_last_turn() {
 }
 
 #[tokio::test]
-async fn tokens_above_the_estimate_are_charged_and_money_stays_worst_case() {
-    let limits = crate::limits::Policy::default().resolve("quick");
-    let budget = Budget::new(
-        limits,
-        Instant::now() + limits.duration,
-        true,
-        Arc::default(),
-    );
+async fn the_reported_price_replaces_the_planned_one() {
+    let limits = crate::limits::Policy::default().run();
     // Dense text: far above two bytes per token, below one token per byte.
     let body = json!({"messages":[{"role":"system","content":"test"},
         {"role":"user","content":"7".repeat(10_000)}]});
-    let usage = json!({"prompt_tokens":9_000,"completion_tokens":10,"cost":0.001});
-    let grant = budget.reserve(&mut body.clone(), false, None).unwrap();
-    assert!(grant.debit < 9_000 && grant.input > 10_000);
-    let before = budget.state.lock().unwrap().tokens;
-    let (_, result) = wire(&budget, body, false, usage, "stop").await;
-    assert!(result.is_ok());
-    assert_eq!(budget.state.lock().unwrap().tokens - before, 9_010);
-    // The cost bound still assumes one token per byte.
-    let affordable = (limits.per_request * 1000 - MAX_OUTPUT * OUTPUT_USD_PER_MILLION * 1000)
-        / (PROMPT_USD_PER_MILLION * 1000);
-    assert_eq!(limits.phase_cap(true, false) as u64, affordable);
+    for (cost, spent) in [(0.001, 1_000), (0.8, 800_000)] {
+        let budget = Budget::new(
+            limits,
+            Instant::now() + limits.duration,
+            true,
+            Arc::default(),
+        );
+        let grant = budget.reserve(&mut body.clone(), false, None).unwrap();
+        assert!((1_000..800_000).contains(&grant.micros));
+        let before = budget.state.lock().unwrap().spent_micros;
+        assert_eq!(before, grant.micros);
+        let usage = json!({"prompt_tokens":9_000,"completion_tokens":10,"cost":cost});
+        let (_, result) = wire(&budget, body.clone(), false, usage, "stop").await;
+        assert!(result.is_ok());
+        assert_eq!(budget.state.lock().unwrap().spent_micros - before, spent);
+    }
 }

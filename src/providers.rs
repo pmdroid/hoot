@@ -44,7 +44,7 @@ pub fn new(http: reqwest::Client) -> Client {
         #[cfg(test)]
         plugin_endpoint: None,
         http,
-        slots: Semaphore::new(8).into(),
+        slots: Semaphore::new(32).into(),
     }
 }
 
@@ -290,7 +290,8 @@ mod tests {
             .no_proxy()
             .timeout(Duration::from_secs(25))
             .build()?;
-        let default = new(http.clone());
+        let mut default = new(http.clone());
+        default.limits.chat_timeout = Duration::from_secs(12);
         let mut extended = default.clone();
         extended.limits.chat_timeout = Duration::from_secs(45);
         let attempt = async |client: &Client, operation| {

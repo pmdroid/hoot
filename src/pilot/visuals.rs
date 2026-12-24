@@ -1213,15 +1213,8 @@ async fn changes_at_the_same_time_keep_their_parent_and_only_posted_versions_cou
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn clipped_html_mock_posts_the_png_instead_of_the_partial_markup(db: PgPool) -> Result<()> {
-    let mut p = Pilot::new(db).await?;
+    let p = Pilot::new(db).await?;
     p.connected().await?;
-    let mut config = fixtures::config();
-    config.limits = crate::limits::Policy::load(|key| match key {
-        "HOOT_REQUEST_MICRO_USD" => Some("3600000".into()),
-        "HOOT_RUN_MICRO_USD" => Some("36720000".into()),
-        _ => None,
-    })?;
-    p.app.config = Arc::new(config);
     let mut clipped = smart_reply("<main>Unfinished mock source</main>");
     clipped["finish_reason"] = json!("length");
     let create = batch(&[(
