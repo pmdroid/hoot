@@ -880,7 +880,7 @@ From Connections → Paws → Paws notifications, an admin pastes a short-lived 
 
 ## Private plugin choices
 
-A paused run can ask its requester to choose privately. Interactive choices use the same Slack DM scopes as private approvals (`im:write` and `chat:write`). Hoot posts one durable DM, binds its receipt to the original run, and resumes only from the requester’s selection. If private DM delivery cannot be attempted, Hoot can show the choice labels in a requester-only notice. An uncertain send is never repeated.
+A paused run can ask its requester to choose privately. Hoot shows the choice in the thread, only to the requester, binds its receipt to the original run, and resumes only from the requester’s selection. If Slack refuses the menu, Hoot shows the choice labels as text, again only to the requester. An uncertain send is never repeated.
 
 ## Queue wake-ups
 

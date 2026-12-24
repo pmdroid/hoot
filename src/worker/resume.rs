@@ -195,6 +195,7 @@ pub(super) async fn pause(
         "{}\n{hint} This request expires within 15 minutes or when its approval expires.",
         last.context("missing login")?
     );
+    crate::waiting::announce(app, job).await?;
     if app.slack.login_prompt(job, &prompt, ticket).await.is_err() {
         sqlx::query("UPDATE queue_runs SET mcp_ticket=NULL,mcp_sealed=NULL,mcp_until=NULL,mcp_choice=NULL WHERE id=$1 AND token=$2 AND mcp_ticket=$3").bind(job.id).bind(job.token).bind(ticket).execute(&app.db).await?;
         anyhow::bail!("prompt failed")
@@ -305,6 +306,9 @@ pub(super) async fn continue_run(
     let (sealed,choice,expired,options,selected) = sqlx::query_as::<_,(Option<Vec<u8>>,Option<String>,bool,Option<i16>,Option<i16>)>(
         "SELECT mcp_sealed,mcp_choice,mcp_until<=now(),mcp_options,mcp_selected FROM queue_runs WHERE id=$1 AND token=$2 AND mcp_ticket=$3")
         .bind(job.id).bind(job.token).bind(ticket).fetch_one(&app.db).await?;
+    if expired || choice.is_some() {
+        crate::waiting::settle(app, job, job.id, expired && choice.is_none()).await;
+    }
     if options.is_some() {
         return choices::continue_choice(
             app, job, ticket, deadline, limits, sealed, expired, selected,

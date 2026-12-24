@@ -159,6 +159,7 @@ fn with_previous_context(mut text: String, past: &[Selection]) -> String {
 
 async fn private_fallback(app: &App, job: &Job, text: &str) -> Result<()> {
     super::super::authorized(app, job, &[Operation::Deliver]).await?;
+    crate::waiting::announce(app, job).await?;
     // Reuse the existing bot's private response method; never route text
     // through the model or a shared-thread reply.
     let mut rest = text;
@@ -193,6 +194,7 @@ async fn finish_silent(app: &App, job: &Job, requested_input: bool) -> Result<()
         let _ = crate::plan::waiting(app, job).await;
     } else {
         let _ = crate::plan::failed(app, job).await;
+        crate::waiting::settle(app, job, job.id, true).await;
     }
     crate::queue::cancel(app, job).await?;
     job.paused.store(true, Ordering::Release);
@@ -263,10 +265,6 @@ pub(in crate::worker) async fn offer_choices(
             private_fallback(app, job, &backup).await?;
             return Ok(true);
         };
-        let Some(dm) = app.slack.approval_dm(&job.actor).await else {
-            private_fallback(app, job, &backup).await?;
-            return Ok(true);
-        };
         super::super::authorized(app, job, &[Operation::Deliver]).await?;
         super::super::plugin_scope(app, job, call).await?;
         let ticket = Uuid::new_v4();
@@ -293,14 +291,15 @@ pub(in crate::worker) async fn offer_choices(
         .bind(sealed)
         .bind(pending.prompt.choices.len() as i16)
         .bind(previous)
-        .bind(&dm)
+        .bind(&job.channel)
         .execute(&app.db)
         .await?
         .rows_affected();
         anyhow::ensure!(ready == 1, "choice lease lost");
+        crate::waiting::announce(app, job).await?;
         match app
             .slack
-            .choice_prompt(job, &dm, &pending.prompt.blocks(ticket))
+            .choice_prompt(job, &pending.prompt.blocks(ticket))
             .await
         {
             crate::Delivery::Sent(ts) => {
@@ -332,11 +331,10 @@ pub(in crate::worker) async fn offer_choices(
 fn payload(p: &Value, action: &Value) -> Option<(Uuid, i16)> {
     if p["type"] != "block_actions"
         || p["container"]["type"] != "message"
-        || p["container"]["is_ephemeral"] == true
-        || !p["container"]["thread_ts"].is_null()
+        || p["container"]["is_ephemeral"] != true
         || !p["container"]["channel_id"]
             .as_str()
-            .is_some_and(|channel| crate::slack::valid_id(channel, "D"))
+            .is_some_and(|channel| crate::slack::valid_id(channel, "C"))
         || action["type"] != "static_select"
     {
         return None;
@@ -375,15 +373,17 @@ pub(super) async fn click(app: &App, p: &Value, action: &Value) -> Result<bool> 
         .bind(p["container"]["message_ts"].as_str())
         .execute(&app.db).await?;
     if saved.rows_affected() == 1
-        && let (Some(dm), Some(ts)) = (
-            p["container"]["channel_id"].as_str(),
-            p["container"]["message_ts"].as_str(),
-        )
+        && let Some(url) = p["response_url"]
+            .as_str()
+            .filter(|url| crate::slack::response_hook(url))
     {
+        // Never store or log the response URL.
         let slack = app.slack.clone();
-        let body = json!({"channel":dm,"ts":ts,"text":"Selection saved. Continuing…","blocks":[]});
+        let hook = Zeroizing::new(url.to_owned());
         tokio::spawn(async move {
-            let _ = slack.update(&body).await;
+            let _ = slack
+                .replace_login(&hook, "Selection saved. Continuing…")
+                .await;
         });
     }
     Ok(true)
@@ -513,7 +513,7 @@ mod tests {
     #[test]
     fn untrusted_click_never_supplies_exact_plugin_value() {
         let ticket = Uuid::nil();
-        let private = json!({"type":"block_actions","container":{"type":"message","is_ephemeral":false,"channel_id":"D1"}});
+        let private = json!({"type":"block_actions","container":{"type":"message","is_ephemeral":true,"channel_id":"C1"}});
         let mut action = json!({"type":"static_select","block_id":format!("{BLOCK_PREFIX}{ticket}"),
             "selected_option":{"value":"0"}});
         assert_eq!(payload(&private, &action), Some((ticket, 0)));
@@ -523,7 +523,7 @@ mod tests {
         }
         action["selected_option"]["value"] = json!("0");
         let mut shared = private;
-        shared["container"]["is_ephemeral"] = json!(true);
+        shared["container"]["is_ephemeral"] = json!(false);
         assert_eq!(payload(&shared, &action), None);
     }
 }

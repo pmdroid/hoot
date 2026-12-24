@@ -778,17 +778,13 @@ pub(crate) async fn complete_turn(
 /// Write the uncertainty marker *before* chat.postMessage. An expired send
 /// lease can now only be reconciled, never blindly sent a second time.
 pub async fn mark_sending(app: &App, job: &Job) -> Result<bool> {
-    mark_sending_to(app, job, None).await
-}
-
-async fn mark_sending_to(app: &App, job: &Job, dm: Option<&str>) -> Result<bool> {
     let updated = sqlx::query(
         "WITH owned AS MATERIALIZED (
             SELECT id,lease_until FROM queue_runs WHERE id=$1 AND token=$2 FOR UPDATE
          )
          UPDATE queue_runs r SET stage='reconcile',
-             proposal=CASE WHEN r.proposal IS NOT NULL THEN (r.proposal - 'approval_dm')
-                  || jsonb_strip_nulls(jsonb_build_object('ephemeral',true,'approval_dm',$3::text)) END
+             proposal=CASE WHEN r.proposal IS NOT NULL
+                  THEN r.proposal || jsonb_build_object('ephemeral',true) END
          FROM owned, channel_workspace w WHERE r.id=owned.id AND r.token=$2 AND r.stage='send'
             AND owned.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
             AND w.active AND w.team_id=r.team_id AND w.generation=r.generation
@@ -796,7 +792,6 @@ async fn mark_sending_to(app: &App, job: &Job, dm: Option<&str>) -> Result<bool>
     )
     .bind(job.id)
     .bind(job.token)
-    .bind(dm)
     .execute(&app.db)
     .await?;
     Ok(updated.rows_affected() == 1)
@@ -818,46 +813,12 @@ pub(crate) async fn dispatch(
     guard(app, &marked, post).await
 }
 
-/// Open the requester's DM before marking an uncertain send. Once a DM is
-/// chosen and pinned under the send lease, never retry delivery into a thread
-/// after an ambiguous DM post.
+/// Post the answer. A proposal goes to the requester alone, in the thread.
 pub(crate) async fn dispatch_reply(app: &App, job: &Job, text: &str) -> Result<crate::Delivery> {
-    if job.proposal.is_none() {
-        return dispatch(app, job, app.slack.post(job, text)).await;
+    if job.proposal.is_some() {
+        crate::waiting::announce(app, job).await?;
     }
-    let dm = guard(app, job, app.slack.approval_dm(&job.actor))
-        .await?
-        .filter(|id| crate::slack::valid_id(id, "D"));
-    // Opening the DM may take time. Check the original channel and actor again
-    // before sending any proposal details outside the originating thread.
-    if dm.is_some()
-        && guard(
-            app,
-            job,
-            crate::worker::authorized(app, job, &[crate::Operation::Deliver]),
-        )
-        .await?
-        .is_err()
-    {
-        return Ok(crate::Delivery::Rejected);
-    }
-    ensure!(
-        job.stage == Stage::Send && mark_sending_to(app, job, dm.as_deref()).await?,
-        "approval send lease lost"
-    );
-    let mut marked = job.clone();
-    marked.stage = Stage::Reconcile;
-    if let Some(proposal) = marked
-        .proposal
-        .as_mut()
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        proposal.remove("approval_dm");
-        if let Some(dm) = dm {
-            proposal.insert("approval_dm".into(), serde_json::Value::String(dm));
-        }
-    }
-    guard(app, &marked, app.slack.post(&marked, text)).await
+    dispatch(app, job, app.slack.post(job, text)).await
 }
 
 pub async fn confirm(app: &App, job: &Job, reply_ts: &str) -> Result<()> {
@@ -954,7 +915,7 @@ async fn record_receipt(
         "SELECT id,scope_revision,coalesce(jsonb_array_length(slack_parts)>1,false) FROM queue_runs
          WHERE ((part_id IS NULL AND id=$1) OR part_id=$1)
            AND team_id=$2 AND generation=$3 AND channel=$4 AND root=$5
-           AND ((stage='reconcile' AND edit_of IS NULL AND ($7::uuid IS NOT NULL OR proposal->>'approval_dm' IS NULL))
+           AND ((stage='reconcile' AND edit_of IS NULL)
                 OR (stage='send' AND edit_version=2 AND (edit_ts=$6 OR (proposal->>'ephemeral'='true' AND continuation_reply IS NOT NULL)) AND token=$7))
            AND expires_at > now() FOR UPDATE",
     )

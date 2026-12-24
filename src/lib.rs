@@ -43,6 +43,7 @@ pub mod telemetry;
 pub mod tools;
 mod types;
 mod visuals;
+mod waiting;
 pub mod web;
 pub mod worker;
 

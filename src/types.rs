@@ -337,11 +337,8 @@ pub trait Slack: Send + Sync {
     async fn paws_notice(&self, _user: &str, _text: &str) -> Delivery {
         Delivery::Rejected
     }
-    /// Open a one-to-one DM for the verified requester before dispatching an approval.
-    /// Neither a failed open nor a retry may send approval contents to a public channel.
-    async fn approval_dm(&self, _user: &str) -> Option<String> {
-        None
-    }
+    /// Post the visible line of a waiting thread, or change the one at `ts`.
+    async fn waiting_line(&self, job: &Job, ts: Option<&str>, text: &str) -> Option<String>;
     async fn personal_reply(&self, channel: &str, text: &str) -> anyhow::Result<()>;
     async fn invite(&self, channel: &str, url: &str) -> anyhow::Result<()>;
     async fn recent(&self, channel: &str, query: &str) -> anyhow::Result<serde_json::Value>;
@@ -361,7 +358,8 @@ pub trait Slack: Send + Sync {
         self.ephemeral(&job.channel, &job.actor, Some(&job.root), text)
             .await
     }
-    async fn choice_prompt(&self, _job: &Job, _dm: &str, _blocks: &serde_json::Value) -> Delivery {
+    /// Ask the requester, and nobody else, in the thread.
+    async fn choice_prompt(&self, _job: &Job, _blocks: &serde_json::Value) -> Delivery {
         Delivery::Rejected
     }
     async fn ephemeral(
