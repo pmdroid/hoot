@@ -113,6 +113,20 @@ impl Ledger {
                 causes.push(Some(cause));
                 continue;
             };
+            let denial = match effect {
+                Effect::BlockedBySource => Some("untrusted_source"),
+                Effect::BlockedOnResume => Some("approval_followup"),
+                _ => None,
+            };
+            if let Some(cause) = denial {
+                invalid.get_or_insert(Rejection {
+                    tool: Some(name),
+                    cause: Some(cause),
+                    ..refuse("policy_denied")
+                });
+                causes.push(Some(cause));
+                continue;
+            }
             causes.push(None);
             if let Effect::BoundedLocal(max) = effect {
                 // Repeated local operations must recheck authorization before cache access.
@@ -176,10 +190,12 @@ impl Ledger {
             return Err(refuse("imported_reference_requires_read_only"));
         }
         if let Some(rejection) = invalid {
-            if self.repairs == MAX_REPAIRS {
-                return Err(rejection);
+            if rejection.reason != "policy_denied" {
+                if self.repairs == MAX_REPAIRS {
+                    return Err(rejection);
+                }
+                self.repairs += 1;
             }
-            self.repairs += 1;
             self.refuse(batch, causes);
             return Ok(Decision::Refuse(Some(rejection)));
         }
@@ -207,6 +223,14 @@ impl Ledger {
             let id = call["id"].as_str().unwrap_or_default().to_owned();
             let name = call["function"]["name"].take();
             let answer = match cause {
+                Some(code @ ("untrusted_source" | "approval_followup")) => {
+                    let hint = if code == "untrusted_source" {
+                        "This action cannot run with external MCP data. Continue without it. A separate user request is required."
+                    } else {
+                        "This action is unavailable during an approval follow-up. Continue without it."
+                    };
+                    json!({"error":"policy_denied","tool":name,"reason":code,"hint":hint,"batch_skipped":true})
+                }
                 Some(code) => {
                     json!({"error":"invalid_arguments","tool":name,"reason":code,"hint":agent::argument_hint(code),
                     "batch_skipped":true,"retry":"Correct the batch with new call IDs. Nothing ran."})

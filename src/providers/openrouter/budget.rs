@@ -1032,7 +1032,23 @@ impl Budget {
                             call["function"]["name"] = json!(alias);
                         }
                     }
-                    let decision = state.ledger.prepare(batch, &offered, check, self.limits)?;
+                    let includes_native = self.native_offer.as_ref().is_some_and(|offer| {
+                        batch.iter().any(|call| {
+                            call["function"]["name"]
+                                .as_str()
+                                .is_some_and(|name| offer.native_tool(name))
+                        })
+                    });
+                    let validate = |name: &str, raw: &str| {
+                        if includes_native && agent::memory_write_tool(name) {
+                            Some(agent::Effect::BlockedBySource)
+                        } else {
+                            check(name, raw)
+                        }
+                    };
+                    let decision = state
+                        .ledger
+                        .prepare(batch, &offered, &validate, self.limits)?;
                     state.batches += 1;
                     if matches!(decision, repair::Decision::Refuse(_)) {
                         // Assistant prose, reasoning and provider metadata can
@@ -1067,7 +1083,9 @@ impl Budget {
                             Some(&data),
                             tool,
                         );
-                        stats.invalid();
+                        if r.reason != "policy_denied" {
+                            stats.invalid();
+                        }
                         return Ok(data);
                     }
                     Err(r) => {

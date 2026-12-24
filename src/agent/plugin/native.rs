@@ -203,7 +203,7 @@ impl Offer {
     }
 
     /// Whether `name` is an offered native MCP tool.
-    pub(in crate::agent) fn native_tool(&self, name: &str) -> bool {
+    pub(crate) fn native_tool(&self, name: &str) -> bool {
         self.native
             .lock()
             .is_ok_and(|native| native.contains_key(name))

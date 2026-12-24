@@ -307,6 +307,11 @@ impl Context {
                     .await
                 {
                     Written::Succeeded(result) => {
+                        self.notes
+                            .lock()
+                            .unwrap()
+                            .completed
+                            .push(Action::Native(call.clone()));
                         let evidence = written(&self.scope, &call, result).await;
                         ToolOutput::text(
                             json!({"status":"executed","approval":"channel","result":evidence})

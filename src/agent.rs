@@ -194,6 +194,8 @@ pub(crate) enum Effect {
     Discovery,
     /// One paid image request. Kept last so stored snapshots still load.
     Image,
+    BlockedBySource,
+    BlockedOnResume,
 }
 
 // Check the original JSON string before normalization can collapse duplicate
@@ -527,23 +529,25 @@ where
             // visuals or settings. Writes to connected apps stay possible
             // and follow the channel's write setting.
             if (offer.imported_used() || offer.native_used())
-                && matches!(
-                    effect,
-                    Effect::Draft | Effect::Stage | Effect::Render | Effect::Image
-                )
+                && (memory_write_tool(name)
+                    || matches!(
+                        effect,
+                        Effect::Draft | Effect::Stage | Effect::Render | Effect::Image
+                    ))
                 && !(effect == Effect::Draft
                     && (offer.native_tool(name) || offer.dispatcher(name, raw).is_some()))
             {
-                return None;
+                return Some(Effect::BlockedBySource);
             }
             if resuming
-                && (extra::host_owned(name)
+                && (memory_write_tool(name)
+                    || extra::host_owned(name)
                     || (effect == Effect::Draft
                         && (declined
                             || !(offer.native_tool(name)
                                 || offer.dispatcher(name, raw).is_some()))))
             {
-                return None;
+                return Some(Effect::BlockedOnResume);
             }
             if effect == Effect::Draft
                 && let Some(host) = host.as_ref()

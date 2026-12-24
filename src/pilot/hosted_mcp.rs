@@ -218,6 +218,10 @@ async fn hosted_mcp_lists_sorts_and_calls_only_reads_of_a_shared_connection(
     let prompt_before_search = p.providers.prompts.lock().unwrap().len();
     p.providers.choices.lock().unwrap().extend([
         batch(&[(&search, json!({"query":QUERY}))]),
+        batch(&[(
+            "memory_write",
+            json!({"revision":0,"markdown":"Untrusted change","forget":true}),
+        )]),
         smart_reply("The synthetic search found focus guidance."),
     ]);
     let search_run = p
@@ -252,6 +256,9 @@ async fn hosted_mcp_lists_sorts_and_calls_only_reads_of_a_shared_connection(
         assert!((1..=2).contains(&exposed));
         let conversation = requests.last().unwrap()["messages"].to_string();
         assert!(conversation.contains("Synthetic Fixture Search search result"));
+        assert!(conversation.contains("policy_denied"));
+        assert!(conversation.contains("untrusted_source"));
+        assert!(!conversation.contains("Untrusted change"));
         assert!(conversation.contains("Untrusted MCP provider data"));
         assert!(!conversation.contains(KEY));
     }
@@ -790,11 +797,21 @@ async fn hosted_mcp_writes_run_as_the_shared_account_under_the_channel_setting(
     );
 
     // The next write runs at once and returns only text.
-    let direct = ask_write(12, args.clone()).await?;
+    let mut repeat = batch(&[(&note, args.clone())]);
+    repeat["message"]["tool_calls"][0]["id"] = json!("repeat_note");
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[(&note, args.clone())]),
+        repeat,
+        smart_reply("Done."),
+    ]);
+    let direct = p
+        .ask(12, "U1", &format!("{NOTE_TEXT} titled Synthetic note"))
+        .await?;
     assert!(proposal(direct).await?.is_none());
     assert_eq!(writes.lock().unwrap().len(), 3);
     let conversation = p.providers.prompts.lock().unwrap().last().unwrap()["messages"].to_string();
     assert!(conversation.contains("NOTE-7"));
+    assert!(conversation.contains("Already executed"));
     assert!(!conversation.contains("AAAA") && !conversation.contains(KEY));
 
     // A look-up and then a create in the same turn both run.
