@@ -533,6 +533,60 @@ async fn share_notes(p: &Pilot) -> Result<(Uuid, Uuid, Value)> {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn hosted_mcp_search_finds_a_write_and_accepts_the_offered_provider_name(
+    db: PgPool,
+) -> Result<()> {
+    use std::sync::atomic::AtomicU8;
+    let mut p = Pilot::new(db.clone()).await?;
+    let writes = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let task = serve_notes(&mut p, writes.clone(), Arc::new(AtomicU8::new(NORMAL))).await?;
+    let (connection, _, _) = share_notes(&p).await?;
+    p.writes("ask").await?;
+
+    let mut queries = vec![(
+        "hoot_find_mcp_tools",
+        json!({"query":"Fixture Notes fixture_create_note"}),
+    )];
+    queries.extend((0..6).map(|index| {
+        (
+            "hoot_find_mcp_tools",
+            json!({"query":format!("lookup note {index}")}),
+        )
+    }));
+    let mut discovery = batch(&queries);
+    for (index, call) in discovery["message"]["tool_calls"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        call["id"] = json!(format!("search_{index}"));
+    }
+    let args = json!({"title":"Synthetic note","team":"ENG"});
+    p.providers.choices.lock().unwrap().extend([
+        discovery,
+        batch(&[("Fixture_Notes_fixture_create_note", args.clone())]),
+    ]);
+    let run = p.ask(1, "U1", "Try now").await?;
+    let proposal =
+        sqlx::query_scalar::<_, Option<Value>>("SELECT proposal FROM queue_runs WHERE id=$1")
+            .bind(run)
+            .fetch_one(&db)
+            .await?
+            .expect("search found the native operation and Hoot drafted the write");
+    assert_eq!(proposal["action"]["Native"]["tool"], NOTE);
+    assert_eq!(
+        proposal["action"]["Native"]["connection"],
+        json!(connection)
+    );
+    assert_eq!(proposal["action"]["Native"]["args"], args);
+    assert!(writes.lock().unwrap().is_empty());
+    task.abort();
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn hosted_mcp_writes_run_as_the_shared_account_under_the_channel_setting(
     db: PgPool,
 ) -> Result<()> {

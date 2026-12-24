@@ -290,6 +290,7 @@ pub(crate) struct Budget {
     closing_time: Duration,
     pub(super) tools: bool,
     stats: Arc<agent::Stats>,
+    pub(crate) native_offer: Option<Arc<agent::plugin::Offer>>,
     pub(crate) recall: Option<Arc<(crate::App, crate::Job)>>,
     /// The run's mark for content the requester did not type.
     pub(crate) behavior_guidance: Option<String>,
@@ -311,6 +312,7 @@ impl Budget {
             artifact_requested: false,
             visual: None,
             supplied: false,
+            native_offer: None,
             closing_time: (deadline.saturating_duration_since(Instant::now()) / 10)
                 .clamp(FINAL_TIME[0], FINAL_TIME[1]),
             deadline,
@@ -1012,6 +1014,21 @@ impl Budget {
                     };
                     if final_round || answer_retry {
                         return Err(refuse("tools_not_offered"));
+                    }
+                    if let Some(offer) = &self.native_offer {
+                        for call in &mut *batch {
+                            let Some(name) = call["function"]["name"].as_str() else {
+                                continue;
+                            };
+                            if !offered.contains(&name)
+                                && let Some(alias) = offer.native_tool_name(name, &offered)
+                                && request["tools"].as_array().is_some_and(|tools| {
+                                    tools.iter().any(|tool| tool["function"]["name"] == alias)
+                                })
+                            {
+                                call["function"]["name"] = json!(alias);
+                            }
+                        }
                     }
                     let decision = state.ledger.prepare(batch, &offered, check, self.limits)?;
                     state.batches += 1;

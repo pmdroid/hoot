@@ -1111,7 +1111,7 @@ pub(crate) struct Offer {
     imports: imports::Run,
     skills: skills::Run,
     remote: Mutex<HashMap<String, Arc<remote::Route>>>,
-    remote_selected: Mutex<HashSet<String>>,
+    remote_selected: Mutex<HashMap<String, f64>>,
     /// Names of tools that ran in the thread or this run, newest first.
     remote_recent: Mutex<Vec<String>>,
     native: Mutex<HashMap<String, Arc<native::Native>>>,

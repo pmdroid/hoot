@@ -180,6 +180,7 @@ pub(crate) enum Effect {
     Draft,
     Stage,
     Render,
+    Discovery,
     /// One paid image request. Kept last so stored snapshots still load.
     Image,
 }
@@ -560,6 +561,7 @@ where
     }
     let recalled = scope.clone();
     budget.recall = recall_scope;
+    budget.native_offer = tools.then(|| offer.clone());
     let saved = match continuing {
         Some(saved) => Some(
             saved

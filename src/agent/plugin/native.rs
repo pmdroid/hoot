@@ -172,6 +172,35 @@ impl Offer {
             .map(|(name, _)| name.clone())
     }
 
+    pub(crate) fn native_tool_name(&self, name: &str, offered: &[&str]) -> Option<String> {
+        if !(1..=64).contains(&name.len())
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+        {
+            return None;
+        }
+        let normalize = |name: &str| {
+            name.bytes()
+                .filter(u8::is_ascii_alphanumeric)
+                .map(|byte| byte.to_ascii_lowercase() as char)
+                .collect::<String>()
+        };
+        let requested = normalize(name);
+        if requested.is_empty() {
+            return None;
+        }
+        let native = self.native.lock().ok()?;
+        let mut candidates = offered.iter().copied().filter(|name| {
+            native.get(*name).is_some_and(|tool| {
+                let plain = normalize(&tool.name);
+                requested == plain || requested == normalize(&tool.display) + &plain
+            })
+        });
+        let matched = candidates.next()?;
+        candidates.next().is_none().then(|| matched.to_owned())
+    }
+
     pub(in crate::agent) fn native_used(&self) -> bool {
         self.native_used.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -544,6 +573,46 @@ fn native_sources_distinguish_outcomes_and_keep_no_provider_data() {
         Some(
             "Sources (Hoot): `web_search_exa` (1 returned data, 1 empty, 1 unavailable); `other native reads` (1 unavailable)"
         )
+    );
+}
+
+#[test]
+fn provider_tool_names_resolve_only_to_one_offered_route() {
+    let offer = Offer::default();
+    *offer.native.lock().unwrap() = [
+        (
+            "linear_alias".into(),
+            Arc::new(Native::fixture("Linear", "CreateIssue")),
+        ),
+        (
+            "other_alias".into(),
+            Arc::new(Native::fixture("Other", "CreateIssue")),
+        ),
+    ]
+    .into();
+    let both = ["linear_alias", "other_alias"];
+    assert!(offer.native_tool_name("CreateIssue", &both).is_none());
+    assert_eq!(
+        offer
+            .native_tool_name("Linear_Create_Issue", &both)
+            .as_deref(),
+        Some("linear_alias")
+    );
+    assert!(
+        offer
+            .native_tool_name("Linear_Create_Issue", &["other_alias"])
+            .is_none()
+    );
+    assert_eq!(
+        offer
+            .native_tool_name("create_issue", &["linear_alias"])
+            .as_deref(),
+        Some("linear_alias")
+    );
+    assert!(
+        offer
+            .native_tool_name("Create;Issue", &["linear_alias"])
+            .is_none()
     );
 }
 
