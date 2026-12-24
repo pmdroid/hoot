@@ -458,7 +458,7 @@ fn native_schemas_of_common_servers_are_usable_without_undeclared_arguments() {
         json!({"type":"object","properties":{},"additionalProperties":true}),
         json!({"type":"object","properties":{"a":{}}}),
     ] {
-        assert!(!native_tool_usable(&unsupported), "{unsupported}");
+        assert!(!native_tool_portable(&unsupported), "{unsupported}");
     }
 }
 

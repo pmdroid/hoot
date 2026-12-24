@@ -10,8 +10,9 @@ whether a write asks first.
 
 ## Tools
 
-When an administrator connects a server, Hoot lists its tools. Automatic
-tools follow the server's own marks:
+When an administrator connects a server, Hoot lists its tools. Tools with a
+schema Hoot can validate start in **Automatic** mode and follow the
+server's own marks:
 
 - a tool marked read-only is a read;
 - a tool that is not marked read-only, or has no mark, is a write;
@@ -22,11 +23,8 @@ Under **Connections**, automatic tools have one menu with **Automatic**,
 **Read**, **Write**, **Write, never asks** and **Off**. Hoot offers enabled
 tools to runs according to the channel's access rules.
 
-Tools that require schema review start **Off**. An admin can open the
-connection's **Tools** section and select **Enable read** or **Enable write**,
-according to the server's mark. Hoot validates calls against the reviewed
-input schema. A tool that still needs review after its definition changes
-returns to **Off** until an admin enables the new definition.
+Hoot validates calls against the tool's published input schema. An admin's
+tool setting stays in effect when the list refreshes.
 
 Hoot refreshes the list by itself when a run uses the server and the list is
 older than 15 minutes, and soon after a call finds that a tool changed. A

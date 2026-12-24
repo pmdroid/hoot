@@ -18,7 +18,7 @@ use uuid::Uuid;
 use super::{Body, native_mcp, parse};
 use crate::{
     ApiError, App,
-    agent::plugin::{native_tool_reviewable, native_tool_usable},
+    agent::plugin::native_tool_usable,
     audit, auth,
     broker::mcp::{
         catalog_review::{self, Tool},
@@ -97,26 +97,15 @@ fn access(tool: &Tool, setting: Option<Setting>) -> Access {
 pub(super) struct Entry {
     pub(super) tool: Tool,
     access: Access,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) reviewed: bool,
+    #[serde(default, rename = "reviewed", skip_serializing)]
+    _reviewed: bool,
 }
 
 impl Entry {
-    pub(super) fn access(&self) -> Access {
-        if self.access == Access::Off
-            || self.reviewed
-            || native_tool_usable(&self.tool.input_schema)
-        {
-            self.access
-        } else {
-            Access::Off
-        }
-    }
-
     /// The server says this write can destroy data and no admin decided
     /// otherwise, so it asks even where writes are allowed.
     pub(super) fn destructive(&self) -> bool {
-        self.access == Access::Write && self.tool.hint() == "destructive"
+        self.tool.hint() == "destructive"
     }
 }
 
@@ -162,6 +151,9 @@ impl Snapshot {
         live.iter()
             .filter_map(|tool| match self.entry(&tool.name) {
                 None => Some((tool.name.clone(), Setting::Off)),
+                Some(entry) if entry.access == Access::Off => {
+                    Some((tool.name.clone(), Setting::Off))
+                }
                 Some(entry) if entry.access == Access::Read && tool.hint() != "read_only" => {
                     Some((tool.name.clone(), Setting::Read))
                 }
@@ -170,11 +162,20 @@ impl Snapshot {
             .collect()
     }
 
+    pub(super) fn configured_access(&self, entry: &Entry) -> Access {
+        self.settings.as_ref().map_or(entry.access, |settings| {
+            access(&entry.tool, settings.get(&entry.tool.name).copied())
+        })
+    }
+
     fn sort(&mut self) {
         let settings = self.settings.get_or_insert_default();
         for entry in &mut self.tools {
-            entry.access = access(&entry.tool, settings.get(&entry.tool.name).copied());
-            entry.access = entry.access();
+            entry.access = if native_tool_usable(&entry.tool.input_schema) {
+                access(&entry.tool, settings.get(&entry.tool.name).copied())
+            } else {
+                Access::Off
+            };
         }
     }
 
@@ -184,23 +185,16 @@ impl Snapshot {
             .tools
             .iter()
             .map(|entry| {
-                let portable = native_tool_usable(&entry.tool.input_schema);
-                let review = (!portable && native_tool_reviewable(&entry.tool.input_schema))
-                    .then(|| entry.tool.pin());
-                let enabled = portable || entry.reviewed;
-                let mut tool = json!({
+                let usable = native_tool_usable(&entry.tool.input_schema);
+                json!({
                     "name":entry.tool.name,
                     "description":entry.tool.description.chars().take(700).collect::<String>(),
                     "hint":entry.tool.hint(),
                     // Hoot never offers a tool whose input it cannot check.
-                    "usable":portable || review.is_some(),
-                    "access":if enabled {entry.access} else {Access::Off},
-                    "setting":if enabled {settings.and_then(|all| all.get(&entry.tool.name))} else {None},
-                });
-                if let Some(pin) = review {
-                    tool["review"] = Value::String(pin);
-                }
-                tool
+                    "usable":usable,
+                    "access":if usable {self.configured_access(entry)} else {Access::Off},
+                    "setting":settings.and_then(|all| all.get(&entry.tool.name)),
+                })
             })
             .collect();
         json!({"id":id,"revision":self.revision,"tools":tools,"policy":self.policy})
@@ -312,7 +306,7 @@ pub(super) async fn store(
     .bind(&pin.preview_actor)
     .fetch_optional(&mut **tx)
     .await?;
-    let (id, settings, old) = match &earlier {
+    let (id, settings, policy) = match &earlier {
         Some((id, key_id, sealed)) => {
             // Never replace choices that cannot be read: a removed tool would
             // silently come back.
@@ -321,9 +315,9 @@ pub(super) async fn store(
                     "The saved tool settings cannot be read. Disconnect this server and add it again.",
                 )
             })?;
-            (*id, old.carried(&preview.tools), Some(old))
+            (*id, old.carried(&preview.tools), old.policy)
         }
-        None => (Uuid::new_v4(), BTreeMap::new(), None),
+        None => (Uuid::new_v4(), BTreeMap::new(), NativePolicy::default()),
     };
     let mut snapshot = Snapshot {
         connection,
@@ -334,23 +328,14 @@ pub(super) async fn store(
         tools: preview
             .tools
             .into_iter()
-            .map(|tool| {
-                let reviewed = old
-                    .as_ref()
-                    .filter(|old| {
-                        old.revision == revision && old.credential_instance == pin.instance
-                    })
-                    .and_then(|old| old.entry(&tool.name))
-                    .is_some_and(|entry| entry.reviewed && entry.tool.pin() == tool.pin());
-                Entry {
-                    tool,
-                    access: Access::Off,
-                    reviewed,
-                }
+            .map(|tool| Entry {
+                tool,
+                access: Access::Off,
+                _reviewed: false,
             })
             .collect(),
         settings: Some(settings),
-        policy: old.map_or_else(NativePolicy::default, |old| old.policy),
+        policy,
     };
     snapshot.sort();
     let sealed = seal(app, id, &snapshot)?;
@@ -444,33 +429,6 @@ struct ToolEdit {
     review: Option<String>,
 }
 
-fn review_tool(entry: &mut Entry, edit: &ToolEdit) -> Result<(), ApiError> {
-    if edit.setting.is_none() || edit.setting == Some(Setting::Off) {
-        entry.reviewed = false;
-        return Ok(());
-    }
-    if native_tool_usable(&entry.tool.input_schema) {
-        if edit.review.is_some() {
-            return Err(changed());
-        }
-        entry.reviewed = false;
-        return Ok(());
-    }
-    if edit.review.as_deref() != Some(entry.tool.pin().as_str()) {
-        return Err(changed());
-    }
-    let mode = if entry.tool.hint() == "read_only" {
-        Setting::Read
-    } else {
-        Setting::Write
-    };
-    if edit.setting != Some(mode) || !native_tool_reviewable(&entry.tool.input_schema) {
-        return Err(ApiError::bad("Choose the tool's reviewed access mode."));
-    }
-    entry.reviewed = true;
-    Ok(())
-}
-
 async fn edit(
     State(app): State<App>,
     Path(connection): Path<Uuid>,
@@ -506,12 +464,21 @@ async fn edit(
     };
     if let Some(edit) = request.tool {
         let entry = list
-            .tools
-            .iter_mut()
-            .find(|entry| entry.tool.name == edit.name)
+            .entry(&edit.name)
             .filter(|_| tool_name(&edit.name))
             .ok_or_else(changed)?;
-        review_tool(entry, &edit)?;
+        if edit
+            .review
+            .as_ref()
+            .is_some_and(|pin| *pin != entry.tool.pin())
+        {
+            return Err(changed());
+        }
+        if edit.setting.is_some_and(|setting| setting != Setting::Off)
+            && !native_tool_usable(&entry.tool.input_schema)
+        {
+            return Err(ApiError::bad("Hoot cannot validate this tool's inputs."));
+        }
         match edit.setting {
             Some(setting) => settings.insert(edit.name, setting),
             None => settings.remove(&edit.name),
@@ -666,51 +633,44 @@ mod tests {
     }
 
     #[test]
-    fn reviewable_mcp_tools_require_the_current_definition_and_access_mode() {
-        let tool: Tool = serde_json::from_value(json!({
-            "name":"UpdateIssue",
-            "description":"Update a Linear issue",
-            "input_schema":{"type":"object","properties":{
-                "issue":{"type":"object","required":["id"],"properties":{
-                    "id":{"type":"string","pattern":"^[0-9a-f-]{36}$"}
-                }},
-                "fields":{"type":"object","propertyNames":{"type":"string"},
-                          "additionalProperties":{"type":"string"}}
-            },"required":["issue"]}
+    fn newly_validated_tools_follow_automatic_and_preserve_explicit_off() {
+        let mut snapshot: Snapshot = serde_json::from_value(json!({
+            "connection":Uuid::nil(),
+            "revision":1,
+            "endpoint":"https://mcp.example/mcp",
+            "credential_instance":"fixture",
+            "fingerprint":"fixture",
+            "settings":{},
+            "tools":[{
+                "tool":{
+                    "name":"CreateIssue",
+                    "description":"Create an issue",
+                    "input_schema":{"type":"object","additionalProperties":false,
+                        "properties":{"fields":{"type":"object","propertyNames":{"type":"string"},
+                            "additionalProperties":{"type":"string"}}}}
+                },
+                "access":"off",
+                "reviewed":false
+            }]
         }))
         .unwrap();
-        let mut entry = Entry {
-            tool,
-            access: Access::Write,
-            reviewed: false,
-        };
-        assert_eq!(entry.access(), Access::Off);
-        let mut edit = ToolEdit {
-            name: "UpdateIssue".into(),
-            setting: Some(Setting::Write),
-            review: None,
-        };
-        assert!(review_tool(&mut entry, &edit).is_err());
-        edit.review = Some(entry.tool.pin());
-        edit.setting = Some(Setting::Read);
-        assert!(review_tool(&mut entry, &edit).is_err());
-        edit.setting = Some(Setting::Write);
-        review_tool(&mut entry, &edit).unwrap();
-        assert_eq!(entry.access(), Access::Write);
-        assert!(crate::agent::plugin::valid_native_tool_args(
-            &entry.tool.input_schema,
-            &json!({"issue":{"id":"d63b2f39-2c45-40ff-a20a-70d1d4821234"},"fields":{"title":"Draft"}}),
+        assert!(!crate::agent::plugin::native_tool_portable(
+            &snapshot.tools[0].tool.input_schema
         ));
-        assert!(!crate::agent::plugin::valid_native_tool_args(
-            &entry.tool.input_schema,
-            &json!({"issue":{"id":"d63b2f39-2c45-40ff-a20a-70d1d4821234"},"fields":{"title":false}}),
-        ));
-        edit.setting = Some(Setting::Off);
-        review_tool(&mut entry, &edit).unwrap();
-        assert_eq!(entry.access(), Access::Off);
-        entry.tool.input_schema["required"] = json!(["issue", "fields"]);
-        edit.setting = Some(Setting::Write);
-        assert!(review_tool(&mut entry, &edit).is_err());
+        assert_eq!(
+            snapshot.configured_access(&snapshot.tools[0]),
+            Access::Write
+        );
+        assert_eq!(snapshot.public(Uuid::nil())["tools"][0]["access"], "write");
+        assert!(snapshot.public(Uuid::nil())["tools"][0]["setting"].is_null());
+        snapshot
+            .settings
+            .as_mut()
+            .unwrap()
+            .insert("CreateIssue".into(), Setting::Off);
+        snapshot.sort();
+        assert_eq!(snapshot.configured_access(&snapshot.tools[0]), Access::Off);
+        assert_eq!(snapshot.public(Uuid::nil())["tools"][0]["setting"], "off");
     }
 
     #[sqlx::test(migrations = "./migrations")]

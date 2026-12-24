@@ -48,7 +48,6 @@ async function dashboard(
   let policy: object = { tools: {} };
   let shared = false;
   const unusable: string[] = [];
-  const reviews: Record<string, string> = {};
   const toolList = () =>
     listed
       ? {
@@ -65,11 +64,8 @@ async function dashboard(
           ].map((tool) => ({
             ...tool,
             usable: !unusable.includes(tool.name),
-            review: reviews[tool.name] ?? null,
             setting: settings[tool.name] ?? null,
-            access:
-              settings[tool.name] ??
-              (reviews[tool.name] ? "off" : tool.hint === "read_only" ? "read" : "write"),
+            access: settings[tool.name] ?? (tool.hint === "read_only" ? "read" : "write"),
           })),
         }
       : null;
@@ -320,7 +316,6 @@ async function dashboard(
     errors,
     writes,
     unusable,
-    reviews,
     setDiscovery: (outcome: typeof discoveryResult) => {
       discoveryResult = outcome;
     },
@@ -946,27 +941,6 @@ test("a tool Hoot cannot use says so and has no setting", async ({ page }) => {
     tools.getByText("Unavailable · Hoot can’t validate this tool’s inputs"),
   ).toBeVisible();
   await expect(tools.getByLabel("Use of lookup_page")).toHaveCount(0);
-  await expect(tools.getByText("1 read · 0 write · 1 off")).toBeVisible();
-  expect(log.errors).toEqual([]);
-});
-
-test("a tool with a reviewable schema starts off and an admin can enable it", async ({ page }) => {
-  const log = await dashboard(page, true, false, {});
-  const review = "f".repeat(64);
-  log.reviews.lookup_page = review;
-  const row = await saveForReview(page);
-  const tools = row.getByRole("region", { name: "Tools", exact: true });
-  const select = tools.getByLabel("Use of lookup_page");
-  await expect(select).toHaveValue("off");
-  await expect(tools.getByText("1 read · 0 write · 1 off")).toBeVisible();
-  await select.selectOption("write");
-  await expect(select).toHaveValue("write");
-  await expect(tools.getByText("1 read · 1 write")).toBeVisible();
-  expect(log.writes.at(-1)).toEqual({
-    path: `${path}/${id}/tools`,
-    body: { id: approvalId, tool: { name: "lookup_page", setting: "write", review } },
-  });
-  await select.selectOption("off");
   await expect(tools.getByText("1 read · 0 write · 1 off")).toBeVisible();
   expect(log.errors).toEqual([]);
 });

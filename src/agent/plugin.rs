@@ -1534,11 +1534,11 @@ fn simplify(spec: &mut serde_json::Map<String, Value>, depth: usize, routing: bo
 
 /// Whether Hoot can offer a hosted tool with this input schema.
 pub(crate) fn native_tool_usable(schema: &Value) -> bool {
-    native_input::NativeInput::portable(schema).is_some()
+    native_input::NativeInput::compile(schema).is_some()
 }
 
-pub(crate) fn native_tool_reviewable(schema: &Value) -> bool {
-    native_input::NativeInput::reviewed(schema).is_some()
+pub(crate) fn native_tool_portable(schema: &Value) -> bool {
+    native_input::NativeInput::portable(schema).is_some()
 }
 
 pub(crate) fn valid_native_tool_args(schema: &Value, args: &Value) -> bool {

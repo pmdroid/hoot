@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) enum NativeInput {
     Portable(schema::Shape),
-    Reviewed(Box<jsonschema::Validator>),
+    Standard(Box<jsonschema::Validator>),
 }
 
 impl NativeInput {
@@ -14,7 +14,7 @@ impl NativeInput {
         Some((parameters, Self::Portable(shape)))
     }
 
-    pub(super) fn reviewed(raw: &Value) -> Option<(Value, Self)> {
+    pub(super) fn standard(raw: &Value) -> Option<(Value, Self)> {
         if raw["type"] != "object"
             || !raw["properties"].is_object()
             || raw
@@ -37,17 +37,17 @@ impl NativeInput {
             .build(&parameters)
             .ok()?;
         parameters.as_object_mut()?.remove("$schema");
-        Some((parameters, Self::Reviewed(Box::new(validator))))
+        Some((parameters, Self::Standard(Box::new(validator))))
     }
 
     pub(super) fn compile(raw: &Value) -> Option<(Value, Self)> {
-        Self::portable(raw).or_else(|| Self::reviewed(raw))
+        Self::portable(raw).or_else(|| Self::standard(raw))
     }
 
     pub(super) fn check(&self, value: &Value) -> bool {
         match self {
             Self::Portable(shape) => shape.check(value),
-            Self::Reviewed(validator) => {
+            Self::Standard(validator) => {
                 value.is_object()
                     && bounded_input(value, 0, &mut 2048)
                     && serde_json::to_vec(value).is_ok_and(|args| args.len() <= 16 * 1024)
@@ -224,7 +224,7 @@ fn same_input_refs<'a>(
 }
 
 #[test]
-fn reviewed_native_schema_validates_recursive_local_maps_and_rejects_external_refs() {
+fn standard_native_schema_validates_recursive_local_maps_and_rejects_external_refs() {
     use serde_json::json;
     let raw = json!({
         "$schema":"https://json-schema.org/draft/2020-12/schema",
@@ -234,19 +234,19 @@ fn reviewed_native_schema_validates_recursive_local_maps_and_rejects_external_re
             "additionalProperties":{"anyOf":[{"type":"boolean"},{"$ref":"#/$defs/Selection"}]}
         }}
     });
-    let (_, validator) = NativeInput::reviewed(&raw).unwrap();
+    let (_, validator) = NativeInput::standard(&raw).unwrap();
     assert!(validator.check(&json!({"select":{"issues":{"id":true}}})));
     assert!(!validator.check(&json!({"select":{"issues":{"id":3}}})));
     assert!(!validator.check(&json!({"other":true})));
     let mut external = raw.clone();
     external["properties"]["select"]["$ref"] = json!("https://schema.example/selection");
-    assert!(NativeInput::reviewed(&external).is_none());
+    assert!(NativeInput::standard(&external).is_none());
     let mut branching = raw.clone();
     branching["$defs"]["Selection"]["additionalProperties"] =
         json!({"allOf":[{"$ref":"#/$defs/Selection"},{"$ref":"#/$defs/Selection"}]});
-    assert!(NativeInput::reviewed(&branching).is_none());
+    assert!(NativeInput::standard(&branching).is_none());
     let mut cycle = raw;
     cycle["$defs"]["Selection"] =
         json!({"anyOf":[{"$ref":"#/$defs/Selection"},{"type":"boolean"}]});
-    assert!(NativeInput::reviewed(&cycle).is_none());
+    assert!(NativeInput::standard(&cycle).is_none());
 }

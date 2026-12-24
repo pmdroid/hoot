@@ -454,7 +454,9 @@ async fn serve_notes(
                                 {"name":NOTE,"description":note,
                                  "inputSchema":{"type":"object","properties":{
                                     "title":{"type":"string","minLength":1,"maxLength":80},
-                                    "team":{"type":"string"}},
+                                    "team":{"type":"string"},
+                                    "labels":{"type":"object","propertyNames":{"type":"string"},
+                                        "additionalProperties":{"type":"string"}}},
                                    "required":["title","team"],"additionalProperties":false}},
                             ]);
                             match mode.load(Ordering::SeqCst) {
