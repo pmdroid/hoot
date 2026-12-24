@@ -292,9 +292,6 @@ pub(crate) async fn stage_run(
             .as_str()
             .context("proposal summary")?
             .to_owned(),
-        // The exact lines the approval would change, opened from the sealed draft.
-        Action::Memory(_) => crate::notes::draft::card_text(app, j, &target)
-            .map_err(|_| anyhow::anyhow!("invalid memory draft"))?,
         _ => anyhow::bail!("invalid proposal"),
     };
     // Keep instruction text out of the plaintext proposal row. The target
@@ -556,8 +553,6 @@ pub(crate) enum Outcome {
         at: chrono::DateTime<chrono::Utc>,
     },
     Configured,
-    /// An approved change to the channel's MEMORY.md was saved.
-    Remembered,
     BehaviorConfigured {
         summary: String,
     },
@@ -577,7 +572,6 @@ pub(crate) fn remembered(action: &Value, outcome: &Outcome, actor: &str) -> Opti
         Action::Plugin(call) => (call.tool, call.args["title"].as_str().map(str::to_owned)),
         Action::Native(call) => (call.tool, call.args["title"].as_str().map(str::to_owned)),
         Action::Handoff(call) => ("linear_delegate_to_paws".into(), Some(call.title)),
-        Action::Memory(_) => ("change to MEMORY.md".into(), None),
         Action::Schedule(_) => ("scheduled follow-up".into(), None),
         _ => return None,
     };
@@ -599,7 +593,7 @@ pub(crate) fn remembered(action: &Value, outcome: &Outcome, actor: &str) -> Opti
             }
             text
         }
-        Outcome::Started | Outcome::Remembered => format!("{actor} approved {what} and it ran."),
+        Outcome::Started => format!("{actor} approved {what} and it ran."),
         Outcome::Scheduled { at } => format!("{actor} approved {what} for {}.", at.to_rfc3339()),
         Outcome::Cancelled => format!("{actor} cancelled {what}. It did not run."),
         Outcome::Failed => format!("{actor} approved {what}, but it failed."),
@@ -768,15 +762,6 @@ async fn apply_inner(
                 Outcome::Changed
             },
         );
-    }
-    // Saved only for the requester's own confirmation and only while the
-    // document is still at the revision the card was made from.
-    if let Action::Memory(_) = &a {
-        return Ok(match crate::notes::draft::confirm(app, j, target).await {
-            Ok(_) => Outcome::Remembered,
-            Err(crate::notes::Error::Storage) => Outcome::Failed,
-            Err(_) => Outcome::Changed,
-        });
     }
     if let Action::Native(call) = &a {
         return Ok(native_apply(app, j, id, call, p, deadline).await);

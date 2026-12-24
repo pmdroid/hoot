@@ -29,7 +29,7 @@ type MemoryChange = {
 type MemoryChanges = { channel: string; changes: MemoryChange[] };
 const sources: Record<string, string> = {
   dashboard: "Saved in the dashboard by",
-  approved_draft: "Drafted by Hoot, approved in Slack by",
+  slack: "Saved by Hoot, asked in Slack by",
 };
 const kinds: Record<string, string> = { replace: "Replaced", append: "Added to", edit: "Edited" };
 

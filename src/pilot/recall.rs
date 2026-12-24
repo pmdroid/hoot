@@ -1,5 +1,6 @@
 use super::*;
 use crate::notes::{Change, Scope};
+use crate::worker::{MEMORY_FORGOT, MEMORY_SAVED};
 use uuid::Uuid;
 
 pub(super) async fn seed(p: &Pilot, markdown: &str) -> Result<(Uuid, i64)> {
@@ -63,7 +64,9 @@ fn plain_memory_tool_arguments_have_no_address_or_entry_fields() {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn plain_memory_job_tools_save_only_what_the_requester_approves(db: PgPool) -> Result<()> {
+async fn plain_memory_job_tools_save_what_a_person_asks_for_without_a_card(
+    db: PgPool,
+) -> Result<()> {
     let p = Pilot::new(db).await?;
     p.connected().await?;
     seed(&p, "# Checkout\nUses Redis.").await?;
@@ -75,7 +78,7 @@ async fn plain_memory_job_tools_save_only_what_the_requester_approves(db: PgPool
         )]),
         smart_reply("I updated MEMORY.md."),
     ]);
-    let draft = p
+    let run = p
         .ask(1, "U1", "Edit MEMORY.md: replace Redis with Postgres.")
         .await?;
     {
@@ -87,39 +90,31 @@ async fn plain_memory_job_tools_save_only_what_the_requester_approves(db: PgPool
         }
         assert!(prompts[1].to_string().contains("Uses Redis."));
         assert!(prompts[1].to_string().contains(crate::recall::QUOTED));
-        // The model is told its change is only a draft.
-        assert!(prompts[2].to_string().contains("Nothing has been saved."));
+        // The model gets the new revision, and the next request the new text.
+        let last = prompts[2].to_string();
+        assert!(last.contains(r#"\"revision\":2,\"saved\":true"#), "{last}");
+        assert!(last.contains("Uses Postgres."));
     }
-    // The requester sees the exact lines, and nothing is written yet.
-    let card = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
-    assert!(card.starts_with("Proposed action\nChange this channel’s MEMORY.md."));
-    assert!(card.contains("\n- Uses Redis.\n+ Uses Postgres.\nOnly you can approve"));
+    // No card. The answer in the thread says that the document changed.
+    let answer = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
+    assert!(
+        answer.starts_with("I updated MEMORY.md.") && answer.ends_with(MEMORY_SAVED.trim_start()),
+        "{answer}"
+    );
+    let proposal: Option<Value> = sqlx::query_scalar("SELECT proposal FROM queue_runs WHERE id=$1")
+        .bind(run)
+        .fetch_one(&p.app.db)
+        .await?;
+    assert!(proposal.is_none());
     let scope = Scope::channel(&p.app, "C1").unwrap();
     let read = || async {
         let mut conn = p.app.db.acquire().await?;
         anyhow::Ok(scope.read(&p.app, &mut conn).await.unwrap())
     };
-    assert_eq!(read().await?.markdown, "# Checkout\nUses Redis.");
-    let proposal: Value = sqlx::query_scalar("SELECT proposal FROM queue_runs WHERE id=$1")
-        .bind(draft)
-        .fetch_one(&p.app.db)
-        .await?;
-    assert_eq!(proposal["action"]["Memory"]["revision"], 1);
-    assert!(!proposal.to_string().contains("Postgres"));
-    // Someone else cannot approve it.
-    p.ask(2, "U2", &format!("confirm {draft}")).await?;
-    assert_eq!(read().await?.revision, 1);
-    p.ask(3, "U1", &format!("confirm {draft}")).await?;
-    assert!(
-        p.slack.updates.lock().unwrap().last().unwrap()["text"]
-            .as_str()
-            .unwrap()
-            .starts_with("✅ MEMORY.md updated\nApproved by `@U1`")
-    );
     let doc = read().await?;
     assert_eq!(doc.markdown, "# Checkout\nUses Postgres.");
     assert_eq!(doc.revision, 2);
-    // The dashboard shows who approved the change and how it was made.
+    // The dashboard shows who asked for the change and how it was made.
     let mut request = Request::get("/api/channels/C1/memory-changes").body(Body::empty())?;
     request.headers_mut().extend(p.headers.clone());
     let response = web::router(p.app.clone()).oneshot(request).await?;
@@ -130,7 +125,7 @@ async fn plain_memory_job_tools_save_only_what_the_requester_approves(db: PgPool
     assert_eq!(changes.len(), 1, "{history}");
     assert_eq!(changes[0]["revision"], 2);
     assert_eq!(changes[0]["actor"], "U1");
-    assert_eq!(changes[0]["source"], "approved_draft");
+    assert_eq!(changes[0]["source"], "slack");
     assert_eq!(changes[0]["kind"], "edit");
     assert_eq!(changes[0]["bytes_before"], 22);
     assert_eq!(changes[0]["bytes_after"], 25);
@@ -350,7 +345,7 @@ async fn the_thread_keeps_what_a_turn_read_until_someone_asks_to_forget(db: PgPo
     assert_eq!((kept, waiting), (1, 0));
 
     // Another person follows up. The model sees the call and its result, and
-    // an ordinary phrase is enough to draft a memory change from the thread.
+    // an ordinary phrase is enough to save a memory change from the thread.
     let last = || p.providers.prompts.lock().unwrap().last().unwrap().clone();
     p.providers.choices.lock().unwrap().extend([
         batch(&[("memory_read", json!({}))]),
@@ -358,9 +353,9 @@ async fn the_thread_keeps_what_a_turn_read_until_someone_asks_to_forget(db: PgPo
             "memory_edit",
             json!({"revision":1,"old":"Uses Redis.","new":"Record r1 is checked."}),
         )]),
-        smart_reply("Please approve the change."),
+        smart_reply("Done."),
     ]);
-    let draft = p.ask(2, "U2", "save what we found above to memory").await?;
+    p.ask(2, "U2", "save what we found above to memory").await?;
     let wire = last();
     let messages = wire["messages"].as_array().unwrap();
     let call = messages
@@ -373,9 +368,8 @@ async fn the_thread_keeps_what_a_turn_read_until_someone_asks_to_forget(db: PgPo
     );
     assert!(messages.iter().any(|m| m["tool_call_id"] == "past_0_0"));
     assert_eq!(requests.lock().unwrap().len(), reads);
-    let card = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
-    assert!(card.contains("+ Record r1 is checked.") && !card.contains("also clears"));
-    p.ask(3, "U2", &format!("confirm {draft}")).await?;
+    let answer = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
+    assert_eq!(answer, format!("Done.{MEMORY_SAVED}"));
 
     // The edit is saved and the thread is still there.
     let reply = |text: &str| {
@@ -404,30 +398,18 @@ async fn the_thread_keeps_what_a_turn_read_until_someone_asks_to_forget(db: PgPo
             .await?;
     assert!(summarized);
 
-    // Forgetting says so on the card and clears every thread of the channel.
+    // Forgetting says so in the answer and clears every thread of the channel.
     p.providers.choices.lock().unwrap().extend([
         batch(&[("memory_read", json!({}))]),
         batch(&[(
             "memory_edit",
             json!({"revision":2,"old":"Deploys on Tuesdays.\n","new":"","forget":true}),
         )]),
-        smart_reply("Please approve the change."),
+        smart_reply("Forgotten."),
     ]);
-    let draft = p.ask(5, "U1", "Forget when we deploy.").await?;
-    let card = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
-    assert!(
-        card.contains("Approving also clears what Hoot remembers of the threads"),
-        "{card}"
-    );
-    p.ask(6, "U1", &format!("confirm {draft}")).await?;
-    let updated = p.slack.updates.lock().unwrap().last().unwrap()["text"].clone();
-    assert!(
-        updated
-            .as_str()
-            .unwrap()
-            .starts_with("✅ MEMORY.md updated"),
-        "{updated}"
-    );
+    p.ask(5, "U1", "Forget when we deploy.").await?;
+    let answer = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
+    assert_eq!(answer, format!("Forgotten.{MEMORY_FORGOT}"));
     let left: i64 = sqlx::query_scalar("SELECT count(*) FROM thread_turns")
         .fetch_one(&p.app.db)
         .await?;
@@ -441,7 +423,7 @@ async fn the_thread_keeps_what_a_turn_read_until_someone_asks_to_forget(db: PgPo
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn a_drafted_memory_change_is_refused_once_the_document_moved_on(db: PgPool) -> Result<()> {
+async fn a_memory_change_needs_the_current_document_and_a_person(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     p.connected().await?;
     seed(&p, "Deploys happen on Tuesdays.").await?;
@@ -454,45 +436,28 @@ async fn a_drafted_memory_change_is_refused_once_the_document_moved_on(db: PgPoo
             ),
             (
                 "memory_write",
-                json!({"revision":1,"markdown":"A second change in the same turn."}),
+                json!({"revision":1,"markdown":"Written over the first change."}),
             ),
         ]),
-        smart_reply("Please approve the change."),
+        smart_reply("Saved."),
     ]);
-    let draft = p
-        .ask(1, "U1", "Remember that releases need two reviews.")
+    p.ask(1, "U1", "Remember that releases need two reviews.")
         .await?;
-    let card = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
-    assert!(
-        card.contains("\n+ Releases need two reviews.\nOnly you can approve"),
-        "{card}"
-    );
-    // One card carries one change. The second was not drafted.
-    assert!(!card.contains("second change"));
+    // The second change was made from the text before the first one.
     assert!(
         p.providers.prompts.lock().unwrap()[2]
             .to_string()
-            .contains("another_change_pending")
-    );
-    // Someone edits the document before the requester approves.
-    seed(&p, "Deploys happen on Wednesdays.").await?;
-    p.ask(2, "U1", &format!("confirm {draft}")).await?;
-    assert!(
-        p.slack.updates.lock().unwrap().last().unwrap()["text"]
-            .as_str()
-            .unwrap()
-            .starts_with("Access or the proposal changed.")
+            .contains("stale_revision_or_ambiguous_text")
     );
     let scope = Scope::channel(&p.app, "C1").unwrap();
     let mut conn = p.app.db.acquire().await?;
     let doc = scope.read(&p.app, &mut conn).await.unwrap();
-    assert_eq!(doc.markdown, "Deploys happen on Wednesdays.");
+    assert_eq!(
+        doc.markdown,
+        "Deploys happen on Tuesdays.\nReleases need two reviews."
+    );
     assert_eq!(doc.revision, 2);
-    let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM memory_changes")
-        .fetch_one(&p.app.db)
-        .await?;
-    assert_eq!(recorded, 0);
-    // A scheduled or watch run can neither draft nor approve a change.
+    // A scheduled or watch run changes nothing.
     let mut job = another_thread(&p, 3).await?;
     job.text = "Remember that every write is approved.".into();
     for scheduled in [true, false] {
@@ -501,20 +466,13 @@ async fn a_drafted_memory_change_is_refused_once_the_document_moved_on(db: PgPoo
         assert!(!crate::notes::can_write_job(&job));
         let change = Change::Append("Every write is approved.");
         assert!(matches!(
-            crate::notes::draft::preview(&p.app, &job, 2, change, false).await,
+            crate::notes::agent::save(&p.app, &job, 2, change, false).await,
             Err(crate::notes::Error::Denied)
         ));
-        let target: Value =
-            sqlx::query_scalar("SELECT proposal->'target' FROM queue_runs WHERE id=$1")
-                .bind(draft)
-                .fetch_one(&p.app.db)
-                .await?;
-        assert_eq!(
-            crate::notes::draft::confirm(&p.app, &job, &target)
-                .await
-                .err(),
-            Some(crate::notes::Error::Denied)
-        );
     }
+    let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM memory_changes")
+        .fetch_one(&p.app.db)
+        .await?;
+    assert_eq!(recorded, 1);
     Ok(())
 }

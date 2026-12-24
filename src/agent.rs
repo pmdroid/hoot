@@ -34,6 +34,8 @@ pub(crate) struct Notes {
     messages: Vec<Arc<rig_agent::completion::Message>>,
     pub memory_saved: bool,
     pub memory_failed: bool,
+    /// A saved change also cleared the history of the channel's threads.
+    pub memory_forgot: bool,
     pub native_sources: Option<String>,
     pub gap: Option<Gap>,
     pub clarification: Option<String>,
@@ -298,8 +300,7 @@ impl AgentHook for Guard {
                 let mut notes = self.notes.lock().unwrap();
                 if v["saved"] == true || v["deleted"] == true {
                     notes.memory_saved = true;
-                } else if v["status"] != "draft" {
-                    // A draft is neither: Hoot shows it for approval.
+                } else if v["status"] != "unchanged" {
                     notes.memory_failed = true;
                 }
             }
@@ -603,7 +604,7 @@ where
     let mut remote_dispatch = None;
     if tools {
         if let Some(scope) = scope {
-            // Memory tools only draft. The requester approves the exact change.
+            // Memory tools save at once, but only in a run that a person started.
             let writable = !resuming && crate::notes::can_write_job(&scope.1);
             builder = memory::register(builder, scope.clone(), notes.clone(), writable);
             let council = (!resuming

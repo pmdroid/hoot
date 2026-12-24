@@ -1552,8 +1552,7 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
         );
         prompts.len()
     };
-    // A note that mentions an agent link is only text. It starts no agent and
-    // waits for approval like any other memory change.
+    // A note that mentions an agent link is only text. It starts no agent.
     p.providers.choices.lock().unwrap().extend([
         batch(&[("memory_read", json!({}))]),
         batch(&[(
@@ -1562,33 +1561,13 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
         )]),
         smart_reply("Saved to MEMORY.md."),
     ]);
-    let draft = p
-        .ask(
-            4,
-            "U2",
-            "remember this url works <https://cursor.com/agents/bc-123>",
-        )
-        .await?;
+    p.ask(
+        4,
+        "U2",
+        "remember this url works <https://cursor.com/agents/bc-123>",
+    )
+    .await?;
     assert_eq!(starts.load(Ordering::SeqCst), 1);
-    // The change waits for approval like any other memory change.
-    assert!(
-        p.slack
-            .sent
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .3
-            .starts_with("Proposed action\nChange this channel’s MEMORY.md.")
-    );
-    p.ask(5, "U2", &format!("confirm {draft}")).await?;
-    assert_eq!(starts.load(Ordering::SeqCst), 1);
-    assert!(
-        p.slack.updates.lock().unwrap().last().unwrap()["text"]
-            .as_str()
-            .unwrap()
-            .starts_with("✅ MEMORY.md updated")
-    );
     let scope = crate::notes::Scope::channel(&p.app, "C1").unwrap();
     let mut conn = p.app.db.acquire().await?;
     let doc = scope.read(&p.app, &mut conn).await.unwrap();

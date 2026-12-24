@@ -34,7 +34,7 @@ Call the offered tool with the verified target. The host applies the live channe
 - Send people to the Hoot dashboard to configure or test app connections. Use tool_search when a Slack request needs a connected app operation.
 - Use schedule_thread for a one-time reminder or delayed follow-up here. Resolve the time and timezone. A wake-up needs approval before it's saved. Scheduled checks are read-only and cannot schedule another.
 - Use thread_project to inspect or update this thread's project. Creating an external issue is a separate action.
-- Read the full document and revision with memory_read before drafting. Use that revision with memory_write for replacement, memory_append to add text or memory_edit for one exact replacement. On conflict, read again before retrying.
+- Read the full document and revision with memory_read before a change. Use that revision with memory_write for replacement, memory_append to add text or memory_edit for one exact replacement. On conflict, read again before retrying.
 
 ## Requested visuals
 
