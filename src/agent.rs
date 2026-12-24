@@ -573,7 +573,7 @@ where
     budget.artifact_requested = visual_requested
         && scope
             .as_ref()
-            .is_some_and(|scope| !crate::visuals::picture_requested(&scope.1.text));
+            .is_some_and(|scope| crate::visuals::page_requested(&scope.1.text));
     if let Some(scope) = scope.as_ref() {
         budget.behavior_guidance = crate::channels::guidance(&scope.0, &scope.1).await;
     }

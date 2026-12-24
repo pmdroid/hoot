@@ -517,13 +517,13 @@ async fn investigate_with_context(
             }
             // A page mock is not delivered unless the host actually rendered it.
             // This also covers exhausted or tool-disabled model recovery.
-            if mock_requested {
+            if mock_requested
+                && (notes.page.is_some() || crate::artifacts::has_markup(&answer.text))
+            {
                 return Ok(Read::incomplete(crate::visuals::MOCK_NOT_RENDERED.into()));
             }
             // Generated markup never reaches Slack, even if the model pasted it.
-            if (notes.page.is_some() || crate::visuals::requested(&job.text))
-                && crate::artifacts::has_markup(&answer.text)
-            {
+            if notes.page.is_some() && crate::artifacts::has_markup(&answer.text) {
                 return Ok(Read::notice(crate::visuals::NO_MARKUP.into()));
             }
             let Ok(mut text) = response(
@@ -534,15 +534,8 @@ async fn investigate_with_context(
             ) else {
                 return Ok(explain(job, Gap::Incomplete, None));
             };
-            let claimed = crate::notes::claim(&text)
-                || (notes.memory_failed && !notes.memory_saved && {
-                    let lower = text.to_ascii_lowercase();
-                    ["saved", "stored", "remembered"]
-                        .iter()
-                        .any(|word| lower.contains(word))
-                });
-            if claimed && !notes.memory_saved {
-                text = "I didn’t save anything. This applies only to this thread.".into();
+            if !notes.memory_saved && (notes.memory_failed || crate::notes::claim(&text)) {
+                text.push_str("\n\nHoot didn’t change channel memory in this turn.");
             }
             // Everyone in the thread sees a change to the shared document.
             if notes.memory_saved {

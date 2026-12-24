@@ -55,14 +55,17 @@ async fn a_written_file_is_posted_once_with_the_answer_and_then_forgotten(
             json!({"name":"tickets.csv","content":content}),
         )])
     };
-    p.providers
-        .choices
-        .lock()
-        .unwrap()
-        .extend([write("id\nENG-1\n"), smart_reply("Here are the tickets.")]);
+    p.providers.choices.lock().unwrap().extend([
+        write("id\nENG-1\n"),
+        smart_reply("I saved the CSV as tickets.csv."),
+    ]);
     p.slack.retry_share.store(true, Ordering::Relaxed);
     let run = p.ask(1, "U1", "Send me the tickets as a CSV").await?;
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
+    assert_eq!(
+        p.slack.sent.lock().unwrap()[0].3,
+        "I saved the CSV as tickets.csv."
+    );
     {
         let shared = p.slack.shared.lock().unwrap();
         assert_eq!(shared.len(), 1);

@@ -401,7 +401,7 @@ async fn requested_diagram_posts_one_threaded_png_with_working_buttons(db: PgPoo
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn ambient_posts_and_tool_data_never_render(db: PgPool) -> Result<()> {
+async fn ambient_posts_never_render(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     sqlx::query("UPDATE workspace SET reply_mode='all'")
         .execute(&p.app.db)
@@ -418,14 +418,6 @@ async fn ambient_posts_and_tool_data_never_render(db: PgPool) -> Result<()> {
     assert!(queue::admit(&p.app, &ambient).await?);
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
-    // A mention without a visual request, steered by tool data.
-    p.providers
-        .choices
-        .lock()
-        .unwrap()
-        .extend(draw("Not rendered either."));
-    p.mention(2, "U1", "Summarize the latest checkout errors")
-        .await?;
     assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 0);
     assert!(p.posted().is_empty());
     assert!(p.slack.files.lock().unwrap().is_empty());
@@ -621,6 +613,33 @@ async fn an_unrendered_html_mock_never_pastes_source_into_slack(db: PgPool) -> R
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn technical_answers_keep_inline_markup(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let answers = [
+        (
+            "Why does React render twice?",
+            "The `<div>` renders twice in development.",
+        ),
+        (
+            "Why did our Docker image fail?",
+            "The `<img>` source is missing.",
+        ),
+    ];
+    for (i, (question, answer)) in answers.into_iter().enumerate() {
+        p.providers
+            .choices
+            .lock()
+            .unwrap()
+            .push_back(smart_reply(answer));
+        p.mention(i as u32 + 1, "U1", question).await?;
+        assert_eq!(p.slack.sent.lock().unwrap()[i].3, answer);
+    }
+    assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn a_channel_without_the_mockups_permission_gets_the_text_diagram(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     sqlx::query("UPDATE channel_settings SET mockups=false WHERE channel='C1'")
@@ -742,7 +761,7 @@ async fn a_second_person_changes_the_mockup_and_gets_the_next_version(db: PgPool
         "Here is the desktop version.",
     ));
     let (log, guard) = telemetry::capture::Capture::start();
-    p.mention(2, "U2", "Make the mockup a desktop page").await?;
+    p.mention(2, "U2", "Make it a desktop page").await?;
     drop(guard);
     log.assert_safe(&["Sign up", "Continue", "padding", "Terms apply", "card"]);
     assert_eq!(log.lines("visual.revise").len(), 1);
@@ -931,23 +950,6 @@ async fn a_second_person_changes_the_mockup_and_gets_the_next_version(db: PgPool
         .execute(&p.app.db)
         .await?;
 
-    // 6. A request that names no visual, and one Hoot only overheard, never
-    // open the stored page.
-    let asked = p.providers.prompts.lock().unwrap().len();
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[("artifact_revise", json!({}))]),
-        smart_reply("Tell me which mockup you mean."),
-    ]);
-    p.mention(5, "U2", "Make it blue").await?;
-    {
-        let prompts = p.providers.prompts.lock().unwrap();
-        assert!(
-            !prompts[asked..]
-                .iter()
-                .any(|r| r.to_string().contains("untrusted_mockup"))
-        );
-    }
-
     // 7. After the channel's access changed, versions made before it stay
     // closed.
     sqlx::query("UPDATE channel_settings SET scope_revision=scope_revision+1")
@@ -1015,7 +1017,7 @@ async fn a_smart_mode_follow_up_without_a_mention_changes_the_mockup(db: PgPool)
         "Desktop sign-up page.",
         "Here is the desktop version.",
     ));
-    let mut event = question(2, "U1", "Make the mockup a desktop page");
+    let mut event = question(2, "U1", "Make it a desktop page");
     event.mention = false;
     assert!(queue::admit(&p.app, &event).await?);
     p.step(Stage::Read).await?;

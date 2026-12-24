@@ -2114,7 +2114,7 @@ async fn visual_artifact_length_retry_keeps_tools_and_accepts_valid_html_dispatc
         true,
         Arc::default(),
     );
-    budget.artifact_requested = crate::visuals::requested("Build a mockup of the dashboard");
+    budget.artifact_requested = crate::visuals::page_requested("Build a mockup of the dashboard");
     let body = json!({
         "model":"provider/test",
         "messages":[{"role":"system","content":"test"},{"role":"user","content":"Build a mockup of the dashboard"}],
