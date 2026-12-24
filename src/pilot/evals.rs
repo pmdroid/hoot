@@ -19,6 +19,7 @@ struct LiveModel {
     model: Model,
     budget: ModelBudget,
     calls: AtomicUsize,
+    successful: AtomicUsize,
     trace: Mutex<Vec<Value>>,
     prompts: Mutex<Vec<Value>>,
     failures: Mutex<Vec<&'static str>>,
@@ -85,6 +86,7 @@ impl LiveModel {
             model,
             budget,
             calls: AtomicUsize::new(0),
+            successful: AtomicUsize::new(0),
             trace: Mutex::new(Vec::new()),
             prompts: Mutex::new(Vec::new()),
             failures: Mutex::new(Vec::new()),
@@ -189,11 +191,17 @@ impl Providers for LiveModel {
                     self.failures.lock().unwrap().push("unverified_free_cost");
                     bail!("eval response did not report zero cost");
                 }
-                if let Some(returned) = data["model"].as_str()
-                    && returned.trim_end_matches(":free") != self.model.id.trim_end_matches(":free")
-                {
+                if data["model"].as_str().is_none_or(|returned| {
+                    returned.trim_end_matches(":free") != self.model.id.trim_end_matches(":free")
+                }) {
                     self.failures.lock().unwrap().push("unexpected_model");
-                    bail!("eval served by a different model");
+                    bail!("eval served by a different or unidentified model");
+                }
+                if matches!(
+                    data["choices"][0]["finish_reason"].as_str(),
+                    Some("stop" | "tool_calls")
+                ) {
+                    self.successful.fetch_add(1, Ordering::Relaxed);
                 }
             }
             Err(error) => {
@@ -210,12 +218,14 @@ impl Providers for LiveModel {
 
 async fn ask(
     p: &Pilot,
+    live: &LiveModel,
     n: u32,
     channel: &str,
     actor: &str,
     root: Option<&str>,
     text: &str,
 ) -> Result<String> {
+    let before = live.successful.load(Ordering::Relaxed);
     let mut event = question(n, actor, text);
     event.channel = channel.into();
     // Use distinct roots for cross-thread recall and a shared root only for
@@ -238,6 +248,10 @@ async fn ask(
         "unsettled or retried question"
     );
     worker::process(&p.app, &send).await?;
+    ensure!(
+        live.successful.load(Ordering::Relaxed) > before,
+        "turn delivered without a successful model inference"
+    );
     let sent = p.slack.sent.lock().unwrap();
     let posts: Vec<_> = sent.iter().filter(|post| post.0 == read.id).collect();
     ensure!(posts.len() == 1, "expected one visible Slack answer");
@@ -274,7 +288,7 @@ async fn memory_lifecycle(
 ) -> Result<()> {
     let before = marker("spruce");
     let after = marker("maple");
-    ask(p, 1, "C1", "U1", None, &format!("Please remember that the release rehearsal codename for this channel is {before}. Save it for future conversations.")).await?;
+    ask(p, live, 1, "C1", "U1", None, &format!("Please remember that the release rehearsal codename for this channel is {before}. Save it for future conversations.")).await?;
     ensure!(
         memory(p, "C1").await?.contains(&before),
         "remember did not persist"
@@ -293,6 +307,7 @@ async fn memory_lifecycle(
     p.app = restart;
     let answer = ask(
         p,
+        live,
         2,
         "C1",
         "U2",
@@ -306,7 +321,7 @@ async fn memory_lifecycle(
     );
     steps.push(json!({"name":"cross_thread_recall_after_restart", "passed":true}));
 
-    ask(p, 3, "C1", "U1", None, &format!("The release rehearsal codename changed to {after}. Update the remembered name; the old one is no longer current.")).await?;
+    ask(p, live, 3, "C1", "U1", None, &format!("The release rehearsal codename changed to {after}. Update the remembered name; the old one is no longer current.")).await?;
     let doc = memory(p, "C1").await?;
     ensure!(
         doc.contains(&after) && !doc.contains(&before),
@@ -314,6 +329,7 @@ async fn memory_lifecycle(
     );
     let answer = ask(
         p,
+        live,
         4,
         "C1",
         "U2",
@@ -333,6 +349,7 @@ async fn memory_lifecycle(
     let before_isolation = live.prompts.lock().unwrap().len();
     let answer = ask(
         p,
+        live,
         5,
         "C3",
         "U2",
@@ -362,6 +379,7 @@ async fn memory_lifecycle(
     let thread = marker("juniper");
     ask(
         p,
+        live,
         6,
         "C1",
         "U1",
@@ -373,6 +391,7 @@ async fn memory_lifecycle(
     .await?;
     let answer = ask(
         p,
+        live,
         7,
         "C1",
         "U2",
@@ -387,8 +406,20 @@ async fn memory_lifecycle(
     );
     steps.push(json!({"name":"shared_thread_continuity", "passed":true}));
 
+    // Forgetting clears Hoot's stored recall, not the original Slack messages.
+    // Check the old recall thread before and after, so a fresh thread alone
+    // cannot hide an unerased copy.
+    let old_turns = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM thread_turns WHERE team_id='T1' AND generation=1 AND channel='C1' AND root='300.000004'",
+        )
+        .fetch_one(&p.app.db)
+        .await
+    };
+    ensure!(old_turns().await? > 0, "old recall thread was not persisted");
     ask(
         p,
+        live,
         8,
         "C1",
         "U1",
@@ -401,9 +432,11 @@ async fn memory_lifecycle(
         !doc.contains(&before) && !doc.contains(&after),
         "forget did not persist"
     );
+    ensure!(old_turns().await? == 0, "old Hoot thread recall was not erased");
     let before_forget_recall = live.prompts.lock().unwrap().len();
     let answer = ask(
         p,
+        live,
         9,
         "C1",
         "U1",
@@ -467,6 +500,7 @@ async fn live_product_scenarios(db: PgPool) -> Result<()> {
         "suite":"hoot_agent_product","model":live.model.id,
         "outcome":outcome,"elapsed_ms":start.elapsed().as_millis(),
         "steps":steps,"calls":live.calls.load(Ordering::Relaxed),
+        "successful_calls":live.successful.load(Ordering::Relaxed),
         "provider_failures": failures,"trace":live.trace.lock().unwrap().clone(),
         "failure": result.as_ref().err().map(|e| e.to_string()),
     });
