@@ -1,6 +1,6 @@
 //! Native reviewed reads and writes share the same Rig BM25 index as
 //! installed tools. A write is proposed through the host approval path.
-use super::*;
+use super::{native_input::NativeInput, *};
 use crate::{
     App, Job,
     settings::native_mcp_channel::{self, Scope},
@@ -10,7 +10,7 @@ pub(super) struct Native {
     pub(super) display: String,
     pub(super) name: String,
     pub(super) document: remote::rank::Document,
-    shape: schema::Shape,
+    input: NativeInput,
     parameters: Value,
     scope: Scope,
     /// Digest of the listed tool definition.
@@ -27,7 +27,7 @@ impl Native {
             display: display.into(),
             name: name.into(),
             document: remote::rank::Document::new(display, name, "Search the web"),
-            shape: schema::Shape::compile(&parameters).unwrap(),
+            input: NativeInput::portable(&parameters).unwrap().1,
             parameters,
             scope: Default::default(),
             pin: String::new(),
@@ -121,10 +121,7 @@ impl Offer {
                 .map(|tool| (tool, false))
                 .chain(writes.into_iter().map(|tool| (tool, true)));
             for (tool, write) in tools {
-                let Some(parameters) = native_tool_schema(&tool.input_schema) else {
-                    continue;
-                };
-                let Ok(shape) = schema::Shape::compile_native(&parameters) else {
+                let Some((parameters, input)) = NativeInput::compile(&tool.input_schema) else {
                     continue;
                 };
                 let key = native_alias(scope.connection, &tool.name);
@@ -150,7 +147,7 @@ impl Offer {
                         pin: tool.pin(),
                         name: tool.name,
                         document,
-                        shape,
+                        input,
                         parameters,
                         scope: scope.clone(),
                         write,
@@ -179,7 +176,7 @@ impl Offer {
         } else {
             Effect::Read
         };
-        selected.shape.check(&args).then_some(effect)
+        selected.input.check(&args).then_some(effect)
     }
 
     pub(super) fn native_definitions(
@@ -211,7 +208,7 @@ impl Offer {
                     DynamicTool::new(tool_name, description, schema, move |args| {
                         let (ctx, route, offer) = (ctx.clone(), route.clone(), offer.clone());
                         Box::pin(async move {
-                            if !route.shape.check(&args) {
+                            if !route.input.check(&args) {
                                 return Err(ToolExecutionError::from_error(Failure::Model));
                             }
                             let call = route.scope.write(&route.name, &route.pin, args);
@@ -235,7 +232,7 @@ impl Offer {
                 DynamicTool::new(tool_name, description, schema, move |args| {
                     let (run, route, offer) = (run.clone(), route.clone(), offer.clone());
                     Box::pin(async move {
-                        if !route.shape.check(&args) {
+                        if !route.input.check(&args) {
                             return Err(ToolExecutionError::from_error(Failure::Model));
                         }
                         // Its untrusted result must not reach Hoot's own
