@@ -635,8 +635,14 @@ where
             };
             let handoff = interactive
                 && crate::settings::personal_oauth::handoff::offered(&scope.0, &scope.1);
+            let repository_connections = if interactive {
+                Box::pin(crate::repositories::connections(&scope.0, &scope.1)).await
+            } else {
+                None
+            };
             let ctx = extra::Context {
                 scope,
+                repository_connections,
                 notes: notes.clone(),
                 failure: failure.clone(),
                 plan: None,

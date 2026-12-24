@@ -14,6 +14,7 @@ type Fields = BTreeMap<String, Zeroizing<Vec<u8>>>;
 pub(super) struct Record {
     pub revision: i64,
     pub fields: Fields,
+    pub binding: String,
 }
 
 // Bundle binds the workspace, plugin, revision and encryption key ID.
@@ -92,7 +93,16 @@ async fn read<'e>(
         let value = Zeroizing::new(STANDARD.decode(encoded.as_bytes())?);
         fields.insert(row.field_name.clone(), value);
     }
-    Ok(Some(Record { revision, fields }))
+    let binding = rows
+        .iter()
+        .min_by(|a, b| a.field_name.cmp(&b.field_name))
+        .map(|row| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&row.bundle.nonce))
+        .unwrap_or_default();
+    Ok(Some(Record {
+        revision,
+        fields,
+        binding,
+    }))
 }
 
 /// Caller authorizes the admin and advances the workspace revision within

@@ -882,6 +882,18 @@ Admins can restrict outbound destinations with workspace and channel network rul
 
 The broker checks the actual outbound origin before every send and allowed text redirect hop, including retries and hosted MCP, against live rules. OAuth sign-in and installation traffic stay separate and continue to use their existing reviewed destinations. Admin previews show affected plugins and channels; committing requires the current policy revision, so a stale preview cannot overwrite a newer change. Audit rows contain only fixed outcomes/reasons, actor, revision and safe references, never URLs or payloads.
 
+## GitHub code cache
+
+Open **Connections → GitHub Code** and choose a **Connection method**. GitHub MCP has its own connection.
+
+- **Fine-grained GitHub token** accepts a fine-grained token with repository **Contents** read access. Test the connection and save it.
+- **GitHub App installation** uses the repositories selected during installation of a GitHub App with **Contents** read access. Enter the App ID and installation ID, upload the app's PEM key, then test and save.
+- **Admin OAuth** uses the intersection of the authorizing GitHub account's access and the GitHub App's installation and permissions. Add the displayed callback URL to the same GitHub App, enter its OAuth client ID and secret, then authorize it from Hoot as a workspace admin.
+
+On the **GitHub Code** page, choose a Slack channel under **Repositories**. Select **Only selected repositories**, choose the repositories to share, and save. Admins can also edit the policy under **Channels → Tools & access → Repository cache**. **Any accessible repository** is the default, so share only repositories you intend unrestricted channels to access. If a channel restricts outbound traffic, allow `https://api.github.com` and `https://codeload.github.com`. Admin OAuth also uses `https://github.com` to refresh its token.
+
+Hoot offers `clone_repo`, `grep`, `list_dir`, and `read_file` when a repository provider is configured. With GitHub Code, `list_repositories` lists repository names allowed by the channel and returns the next page when available. Installed repository plugins use their channel read grant and connection. Workers share in-memory snapshots within a process and verify access before serving each read. Results identify the provider, repository and commit.
+
 ## Paws notifications
 
 Paws notifications are optional. Hoot keeps notification receipts and the originating request of each verified Linear hand-off.

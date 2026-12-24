@@ -13,6 +13,12 @@ import { useEffect, useRef, useState } from "react";
 import { AppSetup, useApps } from "./AppSetup";
 import { GrantEditor, type GrantEditorProps } from "./Channels";
 import { SearchField, StatusPill } from "./controls";
+import {
+  GITHUB_CODE,
+  defaultGitHubCodeMethod,
+  githubCodeMethods,
+  isGitHubCodeMethod,
+} from "./githubCode";
 import { appName } from "./appPresentation";
 import { Guide, Heading, Mark, Notice, PluginMark, useDashboard } from "./shared";
 import {
@@ -162,12 +168,29 @@ export function connectionRows(
 ): ConnectionRow[] {
   const rows: ConnectionRow[] = [];
   const byPlugin = new Map<string, ConnectionRow>();
-  for (const state of apps?.plugins ?? []) {
+  const states = apps?.plugins ?? [];
+  const github = defaultGitHubCodeMethod(githubCodeMethods(states));
+  if (github) {
+    const row = manifestRow(github.state);
+    rows.push({
+      ...row,
+      key: "plugin:" + GITHUB_CODE,
+      plugin: GITHUB_CODE,
+      name: "GitHub Code",
+      page: "app:github_code",
+      summary: states.find(({ setup }) => setup.id === GITHUB_CODE)?.setup.summary ?? row.summary,
+      channels: null,
+      connectLabel: "Connect",
+    });
+  }
+  for (const state of states) {
+    if (isGitHubCodeMethod(state.setup.id)) continue;
     const row = manifestRow(state);
     rows.push(row);
     byPlugin.set(row.plugin, row);
   }
   for (const item of installs?.installed ?? []) {
+    if (isGitHubCodeMethod(item.plugin)) continue;
     const existing = byPlugin.get(item.plugin);
     const key = item.connection != null ? "connection:" + item.connection : "plugin:" + item.plugin;
     if (existing && existing.connection == null) {
@@ -421,6 +444,9 @@ export function Connections() {
     setDrawer(new URLSearchParams(location.search).get("connection") ?? undefined);
   });
   useEffect(() => {
+    if (drawer === "plugin:" + GITHUB_CODE) navigate("app:github_code");
+  }, [drawer, navigate]);
+  useEffect(() => {
     if ((!drawer || drawer.startsWith("mcp:")) && !adding) return;
     function handleKey(event: KeyboardEvent) {
       if (event.key === "Escape" && !busy) {
@@ -452,7 +478,7 @@ export function Connections() {
     return () => document.removeEventListener("keydown", handleKey);
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- Close the current drawer; URL state is the source.
   }, [drawer, adding, busy]);
-  const drawerRow = rows.find((row) => row.key === drawer);
+  const drawerRow = rows.find((row) => row.key === drawer && !row.page);
   const savedGrants = drawerRow
     ? settings.plugins?.find(
         (plugin) =>
@@ -636,7 +662,7 @@ export function Connections() {
                 )}
               </div>
             </div>
-            {!drawerRow.notificationsOnly && (
+            {!drawerRow.notificationsOnly && drawerRow.plugin !== GITHUB_CODE && (
               <div className="connections-drawer-section">
                 <h3>Channel access</h3>
                 <p>Changes apply to everyone in the selected channel.</p>
@@ -764,7 +790,9 @@ export function Connections() {
                         key={row.key}
                         type="button"
                         className="button connections-service"
-                        onClick={() => select(row.key, addButton.current)}
+                        onClick={() =>
+                          row.page ? navigate(row.page) : select(row.key, addButton.current)
+                        }
                       >
                         <PluginMark name={row.name} icon={row.icon} />
                         <span>{row.name}</span>

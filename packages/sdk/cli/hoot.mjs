@@ -101,7 +101,8 @@ async function compile() {
     );
   for (const ref of operationRefs(config.entry))
     assert.equal(operations[ref.operation]?.access, "read");
-  assert.equal(provider.tools.length === 0, declaration.credential.kind === "origin_only");
+  if (declaration.credential.kind === "origin_only") assert.equal(provider.tools.length, 0);
+  else if (!declaration.repository) assert(provider.tools.length > 0, "Expected plugin tools");
   const skills = buildSkills(provider, root);
   const source = await (await bundle(id, resolve("index.ts"), true)).text();
   assert(!source.includes(root) && !source.includes(import.meta.dir), "Local path in bundle");

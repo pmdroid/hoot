@@ -1340,10 +1340,11 @@ async fn retired_github_disables_an_unknown_embedded_planner(db: PgPool) -> Resu
         .execute(&db).await?;
 
     initialize(&app).await?;
-    let installed: Vec<(String, i64, String)> =
-        sqlx::query_as("SELECT digest,revision,state FROM plugin_installations")
-            .fetch_all(&db)
-            .await?;
+    let installed: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT digest,revision,state FROM plugin_installations WHERE plugin_id='github'",
+    )
+    .fetch_all(&db)
+    .await?;
     assert_eq!(installed, vec![(previous, 2, "disabled".into())]);
     Ok(())
 }
@@ -1975,5 +1976,88 @@ async fn retired_embedded_bundle_is_skipped_and_its_rows_kept(db: PgPool) -> Res
             .fetch_one(&db)
             .await?;
     assert_eq!(kept, (old, "disabled".into()));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn installed_repository_provider_needs_a_channel_repository_grant(db: PgPool) -> Result<()> {
+    let mut p = Pilot::new(db.clone()).await?;
+    let mut plugin: Value = serde_json::from_slice(FIRST)?;
+    let repository = json!({
+        "origin":"https://api.queue.example",
+        "revisionRoute":"/projects/{owner}/{repo}/head",
+        "revisionPointer":"/revision",
+        "archiveRoute":"/projects/{owner}/{repo}/archive/{revision}"
+    });
+    plugin["manifest.json"]["access"]["plugins"][0]["repository"] = repository.clone();
+    let bytes = serde_json::to_vec(&plugin)?;
+    let path = std::env::temp_dir().join(format!(
+        "hoot-repository-provider-{}.hoot",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&path, &bytes)?;
+    let mut install = release("install", 0, false);
+    install["file"] = json!(path);
+    install["reviewed_digest"] = json!(digest(&bytes));
+    install["approval"]["plugins"]["queue"]["repository"] = repository;
+    let result = apply(&p.app, &install.to_string()).await;
+    std::fs::remove_file(path)?;
+    result?;
+
+    let mock = axum::Router::new().route(
+        "/items",
+        axum::routing::get(|headers: HeaderMap| async move {
+            assert_eq!(headers["X-Api-Key"], "fixture-secret-queue");
+            axum::Json(json!({"items":[1,2]}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut setup = crate::settings::setup::Setup::bundled()?;
+    setup.endpoint = Some(format!("http://{}", listener.local_addr()?));
+    p.app.setup = Arc::new(setup);
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let view = load(&p.app, None).await?;
+    let schema = &view.setup.entry("queue").unwrap().revision;
+    p.post(
+        "/api/apps/setup/queue/save",
+        json!({
+            "revision":0,"schema_revision":schema,"auth":"queue",
+            "credentials":{"action":"replace","fields":{"api_key":"fixture-secret-queue"}}
+        }),
+    )
+    .await?;
+    p.post(
+        "/api/settings/activate",
+        json!({
+            "revision":workspace(&p.app).await?.revision,"channel":"C1",
+            "plugin":{"id":"queue","revision":1,"connection":1}
+        }),
+    )
+    .await?;
+    let caps: Vec<String> = sqlx::query_scalar("SELECT capabilities FROM channel_grants WHERE plugin_id='queue' AND approved AND operation='read'")
+        .fetch_one(&db).await?;
+    let capability = crate::broker::repository::read_capability("queue");
+    assert!(caps.contains(&capability));
+
+    assert!(queue::admit(&p.app, &question(1, "U1", "Find the repository README")).await?);
+    let job = queue::claim(&p.app).await?.unwrap();
+    let connections = crate::repositories::connections(&p.app, &job)
+        .await
+        .unwrap();
+    assert!(connections.description().contains("queue"));
+    let mut room = job.clone();
+    let mut original_grants = job.pinned_grants().to_vec();
+    for grant in &mut original_grants {
+        grant.capabilities.retain(|value| value != &capability);
+    }
+    room.grants = Some(sqlx::types::Json(original_grants));
+    assert!(
+        crate::repositories::connections(&p.app, &room)
+            .await
+            .is_none()
+    );
+    server.abort();
     Ok(())
 }

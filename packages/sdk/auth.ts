@@ -150,26 +150,28 @@ function oauth2(options: OAuthOptions) {
   };
 }
 
-function githubApp(options: Identity) {
+function githubApp(options: Identity & { installation?: boolean }) {
+  const privateKey = {
+    name: "private_key",
+    label: "Private key",
+    kind: "file",
+    accept: ".pem",
+    max_bytes: 8192,
+  } satisfies CredentialField;
   return {
     ...identity(options),
-    fields: [
-      { name: "app_id", label: "App ID", kind: "text", max_bytes: 20 },
-      { name: "slug", label: "App slug", kind: "text", max_bytes: 100 },
-      {
-        name: "owner",
-        label: "Installation owner",
-        kind: "text",
-        max_bytes: 39,
-      },
-      {
-        name: "private_key",
-        label: "Private key",
-        kind: "file",
-        accept: ".pem",
-        max_bytes: 8192,
-      },
-    ] satisfies CredentialField[],
+    fields: options.installation
+      ? ([
+          { name: "issuer", label: "App ID", kind: "text", max_bytes: 20 },
+          privateKey,
+          { name: "installation", label: "Installation ID", kind: "text", max_bytes: 20 },
+        ] satisfies CredentialField[])
+      : ([
+          { name: "app_id", label: "App ID", kind: "text", max_bytes: 20 },
+          { name: "slug", label: "App slug", kind: "text", max_bytes: 100 },
+          { name: "owner", label: "Installation owner", kind: "text", max_bytes: 39 },
+          privateKey,
+        ] satisfies CredentialField[]),
     auth: { kind: "githubApp" as const },
   };
 }

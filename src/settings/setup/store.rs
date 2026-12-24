@@ -99,11 +99,11 @@ pub(crate) trait Store: Send + Sync {
     async fn allow_read(&self, who: &Who<'_>) -> Result<bool>;
 }
 
-fn api_keys(entry: &Entry) -> impl Iterator<Item = &str> {
+fn stored_forms(entry: &Entry) -> impl Iterator<Item = &str> {
     entry
         .auth
         .iter()
-        .filter(|c| c.kind == AuthKind::ApiKey)
+        .filter(|c| c.stored_fields())
         .map(|c| c.id.as_str())
 }
 
@@ -146,15 +146,16 @@ impl Store for Pg {
         if let Some(record) = super::super::vault::load(app, &entry.vault_id(), connection).await? {
             saved.private = record.fields;
         }
-        for id in api_keys(entry) {
+        for id in stored_forms(entry) {
             if let Some(record) = super::super::vault::load(app, id, connection).await? {
                 saved.credentials.insert(id.to_owned(), record.fields);
             }
         }
-        if app.setup.registry.revisions.contains_key(&entry.id)
+        let repository_oauth = super::super::grants::bundled_repository_oauth(&entry.id);
+        if (repository_oauth || app.setup.registry.revisions.contains_key(&entry.id))
             && entry.auth.iter().any(|a| a.kind == AuthKind::Oauth2)
         {
-            if entry.auth.iter().any(|a| a.oauth.is_some()) {
+            if repository_oauth || entry.auth.iter().any(|a| a.oauth.is_some()) {
                 saved.details.insert(
                     "callback".into(),
                     Value::String(crate::broker::oauth::redirect_uri(
@@ -318,13 +319,15 @@ impl Store for Pg {
                 .await?;
                 let none = Fields::new();
                 replace(app, &mut tx, &entry.vault_id(), connection, 1, &none).await?;
-                for id in api_keys(entry) {
+                for id in stored_forms(entry) {
                     replace(app, &mut tx, id, connection, 1, &none).await?;
                 }
                 (0, "delete")
             }
         };
-        if app.setup.registry.revisions.contains_key(&entry.id) {
+        if app.setup.registry.revisions.contains_key(&entry.id)
+            || super::super::grants::bundled_repository_oauth(&entry.id)
+        {
             sqlx::query("UPDATE workspace SET revision=revision+1 WHERE team_id=$1")
                 .bind(team)
                 .execute(&mut *tx)
@@ -568,7 +571,7 @@ pub(crate) mod memory {
             if let Some(f) = s.vault.get(&(entry.vault_id(), connection.into())) {
                 saved.private = copy(f);
             }
-            for id in api_keys(entry) {
+            for id in stored_forms(entry) {
                 if let Some(f) = s.vault.get(&(id.into(), connection.into())) {
                     saved.credentials.insert(id.into(), copy(f));
                 }
@@ -643,7 +646,7 @@ pub(crate) mod memory {
                     }
                     s.rows.remove(&key);
                     set(&mut s, &entry.vault_id(), Fields::new());
-                    for id in api_keys(entry) {
+                    for id in stored_forms(entry) {
                         set(&mut s, id, Fields::new());
                     }
                     (0, "delete")

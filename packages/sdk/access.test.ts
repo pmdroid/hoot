@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { accessManifest, credential, defineAccess, DESTINATION_ORIGIN, http } from "./access";
 import { defineHttpPlugin } from "./index";
+import { defineRepositoryTools, toolManifest } from "./tools";
 import fixtures, { keys, oauth, signed } from "./fixtures/http/access";
 import planner from "./fixtures/http/index";
 
@@ -602,4 +603,57 @@ test("configurable HTTP destination is explicit and cannot add secondary targets
   expect(() =>
     defineAccess({ ...sample, destination: { label: "Service URL", extra: "ignored" } as any }),
   ).toThrow();
+});
+
+test("repository providers pin their revision and archive routes", () => {
+  const { plugin, origins, credential, operations } = declare({
+    setup_validate: http.get(API, "/user"),
+  });
+  const access = { plugin, origins, credential, operations };
+  const repository = {
+    origin: API,
+    revisionRoute: "/projects/{owner}/{repo}/head",
+    archiveRoute: "/projects/{owner}/{repo}/archive/{revision}",
+    revisionPointer: "/commit/id",
+    listing: { route: "/user/projects", itemsPointer: "/projects", namePointer: "/full_name" },
+  };
+  const provider = defineAccess({ ...access, repository });
+  expect(JSON.parse(accessManifest([provider])).plugins[0].repository).toEqual(repository);
+  expect(() =>
+    defineAccess({ ...access, repository: { ...repository, archiveRoute: "/{owner}/{repo}" } }),
+  ).toThrow();
+  expect(() =>
+    defineAccess({
+      ...access,
+      repository: { ...repository, redirectOrigin: "https://unapproved.example" },
+    }),
+  ).toThrow();
+  expect(() =>
+    defineAccess({
+      ...access,
+      repository: { ...repository, listing: { ...repository.listing, route: "/users/{owner}" } },
+    }),
+  ).toThrow();
+  expect(() =>
+    defineAccess({
+      ...access,
+      repository: { ...repository, listing: { ...repository.listing, namePointer: "full_name" } },
+    }),
+  ).toThrow();
+});
+
+test("repository-only providers can declare setup operations without agent tools", () => {
+  const plugin = defineHttpPlugin("forge", {
+    setup_validate: { project: () => ({ connected: true }) },
+  });
+  const provider = defineRepositoryTools({
+    plugin,
+    displayName: "Forge",
+    description: "Read repository snapshots.",
+  });
+  expect(provider.skills).toEqual([]);
+  expect(JSON.parse(toolManifest([provider])).providers[0]).toMatchObject({
+    operations: ["setup_validate"],
+    tools: [],
+  });
 });

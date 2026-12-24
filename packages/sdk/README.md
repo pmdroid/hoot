@@ -395,3 +395,22 @@ Use this only for identifiers within a connection whose entire resource set is s
 Use `noteLinks` in `defineAccess` when a service has web URLs distinct from its API. For example, `noteLinks: { "https://web.example/items/{number}": "Work item" }` names one item page. The dashboard shows these patterns at install review, and a changed pattern needs a new review. A channel's **Tools & access** tab lists them under **App documentation** for apps shared with that channel. They grant no outbound HTTP access. Keep labels plain and declare only stable resource pages, never redirects, signed URLs, login flows or credentials.
 
 Patterns use exact HTTPS origins and slash-separated paths. A placeholder matches one nonempty path segment, optionally after a literal prefix. Use `{number}` for decimal IDs. Patterns do not decide which links a channel's `MEMORY.md` keeps: memory is plain Markdown, and any URL without credentials stays in the document whether or not the app is installed, enabled or shared.
+
+## Repository providers
+
+Use `defineAccess` to declare a `repository` source alongside the approved origins and an API key or read-only OAuth credential. Hoot uses the saved plugin connection and its channel read grant to run the repository tools. A repository-only plugin can export `defineRepositoryTools` from its `tools.ts` and keep its setup operations under the `setup_` prefix.
+
+```ts
+repository: {
+  origin: "https://code.example.org",
+  revisionRoute: "/projects/{owner}/{repo}/default-commit",
+  revisionPointer: "/commit/id",
+  archiveRoute: "/projects/{owner}/{repo}/archive/{revision}",
+}
+```
+
+Both routes are GET requests. The revision route binds `{owner}` and `{repo}`, and the archive route also binds the immutable `{revision}`. The revision is a 40- or 64-character hexadecimal commit ID. Use `revisionPointer` to read it from JSON or omit the pointer for a plain text response. Use `revisionAccept` to set the revision request's Accept header.
+
+Declare `listing: { route: "/user/repos", namePointer: "/full_name" }` to offer `list_repositories`. Hoot sends `page` and `per_page` to the fixed route. Use `itemsPointer` when the array is nested. Hoot returns repository names allowed by the channel and uses the same credential to verify access when opening a snapshot.
+
+The archive is a gzip-compressed tar with a single top-level directory. If the provider redirects archive requests, declare the exact HTTPS `redirectOrigin` in the source and in `origins`. Hoot follows the reviewed archive redirect with a credential-free request and keeps the results within the approved repository cache.

@@ -1,4 +1,62 @@
 {
   "version": 1,
-  "plugins": {}
+  "plugins": {
+    "github_code": {
+      "origins": ["https://api.github.com", "https://codeload.github.com"],
+      "operations": { "setup_validate": "read" },
+      "routes": { "setup_validate": "GET /user" },
+      "credential": { "kind": "api_key", "headers": ["Authorization"] },
+      "repository": {
+        "origin": "https://api.github.com",
+        "revisionRoute": "/repos/{owner}/{repo}/commits/HEAD",
+        "revisionAccept": "application/vnd.github.sha",
+        "archiveRoute": "/repos/{owner}/{repo}/tarball/{revision}",
+        "redirectOrigin": "https://codeload.github.com",
+        "listing": { "route": "/user/repos", "namePointer": "/full_name" }
+      }
+    },
+    "github_code_app": {
+      "origins": ["https://api.github.com", "https://codeload.github.com"],
+      "operations": {
+        "setup_validate": "read"
+      },
+      "routes": {
+        "setup_validate": "GET /installation/repositories"
+      },
+      "credential": {
+        "kind": "private_key",
+        "exchange": "https://api.github.com/app/installations/{installation}/access_tokens"
+      },
+      "repository": {
+        "origin": "https://api.github.com",
+        "revisionRoute": "/repos/{owner}/{repo}/commits/HEAD",
+        "revisionAccept": "application/vnd.github.sha",
+        "archiveRoute": "/repos/{owner}/{repo}/tarball/{revision}",
+        "redirectOrigin": "https://codeload.github.com",
+        "listing": {
+          "route": "/installation/repositories",
+          "itemsPointer": "/repositories",
+          "namePointer": "/full_name"
+        }
+      }
+    },
+    "github_code_oauth": {
+      "origins": ["https://api.github.com", "https://codeload.github.com", "https://github.com"],
+      "operations": { "setup_validate": "read" },
+      "routes": { "setup_validate": "GET /user" },
+      "credential": {
+        "kind": "oauth2",
+        "authorization_url": "https://github.com/login/oauth/authorize",
+        "token_url": "https://github.com/login/oauth/access_token"
+      },
+      "repository": {
+        "origin": "https://api.github.com",
+        "revisionRoute": "/repos/{owner}/{repo}/commits/HEAD",
+        "revisionAccept": "application/vnd.github.sha",
+        "archiveRoute": "/repos/{owner}/{repo}/tarball/{revision}",
+        "redirectOrigin": "https://codeload.github.com",
+        "listing": { "route": "/user/repos", "namePointer": "/full_name" }
+      }
+    }
+  }
 }
