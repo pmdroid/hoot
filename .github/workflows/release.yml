@@ -1,0 +1,159 @@
+name: Release
+# Builds the single hoot binary for each platform it supports and, on a
+# version tag, attaches the archives to a GitHub release that install.sh
+# downloads from.
+#
+# - Pull requests that change the release or installer build on every
+#   platform and verify the exact asset contract, without publishing.
+# - Run it by hand (workflow_dispatch) to build without releasing.
+# - Push a v-prefixed version tag to build and publish the release. The tag has
+#   to match the version in Cargo.toml.
+#
+# Windows is not built: src/artifacts/browser.rs uses Unix process groups,
+# signals and file modes. The plugin sandbox runs on Linux only, so the macOS
+# builds run without it.
+#
+# Actions are pinned to a commit. The comment after each one names the release
+# that commit belongs to.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/release-assets.sh
+      - tests/check-release-assets.sh
+      - tests/check-installer.sh
+      - install.sh
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The version in mise.toml. Bun minifies the plugin bundles, so the reviewed
+  # plugin digests only match a release built with this exact version.
+  BUN_VERSION: 1.3.14
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 keeps the glibc requirement at 2.35, so the Linux
+          # binaries run on Debian 12, Ubuntu 22.04 and newer.
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check that the tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml" >&2
+            exit 1
+          fi
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            ui/package-lock.json
+            packages/sdk/package-lock.json
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Install locked dependencies
+        # The Cargo build script bundles the plugins with Bun and builds the
+        # dashboard, which the binary embeds.
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm ci --prefix ui --ignore-scripts --no-audit --no-fund
+          npm ci --prefix packages/sdk --ignore-scripts --no-audit --no-fund
+      - name: Install the Rust toolchain
+        # rust-toolchain.toml picks the channel; this adds the target.
+        run: rustup target add ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Check that the binary starts
+        run: target/${{ matrix.target }}/release/hoot --version
+      - name: Package
+        # The archive name has no version, so install.sh can always fetch
+        # releases/latest/download/hoot-<target>.tar.gz.
+        run: |
+          mkdir -p dist
+          name=hoot-${{ matrix.target }}
+          tar -czf "dist/$name.tar.gz" -C "target/${{ matrix.target }}/release" hoot
+          cd dist
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          else
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          fi
+          cat "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hoot-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  verify:
+    name: Verify release assets
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          pattern: hoot-*
+          merge-multiple: true
+      - name: Verify the four archive and checksum pairs
+        run: sh scripts/release-assets.sh verify dist
+      - name: Exercise the exact publication asset set (offline)
+        run: sh tests/check-release-assets.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: verified-release-assets
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: verified-release-assets
+          path: dist
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: sh scripts/release-assets.sh publish dist "$GITHUB_REF_NAME"
