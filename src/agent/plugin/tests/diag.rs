@@ -34,7 +34,10 @@ async fn ask(replies: Vec<Result<Value, Failure>>) -> (Capture, Result<Answer, F
     let run = crate::agent::execute(
         input,
         Some(scope),
-        Some((workspace(), prepared(&fixture, &workspace(), &[]).await)),
+        Some((
+            workspace(),
+            prepared(&fixture, &workspace(), &["graphql_fixture_search_issues"]).await,
+        )),
         move |_| {
             let mut seen = seen.lock().unwrap();
             let reply = replies[(*seen).min(replies.len() - 1)].clone();

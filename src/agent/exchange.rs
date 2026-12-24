@@ -28,6 +28,9 @@ pub(super) fn kept(name: &str) -> bool {
             || memory::owned(name)
             || name == super::LOAD_SKILL
             || name == plugin::LOAD_IMPORTED_SKILL
+            || name == plugin::TOOL_SEARCH
+            || name == super::probe::NAME
+            || super::tool_alias(name).is_some()
             || name.starts_with("hoot_"))
 }
 
@@ -192,7 +195,7 @@ mod tests {
             ("memory_read", "PLANTED memory"),
             ("slack_read_thread", "PLANTED slack"),
             ("artifact_create_html", "PLANTED page"),
-            ("hoot_find_mcp_tools", "PLANTED search"),
+            ("tool_search", "PLANTED search"),
             (
                 "sentry_issue",
                 r#"{"evidence_id":"PLANTED","rows":[{"evidence_id":"PLANTED","title":"Timeout"}]}"#,

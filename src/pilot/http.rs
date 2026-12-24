@@ -183,9 +183,15 @@ async fn chained_rig_reads_and_source_link(db: PgPool) -> Result<()> {
         .await?;
     assert_eq!(log.lock().unwrap().len(), 3);
     let prompts = p.providers.prompts.lock().unwrap();
-    assert!(prompts[1]["messages"].to_string().contains("a0"));
-    assert!(prompts[1]["messages"].to_string().contains("a1"));
-    assert!(prompts[2]["messages"].to_string().contains("First item"));
+    assert!(prompts.iter().any(|prompt| {
+        let messages = prompt["messages"].to_string();
+        messages.contains("a0") && messages.contains("a1")
+    }));
+    assert!(
+        prompts.last().unwrap()["messages"]
+            .to_string()
+            .contains("First item")
+    );
     assert!(!format!("{prompts:?}").contains("canary"));
     assert_eq!(
         p.slack.sent.lock().unwrap()[0].3,
@@ -712,8 +718,8 @@ async fn a_failed_read_preserves_the_earlier_finding_and_relevant_gap(db: PgPool
     failures::check(&p, 1, "Why is the item open?", "provider_failed", narrative).await?;
     assert_eq!(log.lock().unwrap().len(), 3);
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 3);
-    let final_input = prompts[2]["messages"].to_string();
+    assert_eq!(prompts.len(), 4);
+    let final_input = prompts.last().unwrap()["messages"].to_string();
     assert!(final_input.contains("a0") && final_input.contains("unavailable"));
     assert!(!final_input.contains("canary"));
     Ok(())
@@ -744,7 +750,7 @@ async fn a_failed_read_is_a_gap_even_when_synthesis_fails(db: PgPool) -> Result<
     )
     .await?;
     let prompts = p.providers.prompts.lock().unwrap();
-    assert!((4..=5).contains(&prompts.len()), "{}", prompts.len());
+    assert!((5..=6).contains(&prompts.len()), "{}", prompts.len());
     let final_prompt = prompts.last().unwrap();
     assert!(crate::providers::openrouter::tools_off(final_prompt));
     let wire = final_prompt["messages"].to_string();

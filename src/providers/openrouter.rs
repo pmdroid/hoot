@@ -143,7 +143,7 @@ impl Client {
             model: &model.id,
             tools: model.tools,
             question: if model.tools {
-                "Run hoot_probe with minutes=30 exactly once and report the count from the result."
+                "Run probe_connection with minutes=30 exactly once and report the count from the result."
             } else {
                 "For this connection check, reply with the word ready."
             },
@@ -957,7 +957,7 @@ mod tests {
             assert!(prompt.contains("use the private picker"));
             assert!(prompt.contains("Never turn a problem report into a request"));
             assert_eq!(prompt.contains("quick authorized read"), guidance.is_some());
-            assert_eq!(prompt.contains("hoot_find_mcp_tools"), guidance.is_some());
+            assert_eq!(prompt.contains("tool_search"), guidance.is_some());
         }
     }
 
@@ -1024,7 +1024,7 @@ mod tests {
             assert_incident_answer(&prompt);
             for step in [
                 "quick triage",
-                "from the next request",
+                "tool_search",
                 "baseline",
                 "first in-app frame",
                 "deployed revision",
@@ -1141,7 +1141,7 @@ mod tests {
     }
 
     fn text() -> Value {
-        json!({"model":"provider/test:free","id":"fixture","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"hoot_probe({minutes:30})"}}],
+        json!({"model":"provider/test:free","id":"fixture","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"probe_connection({minutes:30})"}}],
             "usage":{"prompt_tokens":100,"completion_tokens":10,"cost":0.001}})
     }
 
@@ -1183,7 +1183,7 @@ mod tests {
         data["choices"][0] = json!({"finish_reason":"tool_calls","message":{
             "role":"assistant","tool_calls":[{
                 "type":"function","id":"call-1",
-                "function":{"name":"hoot_probe","arguments":args},
+                "function":{"name":"probe_connection","arguments":args},
                 "extra_content":{"google":{"thought_signature":"opaque"}}
             }]
         }});
@@ -1365,7 +1365,7 @@ mod tests {
         let answer = result.unwrap();
         assert_eq!(start.elapsed().as_secs(), 75);
         assert_eq!(answer.notes.gap, Some(agent::Gap::Calls));
-        assert_eq!(answer.text, "hoot_probe({minutes:30})");
+        assert_eq!(answer.text, "probe_connection({minutes:30})");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1405,7 +1405,7 @@ mod tests {
             let mut job = input(tools);
             job.explicit = Some(30);
             let (calls, answer) = exercise(job, vec![text()], Ok(evidence())).await;
-            assert_eq!(answer.unwrap().text, "hoot_probe({minutes:30})");
+            assert_eq!(answer.unwrap().text, "probe_connection({minutes:30})");
             assert_eq!(*calls.reads.lock().unwrap(), [30]);
             let requests = calls.requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
@@ -1420,7 +1420,7 @@ mod tests {
     async fn direct_answers_do_not_execute_tool_looking_text() {
         for tools in [false, true] {
             let (calls, answer) = exercise(input(tools), vec![text()], Ok(evidence())).await;
-            assert_eq!(answer.unwrap().text, "hoot_probe({minutes:30})");
+            assert_eq!(answer.unwrap().text, "probe_connection({minutes:30})");
             assert!(calls.reads.lock().unwrap().is_empty());
             assert_eq!(calls.requests.lock().unwrap().len(), 1);
         }
@@ -1480,14 +1480,14 @@ mod tests {
             Ok(evidence()),
         )
         .await;
-        assert_eq!(answer.unwrap().text, "hoot_probe({minutes:30})");
+        assert_eq!(answer.unwrap().text, "probe_connection({minutes:30})");
         assert_eq!(*calls.reads.lock().unwrap(), [30]);
         let requests = calls.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         let (initial, next) = (&requests[0], &requests[1]);
         assert_eq!(initial["tools"].as_array().unwrap().len(), 1);
         assert!(!initial.to_string().contains("Provider notes"));
-        assert_eq!(initial["tools"][0]["function"]["name"], "hoot_probe");
+        assert_eq!(initial["tools"][0]["function"]["name"], "probe_connection");
         let params = &initial["tools"][0]["function"]["parameters"];
         assert_eq!(params["required"], json!(["minutes"]));
         assert_eq!(params["properties"]["minutes"]["minimum"], 1);
@@ -1575,7 +1575,7 @@ mod tests {
 
     fn reads(start: usize, end: usize) -> Value {
         let mut reply = tool("{}");
-        let calls: Vec<_> = (start..=end).map(|id| json!({"id":format!("r{id}"),"type":"function","function":{"name":"hoot_probe","arguments":json!({"minutes":id}).to_string()}})).collect();
+        let calls: Vec<_> = (start..=end).map(|id| json!({"id":format!("r{id}"),"type":"function","function":{"name":"probe_connection","arguments":json!({"minutes":id}).to_string()}})).collect();
         reply["choices"][0]["message"]["tool_calls"] = json!(calls);
         reply
     }
@@ -2031,7 +2031,7 @@ mod tests {
         for (name, args) in [
             ("artifact_render_png", json!({"path":"/tmp/x"})),
             (
-                "hoot_manage_connection",
+                "manage_connection",
                 json!({"provider":"linear","operation":"setup","key":"secret"}),
             ),
             ("slack_read_channel", json!({"channel":"C2"})),

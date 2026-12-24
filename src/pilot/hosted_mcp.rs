@@ -294,8 +294,7 @@ async fn hosted_mcp_lists_sorts_and_calls_only_reads_of_a_shared_connection(
             .filter(|request| request["tools"].is_array())
             .collect();
         let offers = |n: usize, name: &str| requests[n]["tools"].to_string().contains(name);
-        // The tool this thread used stays offered. The other one does not.
-        assert!(offers(0, &search) && !offers(0, &fetch));
+        assert!(!offers(0, &search) && !offers(0, &fetch));
         // A search without a match names what can be searched.
         let empty = requests[1]["messages"].to_string();
         assert!(empty.contains("searchable_apps") && empty.contains("Fixture Search"));
@@ -529,6 +528,81 @@ async fn share_notes(p: &Pilot) -> Result<(Uuid, Uuid, Value)> {
         )
         .await?;
     Ok((connection, list, grant))
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn hosted_mcp_search_only_offers_a_write_after_discovery(db: PgPool) -> Result<()> {
+    use std::sync::atomic::AtomicU8;
+    let mut p = Pilot::new(db.clone()).await?;
+    let writes = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let task = serve_notes(&mut p, writes.clone(), Arc::new(AtomicU8::new(NORMAL))).await?;
+    let (connection, _, _) = share_notes(&p).await?;
+    p.writes("ask").await?;
+
+    let mut queries = vec![(
+        "find_tools",
+        json!({"query":"Fixture Notes fixture_create_note"}),
+    )];
+    queries.extend((0..6).map(|index| {
+        (
+            "tool_search",
+            json!({"query":format!("lookup note {index}")}),
+        )
+    }));
+    let mut discovery = batch(&queries);
+    for (index, call) in discovery["message"]["tool_calls"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        call["id"] = json!(format!("search_{index}"));
+    }
+    let args = json!({"title":"Synthetic note","team":"ENG"});
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend([discovery, batch(&[(NOTE, args.clone())])]);
+    let run = p.ask(1, "U1", "Try now").await?;
+    {
+        let prompts = p.providers.prompts.lock().unwrap();
+        let tools = |request: &Value| {
+            request["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        let mut rounds = prompts
+            .iter()
+            .map(tools)
+            .filter(|names| names.iter().any(|name| name == "tool_search"));
+        let initial = rounds.next().unwrap();
+        assert!(
+            !initial
+                .iter()
+                .any(|name| name == NOTE || name == "find_tools")
+        );
+        assert!(rounds.any(|names| names.iter().any(|name| name == NOTE)));
+    }
+    let proposal =
+        sqlx::query_scalar::<_, Option<Value>>("SELECT proposal FROM queue_runs WHERE id=$1")
+            .bind(run)
+            .fetch_one(&db)
+            .await?
+            .expect("search found the native operation and Hoot drafted the write");
+    assert_eq!(proposal["action"]["Native"]["tool"], NOTE);
+    assert_eq!(
+        proposal["action"]["Native"]["connection"],
+        json!(connection)
+    );
+    assert_eq!(proposal["action"]["Native"]["args"], args);
+    assert!(writes.lock().unwrap().is_empty());
+    task.abort();
+    Ok(())
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -1018,8 +1092,12 @@ async fn hosted_mcp_channel_shares_several_independent_connections(db: PgPool) -
         .await?;
     {
         let requests = p.providers.prompts.lock().unwrap();
-        let tools = requests[before].to_string();
-        assert!(tools.contains(&alpha_lookup) && tools.contains(&beta_lookup));
+        let offered_both = |request: &Value| {
+            let tools = request["tools"].to_string();
+            tools.contains(&alpha_lookup) && tools.contains(&beta_lookup)
+        };
+        assert!(!offered_both(&requests[before]));
+        assert!(requests[before + 1..].iter().any(offered_both));
         let conversation = requests.last().unwrap()["messages"].to_string();
         assert!(conversation.contains("ALPHA-1") && conversation.contains("BETA-1"));
         assert!(!conversation.contains(ALPHA_KEY) && !conversation.contains(BETA_KEY));
@@ -1166,11 +1244,10 @@ async fn hosted_mcp_channel_shares_several_independent_connections(db: PgPool) -
 
     // The next turn offers only the connection that is still shared.
     let before = p.providers.prompts.lock().unwrap().len();
-    p.providers
-        .choices
-        .lock()
-        .unwrap()
-        .push_back(smart_reply("Only Beta Tracker is shared now."));
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("tool_search", json!({"query":SHARED_LOOKUP}))]),
+        smart_reply("Only Beta Tracker is shared now."),
+    ]);
     p.ask(
         5,
         "U1",
@@ -1178,7 +1255,7 @@ async fn hosted_mcp_channel_shares_several_independent_connections(db: PgPool) -
     )
     .await?;
     {
-        let request = p.providers.prompts.lock().unwrap()[before].clone();
+        let request = p.providers.prompts.lock().unwrap()[before + 1].clone();
         let tools = request["tools"].to_string();
         assert!(!tools.contains(&alpha_lookup) && !tools.contains(&alpha_summary));
         // Nothing shares the name any more, so the tool has the server's own.
@@ -1247,6 +1324,7 @@ async fn hosted_mcp_tool_lists_follow_the_server_by_themselves(db: PgPool) -> Re
                 let mut choices = p.providers.choices.lock().unwrap();
                 choices.clear();
                 choices.extend([
+                    batch(&[("tool_search", json!({"query":text}))]),
                     batch(&[(&lookup, json!({"title":"Synthetic note"}))]),
                     smart_reply("Done."),
                 ]);
@@ -1254,7 +1332,7 @@ async fn hosted_mcp_tool_lists_follow_the_server_by_themselves(db: PgPool) -> Re
             p.ask(n, "U1", text).await?;
             let prompts = p.providers.prompts.lock().unwrap();
             anyhow::Ok((
-                prompts[before]["tools"].to_string(),
+                prompts[before + 1]["tools"].to_string(),
                 prompts.last().unwrap()["messages"].to_string(),
             ))
         }
@@ -1289,10 +1367,7 @@ async fn hosted_mcp_tool_lists_follow_the_server_by_themselves(db: PgPool) -> Re
     }
     assert_eq!(listed().await?, [NOTE, EXTRA_TOOL, LOOKUP]);
     let (offered, _) = ask(3, "Use fixture_list_notebooks and fixture_lookup_note").await?;
-    assert!(
-        offered.contains(&extra),
-        "a new read appears by itself: {offered}"
-    );
+    assert!(offered.contains(&extra), "a new read is discoverable");
     let policy: Value = channel_grant(&p, &tools, None).await?.1["list"]["policy"].clone();
     assert!(policy["tools"][NOTE].is_object(), "the policy is kept");
     assert!(writes.lock().unwrap().is_empty());

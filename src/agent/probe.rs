@@ -2,7 +2,7 @@
 use super::plugin::{Binding, Call};
 use super::*;
 use std::pin::Pin;
-pub(super) const NAME: &str = "hoot_probe";
+pub(super) const NAME: &str = "probe_connection";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

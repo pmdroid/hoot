@@ -135,26 +135,27 @@ async fn image_generation_follows_the_model_the_permission_and_the_caps(db: PgPo
     assert!(p.image_posts().is_empty());
     assert!(p.image_rows().await?.is_empty());
 
-    // 3. A message that asks for no visual is never offered the tool.
+    sqlx::query("UPDATE channel_settings SET image_generation=true WHERE channel='C1'")
+        .execute(&p.app.db)
+        .await?;
     let before = p.providers.prompts.lock().unwrap().len();
     p.providers
         .choices
         .lock()
         .unwrap()
-        .push_back(smart_reply("Owls hunt at night."));
+        .extend(picture("Owls hunt at night."));
     p.ask(3, "U1", "When do owls hunt?").await?;
     assert!(
-        !p.providers.prompts.lock().unwrap()[before..]
+        p.providers.prompts.lock().unwrap()[before..]
             .iter()
             .any(offers)
     );
+    assert!(
+        p.told()
+            .contains("only when the current speaker explicitly asks")
+    );
+    assert_eq!(p.image_requests(), 0);
 
-    // 4. An admin turned the permission on. One request goes out with the
-    // admin's model on the pinned route, and the picture is posted in the
-    // thread with Regenerate alone.
-    sqlx::query("UPDATE channel_settings SET image_generation=true WHERE channel='C1'")
-        .execute(&p.app.db)
-        .await?;
     p.providers
         .images
         .lock()

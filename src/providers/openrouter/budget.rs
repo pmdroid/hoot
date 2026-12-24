@@ -1013,6 +1013,19 @@ impl Budget {
                     if final_round || answer_retry {
                         return Err(refuse("tools_not_offered"));
                     }
+                    for call in &mut *batch {
+                        let Some(name) = call["function"]["name"].as_str() else {
+                            continue;
+                        };
+                        if offered.contains(&name) {
+                            continue;
+                        }
+                        if let Some(alias) = agent::tool_alias(name)
+                            && offered.contains(&alias)
+                        {
+                            call["function"]["name"] = json!(alias);
+                        }
+                    }
                     let decision = state.ledger.prepare(batch, &offered, check, self.limits)?;
                     state.batches += 1;
                     if matches!(decision, repair::Decision::Refuse(_)) {

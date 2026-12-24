@@ -326,7 +326,7 @@ async fn check_native_revocation(db: PgPool, operation: Operation, reads: usize)
     ]);
     // Revoke after the model has selected the fixture read.
     p.app.policy = Arc::new(RevokeAfterSelection {
-        after: 2,
+        after: 3,
         providers: p.providers.clone(),
         operation,
     });
@@ -334,7 +334,7 @@ async fn check_native_revocation(db: PgPool, operation: Operation, reads: usize)
     let run = p.take(Stage::Read).await?;
     worker::process(&p.app, &run).await?;
 
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 3);
     assert_eq!(requests.lock().unwrap().len(), reads);
     let denied: String = sqlx::query_scalar(
         "SELECT operation FROM audit_log WHERE run_id=$1 AND action='access.deny'",
@@ -422,7 +422,7 @@ async fn native_lookup_fetches_once_and_a_text_only_model_reads_nothing(db: PgPo
     p.step(Stage::Send).await?;
     assert_eq!(requests.lock().unwrap().len(), 1);
     // The model selects a read and answers with its result.
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 3);
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
 
     // A model without tool support gets no tools and cannot start a read.
@@ -438,8 +438,8 @@ async fn native_lookup_fetches_once_and_a_text_only_model_reads_nothing(db: PgPo
     assert_eq!(requests.lock().unwrap().len(), 1);
     {
         let prompts = p.providers.prompts.lock().unwrap();
-        assert_eq!(prompts.len(), 3);
-        assert!(prompts[2].get("tools").is_none());
+        assert_eq!(prompts.len(), 4);
+        assert!(prompts[3].get("tools").is_none());
     }
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 2);
@@ -1092,22 +1092,28 @@ impl Pilot {
 }
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn admin_setup_keeps_the_configured_dashboard_link(db: PgPool) -> Result<()> {
+async fn slack_connection_tools_are_absent_for_admins(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[(
-            "hoot_manage_connection",
-            json!({"provider":"openrouter","operation":"setup"}),
-        )]),
-        smart_reply("Use Apps. https://wrong.invalid"),
-    ]);
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Use Apps in the Hoot dashboard."));
     p.ask(1, "U1", "Set up OpenRouter").await?;
-    let posts = p.slack.sent.lock().unwrap();
-    assert!(posts[0].3.contains("<https://hoot.example>"));
-    assert!(!posts[0].3.contains("wrong.invalid"));
+    let requests = p.providers.prompts.lock().unwrap();
+    let tools = requests.last().unwrap()["tools"].as_array().unwrap();
+    let has = |name: &str| tools.iter().any(|tool| tool["function"]["name"] == name);
+    for name in [
+        "hoot_list_connections",
+        "hoot_manage_connection",
+        "list_connections",
+        "manage_connection",
+    ] {
+        assert!(!has(name), "{name}");
+    }
+    assert!(has("tool_search"));
     Ok(())
 }
-
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<()> {
@@ -1118,7 +1124,6 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
         batch(&[
             ("http_fixture_detail", json!({"project":"p1","id":"a1"})),
             ("slack_read_channel", json!({})),
-            ("hoot_list_connections", json!({})),
         ]),
         smart_reply("Checkout has a timeout."),
     ]);
