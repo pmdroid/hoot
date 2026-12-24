@@ -119,6 +119,21 @@ pub(crate) fn page_requested(text: &str) -> bool {
     !source_requested(text) && page_intent(&intent_words(text))
 }
 
+const PICTURE_SUBJECTS: &[&str] = &[
+    "image",
+    "images",
+    "picture",
+    "pictures",
+    "postcard",
+    "postcards",
+    "illustration",
+    "illustrations",
+    "photo",
+    "photos",
+    "portrait",
+    "portraits",
+];
+
 /// Words that name a visual result. Only checked on the current human message.
 pub(crate) fn requested(text: &str) -> bool {
     if source_requested(text) {
@@ -126,6 +141,9 @@ pub(crate) fn requested(text: &str) -> bool {
     }
     let words = intent_words(text);
     page_intent(&words)
+        || words
+            .iter()
+            .any(|word| PICTURE_SUBJECTS.contains(&word.as_str()))
         || words.windows(2).any(|w| w[0] == "mock" && w[1] == "up")
         || words.iter().map(String::as_str).any(|word| {
             [
@@ -144,16 +162,21 @@ pub(crate) fn requested(text: &str) -> bool {
                 "sketch",
                 "draw",
                 "render",
-                "image",
-                "picture",
                 "png",
                 "chart",
                 "flowchart",
                 "illustrate",
-                "illustration",
             ]
             .contains(&word)
         })
+}
+
+pub(crate) fn picture_requested(text: &str) -> bool {
+    let words = intent_words(text);
+    let has = |names: &[&str]| words.iter().any(|word| names.contains(&word.as_str()));
+    !page_intent(&words)
+        && !has(&["html", "svg", "diagram", "diagrams", "flowchart", "chart"])
+        && has(PICTURE_SUBJECTS)
 }
 
 /// A visual is only made for someone talking to Hoot. Ambient posts in Smart
