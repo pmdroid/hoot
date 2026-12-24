@@ -1139,6 +1139,17 @@ async fn github_code_setup_enables_repository_tools_and_disconnect_revokes_them(
                 }),
             )
             .route(
+                "/user/repos",
+                get(|headers: HeaderMap, uri: axum::http::Uri| async move {
+                    assert_eq!(
+                        headers[header::AUTHORIZATION],
+                        "Bearer fixture_repository_token"
+                    );
+                    assert_eq!(uri.query(), Some("page=1&per_page=30"));
+                    axum::Json(json!([{"full_name":"Owner/Repo"}]))
+                }),
+            )
+            .route(
                 "/repos/owner/repo/commits/HEAD",
                 get(|headers: HeaderMap| async move {
                     assert_eq!(
@@ -1220,6 +1231,7 @@ async fn github_code_setup_enables_repository_tools_and_disconnect_revokes_them(
     );
 
     p.providers.choices.lock().unwrap().extend([
+        batch(&[("list_repositories", json!({}))]),
         batch(&[("clone_repo", json!({"repository":"owner/repo"}))]),
         batch(&[(
             "read_file",
@@ -1231,6 +1243,12 @@ async fn github_code_setup_enables_repository_tools_and_disconnect_revokes_them(
         .await?;
     {
         let prompts = p.providers.prompts.lock().unwrap();
+        assert!(prompts.iter().any(|prompt| {
+            let reply = prompt.to_string();
+            reply.contains("repositories")
+                && reply.contains("next_page")
+                && reply.contains("owner/repo")
+        }));
         assert!(
             prompts
                 .iter()
@@ -1295,7 +1313,7 @@ async fn github_app_installation_and_admin_oauth_share_repository_tools(db: PgPo
         }))
         .route("/installation/repositories", get(|headers: HeaderMap| async move {
             assert_eq!(headers[header::AUTHORIZATION], "Bearer fixture_installation_token");
-            axum::Json(json!({"repositories":[{"full_name":"owner/repo"}]}))
+            axum::Json(json!({"repositories":[{"full_name":"owner/repo"},{"full_name":"owner/blocked"}]}))
         }))
         .route("/login/oauth/access_token", post(|Form(form): Form<HashMap<String, String>>| async move {
             assert_eq!(form["client_id"], "fixture_app_client");
@@ -1312,6 +1330,11 @@ async fn github_app_installation_and_admin_oauth_share_repository_tools(db: PgPo
                 }
                 _ => panic!("unexpected grant type"),
             }
+        }))
+        .route("/user/repos", get(|headers: HeaderMap, uri: axum::http::Uri| async move {
+            assert_eq!(headers[header::AUTHORIZATION], "Bearer fixture_oauth_token");
+            assert_eq!(uri.query(), Some("page=2&per_page=30"));
+            axum::Json(json!([{"full_name":"owner/repo"},{"full_name":"owner/blocked"}]))
         }))
         .route("/repos/owner/repo/commits/HEAD", get(|headers: HeaderMap| async move {
             match headers[header::AUTHORIZATION].to_str().unwrap() {
@@ -1419,14 +1442,36 @@ async fn github_app_installation_and_admin_oauth_share_repository_tools(db: PgPo
     token["expires"] = json!(0);
     lock.replace(&token.to_string()).await?;
 
+    let (status, selected, _) = call(
+        &p.app,
+        &admin,
+        Method::POST,
+        "/api/channels/C1/github-cache",
+        Some(json!({"revision":1,"mode":"selected","repositories":["owner/repo"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{selected}");
+
     for (index, provider, commit) in [(1, app, "a"), (2, oauth, "b")] {
         p.providers.choices.lock().unwrap().extend([
+            batch(&[("list_repositories", json!({"provider":provider,"page":index}))]),
             batch(&[("clone_repo", json!({"repository":"owner/repo","provider":provider}))]),
             batch(&[("read_file", json!({"repository":"owner/repo","provider":provider,"path":"README.md","start_line":2}))]),
             smart_reply("Read the repository."),
         ]);
         p.ask(index, "U1", "Read the fixture repository").await?;
         let prompts = p.providers.prompts.lock().unwrap();
+        assert!(prompts.iter().any(|prompt| {
+            let rendered = prompt.to_string();
+            rendered.contains("next_page")
+                && rendered.contains("owner/repo")
+                && rendered.contains(provider)
+        }));
+        assert!(
+            prompts
+                .iter()
+                .all(|prompt| !prompt.to_string().contains("owner/blocked"))
+        );
         assert!(prompts.iter().any(|prompt| {
             let rendered = prompt.to_string();
             rendered.contains("from the fixture repository")
@@ -1453,7 +1498,7 @@ async fn github_app_installation_and_admin_oauth_share_repository_tools(db: PgPo
         .unwrap();
     assert_eq!(
         offered.description(),
-        "Connected providers are github_code_app."
+        "Connected providers are github_code_app. Allowed repositories are owner/repo."
     );
     server.abort();
     Ok(())

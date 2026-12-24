@@ -19,6 +19,36 @@ pub(crate) struct Source {
     revision_pointer: Option<String>,
     revision_accept: Option<String>,
     pub redirect_origin: Option<String>,
+    pub listing: Option<Listing>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct Listing {
+    route: String,
+    items_pointer: Option<String>,
+    pub name_pointer: String,
+}
+
+fn valid_pointer(pointer: &str) -> bool {
+    pointer.starts_with('/')
+        && pointer.len() <= 100
+        && pointer
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'~'))
+}
+
+impl Listing {
+    pub(crate) fn items<'a>(
+        &self,
+        response: &'a serde_json::Value,
+    ) -> Option<&'a [serde_json::Value]> {
+        let value = match &self.items_pointer {
+            Some(pointer) => response.pointer(pointer)?,
+            None => response,
+        };
+        value.as_array().map(Vec::as_slice)
+    }
 }
 
 impl Source {
@@ -55,20 +85,24 @@ impl Source {
                 && fields(&self.archive_route)? == BTreeSet::from(["owner", "repo", "revision"]),
             "invalid repository routes"
         );
+        if let Some(listing) = &self.listing {
+            ensure!(
+                fields(&listing.route)?.is_empty()
+                    && valid_pointer(&listing.name_pointer)
+                    && listing.items_pointer.as_deref().is_none_or(valid_pointer),
+                "invalid repository listing"
+            );
+        }
         ensure!(
-            self.revision_pointer.as_deref().is_none_or(|pointer| {
-                pointer.starts_with('/')
-                    && pointer.len() <= 100
-                    && pointer.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'~')
-                    })
-            }) && self.revision_accept.as_deref().is_none_or(|value| {
-                value.starts_with("application/")
-                    && value.len() <= 80
-                    && value.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'.' | b'-' | b'_')
-                    })
-            }),
+            self.revision_pointer.as_deref().is_none_or(valid_pointer)
+                && self.revision_accept.as_deref().is_none_or(|value| {
+                    value.starts_with("application/")
+                        && value.len() <= 80
+                        && value.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(b, b'/' | b'+' | b'.' | b'-' | b'_')
+                        })
+                }),
             "invalid repository revision format"
         );
         Ok(())
@@ -141,6 +175,30 @@ impl Broker {
         self.accept_step().await
     }
 
+    pub(crate) async fn repository_listing(
+        &self,
+        plugin: &str,
+        connection: &str,
+        page: u32,
+        page_size: usize,
+    ) -> Result<Response> {
+        let declaration = self.registry.get(plugin)?;
+        let source = declaration
+            .repository
+            .as_ref()
+            .context("missing repository source")?;
+        let listing = source
+            .listing
+            .as_ref()
+            .context("missing repository listing")?;
+        let mut url = fill(&source.origin, &listing.route, |_| None)?;
+        url.query_pairs_mut()
+            .append_pair("page", &page.to_string())
+            .append_pair("per_page", &page_size.to_string());
+        self.repository_get(declaration, connection, &url, Some("application/json"))
+            .await
+    }
+
     pub(crate) async fn repository_response(
         &self,
         plugin: &str,
@@ -154,34 +212,13 @@ impl Broker {
             .as_ref()
             .context("missing repository source")?;
         let url = source.url(repository, revision)?;
-        self.accept_step().await?;
-        self.check_target(&url).await?;
-        let headers = credential::headers_for(
-            self,
-            declaration,
-            connection,
-            manifest::Access::Read,
-            &url,
-            "",
-        )
-        .await?;
-        let mut request = self
-            .http
-            .get(self.wire(&url)?)
-            .header(header::CACHE_CONTROL, "no-cache");
-        if revision.is_none()
-            && let Some(accept) = &source.revision_accept
-        {
-            request = request.header(header::ACCEPT, accept);
-        }
-        for (name, value) in headers {
-            let mut value = header::HeaderValue::from_str(value.as_str())
-                .map_err(|_| anyhow::anyhow!("invalid repository credential"))?;
-            value.set_sensitive(true);
-            request = request.header(name, value);
-        }
-        self.accept_step().await?;
-        let response = request.send().await?;
+        let accept = revision
+            .is_none()
+            .then_some(source.revision_accept.as_deref())
+            .flatten();
+        let response = self
+            .repository_get(declaration, connection, &url, accept)
+            .await?;
         if revision.is_some()
             && matches!(
                 response.status(),
@@ -194,6 +231,41 @@ impl Broker {
             return Ok(self.http.get(self.wire(&destination)?).send().await?);
         }
         Ok(response)
+    }
+
+    async fn repository_get(
+        &self,
+        declaration: &manifest::Declaration,
+        connection: &str,
+        url: &Url,
+        accept: Option<&str>,
+    ) -> Result<Response> {
+        self.accept_step().await?;
+        self.check_target(url).await?;
+        let headers = credential::headers_for(
+            self,
+            declaration,
+            connection,
+            manifest::Access::Read,
+            url,
+            "",
+        )
+        .await?;
+        let mut request = self
+            .http
+            .get(self.wire(url)?)
+            .header(header::CACHE_CONTROL, "no-cache");
+        if let Some(accept) = accept {
+            request = request.header(header::ACCEPT, accept);
+        }
+        for (name, value) in headers {
+            let mut value = header::HeaderValue::from_str(value.as_str())
+                .map_err(|_| anyhow::anyhow!("invalid repository credential"))?;
+            value.set_sensitive(true);
+            request = request.header(name, value);
+        }
+        self.accept_step().await?;
+        Ok(request.send().await?)
     }
 }
 

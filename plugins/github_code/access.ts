@@ -1,6 +1,6 @@
 import { credential, defineAccess, http } from "../../packages/sdk/access";
 
-import { api, downloads, repository } from "./repository";
+import { api, downloads, repository, userRepositories } from "./repository";
 
 export default defineAccess({
   plugin: "github_code",
@@ -9,7 +9,7 @@ export default defineAccess({
     fields: [{ name: "api_key", label: "GitHub token", kind: "secret", max_bytes: 1024 }],
     headers: [{ name: "Authorization", field: "api_key", prefix: "Bearer " }],
   }),
-  repository,
+  repository: { ...repository, listing: userRepositories },
   operations: {
     setup_validate: http.get(api, "/user"),
   },

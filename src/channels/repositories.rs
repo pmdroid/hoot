@@ -2,7 +2,7 @@ use super::*;
 use crate::repositories::{Assignment, valid_repository};
 use serde::Serialize;
 
-#[derive(Clone, Serialize, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
 pub(crate) struct Setting {
     pub(crate) repositories: Option<Vec<String>>,
     revision: i64,

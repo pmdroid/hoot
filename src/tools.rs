@@ -26,6 +26,12 @@ macro_rules! args {
     }
 }
 args!(Empty {});
+args!(RepoList {
+    #[schemars(length(min = 1, max = 48))]
+    provider: Option<String>,
+    #[schemars(range(min = 1))]
+    page: Option<u32>
+});
 args!(RepoClone {
     #[schemars(length(min = 3, max = 140))]
     repository: String,
@@ -451,6 +457,7 @@ pub enum Action {
     /// A Linear issue the requester's own linked account creates and
     /// delegates to Paws in the administrator-configured destination.
     Handoff(Handoff),
+    RepoList(RepoList),
     RepoClone(RepoClone),
     RepoSearch(RepoSearch),
     RepoFindFiles(RepoFindFiles),
@@ -479,7 +486,8 @@ impl Action {
             Self::Plugin(_) => "plugin",
             Self::Native(_) => "native_mcp",
             Self::Handoff(_) => "linear_handoff",
-            Self::RepoClone(_)
+            Self::RepoList(_)
+            | Self::RepoClone(_)
             | Self::RepoSearch(_)
             | Self::RepoFindFiles(_)
             | Self::RepoFile(_) => "repository_cache",
@@ -530,6 +538,9 @@ impl Action {
             Self::Plugin(i) => i.valid(),
             Self::Native(w) => w.valid(),
             Self::Handoff(h) => h.valid(),
+            Self::RepoList(a) => {
+                crate::repositories::valid_provider(a.provider.as_deref()) && a.page != Some(0)
+            }
             Self::RepoClone(a) => {
                 crate::repositories::valid_target(&a.repository, a.provider.as_deref())
             }

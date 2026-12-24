@@ -3,8 +3,6 @@ use anyhow::Result;
 use std::sync::Arc;
 use url::Url;
 
-use super::Assignment;
-
 #[derive(Clone)]
 pub(super) struct Provider {
     pub(super) id: String,
@@ -81,16 +79,20 @@ pub(crate) async fn connections(app: &App, job: &Job) -> Option<Connections> {
 }
 
 impl Connections {
-    pub(super) fn provider(&self, id: Option<&str>) -> Option<&Provider> {
-        match (id, self.providers.as_slice()) {
-            (None, [only]) => Some(only),
-            (Some(id), _) => {
-                let mut matches = self.providers.iter().filter(|provider| provider.id == id);
-                let provider = matches.next()?;
-                matches.next().is_none().then_some(provider)
-            }
-            _ => None,
-        }
+    pub(crate) fn offers(&self, tool: &str) -> bool {
+        tool != super::LIST
+            || self
+                .providers
+                .iter()
+                .any(|provider| provider.source.listing.is_some())
+    }
+
+    pub(super) fn provider(&self, id: Option<&str>, listing: bool) -> Option<&Provider> {
+        let mut matches = self.providers.iter().filter(|provider| {
+            (!listing || provider.source.listing.is_some()) && id.is_none_or(|id| provider.id == id)
+        });
+        let provider = matches.next()?;
+        matches.next().is_none().then_some(provider)
     }
 
     pub(crate) fn description(&self) -> String {
@@ -153,7 +155,12 @@ impl Provider {
         )
     }
 
-    pub(super) fn broker(&self, app: &App, job: &Job, assignment: &Assignment) -> broker::Broker {
+    pub(super) fn broker(
+        &self,
+        app: &App,
+        job: &Job,
+        setting: &channels::repositories::Setting,
+    ) -> broker::Broker {
         let broker = match &self.installed {
             Some(installed) => installed.broker(app, &self.id, Some((job, Access::Read))),
             None => broker::Broker::new(
@@ -171,7 +178,7 @@ impl Provider {
             app: app.clone(),
             job: job.clone(),
             provider: self.clone(),
-            assignment: assignment.clone(),
+            setting: setting.clone(),
         })
     }
 
@@ -184,7 +191,7 @@ struct Guard {
     app: App,
     job: Job,
     provider: Provider,
-    assignment: Assignment,
+    setting: channels::repositories::Setting,
 }
 
 #[async_trait::async_trait]
@@ -194,11 +201,9 @@ impl broker::Guard for Guard {
         worker::authorized(app, job, &[Operation::ModelInput])
             .await
             .map_err(|_| super::Unavailable::Scope)?;
-        let live = channels::repositories::offered(app, job)
-            .await
-            .and_then(|setting| setting.assignment(&self.assignment.name));
+        let live = channels::repositories::offered(app, job).await;
         let credential = stamp(app, &provider.id, &provider.connection, provider.oauth).await?;
-        if live.as_ref() != Some(&self.assignment) || credential.as_ref() != Some(&provider.stamp) {
+        if live.as_ref() != Some(&self.setting) || credential.as_ref() != Some(&provider.stamp) {
             return Err(super::Unavailable::Scope.into());
         }
         self.check_origin(&provider.source.origin).await?;

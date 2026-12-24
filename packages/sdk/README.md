@@ -411,4 +411,6 @@ repository: {
 
 Both routes are GET requests. The revision route binds `{owner}` and `{repo}`, and the archive route also binds the immutable `{revision}`. The revision is a 40- or 64-character hexadecimal commit ID. Use `revisionPointer` to read it from JSON or omit the pointer for a plain text response. Use `revisionAccept` to set the revision request's Accept header.
 
+Declare `listing: { route: "/user/repos", namePointer: "/full_name" }` to offer `list_repositories`. Hoot sends `page` and `per_page` to the fixed route. Use `itemsPointer` when the array is nested. Hoot returns repository names allowed by the channel and uses the same credential to verify access when opening a snapshot.
+
 The archive is a gzip-compressed tar with a single top-level directory. If the provider redirects archive requests, declare the exact HTTPS `redirectOrigin` in the source and in `origins`. Hoot follows the reviewed archive redirect with a credential-free request and keeps the results within the approved repository cache.

@@ -615,6 +615,7 @@ test("repository providers pin their revision and archive routes", () => {
     revisionRoute: "/projects/{owner}/{repo}/head",
     archiveRoute: "/projects/{owner}/{repo}/archive/{revision}",
     revisionPointer: "/commit/id",
+    listing: { route: "/user/projects", itemsPointer: "/projects", namePointer: "/full_name" },
   };
   const provider = defineAccess({ ...access, repository });
   expect(JSON.parse(accessManifest([provider])).plugins[0].repository).toEqual(repository);
@@ -625,6 +626,18 @@ test("repository providers pin their revision and archive routes", () => {
     defineAccess({
       ...access,
       repository: { ...repository, redirectOrigin: "https://unapproved.example" },
+    }),
+  ).toThrow();
+  expect(() =>
+    defineAccess({
+      ...access,
+      repository: { ...repository, listing: { ...repository.listing, route: "/users/{owner}" } },
+    }),
+  ).toThrow();
+  expect(() =>
+    defineAccess({
+      ...access,
+      repository: { ...repository, listing: { ...repository.listing, namePointer: "full_name" } },
     }),
   ).toThrow();
 });

@@ -11,14 +11,12 @@
         "revisionRoute": "/repos/{owner}/{repo}/commits/HEAD",
         "revisionAccept": "application/vnd.github.sha",
         "archiveRoute": "/repos/{owner}/{repo}/tarball/{revision}",
-        "redirectOrigin": "https://codeload.github.com"
+        "redirectOrigin": "https://codeload.github.com",
+        "listing": { "route": "/user/repos", "namePointer": "/full_name" }
       }
     },
     "github_code_app": {
-      "origins": [
-        "https://api.github.com",
-        "https://codeload.github.com"
-      ],
+      "origins": ["https://api.github.com", "https://codeload.github.com"],
       "operations": {
         "setup_validate": "read"
       },
@@ -34,15 +32,16 @@
         "revisionRoute": "/repos/{owner}/{repo}/commits/HEAD",
         "revisionAccept": "application/vnd.github.sha",
         "archiveRoute": "/repos/{owner}/{repo}/tarball/{revision}",
-        "redirectOrigin": "https://codeload.github.com"
+        "redirectOrigin": "https://codeload.github.com",
+        "listing": {
+          "route": "/installation/repositories",
+          "itemsPointer": "/repositories",
+          "namePointer": "/full_name"
+        }
       }
     },
     "github_code_oauth": {
-      "origins": [
-        "https://api.github.com",
-        "https://codeload.github.com",
-        "https://github.com"
-      ],
+      "origins": ["https://api.github.com", "https://codeload.github.com", "https://github.com"],
       "operations": { "setup_validate": "read" },
       "routes": { "setup_validate": "GET /user" },
       "credential": {
@@ -55,7 +54,8 @@
         "revisionRoute": "/repos/{owner}/{repo}/commits/HEAD",
         "revisionAccept": "application/vnd.github.sha",
         "archiveRoute": "/repos/{owner}/{repo}/tarball/{revision}",
-        "redirectOrigin": "https://codeload.github.com"
+        "redirectOrigin": "https://codeload.github.com",
+        "listing": { "route": "/user/repos", "namePointer": "/full_name" }
       }
     }
   }

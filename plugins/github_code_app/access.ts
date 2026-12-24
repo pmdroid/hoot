@@ -13,7 +13,14 @@ export default defineAccess({
       tokenField: "token",
     },
   }),
-  repository,
+  repository: {
+    ...repository,
+    listing: {
+      route: "/installation/repositories",
+      itemsPointer: "/repositories",
+      namePointer: "/full_name",
+    },
+  },
   operations: {
     setup_validate: http.get(api, "/installation/repositories", { query: ["per_page"] }),
   },

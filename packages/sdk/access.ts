@@ -479,6 +479,7 @@ export interface RepositorySource {
   revisionPointer?: string;
   revisionAccept?: string;
   redirectOrigin?: string;
+  listing?: { route: string; itemsPointer?: string; namePointer: string };
 }
 
 export interface AccessDeclaration<
@@ -749,6 +750,7 @@ function checkRepository(
           "revisionPointer",
           "revisionAccept",
           "redirectOrigin",
+          "listing",
         ].includes(key),
     ) ||
     declaration.destination ||
@@ -772,6 +774,18 @@ function checkRepository(
         !/^application\/[a-zA-Z0-9/+._-]{0,68}$/.test(repository.revisionAccept)))
   )
     fail("repository source");
+  const listing = repository.listing;
+  const pointer = (value: unknown) =>
+    typeof value === "string" && /^\/[a-zA-Z0-9/_~-]{0,99}$/.test(value);
+  if (
+    listing !== undefined &&
+    (!object(listing) ||
+      Object.keys(listing).some((key) => !["route", "itemsPointer", "namePointer"].includes(key)) ||
+      fields(listing.route) !== "" ||
+      !pointer(listing.namePointer) ||
+      (listing.itemsPointer !== undefined && !pointer(listing.itemsPointer)))
+  )
+    fail("repository listing");
 }
 
 export type AccessManifest = ReturnType<typeof defineAccess>;

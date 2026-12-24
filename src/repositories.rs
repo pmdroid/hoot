@@ -13,13 +13,14 @@ mod connections;
 use connections::Provider;
 pub(crate) use connections::{Connections, connections};
 
+pub(crate) const LIST: &str = "list_repositories";
 pub(crate) const CLONE: &str = "clone_repo";
 const SEARCH: &str = "grep";
 const FILE: &str = "read_file";
 const FIND_FILES: &str = "list_dir";
 
 pub(crate) fn is_tool(name: &str) -> bool {
-    matches!(name, CLONE | SEARCH | FILE | FIND_FILES)
+    matches!(name, LIST | CLONE | SEARCH | FILE | FIND_FILES)
 }
 
 const ARCHIVE_BYTES: usize = 24 * 1024 * 1024;
@@ -29,6 +30,7 @@ const FILE_BYTES: u64 = 128 * 1024;
 const PATH_BYTES: usize = 384;
 const DEADLINE: Duration = Duration::from_secs(15);
 const REPOSITORIES: usize = 4;
+const REPOSITORIES_PER_PAGE: usize = 30;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Assignment {
@@ -52,8 +54,11 @@ pub(crate) fn valid_repository(name: &str) -> bool {
 }
 
 pub(crate) fn valid_target(repository: &str, provider: Option<&str>) -> bool {
-    valid_repository(repository)
-        && provider.is_none_or(|id| broker::connection_id(id) && id.len() <= 48)
+    valid_repository(repository) && valid_provider(provider)
+}
+
+pub(crate) fn valid_provider(provider: Option<&str>) -> bool {
+    provider.is_none_or(|id| broker::connection_id(id) && id.len() <= 48)
 }
 
 async fn head(
@@ -265,22 +270,86 @@ pub(crate) async fn run(
     let Some(repo) = connections.setting.assignment(repository) else {
         return Unavailable::Restricted.result();
     };
-    let Some(provider) = connections.provider(provider.as_deref()) else {
+    let Some(provider) = connections.provider(provider.as_deref(), false) else {
         return Unavailable::Source.result();
     };
     let entry = match app.repository_cache.entry(&provider.cache_key(&repo.name)) {
         Ok(entry) => entry,
         Err(reason) => return reason.result(),
     };
+    let broker = provider.broker(app, job, &connections.setting);
+    let mut result = entry
+        .read(&broker, provider, &repo.name, query, read_deadline(job))
+        .await
+        .unwrap_or_else(Unavailable::result);
+    result["provider"] = json!(provider.id);
+    result
+}
+
+fn read_deadline(job: &Job) -> tokio::time::Instant {
     let remaining = (job.deadline - chrono::Utc::now())
         .to_std()
         .unwrap_or_default()
         .saturating_sub(Duration::from_secs(2));
-    let until = tokio::time::Instant::now() + DEADLINE.min(remaining);
-    let broker = provider.broker(app, job, &repo);
-    let mut result = entry
-        .read(&broker, provider, &repo.name, query, until)
-        .await
+    tokio::time::Instant::now() + DEADLINE.min(remaining)
+}
+
+pub(crate) async fn list(
+    app: &App,
+    job: &Job,
+    connections: Option<&Connections>,
+    args: crate::tools::RepoList,
+) -> Value {
+    let Some(connections) = connections else {
+        return Unavailable::Scope.result();
+    };
+    let Some(provider) = connections.provider(args.provider.as_deref(), true) else {
+        return Unavailable::Source.result();
+    };
+    let broker = provider.broker(app, job, &connections.setting);
+    let page = args.page.unwrap_or(1);
+    let result = tokio::time::timeout_at(read_deadline(job), async {
+        let listing = provider
+            .source
+            .listing
+            .as_ref()
+            .ok_or(Unavailable::Source)?;
+        let response = broker
+            .repository_listing(
+                &provider.id,
+                provider.connection(),
+                page,
+                REPOSITORIES_PER_PAGE,
+            )
+            .await
+            .map_err(Unavailable::from_broker)?;
+        let response = provider_response(response)?;
+        if response.status() != StatusCode::OK {
+            return Err(Unavailable::Provider);
+        }
+        let bytes = body(response, 512 * 1024, Unavailable::Size).await?;
+        let value = serde_json::from_slice(&bytes).map_err(|_| Unavailable::Provider)?;
+        let items = listing.items(&value).ok_or(Unavailable::Provider)?;
+        let mut seen = std::collections::BTreeSet::new();
+        let repositories: Vec<_> = items
+            .iter()
+            .take(REPOSITORIES_PER_PAGE)
+            .filter_map(|item| item.pointer(&listing.name_pointer)?.as_str())
+            .filter_map(|name| connections.setting.assignment(name).map(|repo| repo.name))
+            .filter(|name| seen.insert(name.clone()))
+            .collect();
+        broker
+            .verify_repository()
+            .await
+            .map_err(Unavailable::from_broker)?;
+        let next = (items.len() >= REPOSITORIES_PER_PAGE)
+            .then(|| page.checked_add(1))
+            .flatten();
+        Ok(json!({"status":"ready","repositories":repositories,"next_page":next}))
+    })
+    .await;
+    let mut result = result
+        .unwrap_or(Err(Unavailable::Timeout))
         .unwrap_or_else(Unavailable::result);
     result["provider"] = json!(provider.id);
     result
