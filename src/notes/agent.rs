@@ -46,7 +46,7 @@ async fn lock_run(app: &App, db: &mut PgConnection, job: &Job) -> Result<()> {
     lock_workspace(app, db).await?;
     lock_channel(app, db, &job.channel, job.scope_revision).await?;
     sqlx::query("SELECT 1 FROM queue_runs WHERE id=$1 AND token=$2 AND stage='read' AND admitted
-        AND NOT project_reply AND lease_until>clock_timestamp() AND expires_at>clock_timestamp() AND actor=$3 AND channel=$4
+        AND lease_until>clock_timestamp() AND expires_at>clock_timestamp() AND actor=$3 AND channel=$4
         AND team_id=$5 AND generation=$6 AND scope_revision=$7 FOR SHARE")
         .bind(job.id).bind(job.token).bind(&job.actor).bind(&job.channel).bind(&job.team_id)
         .bind(job.generation).bind(job.scope_revision).fetch_optional(db).await?.ok_or(Error::Denied)?;

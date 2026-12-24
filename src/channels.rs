@@ -1274,7 +1274,6 @@ struct ActivityRow {
     stage: String,
     mention: bool,
     scheduled: bool,
-    project_reply: bool,
     watch_parent: Option<Uuid>,
     edit_of: Option<Uuid>,
     proposal: Option<Value>,
@@ -1317,8 +1316,6 @@ fn activity_category(row: &ActivityRow) -> &'static str {
         "button"
     } else if row.mention {
         "mention"
-    } else if row.project_reply {
-        "project"
     } else if row.root == row.ts {
         "ambient"
     } else {
@@ -1357,7 +1354,7 @@ async fn activity(
     }
     let needle = query.q.unwrap_or_default().trim().to_lowercase();
     let rows: Vec<ActivityRow> = sqlx::query_as(
-        "SELECT id,root,actor,ts,received_at,stage,mention,scheduled,project_reply,
+        "SELECT id,root,actor,ts,received_at,stage,mention,scheduled,
             watch_parent,edit_of,proposal,consumed_at,edit_outcome,reply_ts
          FROM queue_runs WHERE team_id=$1 AND generation=$2 AND channel=$3
            AND expires_at > now() ORDER BY received_at DESC, id DESC",

@@ -23,7 +23,6 @@ mod idle;
 mod mcp_reads;
 mod plans;
 mod privileges;
-mod projects;
 mod queue_budgets;
 mod rekey;
 mod scenario;

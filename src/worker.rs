@@ -411,7 +411,7 @@ async fn investigate_with_context(
     if !app.config.limits.accepts(&job.text) {
         return Ok(explain(job, Gap::Size, None));
     }
-    if !job.scheduled && initial.missing && !queue::history::project::direct(&job.text) {
+    if !job.scheduled && initial.missing {
         return Ok(Read::notice(
             "I can't see the original post. Can you paste the alert or tell me when it happened?"
                 .into(),

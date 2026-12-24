@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 /// them, and only the host writes them: their data is one JSON value.
 const SLACK: &str = "untrusted_slack_message";
 const CHECKPOINT: &str = "untrusted_thread_checkpoint";
-const PROJECT: &str = "untrusted_project";
 const DISCOVERY: &str = "untrusted_discovery";
 const MISSING: &str = "missing_history: earlier messages of this thread are missing here.";
 
@@ -43,7 +42,6 @@ pub(crate) struct Initial {
     tools: Vec<Vec<Message>>,
     thread: Option<Thread>,
     checkpoint: Option<String>,
-    project: Option<Value>,
     discovery: Option<Value>,
     pub(crate) remote: Vec<(String, String, Value)>,
     gap: bool,
@@ -60,7 +58,6 @@ pub(super) async fn initial(app: &App, job: &Job) -> Result<Arc<Initial>> {
         return Ok(Arc::new(context));
     }
     let page = queue::history::read(app, job, None, 50, Some(summary::FORMAT)).await?;
-    context.project = page.project;
     context.discovery = match discovery::context(app, job, &mut context.remote).await {
         Ok(data) => data,
         Err(_) => {
@@ -112,8 +109,7 @@ pub(super) async fn initial(app: &App, job: &Job) -> Result<Arc<Initial>> {
         if missing_root {
             snapshot.partial();
             context.gap = true;
-            context.missing = context.project.is_none()
-                && context.history.is_empty()
+            context.missing = context.history.is_empty()
                 && context.checkpoint.is_none()
                 && snapshot
                     .clone()
@@ -209,9 +205,6 @@ impl Initial {
             .peekable();
 
         let mut messages = Vec::new();
-        if let Some(project) = &self.project {
-            messages.push(Message::user(format!("{PROJECT}: {project}")));
-        }
         if let Some(discovery) = &self.discovery {
             messages.push(Message::user(format!("{DISCOVERY}: {discovery}")));
         }
@@ -240,8 +233,7 @@ impl Initial {
     /// Smart triage is one classification, not a conversation. It gets the
     /// newest turns and the live thread as data next to the message.
     pub(crate) fn triage(&self, job: &Job, body: &mut Value, cap: usize) {
-        if self.project.is_none()
-            && self.thread.is_none()
+        if self.thread.is_none()
             && self.history.is_empty()
             && self.checkpoint.is_none()
             && !self.gap
