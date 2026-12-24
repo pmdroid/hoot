@@ -96,7 +96,6 @@ fn slack_transport_requires_only_its_own_secret() {
 
 // Never derive Debug: tokens, the database URL and the encryption key are secrets.
 pub struct Config {
-    pub(crate) github_cache_credential: crate::github_cache::Credential,
     pub(crate) mcp_reads: crate::broker::mcp::reads::Policy,
     pub(crate) mcp_status: Option<crate::worker::resume::Status>,
     /// Public keys trusted to sign plugin archives, by publisher.
@@ -175,7 +174,6 @@ impl Config {
         let key_id = required("HOOT_ENCRYPTION_KEY_ID")?;
         let older_keys = crate::keyring::OlderKeys::from_env(&key_id, &key)?;
         Ok(Self {
-            github_cache_credential: crate::github_cache::Credential::from_env()?,
             threads: Threads::parse(|name| env::var_os(name))?,
             audit_days: audit_days(env::var_os("HOOT_AUDIT_RETENTION_DAYS"))?,
             limits: crate::limits::Policy::from_env()?,

@@ -50,6 +50,7 @@ export function defineSkill<const Tool extends string>(skill: Skill<Tool>): Skil
 }
 
 export function validateSkills(provider: ProviderTools, skills: readonly Skill[]) {
+  if (!provider.tools.length && Array.isArray(skills) && !skills.length) return Object.freeze([]);
   if (!Array.isArray(skills) || !skills.length || skills.length > 16)
     throw new Error("Expected 1 to 16 skills");
   const names = new Set<string>();

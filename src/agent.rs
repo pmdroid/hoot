@@ -639,7 +639,7 @@ where
             let handoff = interactive
                 && crate::settings::personal_oauth::handoff::offered(&scope.0, &scope.1);
             let github_repositories = if interactive {
-                Box::pin(crate::channels::github_cache::offered(&scope.0, &scope.1)).await
+                Box::pin(crate::github_cache::connections(&scope.0, &scope.1)).await
             } else {
                 None
             };

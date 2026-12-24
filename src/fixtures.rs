@@ -9,7 +9,6 @@ use std::sync::{
 
 pub fn config() -> Config {
     Config {
-        github_cache_credential: Default::default(),
         threads: Default::default(),
         audit_days: crate::config::AUDIT_DAYS,
         limits: Default::default(),

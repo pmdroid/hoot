@@ -415,7 +415,9 @@ function SetupForm({
       if (redirect || signal.aborted) return;
       navigate(
         ("app:" + entry.id) as `app:${string}`,
-        entry.display_name + " settings saved. Review channel access in Activation.",
+        entry.id === "github_code"
+          ? "GitHub Code connected. Repository access follows each channel's policy."
+          : entry.display_name + " settings saved. Review channel access in Activation.",
         updated || undefined,
       );
     } catch (error) {
@@ -778,9 +780,18 @@ function SetupForm({
           <section className="panel pad stack" aria-labelledby="app-channels">
             <h2 id="app-channels">Channel access</h2>
             <p>
-              Saving never shares {entry.display_name} with a channel. Everyone in an approved
-              channel can ask about what this connection can read, so approve each channel in
-              Activation.
+              {entry.id === "github_code" ? (
+                <>
+                  Unrestricted channels can read repositories this connection can access. Set a
+                  channel's policy under Tools &amp; access → Repository cache.
+                </>
+              ) : (
+                <>
+                  Saving never shares {entry.display_name} with a channel. Everyone in an approved
+                  channel can ask about what this connection can read, so approve each channel in
+                  Activation.
+                </>
+              )}
             </p>
             <button
               type="button"

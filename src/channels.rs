@@ -2166,11 +2166,11 @@ pub(crate) fn canonical_network_origin(raw: &str) -> Option<String> {
 
 fn declared_network_origins(app: &App) -> BTreeSet<String> {
     let mut origins = BTreeSet::new();
-    origins.extend([
-        crate::github_cache::API.into(),
-        crate::github_cache::ARCHIVES.into(),
-    ]);
     for declaration in app.tools.registry.declarations() {
+        if let Some(source) = &declaration.repository {
+            origins.insert(source.origin.clone());
+            origins.extend(source.redirect_origin.clone());
+        }
         for operation in declaration.operations.values() {
             if let Some(origin) = canonical_network_origin(&operation.origin) {
                 origins.insert(origin);
@@ -2189,6 +2189,17 @@ fn declared_network_origins(app: &App) -> BTreeSet<String> {
 // not egress grants. The projection has no credential or tool access.
 async fn approved_network_origins(app: &App) -> Result<BTreeSet<String>, sqlx::Error> {
     let mut origins = declared_network_origins(app);
+    if let Ok(view) = crate::registry::load(app, None).await {
+        for source in view
+            .tools
+            .registry
+            .declarations()
+            .filter_map(|d| d.repository.as_ref())
+        {
+            origins.insert(source.origin.clone());
+            origins.extend(source.redirect_origin.clone());
+        }
+    }
     let configured: Vec<String> =
         sqlx::query_scalar("SELECT * FROM public.hoot_configured_mcp_origins($1,$2)")
             .bind(&app.config.team_id)

@@ -50,7 +50,7 @@ export function GitHubCache({
   }
 
   return (
-    <Section title="GitHub code cache">
+    <Section title="Repository cache">
       {admin ? (
         <>
           <label className="field">

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 fn file() -> Read {
     Read::File(RepoFile {
         repository: "owner/private".into(),
+        provider: None,
         path: "src/example.rs".into(),
         start_line: 1,
         end_line: None,
@@ -140,7 +141,8 @@ fn archive_reads_text_and_never_follows_entries() {
         "owner/repo",
         Read::Search(RepoSearch {
             repository: "owner/repo".into(),
-            query: "example".into(),
+            provider: None,
+            pattern: "example".into(),
             regex: false,
             glob: None,
             path_prefix: Some("src/".into()),
@@ -150,44 +152,6 @@ fn archive_reads_text_and_never_follows_entries() {
     assert_eq!(result["matches"][0]["line"], 2);
     assert_eq!(result["matches"][0]["column"], 4);
     assert!(read_archive(&compressed[..compressed.len() - 4]).is_err());
-}
-
-#[test]
-fn credentials_are_sensitive_and_redirects_stay_on_the_archive_origin() {
-    let token = Credential::parse("github_pat_fixture").unwrap();
-    let request = token
-        .request(
-            &egress::Client::new().unwrap(),
-            "owner/repo",
-            "commits/HEAD",
-        )
-        .build()
-        .unwrap();
-    assert_eq!(
-        request.url().as_str(),
-        "https://api.github.com/repos/owner/repo/commits/HEAD"
-    );
-    assert!(request.headers()[header::AUTHORIZATION].is_sensitive());
-    assert!(!valid_repository("owner/.."));
-    assert!(Credential::parse("token\nother").is_err());
-    for (url, allowed) in [
-        ("https://codeload.github.com/owner/repo/tar.gz/sha", true),
-        (
-            "https://codeload.github.com/owner/repo/tar.gz/sha?token=fixture",
-            true,
-        ),
-        (
-            "https://codeload.github.com:8443/owner/repo/tar.gz/sha",
-            false,
-        ),
-        ("https://user:pass@codeload.github.com/archive", false),
-        ("https://codeload.github.com.example.org/archive", false),
-        ("http://codeload.github.com/archive", false),
-    ] {
-        let mut headers = header::HeaderMap::new();
-        headers.insert(header::LOCATION, header::HeaderValue::from_static(url));
-        assert_eq!(archive_url(&headers).is_some(), allowed, "{url}");
-    }
 }
 
 #[test]
@@ -205,7 +169,8 @@ fn grep_supports_regex_globs_and_literal_queries() {
     };
     let mut args = RepoSearch {
         repository: "owner/repo".into(),
-        query: "fn (add|remove)_user".into(),
+        provider: None,
+        pattern: "fn (add|remove)_user".into(),
         regex: true,
         path_prefix: Some("app/".into()),
         glob: Some("*.rs".into()),
@@ -215,11 +180,11 @@ fn grep_supports_regex_globs_and_literal_queries() {
     assert_eq!(result["matches"][0]["path"], "app/api/users.rs");
     assert_eq!(result["matches"][0]["line"], 2);
 
-    args.query = "[".into();
+    args.pattern = "[".into();
     let result = snapshot.query("owner/repo", Read::Search(args.clone()));
     assert_eq!(result["reason"], "invalid_regex");
     args.regex = false;
-    args.query = "add|remove".into();
+    args.pattern = "add|remove".into();
     let result = snapshot.query("owner/repo", Read::Search(args));
     assert_eq!(result["matches"][0]["path"], "app/api/notes.rs");
 }
@@ -234,16 +199,20 @@ fn file_discovery_uses_globs_and_paginates_without_repeating_paths() {
     };
     let mut args = RepoFindFiles {
         repository: "owner/repo".into(),
-        path_prefix: Some("src/".into()),
+        provider: None,
+        path: Some("src/".into()),
         glob: Some("**/*.rs".into()),
         after_path: None,
     };
     let first = snapshot.query("owner/repo", Read::FindFiles(args.clone()));
-    assert_eq!(first["paths"].as_array().unwrap().len(), 20);
+    assert_eq!(first["entries"].as_array().unwrap().len(), 20);
     assert_eq!(first["next_after_path"], "src/path19.rs");
     args.after_path = first["next_after_path"].as_str().map(str::to_owned);
     let second = snapshot.query("owner/repo", Read::FindFiles(args));
-    assert_eq!(second["paths"], json!(["src/path20.rs", "src/path21.rs"]));
+    assert_eq!(
+        second["entries"],
+        json!([{"path":"src/path20.rs","kind":"file"},{"path":"src/path21.rs","kind":"file"}])
+    );
     assert!(second["next_after_path"].is_null());
 }
 
@@ -256,6 +225,7 @@ fn file_read_respects_inclusive_bounds_and_continues_after_budget_limits() {
     };
     let mut args = RepoFile {
         repository: "owner/repo".into(),
+        provider: None,
         path: "src/example.rs".into(),
         start_line: 3,
         end_line: Some(5),

@@ -53,6 +53,7 @@ impl<'a> Files<'a> {
 impl Snapshot {
     pub(super) fn query(&self, repo: &str, query: Read) -> Value {
         let result = match query {
+            Read::Clone(_) => Ok(json!({"status":"ready","files":self.files.len()})),
             Read::Search(args) => self.search(args),
             Read::FindFiles(args) => self.find_files(args),
             Read::File(args) => Ok(self.read_file(args)),
@@ -71,14 +72,14 @@ impl Snapshot {
         let expression = args
             .regex
             .then(|| {
-                RegexBuilder::new(&args.query)
+                RegexBuilder::new(&args.pattern)
                     .size_limit(256 * 1024)
                     .dfa_size_limit(256 * 1024)
                     .build()
             })
             .transpose()
             .map_err(|_| "invalid_regex")?;
-        let query = &args.query;
+        let query = &args.pattern;
         let expression = &expression;
         let matches = self.files.iter()
             .filter(|(path, _)| files.includes(path))
@@ -104,20 +105,37 @@ impl Snapshot {
     }
 
     fn find_files(&self, args: RepoFindFiles) -> Result<Value, &'static str> {
-        let files = Files::new(args.path_prefix.as_deref(), args.glob.as_deref())
-            .map_err(|_| "invalid_glob")?;
-        let after = args.after_path.as_deref().map_or(Unbounded, Excluded);
-        let paths: Vec<_> = self
+        let prefix = args.path.as_deref().map_or_else(String::new, |path| {
+            format!("{}/", path.trim_end_matches('/'))
+        });
+        let files = Files::new(Some(&prefix), args.glob.as_deref()).map_err(|_| "invalid_glob")?;
+        if args.glob.is_some() {
+            let after = args.after_path.as_deref().map_or(Unbounded, Excluded);
+            let paths = self
+                .files
+                .range::<str, _>((after, Unbounded))
+                .map(|(path, _)| path.clone())
+                .filter(|path| files.includes(path))
+                .take(PATHS + 1)
+                .map(|path| (path, "file"));
+            return Ok(page(paths));
+        }
+        let children: std::collections::BTreeMap<_, _> = self
             .files
-            .range::<str, _>((after, Unbounded))
+            .range::<str, _>((std::ops::Bound::Included(prefix.as_str()), Unbounded))
             .map(|(path, _)| path)
-            .filter(|path| files.includes(path))
-            .take(PATHS + 1)
+            .map_while(|path| path.strip_prefix(&prefix))
+            .map(|rest| match rest.split_once('/') {
+                Some((directory, _)) => (format!("{prefix}{directory}"), "directory"),
+                None => (format!("{prefix}{rest}"), "file"),
+            })
             .collect();
-        let next = (paths.len() > PATHS).then(|| paths[PATHS - 1]);
-        Ok(
-            json!({"status":"ready","paths":&paths[..paths.len().min(PATHS)],"next_after_path":next}),
-        )
+        let entries = children
+            .into_iter()
+            .filter(|(path, _)| args.after_path.as_ref().is_none_or(|after| path > after));
+        let mut result = page(entries);
+        result["path"] = json!(args.path);
+        Ok(result)
     }
 
     fn read_file(&self, args: RepoFile) -> Value {
@@ -157,6 +175,17 @@ impl Snapshot {
             "lines":excerpt,"next_line":next,"truncated_line":truncated_line
         })
     }
+}
+
+fn page(entries: impl Iterator<Item = (String, &'static str)>) -> Value {
+    let entries: Vec<_> = entries.take(PATHS + 1).collect();
+    let next = (entries.len() > PATHS).then(|| entries[PATHS - 1].0.as_str());
+    let entries: Vec<_> = entries
+        .iter()
+        .take(PATHS)
+        .map(|(path, kind)| json!({"path":path,"kind":kind}))
+        .collect();
+    json!({"status":"ready","entries":entries,"next_after_path":next})
 }
 
 fn clip(text: &str, max: usize) -> &str {

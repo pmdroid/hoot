@@ -235,7 +235,9 @@ export function defineTools<const Operation extends string, const Name extends s
     !Array.isArray(tools) ||
     tools.length > LIMITS.tools ||
     (tools.length === 0 &&
-      (operations.size > 0 || instructions !== undefined || writeInstructions !== undefined)) ||
+      ([...operations].some((operation) => !operation.startsWith("setup_")) ||
+        instructions !== undefined ||
+        writeInstructions !== undefined)) ||
     (tools.length > 0 && operations.size === 0)
   )
     fail(`${id} tool list`);

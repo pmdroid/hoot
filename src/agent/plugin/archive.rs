@@ -252,8 +252,12 @@ impl Manifest {
             p.id == self.id
                 && (if origin_only {
                     p.tools.is_empty() && p.instructions.is_none() && p.write_instructions.is_none()
+                } else if p.tools.is_empty() {
+                    network.repository.is_some()
+                        && p.instructions.is_none()
+                        && p.write_instructions.is_none()
                 } else {
-                    !p.tools.is_empty()
+                    true
                 })
                 && p.operations.iter().eq(network.operations.keys())
                 && prose(&p.display_name, 80)

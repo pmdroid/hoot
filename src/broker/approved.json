@@ -1,4 +1,18 @@
 {
   "version": 1,
-  "plugins": {}
+  "plugins": {
+    "github_code": {
+      "origins": ["https://api.github.com", "https://codeload.github.com"],
+      "operations": { "setup_validate": "read" },
+      "routes": { "setup_validate": "GET /user" },
+      "credential": { "kind": "api_key", "headers": ["Authorization"] },
+      "repository": {
+        "origin": "https://api.github.com",
+        "revisionRoute": "/repos/{owner}/{repo}/commits/HEAD",
+        "revisionAccept": "application/vnd.github.sha",
+        "archiveRoute": "/repos/{owner}/{repo}/tarball/{revision}",
+        "redirectOrigin": "https://codeload.github.com"
+      }
+    }
+  }
 }

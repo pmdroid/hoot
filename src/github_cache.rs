@@ -1,5 +1,4 @@
-use crate::{App, Job, channels, egress, policy::Operation, worker};
-use anyhow::{Context, ensure};
+use crate::{App, Job, broker};
 use reqwest::{Response, StatusCode, header};
 use serde_json::{Value, json};
 use std::{
@@ -9,16 +8,18 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Mutex;
-use url::Url;
 
-pub(crate) const API: &str = "https://api.github.com";
-pub(crate) const ARCHIVES: &str = "https://codeload.github.com";
-pub(crate) const SEARCH: &str = "github_cache_search";
-pub(crate) const FILE: &str = "github_cache_read_file";
-pub(crate) const FIND_FILES: &str = "github_cache_find_files";
+mod connections;
+use connections::Provider;
+pub(crate) use connections::{Connections, connections};
+
+pub(crate) const CLONE: &str = "clone_repo";
+const SEARCH: &str = "grep";
+const FILE: &str = "read_file";
+const FIND_FILES: &str = "list_dir";
 
 pub(crate) fn is_tool(name: &str) -> bool {
-    matches!(name, SEARCH | FILE | FIND_FILES)
+    matches!(name, CLONE | SEARCH | FILE | FIND_FILES)
 }
 
 const ARCHIVE_BYTES: usize = 24 * 1024 * 1024;
@@ -28,9 +29,6 @@ const FILE_BYTES: u64 = 128 * 1024;
 const PATH_BYTES: usize = 384;
 const DEADLINE: Duration = Duration::from_secs(15);
 const REPOSITORIES: usize = 4;
-
-#[derive(Default)]
-pub(crate) struct Credential(Option<header::HeaderValue>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Assignment {
@@ -53,107 +51,54 @@ pub(crate) fn valid_repository(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-impl Credential {
-    pub(crate) fn from_env() -> anyhow::Result<Self> {
-        let Some(token) = std::env::var_os("HOOT_GITHUB_CACHE_TOKEN") else {
-            return Ok(Self::default());
-        };
-        let token = zeroize::Zeroizing::new(
-            token
-                .into_string()
-                .ok()
-                .context("Invalid HOOT_GITHUB_CACHE_TOKEN")?,
-        );
-        Self::parse(&token)
-    }
-
-    fn parse(token: &str) -> anyhow::Result<Self> {
-        ensure!(
-            (1..=1024).contains(&token.len())
-                && token
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-            "Invalid HOOT_GITHUB_CACHE_TOKEN"
-        );
-        let value = zeroize::Zeroizing::new(format!("Bearer {token}"));
-        let mut header = header::HeaderValue::from_str(&value)
-            .map_err(|_| anyhow::anyhow!("Invalid HOOT_GITHUB_CACHE_TOKEN"))?;
-        header.set_sensitive(true);
-        Ok(Self(Some(header)))
-    }
-
-    fn request(&self, http: &egress::Client, repo: &str, path: &str) -> reqwest::RequestBuilder {
-        let request = http
-            .get(format!("{API}/repos/{repo}/{path}"))
-            .header(header::CACHE_CONTROL, "no-cache");
-        if let Some(authorization) = &self.0 {
-            request.header(header::AUTHORIZATION, authorization.clone())
-        } else {
-            request
-        }
-    }
-
-    async fn head(&self, http: &egress::Client, repo: &str) -> Result<String, Unavailable> {
-        let response = github_response(
-            self.request(http, repo, "commits/HEAD")
-                .header(header::ACCEPT, "application/vnd.github.sha")
-                .send()
-                .await?,
-        )?;
-        if response.status() != StatusCode::OK {
-            return Err(Unavailable::Repository);
-        }
-        let body = body(response, 41, Unavailable::GitHub).await?;
-        let commit = std::str::from_utf8(&body)
-            .map_err(|_| Unavailable::GitHub)?
-            .trim_end_matches('\n');
-        if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(Unavailable::GitHub);
-        }
-        Ok(commit.to_owned())
-    }
-
-    async fn download(
-        &self,
-        app: &App,
-        job: &Job,
-        repo: &Assignment,
-        commit: String,
-    ) -> Result<Snapshot, Unavailable> {
-        let response = github_response(
-            self.request(&app.egress, &repo.name, &format!("tarball/{commit}"))
-                .send()
-                .await?,
-        )?;
-        if response.status() != StatusCode::FOUND {
-            return Err(Unavailable::GitHub);
-        }
-        let url = archive_url(response.headers()).ok_or(Unavailable::GitHub)?;
-        authorize(app, job, repo).await?;
-        let response = github_response(app.egress.get(url).send().await?)?;
-        if response.status() != StatusCode::OK {
-            return Err(Unavailable::GitHub);
-        }
-        let archive = body(response, ARCHIVE_BYTES, Unavailable::Size).await?;
-        let files = tokio::task::spawn_blocking(move || read_archive(&archive))
-            .await
-            .map_err(|_| Unavailable::Archive)?
-            .map_err(|_| Unavailable::Archive)?;
-        Ok(Snapshot { commit, files })
-    }
+pub(crate) fn valid_target(repository: &str, provider: Option<&str>) -> bool {
+    valid_repository(repository)
+        && provider.is_none_or(|id| broker::connection_id(id) && id.len() <= 48)
 }
 
-fn archive_url(headers: &header::HeaderMap) -> Option<Url> {
-    let url = Url::parse(headers.get(header::LOCATION)?.to_str().ok()?).ok()?;
-    (url.origin().ascii_serialization() == ARCHIVES
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.fragment().is_none()
-        && egress::admit(&url).is_ok())
-    .then_some(url)
+async fn head(
+    broker: &broker::Broker,
+    provider: &Provider,
+    repo: &str,
+) -> Result<String, Unavailable> {
+    let response = broker
+        .repository_response(&provider.id, provider.connection(), repo, None)
+        .await
+        .map_err(Unavailable::from_broker)?;
+    let response = provider_response(response)?;
+    if response.status() != StatusCode::OK {
+        return Err(Unavailable::Repository);
+    }
+    let bytes = body(response, 8 * 1024, Unavailable::Provider).await?;
+    provider
+        .source
+        .revision(&bytes)
+        .map_err(|_| Unavailable::Provider)
 }
 
-fn github_response(response: Response) -> Result<Response, Unavailable> {
+async fn download(
+    broker: &broker::Broker,
+    provider: &Provider,
+    repo: &str,
+    commit: String,
+) -> Result<Snapshot, Unavailable> {
+    let response = broker
+        .repository_response(&provider.id, provider.connection(), repo, Some(&commit))
+        .await
+        .map_err(Unavailable::from_broker)?;
+    let response = provider_response(response)?;
+    if response.status() != StatusCode::OK {
+        return Err(Unavailable::Provider);
+    }
+    let archive = body(response, ARCHIVE_BYTES, Unavailable::Size).await?;
+    let files = tokio::task::spawn_blocking(move || read_archive(&archive))
+        .await
+        .map_err(|_| Unavailable::Archive)?
+        .map_err(|_| Unavailable::Archive)?;
+    Ok(Snapshot { commit, files })
+}
+
+fn provider_response(response: Response) -> Result<Response, Unavailable> {
     match response.status() {
         StatusCode::TOO_MANY_REQUESTS => Err(Unavailable::RateLimited),
         StatusCode::FORBIDDEN
@@ -171,7 +116,7 @@ fn github_response(response: Response) -> Result<Response, Unavailable> {
         | StatusCode::GONE
         | StatusCode::CONFLICT
         | StatusCode::MOVED_PERMANENTLY => Err(Unavailable::Repository),
-        status if status.is_server_error() => Err(Unavailable::GitHub),
+        status if status.is_server_error() => Err(Unavailable::Provider),
         _ => Ok(response),
     }
 }
@@ -201,10 +146,11 @@ async fn body(
 enum Unavailable {
     Scope,
     Restricted,
+    Source,
     Network,
     Repository,
     RateLimited,
-    GitHub,
+    Provider,
     Size,
     Archive,
     Timeout,
@@ -213,14 +159,23 @@ enum Unavailable {
 }
 
 impl Unavailable {
+    fn from_broker(error: anyhow::Error) -> Self {
+        if let Some(status) = error.downcast_ref::<Self>() {
+            *status
+        } else {
+            Self::Provider
+        }
+    }
+
     fn reason(self) -> &'static str {
         match self {
             Self::Scope => "channel_access_unavailable",
             Self::Restricted => "repository_restricted_by_channel",
+            Self::Source => "select_a_connected_repository_provider",
             Self::Network => "destination_restricted",
             Self::Repository => "repository_missing_or_access_revoked",
-            Self::RateLimited => "github_rate_limited",
-            Self::GitHub => "github_unavailable",
+            Self::RateLimited => "repository_provider_rate_limited",
+            Self::Provider => "repository_provider_unavailable",
             Self::Size => "archive_too_large",
             Self::Archive => "archive_unreadable_or_over_limit",
             Self::Timeout => "cache_check_timed_out",
@@ -234,9 +189,17 @@ impl Unavailable {
     }
 }
 
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(self.reason())
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
 impl From<reqwest::Error> for Unavailable {
     fn from(_: reqwest::Error) -> Self {
-        Self::GitHub
+        Self::Provider
     }
 }
 
@@ -278,6 +241,7 @@ impl Cache {
 }
 
 pub(crate) enum Read {
+    Clone(crate::tools::RepoClone),
     Search(crate::tools::RepoSearch),
     FindFiles(crate::tools::RepoFindFiles),
     File(crate::tools::RepoFile),
@@ -286,21 +250,25 @@ pub(crate) enum Read {
 pub(crate) async fn run(
     app: &App,
     job: &Job,
-    setting: Option<&channels::github_cache::Setting>,
+    connections: Option<&Connections>,
     query: Read,
 ) -> Value {
-    let repository = match &query {
-        Read::Search(args) => &args.repository,
-        Read::FindFiles(args) => &args.repository,
-        Read::File(args) => &args.repository,
+    let (repository, provider) = match &query {
+        Read::Clone(args) => (&args.repository, &args.provider),
+        Read::Search(args) => (&args.repository, &args.provider),
+        Read::FindFiles(args) => (&args.repository, &args.provider),
+        Read::File(args) => (&args.repository, &args.provider),
     };
-    let Some(setting) = setting else {
+    let Some(connections) = connections else {
         return Unavailable::Scope.result();
     };
-    let Some(repo) = setting.assignment(repository) else {
+    let Some(repo) = connections.setting.assignment(repository) else {
         return Unavailable::Restricted.result();
     };
-    let entry = match app.github_cache.entry(&repo.name) {
+    let Some(provider) = connections.provider(provider.as_deref()) else {
+        return Unavailable::Source.result();
+    };
+    let entry = match app.github_cache.entry(&provider.cache_key(&repo.name)) {
         Ok(entry) => entry,
         Err(reason) => return reason.result(),
     };
@@ -309,64 +277,42 @@ pub(crate) async fn run(
         .unwrap_or_default()
         .saturating_sub(Duration::from_secs(2));
     let until = tokio::time::Instant::now() + DEADLINE.min(remaining);
-    let result = entry.read(app, job, &repo, query, until).await;
-    result.unwrap_or_else(Unavailable::result)
-}
-
-async fn network_allowed(app: &App, job: &Job, origin: &str) -> Result<(), Unavailable> {
-    if channels::network_allowed(app, &job.team_id, job.generation, &job.channel, origin)
+    let broker = provider.broker(app, job, &repo);
+    let mut result = entry
+        .read(&broker, provider, &repo.name, query, until)
         .await
-        .map_err(|_| Unavailable::Scope)?
-    {
-        return Ok(());
-    }
-    let _ = channels::audit_network_denied(app, job, "destination_restricted").await;
-    Err(Unavailable::Network)
-}
-
-async fn authorize(app: &App, job: &Job, assignment: &Assignment) -> Result<(), Unavailable> {
-    if channels::github_cache::offered(app, job)
-        .await
-        .and_then(|setting| setting.assignment(&assignment.name))
-        .as_ref()
-        != Some(assignment)
-    {
-        return Err(Unavailable::Scope);
-    }
-    worker::authorized(app, job, &[Operation::ModelInput])
-        .await
-        .map_err(|_| Unavailable::Scope)?;
-    network_allowed(app, job, API).await?;
-    network_allowed(app, job, ARCHIVES).await
+        .unwrap_or_else(Unavailable::result);
+    result["provider"] = json!(provider.id);
+    result
 }
 
 impl Entry {
     async fn read(
         &self,
-        app: &App,
-        job: &Job,
-        repo: &Assignment,
+        broker: &broker::Broker,
+        provider: &Provider,
+        repo: &str,
         query: Read,
         until: tokio::time::Instant,
     ) -> Result<Value, Unavailable> {
-        let credential = &app.config.github_cache_credential;
         self.query(
-            &repo.name,
+            repo,
             query,
             until,
-            async || {
-                authorize(app, job, repo).await?;
-                credential.head(&app.egress, &repo.name).await
-            },
+            async || head(broker, provider, repo).await,
             async |commit| {
-                let snapshot = credential.download(app, job, repo, commit).await?;
-                authorize(app, job, repo).await?;
-                if credential.head(&app.egress, &repo.name).await? != snapshot.commit {
+                let snapshot = download(broker, provider, repo, commit).await?;
+                if head(broker, provider, repo).await? != snapshot.commit {
                     return Err(Unavailable::Changed);
                 }
                 Ok(snapshot)
             },
-            async || authorize(app, job, repo).await,
+            async || {
+                broker
+                    .verify_repository()
+                    .await
+                    .map_err(Unavailable::from_broker)
+            },
         )
         .await
     }

@@ -62,6 +62,12 @@ type Release = {
     origins: string[];
     routeFields?: string[];
     noteLinks?: Record<string, string>;
+    repository?: {
+      origin: string;
+      revisionRoute: string;
+      archiveRoute: string;
+      redirectOrigin?: string;
+    };
     operations: Record<
       string,
       {
@@ -161,6 +167,7 @@ function permissions(r: Release) {
       permission("Saved link · " + label, url),
     ),
     ...r.access.origins.map((o) => permission("Destination " + o)),
+    ...(r.access.repository ? [permission("Read repository snapshots", r.access.repository)] : []),
     ...Object.entries(r.access.operations).map(([name, op]) =>
       permission(
         appName(name) +
@@ -533,6 +540,22 @@ function ReviewDetails({
             </ul>
           ) : (
             <p>No network destinations declared.</p>
+          )}
+          {candidate.access.repository && (
+            <div className="tight">
+              <strong>Read repository snapshots</strong>
+              <small>
+                {candidate.access.repository.origin}
+                {candidate.access.repository.revisionRoute}
+              </small>
+              <small>
+                {candidate.access.repository.origin}
+                {candidate.access.repository.archiveRoute}
+              </small>
+              {candidate.access.repository.redirectOrigin && (
+                <small>Archives may redirect to {candidate.access.repository.redirectOrigin}</small>
+              )}
+            </div>
           )}
           {credential.kind === "oauth2" && (
             <div className="tight">

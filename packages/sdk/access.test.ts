@@ -603,3 +603,27 @@ test("configurable HTTP destination is explicit and cannot add secondary targets
     defineAccess({ ...sample, destination: { label: "Service URL", extra: "ignored" } as any }),
   ).toThrow();
 });
+
+test("repository providers pin their revision and archive routes", () => {
+  const { plugin, origins, credential, operations } = declare({
+    setup_validate: http.get(API, "/user"),
+  });
+  const access = { plugin, origins, credential, operations };
+  const repository = {
+    origin: API,
+    revisionRoute: "/projects/{owner}/{repo}/head",
+    archiveRoute: "/projects/{owner}/{repo}/archive/{revision}",
+    revisionPointer: "/commit/id",
+  };
+  const provider = defineAccess({ ...access, repository });
+  expect(JSON.parse(accessManifest([provider])).plugins[0].repository).toEqual(repository);
+  expect(() =>
+    defineAccess({ ...access, repository: { ...repository, archiveRoute: "/{owner}/{repo}" } }),
+  ).toThrow();
+  expect(() =>
+    defineAccess({
+      ...access,
+      repository: { ...repository, redirectOrigin: "https://unapproved.example" },
+    }),
+  ).toThrow();
+});

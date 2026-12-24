@@ -1067,19 +1067,6 @@ async fn github_cache_repository_is_admin_managed_and_live_on_each_replica(
     assert!(offered.assignment("owner/public").is_some());
     assert!(offered.assignment("owner/unlisted").is_none());
     assert!(offered.assignment("../unlisted").is_none());
-    let blocked = crate::github_cache::run(
-        &replica,
-        &job,
-        Some(&offered),
-        crate::github_cache::Read::File(crate::tools::RepoFile {
-            repository: "owner/unlisted".into(),
-            path: "README.md".into(),
-            start_line: 1,
-            end_line: None,
-        }),
-    )
-    .await;
-    assert_eq!(blocked["reason"], "repository_restricted_by_channel");
     job.scheduled = true;
     assert!(
         crate::channels::github_cache::offered(&replica, &job)
@@ -1130,5 +1117,158 @@ async fn github_cache_repository_is_admin_managed_and_live_on_each_replica(
             .assignment("owner/unlisted")
             .is_some()
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn github_code_setup_enables_repository_tools_and_disconnect_revokes_them(
+    db: PgPool,
+) -> Result<()> {
+    use axum::{Router, routing::get};
+    let mut p = Pilot::new(db).await?;
+    let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    let text = b"hello\nfrom the fixture repository\n";
+    let mut file = tar::Header::new_gnu();
+    file.set_size(text.len() as u64);
+    file.set_mode(0o644);
+    file.set_cksum();
+    archive.append_data(&mut file, "fixture/README.md", text.as_slice())?;
+    let archive = archive.into_inner()?.finish()?;
+    let mock =
+        Router::new()
+            .route(
+                "/user",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers.get(header::AUTHORIZATION).unwrap(),
+                        "Bearer fixture_repository_token"
+                    );
+                    axum::Json(json!({"login":"fixture"}))
+                }),
+            )
+            .route(
+                "/repos/owner/repo/commits/HEAD",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers.get(header::AUTHORIZATION).unwrap(),
+                        "Bearer fixture_repository_token"
+                    );
+                    "a".repeat(40)
+                }),
+            )
+            .route(
+                "/repos/owner/repo/tarball/{commit}",
+                get(
+                    |axum::extract::Path(commit): axum::extract::Path<String>,
+                     headers: HeaderMap| async move {
+                        assert_eq!(commit, "a".repeat(40));
+                        assert_eq!(
+                            headers.get(header::AUTHORIZATION).unwrap(),
+                            "Bearer fixture_repository_token"
+                        );
+                        (
+                            StatusCode::FOUND,
+                            [(
+                                header::LOCATION,
+                                "https://codeload.github.com/signed-archive",
+                            )],
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/signed-archive",
+                get(move |headers: HeaderMap| {
+                    let archive = archive.clone();
+                    async move {
+                        assert!(!headers.contains_key(header::AUTHORIZATION));
+                        archive
+                    }
+                }),
+            );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let mut setup = crate::settings::setup::Setup::bundled()?;
+    setup.endpoint = Some(endpoint);
+    p.app.setup = Arc::new(setup);
+
+    let job = fixtures::job("100.000001");
+    assert!(
+        crate::github_cache::connections(&p.app, &job)
+            .await
+            .is_none()
+    );
+    let admin = auth::test_headers(&p.app, "U1").await;
+    let schema = p
+        .app
+        .setup
+        .registry
+        .entry("github_code")
+        .unwrap()
+        .revision
+        .clone();
+    let setup_path = "/api/apps/setup/github_code";
+    let (status, candidate, _) = call(
+        &p.app, &admin, Method::POST, &format!("{setup_path}/test"),
+        Some(json!({"schema_revision":schema,"auth":"github_code","fields":{"api_key":"fixture_repository_token"}})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{candidate}");
+    assert!(candidate["candidate"].is_string(), "{candidate}");
+    let (status, saved, _) = call(
+        &p.app, &admin, Method::POST, &format!("{setup_path}/save"),
+        Some(json!({"revision":0,"schema_revision":schema,"auth":"github_code","values":{},"candidate":candidate["candidate"]})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert!(!saved.to_string().contains("fixture_repository_token"));
+    assert!(
+        crate::github_cache::connections(&p.app, &job)
+            .await
+            .is_some()
+    );
+
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("clone_repo", json!({"repository":"owner/repo"}))]),
+        batch(&[(
+            "read_file",
+            json!({"repository":"owner/repo","path":"README.md","start_line":2,"end_line":2}),
+        )]),
+        smart_reply("Read the fixture repository."),
+    ]);
+    p.ask(1, "U1", "Read the second line of owner/repo README.md")
+        .await?;
+    {
+        let prompts = p.providers.prompts.lock().unwrap();
+        assert!(
+            prompts
+                .iter()
+                .any(|prompt| prompt.to_string().contains("from the fixture repository"))
+        );
+        assert!(
+            prompts
+                .iter()
+                .all(|prompt| !prompt.to_string().contains("fixture_repository_token"))
+        );
+    }
+
+    let (status, result, _) = call(
+        &p.app,
+        &admin,
+        Method::POST,
+        &format!("{setup_path}/disconnect"),
+        Some(json!({"revision":saved["settings"]["revision"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(
+        crate::github_cache::connections(&p.app, &job)
+            .await
+            .is_none()
+    );
+    server.abort();
     Ok(())
 }

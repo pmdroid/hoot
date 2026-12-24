@@ -867,11 +867,11 @@ The broker checks the actual outbound origin before every send and allowed text 
 
 ## GitHub code cache
 
-By default, Hoot chooses a repository for the request and can read any public repository or any private repository accessible to its server token. Under **Channels → Tools & access → GitHub code cache**, a Hoot admin can choose **Only selected repositories** and enter one `owner/repo` per line, or choose **Off**.
+Open **Connections → GitHub Code** and add a fine-grained GitHub token with repository **Contents** read access. Test the connection and save it. GitHub Code has its own credential, alongside any GitHub MCP connections. Scope the token to repositories you are willing to share with unrestricted channels.
 
-Set `HOOT_GITHUB_CACHE_TOKEN` in the protected Hoot service environment on every worker replica to enable private access. Use a fine-grained GitHub token with repository **Contents** read access. Scope the token to repositories you are willing to share in channels set to **Any accessible repository**. If you restrict network destinations, allow both `https://api.github.com` and `https://codeload.github.com` for the channel.
+In **Channels → Tools & access → Repository cache**, admins can select **Only selected repositories** and enter one `owner/repo` per line, or select **Off**. **Any accessible repository** is the default. If outbound rules are restricted, allow `https://api.github.com` and `https://codeload.github.com` for GitHub Code.
 
-Workers in the same Hoot process share in-memory snapshots. Each process loads a snapshot on demand, and each tool call checks current channel access and GitHub's default-branch commit before returning source. Tool results identify the commit and indicate whether the snapshot was refreshed. If GitHub access is revoked, reads return an unavailable status until access is restored. The agent can search source with literals or regular expressions, find paths by glob, and read inclusive line ranges. Large results include a continuation cursor.
+Hoot offers `clone_repo`, `grep`, `list_dir`, and `read_file` when a repository provider is configured. Installed repository plugins use their channel read grant and connection. Workers share in-memory snapshots within a process and verify access before serving each read. Results identify the provider, repository and commit.
 
 ## Paws notifications
 
