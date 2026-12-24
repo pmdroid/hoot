@@ -536,6 +536,79 @@ async fn web_api_verifies_paginated_membership_for_bot_and_actor(db: sqlx::PgPoo
     Ok(())
 }
 
+#[tokio::test]
+async fn an_emoji_and_a_file_go_to_the_thread_of_the_job() -> Result<()> {
+    use axum::{Json, Router, body::Bytes, extract::State, http::Uri};
+    type Log = Arc<std::sync::Mutex<Vec<Value>>>;
+    async fn slack(State((base, log)): State<(String, Log)>, uri: Uri, body: Bytes) -> Json<Value> {
+        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        Json(match uri.path() {
+            "/reactions.add" => {
+                assert_eq!(
+                    (&body["channel"], &body["timestamp"]),
+                    (&json!("C1"), &json!(TS))
+                );
+                match body["name"].as_str().unwrap() {
+                    "tada" => json!({"ok":true}),
+                    "eyes" => json!({"ok":false,"error":"already_reacted"}),
+                    "nope" => json!({"ok":false,"error":"invalid_name"}),
+                    _ => json!({"ok":false,"error":"missing_scope"}),
+                }
+            }
+            "/files.getUploadURLExternal" => {
+                json!({"ok":true,"upload_url":format!("{base}/upload/v1/ticket"),"file_id":"F0CSV"})
+            }
+            "/files.completeUploadExternal" => {
+                log.lock().unwrap().push(body);
+                json!({"ok":true,"files":[{"id":"F0CSV"}]})
+            }
+            _ => json!({}),
+        })
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let log = Log::default();
+    let router = Router::new()
+        .fallback(slack)
+        .with_state((base.clone(), log.clone()));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let mut client = new(
+        reqwest::Client::builder().no_proxy().build()?,
+        Arc::new(crate::fixtures::config()),
+    );
+    client.test_api = Some(base);
+    let mut job = crate::fixtures::job(ROOT);
+    assert!(client.react(&job, TS, "tada").await.is_ok());
+    assert!(client.react(&job, TS, "eyes").await.is_ok());
+    assert!(
+        client
+            .react(&job, TS, "nope")
+            .await
+            .unwrap_err()
+            .contains("no emoji")
+    );
+    assert!(client.react(&job, TS, "warning").await.is_err());
+    assert!(client.react(&job, "not a time", "tada").await.is_err());
+    client
+        .share_file(&job, "a.csv", b"id".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        *log.lock().unwrap(),
+        [json!({"files":[{"id":"F0CSV","title":"a.csv"}],"channel_id":"C1","thread_ts":ROOT})]
+    );
+    job.team_id = "T9".into();
+    assert!(client.react(&job, TS, "tada").await.is_err());
+    assert!(
+        client
+            .share_file(&job, "a.csv", b"id".to_vec())
+            .await
+            .is_err()
+    );
+    server.abort();
+    Ok(())
+}
+
 #[test]
 fn proposal_buttons_use_the_stored_action_and_id() {
     let id = Uuid::new_v4();

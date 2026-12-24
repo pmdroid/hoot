@@ -1176,6 +1176,8 @@ impl Offer {
             // Hard per-run caps. Each call also counts against the local limit.
             Action::Check(_) => Effect::BoundedLocal(crate::plugins::CHECKS_PER_RUN),
             Action::Wait(_) => Effect::BoundedLocal(wait::MAX_WAITS),
+            Action::React(_) => Effect::BoundedLocal(extra::REACTIONS),
+            Action::File(_) => Effect::BoundedLocal(crate::files::MAX_WRITES),
             Action::Mockup(_) => Effect::Stage,
             Action::Render(_) => Effect::Render,
             // The host makes one request per message and answers a second

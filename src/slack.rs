@@ -647,7 +647,7 @@ impl Client {
         name: &str,
         title: &str,
         data: Vec<u8>,
-        channel: Option<&str>,
+        target: Option<(&str, Option<&str>)>,
     ) -> Result<String, FileError> {
         let ticket = self
             .files_call(
@@ -678,8 +678,11 @@ impl Client {
             return Err(FileError::Failed);
         }
         let mut body = json!({"files":[{"id":id,"title":title}]});
-        if let Some(channel) = channel {
+        if let Some((channel, thread)) = target {
             body["channel_id"] = json!(channel);
+            if let Some(thread) = thread {
+                body["thread_ts"] = json!(thread);
+            }
         }
         let done = self
             .files_call(self.api_post("files.completeUploadExternal").json(&body))
@@ -1053,7 +1056,20 @@ impl Slack for Client {
         if !valid_id(channel, "D") {
             return Err(FileError::Failed);
         }
-        self.put_file(name, name, data, Some(channel)).await?;
+        self.put_file(name, name, data, Some((channel, None)))
+            .await?;
+        Ok(())
+    }
+    async fn share_file(&self, job: &Job, name: &str, data: Vec<u8>) -> Result<(), FileError> {
+        if job.team_id != self.config.team_id
+            || job.generation != self.config.generation
+            || !valid_id(&job.channel, "C")
+            || !timestamp(&job.root)
+        {
+            return Err(FileError::Failed);
+        }
+        self.put_file(name, name, data, Some((&job.channel, Some(&job.root))))
+            .await?;
         Ok(())
     }
     async fn post_visual(&self, job: &Job, visual: &VisualPost) -> Delivery {
@@ -1240,6 +1256,28 @@ impl Slack for Client {
 
     fn working_scope_missing(&self) -> bool {
         self.working_scope_missing.load(Ordering::Relaxed)
+    }
+
+    async fn react(&self, job: &Job, ts: &str, emoji: &str) -> Result<(), &'static str> {
+        const FAILED: &str = "Slack did not add it. Go on without it.";
+        if job.team_id != self.config.team_id
+            || job.generation != self.config.generation
+            || !valid_id(&job.channel, "C")
+            || !timestamp(ts)
+        {
+            return Err(FAILED);
+        }
+        let (status, data) = request(self.api_post("reactions.add").json(&json!({
+            "channel":job.channel,"timestamp":ts,"name":emoji,
+        })))
+        .await
+        .map_err(|_| FAILED)?;
+        match data["error"].as_str() {
+            _ if status.is_success() && data["ok"] == true => Ok(()),
+            Some("already_reacted") => Ok(()),
+            Some("invalid_name") => Err("This workspace has no emoji with that name."),
+            _ => Err(FAILED),
+        }
     }
 
     async fn withdraw_acknowledgement(&self, job: &Job) -> Result<()> {

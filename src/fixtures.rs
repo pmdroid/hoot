@@ -67,6 +67,10 @@ pub struct FakeSlack {
     pub paws_notices: Mutex<Vec<(String, String)>>,
     pub invitations: Mutex<Vec<(String, String)>>,
     pub acknowledgements: Mutex<Vec<(String, String)>>,
+    /// Emoji the agent chose: message and name. A withdrawn owl is `-owl`.
+    pub reactions: Mutex<Vec<(String, String)>>,
+    /// Files posted in a thread: root, name and bytes.
+    pub shared: Mutex<Vec<(String, String, Vec<u8>)>>,
     pub reject_reaction: AtomicBool,
     pub rate_limit: AtomicBool,
     pub audience_limit: AtomicBool,
@@ -154,6 +158,16 @@ impl Slack for FakeSlack {
             .lock()
             .unwrap()
             .push((user.into(), name.into(), data));
+        Ok(())
+    }
+    async fn share_file(&self, j: &Job, name: &str, data: Vec<u8>) -> Result<(), FileError> {
+        if self.missing_files_scope.load(Ordering::Relaxed) {
+            return Err(FileError::MissingScope);
+        }
+        self.shared
+            .lock()
+            .unwrap()
+            .push((j.root.clone(), name.into(), data));
         Ok(())
     }
     async fn post_visual(&self, j: &Job, v: &VisualPost) -> Delivery {
@@ -284,6 +298,23 @@ impl Slack for FakeSlack {
     }
     async fn channels(&self) -> Result<Vec<Channel>> {
         Ok(vec![self.channel("C1", None).await?])
+    }
+    async fn react(&self, _: &Job, ts: &str, emoji: &str) -> Result<(), &'static str> {
+        if emoji == "unknown" {
+            return Err("This workspace has no emoji with that name.");
+        }
+        self.reactions
+            .lock()
+            .unwrap()
+            .push((ts.into(), emoji.into()));
+        Ok(())
+    }
+    async fn withdraw_acknowledgement(&self, j: &Job) -> Result<()> {
+        self.reactions
+            .lock()
+            .unwrap()
+            .push((j.ts.clone(), "-owl".into()));
+        Ok(())
     }
     async fn acknowledge(&self, j: &Job) -> Result<bool> {
         if j.root == j.ts {

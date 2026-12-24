@@ -1229,6 +1229,7 @@ pub async fn cleanup(app: &App) -> Result<()> {
     for stmt in [
         "DELETE FROM mcp_context c USING queue_runs r WHERE r.id=c.run_id AND r.team_id=$1 AND c.expires_at<=now()",
         "DELETE FROM visual_artifacts WHERE team_id=$1 AND expires_at <= now()",
+        "DELETE FROM run_files WHERE team_id=$1 AND expires_at <= now()",
         // The daily cap looks back 24 hours. Older rows hold no prompt and
         // are kept a month for spend questions, then go.
         "DELETE FROM image_generations WHERE team_id=$1 AND created_at < now() - interval '30 days'",

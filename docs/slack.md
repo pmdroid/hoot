@@ -30,9 +30,9 @@ Follow the [installation guide](installation.md) to migrate PostgreSQL and set t
 | `channels:read` | List channels and check visibility and membership. |
 | `users:read` | Verify bot identity, active members and workspace roles. |
 | `chat:write` | Show progress and post replies in the original thread. |
-| `reactions:write` | Mark accepted messages with 🦉 and show fallback working status. |
+| `reactions:write` | Mark accepted messages with 🦉, let Hoot react with other emoji and show fallback working status. |
 | `assistant:write` | Optional App Agent scope. Add it if Slack asks for it for your installation’s native assistant status. |
-| `files:write` | Optional. Post requested mockups and diagrams as images. |
+| `files:write` | Optional. Post written files, and requested mockups and diagrams as images. |
 | `im:history` | Optional. Receive `message.im` events for private DM memory. |
 | `im:write` | Send durable, requester-only approval cards and **Download HTML** files in direct messages. Without this scope, approval cards fall back to ephemeral thread replies. |
 
@@ -45,7 +45,7 @@ oauth_config:
       - assistant:write
 ```
 
-Hoot adds 🦉 to each message it starts reading, including follow-ups in active threads. The owl stays on that message after the reply. Existing installations should add `reactions:write` under **OAuth & Permissions → Bot Token Scopes** and reinstall the app. If Slack denies the reaction, Hoot still answers.
+Hoot adds 🦉 to each message it starts reading, including follow-ups in active threads. The owl says that Hoot has seen the message. Hoot can replace it with an emoji that shows what it means, such as 🔍 while it looks into something or ✅ when it is done, and it can react to other messages in the same thread, up to five times per question. Existing installations should add `reactions:write` under **OAuth & Permissions → Bot Token Scopes** and reinstall the app. If Slack denies the reaction, Hoot still answers.
 
 After a brief delay on a working request, Hoot asks Slack to show the native **Working…** indicator in the original thread. Slack controls this wording. The session stays `processing` during work, becomes `suspended` while waiting for private input or approval, and returns to `active` when work ends or stops. If Slack reports that the native method is unavailable or unsupported, Hoot tries [the legacy thread status](https://docs.slack.dev/reference/methods/assistant.threads.setStatus/), which shows **Hoot is working…** instead and can update the label as work progresses. If neither status API is supported, Hoot adds 👀 to the thread root while working and removes it when work pauses, ends, or stops. If Slack reports a missing status scope, Hoot logs one warning per process and shows **Status limited** on the Slack row under **Connections**. Review the Slack app’s bot scopes and reinstall after changing them. Hoot does not send a fallback when Slack denies channel access, rate-limits a call, or leaves the result uncertain. Replies still work if the indicator does not. A missing `agent_session_stopped` subscription keeps the native indicator, but without a Stop button. To enable Slack’s native Stop button, add the `agent_session_stopped` event under **Event Subscriptions → Subscribe to bot events** and reinstall. Text Stop continues to work without it. A Stop click cancels only the authenticated requester’s in-flight work begun before that event in the exact root and confirms once. Slack does not clear the session indicator automatically, so Hoot reconciles it after cancellation.
 
@@ -220,6 +220,12 @@ Hoot accepts one balanced static fragment up to 20 levels deep and 16 KB before 
 A page mockup may add one stylesheet of up to 8 KB and name a screen: phone (390 × 844) or desktop (1440 × 900). The stylesheet takes class and element selectors, `:first-child`, `:last-child` and `:nth-child()`, the same declarations as inline styles, flexbox, grid and `@media` width and height queries. It has no ids, attribute selectors, quotes, `!important`, variables, URLs, fixed positioning or animation. Fonts are the ones installed on the host. A page is captured from the top for up to three screens. After the render Hoot tells the model the page width and height, whether the page overflows sideways and whether the picture was cut off. The model may then send one corrected page. Hoot renders at most twice per request and posts only the last picture. The model may supply the alt text as one plain sentence of up to 300 characters; otherwise Hoot builds it from the page's labels.
 
 PNG capture uses a fresh sandboxed Chromium profile with JavaScript and the network off, at 1200 × 900 for a diagram or at the chosen screen for a page. Hoot stores the request, HTML and PNG encrypted with the installation key for 24 hours. Slack only receives the PNG and an opaque button value. Generated mock HTML never appears in Slack messages or logs. If a mock request ends without a render, Hoot reports that instead of pasting the source. If rendering fails, the host fails the sandbox test, mockups are off in the channel, or `files:write` is missing, Hoot keeps the explanation and includes a text flow from the visual labels in the same reply. Uploaded images follow Slack retention.
+
+## Files
+
+Ask for a file, such as “send me the open tickets as a CSV”, or let Hoot decide when a table is too long for Slack. Hoot writes text files, such as CSV, Markdown, JSON, SQL, scripts and patches, and posts them in the thread with its answer. Everyone in the thread can open them.
+
+One answer can carry five files with 200 KB together. HTML, images and office formats are not possible. Hoot remembers a short file it wrote, up to about 12 KB, so you can ask for a change in the same thread. Files need the `files:write` scope. If Slack refuses a file, only the person who asked sees a note.
 
 ## Generated images
 
