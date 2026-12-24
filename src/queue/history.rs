@@ -173,7 +173,8 @@ fn open_exchange(
 
 /// An approved or cancelled action as a turn of its thread: the question that
 /// led to it, what the run read, and the host's own record of the outcome.
-/// What Hoot wrote under the private card comes back apart.
+/// An answer posted in the thread belongs to it. What Hoot wrote under the
+/// private card comes back apart.
 async fn decided(
     app: &App,
     db: &mut PgConnection,
@@ -187,6 +188,7 @@ async fn decided(
         outcome: crate::actions::Outcome,
         action: Value,
         continuation_reply: Option<Vec<u8>>,
+        posted: bool,
     }
     // A later card of the same question keeps its own time, so both fit.
     let row = sqlx::query_as::<_, Decided>(authorized!(
@@ -194,7 +196,7 @@ async fn decided(
                 r.reply_seq,o.actor,CASE WHEN o.id=r.edit_of THEN o.ts ELSE r.edit_ts END AS ts,
                 r.reply_ts,o.text,'' AS answer,o.recalled||r.recalled AS recalled,r.exchange,
                 r.expires_at,r.edit_outcome AS outcome,p.proposal->'action' AS action,
-                r.continuation_reply
+                r.continuation_reply,coalesce(r.reply_state='posted',false) AS posted
          FROM authorized_thread_runs r
          JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
          JOIN queue_runs p ON p.id=r.edit_of
@@ -226,6 +228,13 @@ async fn decided(
             crate::visuals::open_unlabelled(&app.config, id, "approved_reply", &sealed).ok()
         })
         .and_then(|bytes| String::from_utf8(bytes).ok());
+    if row.posted
+        && let Some(text) = private
+    {
+        row.source.answer.push('\n');
+        row.source.answer.push_str(&text);
+        return Ok(Some((row.source, None)));
+    }
     Ok(Some((row.source, private)))
 }
 

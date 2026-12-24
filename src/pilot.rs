@@ -1307,7 +1307,7 @@ async fn socket_and_http_buttons_validate_receipt_actor_expiry_and_first_click(
                 p.slack.updates.lock().unwrap()[0]["text"],
                 "⏳ Applying change…"
             );
-            p.slack.lost.store(true, Ordering::Relaxed);
+            p.slack.edit_lost.store(true, Ordering::Relaxed);
             p.step(Stage::Send).await?;
             sqlx::query("UPDATE queue_runs SET ready_at=now() WHERE id=$1 AND stage='send'")
                 .bind(read.id)
@@ -1318,7 +1318,8 @@ async fn socket_and_http_buttons_validate_receipt_actor_expiry_and_first_click(
         assert!(queue::edits::update(&p.app, &read).await.is_err());
         slack::tests::click(&p.app, &click("U2", &ts, "confirm")).await;
         assert!(queue::claim(&p.app).await?.is_none());
-        assert_eq!(p.slack.sent.lock().unwrap().len(), i + 1);
+        // The approved write also brought an answer for everyone.
+        assert_eq!(p.slack.sent.lock().unwrap().len(), i + 2);
         let updates = p.slack.updates.lock().unwrap();
         let result = updates.last().unwrap();
         assert_eq!(result["ts"], ts);

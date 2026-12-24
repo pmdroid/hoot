@@ -251,6 +251,7 @@ pub(crate) async fn resume(
     };
     saved.declined = data.is_none();
     saved.completed.push(saved.action.clone());
+    let approved = data.is_some();
     let result = match data {
         Some(value) => json!({"status":"executed","truncated":value["truncated"]==true,"result":value,"note":"Executed after approval. Use this data. Do not repeat this action."}),
         None => json!({"status":"declined","note":"Declined by requester. Do not retry or propose this change again."}),
@@ -338,6 +339,8 @@ pub(crate) async fn resume(
     crate::worker::authorized(app, &job, &[crate::Operation::Deliver])
         .await
         .map_err(|_| "delivery_denied")?;
+    // The next card and the reply to a cancelled one stay private.
+    let public = approved && answer.notes.draft.is_none();
     let text = if let Some((action, target)) = answer.notes.draft {
         if !matches!(action, Action::Plugin(_) | Action::Native(_))
             || answer.notes.checkpoint.is_none()
@@ -359,14 +362,21 @@ pub(crate) async fn resume(
     if text.trim().is_empty() {
         return Err("empty_continuation");
     }
-    store_reply(app, j, &text).await.map_err(|_| "store_failed")
+    store_reply(app, j, &text, public)
+        .await
+        .map_err(|_| "store_failed")
 }
 
-pub(crate) async fn store_reply(app: &App, j: &Job, text: &str) -> anyhow::Result<()> {
+pub(crate) async fn store_reply(
+    app: &App,
+    j: &Job,
+    text: &str,
+    public: bool,
+) -> anyhow::Result<()> {
     let sealed = crate::visuals::seal(&app.config, j.id, "approved_reply", text.as_bytes())?;
     let pins = j.recalled.lock().unwrap().clone();
-    let result = sqlx::query("UPDATE queue_runs SET continuation_reply=$3,recalled=$4 WHERE id=$1 AND token=$2 AND stage='read' AND lease_until>now()")
-      .bind(j.id).bind(j.token).bind(sealed).bind(sqlx::types::Json(pins)).execute(&app.db).await?;
+    let result = sqlx::query("UPDATE queue_runs SET continuation_reply=$3,recalled=$4,reply_state=CASE WHEN $5 THEN 'public' END WHERE id=$1 AND token=$2 AND stage='read' AND lease_until>now()")
+      .bind(j.id).bind(j.token).bind(sealed).bind(sqlx::types::Json(pins)).bind(public).execute(&app.db).await?;
     anyhow::ensure!(result.rows_affected() == 1, "continuation lease lost");
     Ok(())
 }

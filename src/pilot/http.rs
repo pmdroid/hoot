@@ -239,7 +239,11 @@ async fn requester_only_single_use_and_uncertain_write(db: PgPool) -> Result<()>
             }),
             "{result}"
         );
-        assert_eq!(p.slack.sent.lock().unwrap().len(), before + 1);
+        let cards = |s: &&(uuid::Uuid, String, String, String)| s.3.starts_with("Proposed action");
+        assert_eq!(
+            p.slack.sent.lock().unwrap().iter().filter(cards).count(),
+            before + 1
+        );
         std::mem::swap(&mut p.app, &mut other);
         p.ask(n + 3, "U1", &confirm).await?;
         assert_eq!(log.lock().unwrap().len(), before + 1);
