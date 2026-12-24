@@ -1,6 +1,7 @@
 import { auth } from "../../packages/sdk/auth";
 import { defineSetup } from "../../packages/sdk/setup";
 import { oauth } from "./access";
+import { githubIcon } from "../github_code/icon";
 import plugin from "./index";
 
 export default defineSetup({
@@ -8,6 +9,7 @@ export default defineSetup({
   displayName: "GitHub Code · Admin OAuth",
   summary: "Share repositories that both your GitHub App and the authorizing GitHub account can read.",
   category: "code",
+  icon: githubIcon,
   guide: [
     "Install a GitHub App with repository Contents read access on the repositories you want to share.",
     "Add the callback URL shown here to the GitHub App settings.",
