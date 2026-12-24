@@ -51,7 +51,7 @@ async fn flipping_workspace_gate_alone_revives_old_lease(pool: PgPool) -> Result
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn renew_for_eight_minutes_without_extending_the_deadline(pool: PgPool) -> Result<()> {
+async fn renew_for_thirty_minutes_without_extending_the_deadline(pool: PgPool) -> Result<()> {
     let app = controlled(pool).await?;
     let read = next(&app, Stage::Read).await?;
     let ticks = std::cell::Cell::new(0);
@@ -59,20 +59,20 @@ async fn renew_for_eight_minutes_without_extending_the_deadline(pool: PgPool) ->
     let result = lease::run(&app, &read, work, |_| async {
         let n = ticks.get() + 1;
         ticks.set(n);
-        assert!(n <= 48);
+        assert!(n <= 180);
         let remaining: i32 = sqlx::query_scalar(
             "SELECT extract(epoch FROM lease_until-clock_timestamp())::int FROM queue_runs",
         )
         .fetch_one(&app.db)
         .await
         .unwrap();
-        assert_eq!(remaining, 30.min(490 - 10 * n));
+        assert_eq!(remaining, 30.min(1810 - 10 * n));
         assert!(claim(&app).await.unwrap().is_none());
         advance(&app, 10).await.unwrap();
     })
     .await;
     assert!(result.is_err());
-    assert_eq!(ticks.get(), 48);
+    assert_eq!(ticks.get(), 180);
     assert!(complete(&app, &read, "late").await.is_err());
     let current = next(&app, Stage::Read).await?;
     assert_eq!(current.attempts, 2);
@@ -240,7 +240,7 @@ async fn reclaim_cannot_consume_a_confirmation_twice(pool: PgPool) -> Result<()>
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn deep_dive_finishes_under_the_original_renewed_lease(pool: PgPool) -> Result<()> {
+async fn a_long_run_finishes_under_the_original_renewed_lease(pool: PgPool) -> Result<()> {
     use crate::{Evidence, agent};
     use serde_json::json;
     use std::sync::{
@@ -251,7 +251,11 @@ async fn deep_dive_finishes_under_the_original_renewed_lease(pool: PgPool) -> Re
 
     let app = controlled(pool).await?;
     let job = next(&app, Stage::Read).await?;
-    let limits = app.config.limits.resolve("deep dive");
+    let limits = crate::limits::Limits {
+        calls: 50,
+        attempts: 51,
+        ..app.config.limits.run()
+    };
     let requests = Arc::new(AtomicUsize::new(0));
     let tick = Arc::new(Notify::new());
     let resumed = Arc::new(Notify::new());

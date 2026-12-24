@@ -78,41 +78,32 @@ async fn malformed_batch_cannot_stage_a_write_or_replay_a_read(db: PgPool) -> Re
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn fifty_calls_and_a_refused_extra_call_produce_one_slack_answer(db: PgPool) -> Result<()> {
+async fn every_call_and_a_refused_extra_call_produce_one_slack_answer(db: PgPool) -> Result<()> {
     let (p, _, requests) = super::http::fixture(db).await?;
     {
         let mut choices = p.providers.choices.lock().unwrap();
-        *p.providers.effort.lock().unwrap() = Some("DEEP".into());
-        // Classification now uses one request. Batch two reads so all
-        // 50 still fit alongside classification and the reserved answer.
-        let mut first = batch(&[
-            (
-                "http_fixture_detail",
-                json!({"project":"p1","id":"budget-1"}),
-            ),
-            (
-                "http_fixture_detail",
-                json!({"project":"p1","id":"budget-2"}),
-            ),
-        ]);
-        first["message"]["tool_calls"][1]["id"] = json!("lookup-2");
-        choices.push_back(first);
-        for n in 3..=50 {
-            let mut read = batch(&[(
-                "http_fixture_detail",
-                json!({"project":"p1","id":format!("budget-{n}")}),
-            )]);
-            read["message"]["tool_calls"][0]["id"] = json!(format!("lookup-{n}"));
+        for turn in 0..20 {
+            let ids: Vec<_> = (0..10)
+                .map(|n| format!("budget-{}", turn * 10 + n))
+                .collect();
+            let mut read = batch(
+                &ids.iter()
+                    .map(|id| ("http_fixture_detail", json!({"project":"p1","id":id})))
+                    .collect::<Vec<_>>(),
+            );
+            for (n, id) in ids.iter().enumerate() {
+                read["message"]["tool_calls"][n]["id"] = json!(id);
+            }
             choices.push_back(read);
         }
         choices.push_back(batch(&[("hoot_list_connections", json!({}))]));
     }
     p.ask(1, "U1", "Deep dive into timeouts").await?;
-    assert_eq!(requests.lock().unwrap().len(), 50);
+    assert_eq!(requests.lock().unwrap().len(), 200);
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 50);
-    assert!(crate::providers::openrouter::tools_off(&prompts[49]));
-    assert!(prompts[49].to_string().contains("Timeout"));
+    assert_eq!(prompts.len(), 21);
+    assert!(crate::providers::openrouter::tools_off(&prompts[20]));
+    assert!(prompts[20].to_string().contains("Timeout"));
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 1);
     let answer = &posts[0].3;

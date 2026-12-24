@@ -187,14 +187,6 @@ impl Ledger {
             self.refuse(batch, causes);
             return Ok(Decision::Refuse(None));
         }
-        for (name, used, max) in [
-            ("provider_reads", provider_reads, limits.reads),
-            ("local_calls", local_calls, limits.local),
-        ] {
-            if used > max {
-                return Err(limit("tool_budget", name, used as u64, max as u64));
-            }
-        }
         self.bounded = bounded;
         self.provider_reads = provider_reads;
         self.local_calls = local_calls;
@@ -250,7 +242,7 @@ mod tests {
     fn a_refused_batch_loses_its_arguments_and_answers_each_call_once() {
         let mut ledger = Ledger::default();
         let check = |name: &str, _: &str| (name == "good").then_some(Effect::Read);
-        let limits = crate::limits::Policy::default().resolve("quick");
+        let limits = crate::limits::Policy::default().run();
         let call = |id: &str, name: &str| json!({"id":id,"type":"function","extra_content":"PLANTED","function":{"name":name,"arguments":r#"{"a":"PLANTED"}"#}});
         let mut batch = vec![call("a", "good"), call("b", "bad")];
         assert!(matches!(
@@ -282,7 +274,7 @@ mod tests {
             _ => None,
         };
         let call = |id: &str, name: &str| json!({"id":id,"type":"function","function":{"name":name,"arguments":"{}"}});
-        let limits = crate::limits::Policy::default().resolve("quick");
+        let limits = crate::limits::Policy::default().run();
         for (first, second) in [
             (load, write),
             (write, load),
@@ -327,7 +319,7 @@ mod tests {
     fn repairs_and_repeats_charge_their_own_budget() {
         let mut ledger = Ledger::default();
         let call = |id: usize, name: &str| json!({"id":format!("call-{id}"),"type":"function","function":{"name":name,"arguments":"{}"}});
-        let limits = crate::limits::Policy::default().resolve("quick");
+        let limits = crate::limits::Policy::default().run();
         let offered = ["read", "guide"];
         let check = |name: &str, _: &str| match name {
             "guide" => Some(Effect::BoundedLocal(2)),

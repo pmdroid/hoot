@@ -171,16 +171,17 @@ const test = base.extend<{ api: Api }>({
       }
       if (api.role !== "owner" && api.role !== "admin") return reject();
       if (path === "/api/settings") return route.fulfill({ json: api.settings });
-      if (path === "/api/workspace/request-limits")
+      if (path === "/api/workspace/costs")
         return route.fulfill({
           json: {
-            revision: 0,
-            cost_micros: null,
-            timeout_secs: null,
-            max_cost_micros: 720_000,
-            max_timeout_secs: 12,
-            effective_cost_micros: 720_000,
-            effective_timeout_secs: 12,
+            month: "2026-12",
+            budget: {
+              revision: 0,
+              question_micros: 5_000_000,
+              question_secs: 900,
+              channel_month_micros: null,
+            },
+            channels: [],
           },
         });
       if (path === "/api/workspace/queue") return route.fulfill({ json: api.queue });
@@ -699,18 +700,6 @@ test("a proof expires before it can be saved", async ({ page, api }) => {
   await expect(button(page, /Save model/)).toHaveCount(0);
 });
 
-test("unsupported request controls explain their managed source", async ({ page, api }) => {
-  api.settings = live;
-  api.expectPost("models", {}, { models });
-  await page.goto("/?settings=intelligence");
-  await expect(page.getByRole("combobox", { name: "Reasoning effort" })).toBeDisabled();
-  await expect(
-    page.getByRole("combobox", { name: "Reasoning effort" }),
-  ).toHaveAccessibleDescription(/not a workspace override/);
-  await expect(page.getByRole("combobox", { name: "Chat timeout" })).toBeEnabled();
-  await expect(page.getByRole("option", { name: "30 s (above server limit)" })).toBeDisabled();
-});
-
 test("admin role changes stage a confirmation and cancel preserves membership", async ({
   page,
   api,
@@ -917,48 +906,74 @@ test("keyboard navigation reaches the workspace destinations", async ({ page, ap
   expect(labels).toContain("Settings");
 });
 
-test("interactive request limits show server ceilings and save the real revision", async ({
-  page,
-  api,
-}) => {
+test("costs show each channel and save the workspace budget", async ({ page, api }) => {
   api.settings = live;
-  api.expectPost("models", {}, { models });
-  api.expectPost("models", {}, { models });
-  let revision = 0;
-  let cost: number | null = null;
-  const endpoint = "**/api/workspace/request-limits";
-  await page.route(endpoint, async (route) => {
+  const row = {
+    today_micros: 0,
+    last_month_micros: 0,
+    unpriced: 0,
+    question_budget: null,
+    month_budget: null,
+  };
+  let budget = {
+    revision: 0,
+    question_micros: 5_000_000,
+    question_secs: 900,
+    channel_month_micros: null as number | null,
+  };
+  await page.route("**/api/workspace/costs", async (route) => {
     if (route.request().method() === "POST") {
-      expect(route.request().postDataJSON()).toEqual({
-        revision: 0,
-        cost_micros: 250_000,
-        timeout_secs: null,
-      });
-      revision += 1;
-      cost = 250_000;
+      const sent = route.request().postDataJSON();
+      expect(sent).toEqual({ ...budget, channel_month_micros: 50_000_000 });
+      budget = { ...sent, revision: 1 };
     }
     await route.fulfill({
       json: {
-        revision,
-        cost_micros: cost,
-        timeout_secs: null,
-        max_cost_micros: 720_000,
-        max_timeout_secs: 12,
-        effective_cost_micros: cost ?? 720_000,
-        effective_timeout_secs: 12,
+        month: "2026-12",
+        budget,
+        channels: [
+          {
+            ...row,
+            channel: "C1",
+            name: "product",
+            month_micros: 4_200_000,
+            questions: 10,
+            unpriced: 2,
+          },
+          {
+            ...row,
+            channel: "C2",
+            name: null,
+            month_micros: 4_000,
+            questions: 1,
+            month_budget: 0,
+          },
+        ],
       },
     });
   });
-  await page.goto("/?settings=intelligence");
-  const limits = page.getByRole("region", { name: "Request limits" });
-  await expect(limits.getByRole("option", { name: "30 s (above server limit)" })).toBeDisabled();
-  const save = limits.getByRole("button", { name: "Save changes" });
-  await expect(save).toBeDisabled();
-  await limits.getByRole("combobox", { name: "Spend per request" }).selectOption("250000");
-  await save.click();
-  await expect(limits.getByRole("status")).toHaveText("Request limits saved.");
-  await page.reload();
-  await expect(limits.getByRole("combobox", { name: "Spend per request" })).toHaveValue("250000");
+  await page.goto("/?settings=costs");
+  const costs = page.getByRole("region", { name: "Costs by channel" });
+  const product = costs.getByRole("row", { name: /#product/ });
+  await expect(product.getByRole("cell")).toHaveText([
+    "$0.00",
+    "$4.20",
+    "$0.00",
+    "10",
+    "$0.42",
+    "No limit",
+  ]);
+  await expect(costs.getByRole("row", { name: /C2/ })).toContainText("under $0.01");
+  await expect(costs).toContainText("exact price for 2 requests");
+  const settings = page.getByRole("region", { name: "Budget", exact: true });
+  await expect(settings.getByRole("combobox", { name: "Time per question" })).toHaveValue("900");
+  await settings
+    .getByRole("combobox", { name: "Monthly budget per channel" })
+    .selectOption("50000000");
+  await expect(settings.getByRole("status")).toHaveText("Saved.");
+  await expect(product).toContainText("$50");
+  // The channel's own "no limit" wins over the workspace budget.
+  await expect(costs.getByRole("row", { name: /C2/ })).toContainText("No limit");
 });
 
 test("desktop shell stays plain across Connections and Workspace Settings", async ({
@@ -977,6 +992,7 @@ test("desktop shell stays plain across Connections and Workspace Settings", asyn
   for (const [label, slug] of [
     ["General", "general"],
     ["Intelligence", "intelligence"],
+    ["Costs", "costs"],
     ["Administrators", "administrators"],
     ["Security", "security"],
     ["Advanced", "advanced"],

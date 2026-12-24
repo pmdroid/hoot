@@ -467,6 +467,19 @@ const test = base.extend<{
             },
           },
         });
+      if (path === "/api/workspace/costs")
+        return route.fulfill({
+          json: {
+            month: "2026-12",
+            budget: {
+              revision: 0,
+              question_micros: 5_000_000,
+              question_secs: 900,
+              channel_month_micros: null,
+            },
+            channels: [],
+          },
+        });
       if (path === "/api/channels/C123/scheduled")
         return route.fulfill({
           json:
@@ -1618,4 +1631,48 @@ test("a member sees the image generation state without a switch", async ({ page 
   await expect(images.getByText("No image model is picked for this workspace")).toBeVisible();
   await expect(images.getByText("Only a Hoot admin can change this.")).toBeVisible();
   await expect(images.getByRole("checkbox")).toHaveCount(0);
+});
+
+test("an admin sees what a channel costs and gives it its own budget", async ({ page }) => {
+  const row = {
+    channel: "C123",
+    name: "engineering",
+    month_micros: 1_500_000,
+    last_month_micros: 0,
+    today_micros: 0,
+    questions: 1,
+    unpriced: 0,
+    question_budget: null as number | null,
+    month_budget: null as number | null,
+  };
+  const view = () => ({
+    month: "2026-12",
+    budget: {
+      revision: 0,
+      question_micros: 5_000_000,
+      question_secs: 900,
+      channel_month_micros: 50_000_000,
+    },
+    channels: [row],
+  });
+  await page.route("**/api/workspace/costs", (route) => route.fulfill({ json: view() }));
+  await page.route("**/api/channels/C123/budget", (route) => {
+    const body = route.request().postDataJSON();
+    expect(body).toEqual({ question_micros: null, month_micros: 0 });
+    row.month_budget = body.month_micros;
+    return route.fulfill({ json: view() });
+  });
+  await page.goto("/?channel=C123&test-mode=admin");
+  const costs = page.getByRole("region", { name: "Costs", exact: true });
+  await expect(costs).toContainText("$1.50 this month for 1 question.");
+  await expect(costs.getByRole("option", { name: "Workspace default ($50)" })).toBeAttached();
+  await costs.getByRole("combobox", { name: "Monthly budget" }).selectOption("0");
+  await expect(costs.getByRole("status")).toHaveText("Saved.");
+  await expect(costs.getByRole("combobox", { name: "Monthly budget" })).toHaveValue("0");
+});
+
+test("a member does not see channel costs", async ({ page }) => {
+  await page.goto("/?channel=C123");
+  await expect(page.getByLabel("Channel instructions", { exact: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Costs", exact: true })).toHaveCount(0);
 });

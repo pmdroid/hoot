@@ -8,7 +8,8 @@ use std::{env, process::ExitCode, time::Duration};
 use tokio::{task::JoinSet, time::sleep};
 use tracing::Instrument;
 
-const WORKERS: usize = 4;
+/// A long investigation keeps its worker, mostly waiting for the network.
+const WORKERS: usize = 16;
 
 const HELP: &str = concat!(
     "Hoot — ",
@@ -197,7 +198,7 @@ async fn serve(app: App, tls: Option<RustlsConfig>, schedule: bool) -> Result<()
 
 async fn run(command: &str) -> Result<()> {
     let pool = PgPoolOptions::new()
-        .max_connections(12)
+        .max_connections(20)
         .acquire_timeout(Duration::from_secs(5));
     if command == "migrate" {
         let db = pool

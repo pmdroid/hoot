@@ -168,7 +168,7 @@ async fn a_denied_or_unverified_requester_gets_no_repeat_and_no_notice(db: PgPoo
     unavailable(&p, 1);
     let denied = attempt(&p).await?;
     assert_eq!(row(&p, denied.id).await?.0, "cancelled");
-    assert_eq!(reasons(denied.id), ["policy_denied"]);
+    assert_eq!(reasons(denied.id), ["authorization_lost"]);
     assert_eq!(p.providers.choices.lock().unwrap().len(), 3);
 
     // A requester who loses access while the provider is failing is not

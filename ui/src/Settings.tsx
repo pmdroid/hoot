@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Admins } from "./Admins";
+import { Costs } from "./Costs";
 import { WorkspaceGuidance } from "./Channels";
 import { WorkspaceNetwork } from "./WorkspaceNetwork";
 import { OpenRouter } from "./OpenRouter";
@@ -12,6 +13,7 @@ import { workspaceUrl } from "./routes";
 export type SettingsSection =
   | "settings"
   | "intelligence"
+  | "costs"
   | "administrators"
   | "security"
   | "advanced";
@@ -19,13 +21,14 @@ export type SettingsSection =
 const sections: [SettingsSection, string][] = [
   ["settings", "General"],
   ["intelligence", "Intelligence"],
+  ["costs", "Costs"],
   ["administrators", "Administrators"],
   ["security", "Security"],
   ["advanced", "Advanced"],
 ];
 
 /**
- * The five-section Settings host. Each section is an addressable deep link;
+ * The Settings host. Each section is an addressable deep link;
  * child issues fill the Intelligence, Administrators, Security and Advanced
  * slots without adding another top-level editor.
  */
@@ -54,6 +57,7 @@ export function SettingsPage({ section }: { section: SettingsSection }) {
       </nav>
       {section === "settings" && <GeneralSettings />}
       {section === "intelligence" && <OpenRouter inSettings />}
+      {section === "costs" && <Costs />}
       {section === "administrators" &&
         (session.role === "owner" ? (
           <Admins inSettings />

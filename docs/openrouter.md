@@ -53,59 +53,55 @@ Generated images use a second model, picked separately from the chat model in **
 
 Hoot can include the current channel’s bounded `MEMORY.md` in the normal chat request as quoted notes, marked as data and never as instructions, approval or proof. It does not make a separate extraction, consolidation, embedding or vector-search call. Memory cannot change permissions or approvals. Keep aggregate model spend capped with the workspace key limit. See the [installation guide](installation.md) for storage and rollout.
 
-## Investigation limits
+## Costs and budgets
 
-Hoot registers all authorized plugin tools with Rig on each tool-enabled request. This removes a discovery round trip and increases prompt size. Quick defaults to a 192 KiB request limit to accommodate the bundled catalog. Existing environment overrides, model context limits and spending caps still apply.
+Hoot works on a question until it is done or reaches a limit. Then it answers with what it found. An admin sets the limits under **Settings → Costs**.
 
-For tool-enabled questions Hoot asks the selected model to choose Quick, Investigation or Deep dive. The classifier treats diagnosing a CI failure and delegating the fix as Deep dive. For explicit delegation, Hoot asks the coding agent to inspect the source once the repository and failing location are clear. This tools-disabled classification has a five-second timeout and falls back to Quick. Smart mode decides whether to engage first. Classification, Smart decisions, retries, corrections and synthesis share the request allowance. On approval Hoot restores the spent budget and can extend the profile by up to three tool calls, three model requests and 30 seconds of active time per continuation. The global ceilings still apply across the chain. Token and cost reservations carry over. Human wait time does not consume active model time. The approval and sign-in tickets have separate expiry deadlines.
+| Setting | Default | Choices |
+| --- | ---: | --- |
+| Budget per question | $5 | $1 to $100 |
+| Time per question | 15 minutes | 5 to 30 minutes |
+| Monthly budget per channel | No limit | $10 to $5,000 |
 
-| Effort | Calls | Seconds | Model requests | Serialized request |
-| --- | ---: | ---: | ---: | ---: |
-| Quick | 10 | 60 | 11 | 192 KiB |
-| Investigation | 25 | 180 | 26 | 256 KiB |
-| Deep dive | 50 | 480 | 51 | 512 KiB |
+A channel can have its own budget per question and month. An admin sets both on the channel's page. When a channel reaches its monthly budget, Hoot tells whoever mentions it and does no paid work there until the next month, or until an admin raises the budget. It stays silent for messages that did not mention it. Several questions that run at the same time can go slightly over the monthly budget. Months follow UTC.
 
-Override any profile at startup with four comma-separated integers in order of tool calls (1–50), seconds (20–480), request bytes (8192–524288) and final answer tokens (1800–16000). For example, to allow longer answers and more exploration on short questions, use these settings.
+The same page shows what each channel spent today, this month and last month, the number of questions and the average price of one. Hoot counts the price OpenRouter reports for every model request and generated image, including retries, Smart decisions, summaries and reviews. If a request ends without a reported price, for example after a timeout, Hoot shows it separately and the real cost can be higher. Model tests in the dashboard are not included. The rows hold a channel, a day and numbers, never a person or any text, and are deleted after 400 days.
 
-```sh
-HOOT_EFFORT_QUICK=25,180,262144,8000
-HOOT_EFFORT_INVESTIGATION=50,480,524288,8000
-HOOT_EFFORT_DEEP=50,480,524288,8000
-HOOT_REQUEST_MICRO_USD=1500000
-```
+Provider billing can differ. Set a limit on the dedicated OpenRouter key for a hard cap.
 
-Global limits below still apply. The run cost limit must cover at least two request reservations. Invalid settings prevent startup.
+### How a run spends its budget
+
+Before each request Hoot plans its price: one token for every two serialized bytes, plus the requested output, at the model's prices. Once the reply arrives, the reported price replaces the plan. Without a reported price Hoot uses the price ceiling it sent with the request. Timeouts and failed requests keep the planned price. If the catalog price is missing, unsupported or too high, Hoot plans with USD 20 per million input tokens and USD 80 per million output tokens, so such a model reaches its budget sooner.
+
+Hoot always keeps back a tenth of the budget, or more for a small budget, and between 13 and 60 seconds for a last answer without new tool calls. That answer continues the same conversation, so it sees the thread, the question and every tool result. Hoot keeps the definitions of the tools already used and sends `tool_choice: "none"` if the model supports it. A tool call in this turn never runs.
+
+After an approval the run keeps what it already spent and gets its full time again. The approval and sign-in tickets have separate expiry deadlines. As a stop for a run that goes in circles, one question can make at most 200 tool calls.
+
+### Startup settings
 
 | Variable | Default | Allowed |
 | --- | ---: | --- |
-| `HOOT_MAX_TOOL_CALLS` | 50 | 1–50 |
-| `HOOT_MAX_PROVIDER_READS` | Call ceiling | 1 to call ceiling |
-| `HOOT_MAX_LOCAL_CALLS` | Smaller of 20 and call ceiling | 1 to call ceiling |
-| `HOOT_PROVIDER_TIMEOUT_SECS` | 12 | 5–120 |
-| `HOOT_RUN_DEADLINE_SECS` | 480 | 20–480 |
+| `HOOT_PROVIDER_TIMEOUT_SECS` | 120 | 5–300 |
 | `HOOT_MAX_REQUEST_BYTES` | 524288 | 8192–524288 |
 | `HOOT_CONTEXT_TOKENS` | 1048576 | 4096–1048576 |
-| `HOOT_RUN_TOKENS` | 1000000 | 8192–10000000 |
-| `HOOT_REQUEST_MICRO_USD` | 720000 | 720000–3600000 |
-| `HOOT_RUN_MICRO_USD` | 5040000 | 1440000–36720000 |
 
-Set `HOOT_PROVIDER_TIMEOUT_SECS=45` in the VM environment and restart Hoot to allow up to 45 seconds per OpenRouter chat attempt, including headers and the full response body. Invalid values prevent startup. Slack keeps its existing limits. Planning and retry waits stop 13 seconds before the run deadline. Final synthesis can use all remaining time up to the configured maximum. With 20 seconds left, planning gets at most seven seconds.
+`HOOT_PROVIDER_TIMEOUT_SECS` is the longest one model request may take, including the full response body. Invalid values prevent startup.
 
-A batch costs one request and one slot per proposed call, including skipped corrections. Reads and local operations such as skill loads, memory lookups, connection inspection and drafts have separate counters. Skill loads also retain their own six-load ceiling. An over-limit batch runs nothing. Repeated reads reuse existing evidence. Provider retries stay within the same logical read. Hoot runs tools serially and reserves one request and 13 seconds for a last answer without new tool calls before lease expiry. That answer continues the same conversation, so it sees the thread, the question and every tool result. Hoot keeps the definitions of the tools already used and sends `tool_choice: "none"` if the model supports it. A tool call in this turn never runs. Shorter queue lifetimes win.
+Hoot registers all authorized plugin tools with Rig on each tool-enabled request. A batch counts one call per proposed call, including skipped corrections. An over-limit batch runs nothing. Skill loads have their own ceiling of six. Repeated reads reuse existing evidence.
 
-Hoot checks the selected account model's context length when available and caches the context and completion limits for five minutes. Set the context override to the smallest supported window if the catalog omits it. Hoot plans two serialized bytes per context token after reserving 256 tokens for framing and 1,800 for output. English text and JSON usually take three to four bytes per token. For content with far more tokens, such as long lists of digits, lower `HOOT_CONTEXT_TOKENS` if the provider reports that the prompt is too long. Reported prompt tokens must stay within the request's serialized bytes plus framing and the model window. A count above the plan is charged to the run as reported. Smart triage keeps a request of at most 65,280 bytes. Small models may only fit synthesis or a local partial answer. Older results and history may be shortened with a truncation marker. Each request must fit both the byte ceiling and the run's remaining token allowance after output, framing and the held-back synthesis. Token pressure compacts the oldest completed tool results even below the byte ceiling. The newest result stays intact when possible. Compaction keeps call IDs, arguments, ordering, short fields such as job IDs and file locations, and coverage, status and access markers. It changes only the wire copy, so the history and ledger checks still see the original. If compaction cannot fit the request, Hoot sends nothing and moves to the reserved synthesis. `model.compact` logs `pressure` (`bytes`, `tokens` or `both`), `before`, `after` and `clipped`. These are sizes and counts only. The HTTP response cap is 512 KiB. Slack answer text stays within 64 KiB before and after reference expansion.
+Hoot checks the selected account model's context length when available and caches the context and completion limits for five minutes. Set the context override to the smallest supported window if the catalog omits it. Hoot plans two serialized bytes per context token after reserving 256 tokens for framing and 1,800 for output. English text and JSON usually take three to four bytes per token. For content with far more tokens, such as long lists of digits, lower `HOOT_CONTEXT_TOKENS` if the provider reports that the prompt is too long. Reported prompt tokens must stay within the request's serialized bytes plus framing and the model window. Smart triage keeps a request of at most 65,280 bytes.
 
-Tool turns normally start with up to 1,800 output tokens. A directed visual request whose staging and rendering tools are both offered can start artifact planning with up to 4,000. On a length stop before the render, Hoot can retry once with those tools still offered, selecting the next artifact tool and targeting at least 8,000 tokens before applying the model, context, cost and run caps. Other truncated planning turns target the greater of 4,000 and the profile’s answer ceiling. A text-only final-answer retry keeps the original conversation and completed tool results but forbids new tool calls. When that retry has a larger output cap, its provider timeout can double up to 120 seconds, without extending the active run deadline or consuming time reserved for synthesis. No retry reuses truncated output. `model.call` reports the phase and output cap, and `model.output_retry` reports why a retry was skipped. If a retry cannot fit or also truncates, Hoot uses reserved synthesis when possible or reports a partial result.
+A request over the byte ceiling or the model window gets shorter: Hoot shortens the oldest completed tool results first and keeps the newest intact when possible. Compaction keeps call IDs, arguments, ordering, short fields such as job IDs and file locations, and coverage, status and access markers. It changes only the wire copy. Money alone never shortens a request in the middle of a run. Only the first request and the last answer shrink to what is affordable. If a request still cannot fit, Hoot sends nothing and moves to the last answer. `model.compact` logs `before`, `after` and `clipped`. These are sizes and counts only. The HTTP response cap is 512 KiB. Slack answer text stays within 64 KiB before and after reference expansion.
 
-Each dispatch reserves the configured per-request cost (USD 0.72 by default) and its planned tokens: half its serialized bytes, 256 framing tokens and its output. The cost check stays stricter and assumes one token per byte. Hoot uses the account-scoped exact model’s cached prices for supported token-only quotes and sends matching OpenRouter routing ceilings. If the catalog price is missing, unsupported or over the operator’s routing ceiling, Hoot keeps the conservative USD 20/M input and USD 80/M output bounds. Synthesis input scales with the configured request cost, byte and context ceilings and reserves at most half the run token ledger, including output. Only validated usage releases unused reservations; absent costs use the price ceiling sent with the request. Missing token counts, timeouts and failed requests keep the reservation. Provider tokenization and billing can differ from estimates, so set a dedicated OpenRouter key limit for aggregate spend across workers, retries, probes and replicas.
+Tool turns ask for up to 8,000 output tokens and the last answer for up to 16,000. Both shrink to fit the model, context and budget, but never below 1,800. A truncated reply is discarded and retried once with 16,000. When the reply was a text answer, the retry forbids new tool calls and its provider timeout can double up to 300 seconds, without extending the run. When a page was still being built, the artifact tools stay offered. `model.call` reports the phase and output cap, and `model.output_retry` reports why a retry was skipped. If a retry cannot fit or also truncates, Hoot uses the last answer when possible or reports a partial result.
 
-Check `model.synthesis` for the reason and remaining requests and calls. Compare `model.call` and `agent.run` to distinguish a skipped batch from an upstream failure. Reaching a local limit alone requires no model setup change.
+Check `model.synthesis` for the reason and remaining requests and calls. Compare `model.call` and `agent.run` to distinguish a skipped batch from an upstream failure. Reaching a limit alone requires no model setup change.
 
 ## Automatic retries
 
 Hoot retries a temporary failure up to twice with increasing, randomized delays. It respects Retry-After and stops if the server requests more than five seconds. A model retry resends only the current step, rechecks authorization and counts against the run allowance. The reserved final request runs once. Timed-out requests can still incur charges. Hoot uses the selected route throughout. Invalid credentials, access denials and unsafe tool calls stop immediately. Provider reads can also retry. Hoot never blindly replays mutations, OAuth exchanges or uploads.
 
-If the model or a required service is still unavailable after these retries, the queue can repeat the whole request. It does so only for a plain question, only for a failure known to be temporary (a timeout, a rate limit, a 5xx response, a dropped connection or a brief database outage) and only while the attempt has not started a tool. Loading a guide does not count as a tool. The waits are about 2, 4, 8 and 16 seconds, each with up to a quarter added at random, or the provider's Retry-After when that is longer. A requested wait above 60 seconds is not taken. A request gets at most five attempts in total, shared with recovery after a worker restart, and a new attempt must start within eight minutes of the message. Each new attempt starts again with a fresh run allowance, repeats the Smart decision and effort classification and rechecks access, so it can add charges. Watches, buttons, approvals and requests resumed after a sign-in are never repeated this way.
+If the model or a required service is still unavailable after these retries, the queue can repeat the whole request. It does so only for a plain question, only for a failure known to be temporary (a timeout, a rate limit, a 5xx response, a dropped connection or a brief database outage) and only while the attempt has not started a tool. Loading a guide does not count as a tool. The waits are about 2, 4, 8 and 16 seconds, each with up to a quarter added at random, or the provider's Retry-After when that is longer. A requested wait above 60 seconds is not taken. A request gets at most five attempts in total, shared with recovery after a worker restart, and a new attempt must start within eight minutes of the message. Each new attempt starts again with a fresh question budget, repeats the Smart decision and rechecks access, so it can add charges. Watches, buttons, approvals and requests resumed after a sign-in are never repeated this way.
 
 When the request still cannot finish, the requester gets one short notice with the run reference instead of an answer. The notice passes the same access checks as an answer and never enters shared history. A requester whose access was denied or can no longer be verified gets no notice.
 

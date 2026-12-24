@@ -301,9 +301,7 @@ async fn image_generation_follows_the_model_the_permission_and_the_caps(db: PgPo
         smart_reply("The image provider failed."),
     ]);
     // A longer run has rounds left to try again in.
-    *p.providers.effort.lock().unwrap() = Some("INVESTIGATION".into());
     p.ask(7, "U1", "Draw a picture of an owl").await?;
-    *p.providers.effort.lock().unwrap() = None;
     assert_eq!(p.image_requests(), seen.requests + 1);
     assert_eq!(p.image_posts().len(), seen.posts);
     let told = p.told();

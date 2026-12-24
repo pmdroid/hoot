@@ -262,8 +262,7 @@ pub(crate) async fn run(
                 return Err(Failure::Revoked);
             }
             crate::worker::progress(crate::worker::ProgressPhase::IndependentReview);
-            app.providers
-                .chat(key, &body)
+            crate::costs::chat(app, job, key, &body)
                 .await
                 .map_err(Failure::model_error)
         }

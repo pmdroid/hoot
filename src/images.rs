@@ -331,12 +331,21 @@ pub(crate) async fn generate(
             };
             let (outcome, text) = failure(class, status);
             settle(&app.db, id, outcome, None).await;
+            if outcome == "unknown" {
+                crate::costs::image(app, job, None).await;
+            }
             tracing::warn!(event = "image.generate", outcome, cause = ?class, status, run_id = %job.id,
                 elapsed_ms = started.elapsed().as_millis() as u64, "image request made no picture");
             return Ok(refused(text));
         }
     };
     settle(&app.db, id, "made", made.cost_micro_usd).await;
+    crate::costs::image(
+        app,
+        job,
+        Some(made.cost_micro_usd.unwrap_or(route.micro_usd)),
+    )
+    .await;
     let over = made
         .cost_micro_usd
         .is_some_and(|cost| cost > policy.image_price_cap());

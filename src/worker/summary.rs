@@ -104,7 +104,7 @@ pub(crate) async fn process(app: &App, job: &Job) -> Result<bool> {
     access(app, job).await?;
     let key = settings::run_secret(app, "openrouter", job.scope_revision).await?;
     let (context, output) = app.providers.model_limits(&key, &job.model).await?;
-    let limits = app.config.limits.resolve("");
+    let limits = app.config.limits.run();
     let output = output.unwrap_or(1024).min(1024);
     let budget = rig_history::Budget {
         model: ModelSpec::new(
@@ -113,8 +113,8 @@ pub(crate) async fn process(app: &App, job: &Job) -> Result<bool> {
         ),
         context: limits.context.min(context.unwrap_or(usize::MAX)),
         bytes: limits.bytes,
-        tokens: limits.tokens,
-        micros: limits.micros.min(720_000),
+        tokens: limits.context,
+        micros: 720_000,
         recent_turns: count,
         recent_tokens: RECENT,
         timeout: Duration::from_secs(12),
@@ -139,7 +139,7 @@ pub(crate) async fn process(app: &App, job: &Job) -> Result<bool> {
             {
                 return failed;
             }
-            let Ok(data) = app.providers.chat(&key, &body).await else {
+            let Ok(data) = crate::costs::chat(app, job, &key, &body).await else {
                 return failed;
             };
             rig_history::reply(&data, &body).unwrap_or(failed)

@@ -23,7 +23,6 @@ pub(crate) struct Notes {
     /// The call that waits for approval, and the conversation Rig returned.
     pending: Option<String>,
     stopped: Vec<rig_agent::completion::Message>,
-    spare_time: Option<std::time::Duration>,
     pub checkpoint: Option<String>,
     reads: crate::broker::mcp::reads::Reads,
     allowed: Vec<crate::tools::Invocation>,

@@ -15,6 +15,7 @@ mod approvals;
 mod building_tools;
 mod channel_behavior;
 mod checkpoints;
+mod costs;
 mod hosted_mcp;
 mod idle;
 mod mcp_reads;

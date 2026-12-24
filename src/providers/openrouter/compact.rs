@@ -114,24 +114,14 @@ pub(crate) fn evidence(text: &str, room: usize) -> String {
     r#"{"truncated":true}"#.into()
 }
 
-/// Both bounds a wire request must fit. `tokens` is compared with a
-/// conservative preflight estimate, never a provider-measured count.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Limit {
-    pub bytes: usize,
-    pub tokens: usize,
-}
-
 // Never detach a tool message from its call, rewrite an argument or
 // shorten the active question. Older messages yield space first and the
 // newest tool result stays intact unless nothing older is left to clip.
-// Token and byte pressure trigger independently; both are measured on the
+// The size is measured on the
 // final serialized body, including schemas and counters.
-pub(super) fn request(body: &mut Value, limit: Limit) {
+pub(super) fn request(body: &mut Value, limit: usize) {
     let before = body.to_string().len();
-    let over_bytes = before.saturating_sub(limit.bytes);
-    let over_tokens = before.saturating_sub(limit.tokens.saturating_mul(BYTES_PER_TOKEN));
-    let mut excess = over_bytes.max(over_tokens);
+    let mut excess = before.saturating_sub(limit);
     if excess == 0 {
         return;
     }
@@ -175,11 +165,6 @@ pub(super) fn request(body: &mut Value, limit: Limit) {
     // Sizes and counts only, never content.
     tracing::info!(
         event = "model.compact",
-        pressure = match (over_bytes > 0, over_tokens > 0) {
-            (true, true) => "both",
-            (true, false) => "bytes",
-            _ => "tokens",
-        },
         before,
         after = body.to_string().len(),
         clipped,
@@ -234,30 +219,17 @@ pub(super) fn rounds(rounds: usize, size: usize) -> Value {
 }
 
 #[test]
-fn token_and_byte_pressure_compact_oldest_results_and_keep_the_protocol() {
+fn size_pressure_compacts_oldest_results_and_keeps_the_protocol() {
     let original = rounds(11, 1500);
     let size = original.to_string().len();
-    let open = Limit {
-        bytes: size,
-        tokens: size,
-    };
     let mut same = original.clone();
-    request(&mut same, open);
+    request(&mut same, size);
     assert_eq!(same, original);
 
     let tight = size / 3;
-    for limit in [
-        Limit {
-            bytes: size * 2,
-            tokens: tight / BYTES_PER_TOKEN,
-        },
-        Limit {
-            bytes: tight,
-            tokens: usize::MAX,
-        },
-    ] {
+    {
         let mut body = original.clone();
-        request(&mut body, limit);
+        request(&mut body, tight);
         assert!(body.to_string().len() <= tight);
         let (before, after) = (
             original["messages"].as_array().unwrap(),
