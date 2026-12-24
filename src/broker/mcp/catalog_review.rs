@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const PAGES: u32 = 16;
 const TOOLS: usize = 512;
-const BYTES: usize = 2 * MAX_RESPONSE;
+pub(super) const MAX_CATALOG_BYTES: usize = 2 * MAX_RESPONSE;
 
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -236,7 +236,10 @@ pub(super) async fn list_pages(pages: &mut impl PageSource) -> Result<Vec<Tool>>
             let schema = &item["inputSchema"];
             ensure!(schema.is_object(), "invalid MCP tool input schema");
             bytes += serde_json::to_vec(item)?.len();
-            ensure!(bytes <= BYTES, "MCP catalog exceeds byte budget");
+            ensure!(
+                bytes <= MAX_CATALOG_BYTES,
+                "MCP catalog exceeds byte budget"
+            );
             let description = item
                 .get("description")
                 .map(|value| value.as_str().context("invalid MCP tool description"))

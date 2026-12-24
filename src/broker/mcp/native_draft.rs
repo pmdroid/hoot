@@ -3,6 +3,7 @@
 //! A caller must separately verify admin ownership and workspace egress
 //! policy, resolve DNS, then build the exact-target transport from the pin.
 use super::super::manifest;
+use super::catalog_review::MAX_CATALOG_BYTES;
 use anyhow::{Context, Result, ensure};
 use mcp_http::header::{HeaderMap, HeaderName, HeaderValue};
 use rmcp::transport::{
@@ -239,17 +240,12 @@ impl PinnedTarget {
         &self,
         credentials: HeaderMap,
         timeout: Duration,
-        response_limit: usize,
         wrap: impl FnOnce(mcp_http::Client) -> T,
     ) -> Result<StreamableHttpClientTransport<T>> {
-        ensure!(
-            (1..=256 * 1024).contains(&response_limit),
-            "MCP transport limits are invalid"
-        );
         let client = wrap(self.build_client(credentials, timeout)?);
         let config = StreamableHttpClientTransportConfig::with_uri(self.endpoint.as_str())
-            .max_json_response_size(response_limit)
-            .max_sse_event_size(response_limit)
+            .max_json_response_size(MAX_CATALOG_BYTES)
+            .max_sse_event_size(MAX_CATALOG_BYTES)
             .max_error_response_size(0)
             .reinit_on_expired_session(false);
         Ok(StreamableHttpClientTransport::with_client(client, config))

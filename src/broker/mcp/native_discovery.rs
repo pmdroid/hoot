@@ -2,7 +2,7 @@
 //! Discovery cannot call tools. Runtime sends one exact approved read, or one
 //! exact approved write whose outcome is classified once the frame is sent.
 use super::{
-    catalog_review::{self, PageSource, Tool},
+    catalog_review::{self, MAX_CATALOG_BYTES, PageSource, Tool},
     hosted::{HootClient, LATEST, PREVIOUS},
     native_draft::PinnedTarget,
     native_policy::{NativePolicy, ReadPolicy},
@@ -60,13 +60,11 @@ pub(crate) async fn list(
     tokio::time::timeout(TIMEOUT, async {
         check(guard.as_ref(), endpoint).await?;
         let transport =
-            target.transport_with(credentials.clone(), TIMEOUT, MAX_RESPONSE, |http| {
-                GuardedHttp {
-                    http,
-                    endpoint: endpoint.clone(),
-                    guard: guard.clone(),
-                    read: None,
-                }
+            target.transport_with(credentials.clone(), TIMEOUT, |http| GuardedHttp {
+                http,
+                endpoint: endpoint.clone(),
+                guard: guard.clone(),
+                read: None,
             })?;
         let tools = list_on(transport, endpoint, &credentials, guard.as_ref()).await?;
         let fingerprint = fingerprint(&tools, id, revision, endpoint)?;
@@ -120,13 +118,11 @@ pub(crate) async fn invoke_read(
     tokio::time::timeout(TIMEOUT, async {
         check(guard.as_ref(), endpoint).await?;
         let transport =
-            target.transport_with(credentials.clone(), TIMEOUT, MAX_RESPONSE, |http| {
-                GuardedHttp {
-                    http,
-                    endpoint: endpoint.clone(),
-                    guard: guard.clone(),
-                    read: Some(frame.clone()),
-                }
+            target.transport_with(credentials.clone(), TIMEOUT, |http| GuardedHttp {
+                http,
+                endpoint: endpoint.clone(),
+                guard: guard.clone(),
+                read: Some(frame.clone()),
             })?;
         invoke_on(
             transport,
@@ -200,7 +196,7 @@ pub(crate) async fn invoke_write(
     frame: Arc<ReadFrame>,
 ) -> WriteOutcome {
     let endpoint = target.endpoint();
-    let transport = match target.transport_with(credentials.clone(), TIMEOUT, MAX_RESPONSE, {
+    let transport = match target.transport_with(credentials.clone(), TIMEOUT, {
         let (endpoint, guard, frame) = (endpoint.clone(), guard.clone(), frame.clone());
         move |http| GuardedHttp {
             http,
@@ -543,9 +539,8 @@ impl StreamableHttpClient for GuardedHttp {
         let request = serde_json::to_value(&message)?;
         self.allowed(&uri, auth_header.as_deref()).await?;
         let ceiling = match request["method"].as_str() {
-            Some("server/discover" | "initialize" | "notifications/initialized" | "tools/list") => {
-                MAX_RESPONSE
-            }
+            Some("tools/list") => MAX_CATALOG_BYTES,
+            Some("server/discover" | "initialize" | "notifications/initialized") => MAX_RESPONSE,
             Some("tools/call") => match self.read.as_ref() {
                 Some(frame) if frame.take(&request, &custom_headers) => frame.ceiling(),
                 _ => {
@@ -935,8 +930,8 @@ mod tests {
                 read,
             },
             StreamableHttpClientTransportConfig::with_uri(endpoint.as_str())
-                .max_json_response_size(MAX_RESPONSE)
-                .max_sse_event_size(MAX_RESPONSE)
+                .max_json_response_size(MAX_CATALOG_BYTES)
+                .max_sse_event_size(MAX_CATALOG_BYTES)
                 .max_error_response_size(0)
                 .reinit_on_expired_session(false),
         )
@@ -996,7 +991,7 @@ mod tests {
                                 }
                                 Json(reply(json!({"tools":[{
                                     "name":"fixture_tool","inputSchema":{"type":"object"},
-                                    "description":if echo {"reflected fixture-token-local"} else {"Plain fixture metadata"}
+                                    "description":if echo {"reflected fixture-token-local".into()} else {"note ".repeat(MAX_RESPONSE / 4)}
                                 }]}))).into_response()
                             }
                             other => panic!("unexpected discovery request {other}"),
@@ -1031,6 +1026,7 @@ mod tests {
                 let tools = serde_json::to_value(result.unwrap()).unwrap();
                 assert_eq!(tools[0]["name"], "fixture_tool");
                 assert_eq!(tools[0]["input_schema"]["type"], "object");
+                assert!(tools[0]["description"].as_str().unwrap().len() > MAX_RESPONSE);
             }
             let seen = seen.lock().unwrap();
             assert_eq!(
