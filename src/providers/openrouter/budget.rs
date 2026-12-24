@@ -2034,7 +2034,10 @@ fn answer_output_limits_report_the_live_cost_cap_without_modifying_tool_evidence
 async fn exact_catalog_price_allows_large_context_with_bounded_router_and_missing_cost() {
     let mut limits = crate::limits::Policy::default().run();
     limits.micros = 1_500_000;
-    limits.price_nanos = Some([100, 400]);
+    limits.price_nanos = super::catalog_prices(&json!({
+        "prompt":"0.0000003","completion":"0.0000012","request":null,"internal_reasoning":null
+    }));
+    assert_eq!(limits.price_nanos, Some([300, 1200]));
     let body = json!({
         "model":"provider/test",
         "provider": routing()["provider"].clone(),
@@ -2052,7 +2055,7 @@ async fn exact_catalog_price_allows_large_context_with_bounded_router_and_missin
     assert_eq!(
         sent["provider"]["max_price"],
         json!({
-            "prompt":"0.100","completion":"0.400","request":"0"
+            "prompt":"0.300","completion":"1.200","request":"0"
         })
     );
     assert_eq!(sent["provider"]["allow_fallbacks"], false);

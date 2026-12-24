@@ -263,9 +263,9 @@ fn price_nanos(price: &Value) -> Option<u64> {
 
 fn catalog_prices(pricing: &Value) -> Option<[u64; 2]> {
     // Keep the global router ceilings and the fixed-charge prohibition.
-    if price_nanos(&pricing["request"]) != Some(0)
-        || (!pricing["internal_reasoning"].is_null()
-            && price_nanos(&pricing["internal_reasoning"]) != Some(0))
+    if ["request", "internal_reasoning"]
+        .into_iter()
+        .any(|name| !pricing[name].is_null() && price_nanos(&pricing[name]) != Some(0))
     {
         return None;
     }
@@ -2062,6 +2062,11 @@ fn account_catalog_price_bound_rounds_up_and_rejects_incomplete_or_expensive_quo
     );
     assert!(catalog_prices(&quote("0.001", "0", "0")).is_none());
     assert!(catalog_prices(&quote("0", "0", "0.00000001")).is_none());
-    assert!(catalog_prices(&json!({"prompt":"0","completion":"0"})).is_none());
+    assert_eq!(
+        catalog_prices(&json!({"prompt":"0","completion":"0"})),
+        Some([0, 0])
+    );
+    assert!(catalog_prices(&json!({"prompt":"0","request":null})).is_none());
+    assert!(catalog_prices(&quote("0", "0", "unknown")).is_none());
     assert!(catalog_prices(&quote("NaN", "0", "0")).is_none());
 }
