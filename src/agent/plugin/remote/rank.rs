@@ -38,20 +38,38 @@ pub(super) fn tokens(value: &str) -> Vec<String> {
 }
 
 pub(in crate::agent::plugin) struct Document {
+    name: Vec<String>,
     counts: HashMap<String, u32>,
     len: u32,
 }
 impl Document {
     pub(in crate::agent::plugin) fn new(plugin: &str, name: &str, description: &str) -> Self {
+        let name = tokens(name);
         let mut counts = HashMap::new();
-        for term in tokens(plugin).into_iter().chain(tokens(name)) {
+        for term in tokens(plugin).into_iter().chain(name.iter().cloned()) {
             *counts.entry(term).or_insert(0) += NAME_WEIGHT;
         }
         for term in tokens(description) {
             *counts.entry(term).or_insert(0) += 1;
         }
         let len = counts.values().sum();
-        Self { counts, len }
+        Self { name, counts, len }
+    }
+
+    fn exact_name(&self, terms: &[String]) -> f64 {
+        if self.name.is_empty() {
+            return 0.0;
+        }
+        let compact = self.name.concat();
+        if terms
+            .windows(self.name.len())
+            .any(|words| words == self.name)
+            || terms.contains(&compact)
+        {
+            100.0 * self.name.len() as f64
+        } else {
+            0.0
+        }
     }
 }
 
@@ -68,7 +86,8 @@ pub(super) fn rank<'a>(
     }
     let size = docs.len() as f64;
     let avg = (docs.iter().map(|(_, d)| f64::from(d.len)).sum::<f64>() / size).max(1.0);
-    let unique: BTreeSet<_> = terms.iter().take(64).collect();
+    let terms = &terms[..terms.len().min(64)];
+    let unique: BTreeSet<_> = terms.iter().collect();
     let stats: Vec<_> = unique
         .into_iter()
         .filter_map(|term| {
@@ -90,6 +109,7 @@ pub(super) fn rank<'a>(
                     Some(idf * count * (K1 + 1.0) / (count + scale))
                 })
                 .sum();
+            let score = score + doc.exact_name(terms);
             (score > 0.0).then_some((id, score))
         })
         .collect();
@@ -138,6 +158,36 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].0, "specific");
         assert!(results[0].1 > results[1].1);
+    }
+
+    #[test]
+    fn exact_issue_creation_beats_related_operations() {
+        let docs = [
+            (
+                "label",
+                Document::new("Linear", "CreateIssueLabel", "Create an issue label"),
+            ),
+            (
+                "view",
+                Document::new("Linear", "CreateIssueView", "Create a view"),
+            ),
+            (
+                "issue",
+                Document::new(
+                    "Linear",
+                    "CreateIssue",
+                    &"Details about linking a parent and choosing a team. ".repeat(16),
+                ),
+            ),
+        ];
+        for query in ["linear create issue", "linear createissue", "CreateIssue"] {
+            let hits = rank(
+                &tokens(query),
+                docs.iter().map(|(id, document)| (*id, document)),
+                2,
+            );
+            assert_eq!(hits.first().unwrap().0, "issue");
+        }
     }
 
     #[test]

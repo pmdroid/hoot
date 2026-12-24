@@ -562,11 +562,11 @@ async fn hosted_mcp_search_only_offers_a_write_after_discovery(db: PgPool) -> Re
         call["id"] = json!(format!("search_{index}"));
     }
     let args = json!({"title":"Synthetic note","team":"ENG"});
-    p.providers
-        .choices
-        .lock()
-        .unwrap()
-        .extend([discovery, batch(&[(NOTE, args.clone())])]);
+    p.providers.choices.lock().unwrap().extend([
+        discovery,
+        // The name a provider's documentation uses, not the offered one.
+        batch(&[("Fixture_Notes_fixture_create_note", args.clone())]),
+    ]);
     let run = p.ask(1, "U1", "Try now").await?;
     {
         let prompts = p.providers.prompts.lock().unwrap();

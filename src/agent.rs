@@ -561,16 +561,21 @@ where
     let mut budget = openrouter::Budget::new(input.limits, input.deadline, tools, stats.clone());
     budget.visual = Some(notes.clone());
     budget.supplied = supplied;
-    budget.artifact_requested = tools
+    let visual_requested = tools
         && !resuming
         && scope.as_ref().zip(live.as_ref()).is_some_and(|(scope, w)| {
             !scope.1.scheduled && crate::visuals::directed(&scope.1, &w.reply_mode)
         });
+    budget.artifact_requested = visual_requested
+        && scope
+            .as_ref()
+            .is_some_and(|scope| !crate::visuals::picture_requested(&scope.1.text));
     if let Some(scope) = scope.as_ref() {
         budget.behavior_guidance = crate::channels::guidance(&scope.0, &scope.1).await;
     }
     let recalled = scope.clone();
     budget.recall = recall_scope;
+    budget.native_offer = tools.then(|| offer.clone());
     let saved = match continuing {
         Some(saved) => Some(
             saved

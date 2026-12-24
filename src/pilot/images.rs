@@ -162,7 +162,31 @@ async fn image_generation_follows_the_model_the_permission_and_the_caps(db: PgPo
         .unwrap()
         .answers
         .push_back(Ok(Some(38_000)));
-    let run = p.draw(4, "Here is the owl.").await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend(picture("Here is the owl."));
+    let before = p.providers.prompts.lock().unwrap().len();
+    let run = p
+        .ask(
+            4,
+            "U1",
+            "Create me a Christmas postcard with an owl carrying a letter.",
+        )
+        .await?;
+    {
+        let prompts = p.providers.prompts.lock().unwrap();
+        let planning = prompts[before..]
+            .iter()
+            .find(|prompt| offers(prompt))
+            .unwrap();
+        assert!(
+            !planning["messages"]
+                .to_string()
+                .contains("Put compact HTML and CSS")
+        );
+    }
     {
         let images = p.providers.images.lock().unwrap();
         assert_eq!(images.requests.len(), 1);
