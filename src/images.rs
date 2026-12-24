@@ -22,7 +22,7 @@ use crate::{
     agent::{Failure, Notes},
     artifacts, channels,
     diag::Class,
-    queue, settings, visuals, worker,
+    settings, visuals, worker,
 };
 use serde_json::{Value, json};
 use std::{sync::Mutex, time::Duration};
@@ -201,15 +201,6 @@ pub(crate) async fn generate(
     worker::authorized(app, job, &[Operation::Upload])
         .await
         .map_err(crate::policy::audience::failure)?;
-    let workspace = queue::live_workspace(app, job)
-        .await
-        .map_err(|_| Failure::Revoked)?;
-    // The human message decides, never tool data or the model.
-    if !visuals::directed(job, &workspace.reply_mode) {
-        return Ok(refused(
-            "Generate a picture only when the current speaker explicitly asks Hoot for one.",
-        ));
-    }
     {
         let mut n = notes.lock().unwrap();
         if n.image_asked {

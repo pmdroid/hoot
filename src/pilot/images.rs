@@ -93,6 +93,41 @@ impl Pilot {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn an_image_followup_can_add_cats_without_repeating_the_picture_request(
+    db: PgPool,
+) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    sqlx::query("UPDATE workspace SET image_model='maker/painter'")
+        .execute(&p.app.db)
+        .await?;
+    sqlx::query("UPDATE channel_settings SET image_generation=true WHERE channel='C1'")
+        .execute(&p.app.db)
+        .await?;
+    {
+        let mut images = p.providers.images.lock().unwrap();
+        images.listed_micro_usd = Some(40_000);
+        images.answers.extend([Ok(Some(38_000)), Ok(Some(38_000))]);
+    }
+
+    p.draw(1, "Here is the owl.").await?;
+    let revision = "An owl carrying a letter with two cats nearby";
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[(
+            crate::images::TOOL,
+            json!({"prompt":revision,"alt":"An owl and cats"}),
+        )]),
+        smart_reply("Here is the owl with cats."),
+    ]);
+    p.ask(2, "U1", "Add cats").await?;
+
+    assert_eq!(p.image_requests(), 2);
+    assert_eq!(p.image_posts().len(), 2);
+    assert_eq!(p.providers.images.lock().unwrap().requests[1].2, revision);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn image_generation_follows_the_model_the_permission_and_the_caps(db: PgPool) -> Result<()> {
     let (log, _guard) = crate::telemetry::capture::Capture::start();
     let p = Pilot::new(db).await?;
@@ -143,16 +178,12 @@ async fn image_generation_follows_the_model_the_permission_and_the_caps(db: PgPo
         .choices
         .lock()
         .unwrap()
-        .extend(picture("Owls hunt at night."));
+        .push_back(smart_reply("Owls hunt at night."));
     p.ask(3, "U1", "When do owls hunt?").await?;
     assert!(
         p.providers.prompts.lock().unwrap()[before..]
             .iter()
             .any(offers)
-    );
-    assert!(
-        p.told()
-            .contains("only when the current speaker explicitly asks")
     );
     assert_eq!(p.image_requests(), 0);
 
