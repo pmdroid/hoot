@@ -1536,7 +1536,7 @@ fn closing(gap: &str, failed_reads: &[String], ran: bool) -> String {
             "State that reason accurately."
         };
         format!(
-            "Host stop reason ({gap}): {} {shown} This is the final turn: call no tools and answer now from the conversation and its tool results. Never infer tool availability or remaining counts from this turn. Never say a completed lookup did not run. Failed operations: {failed_reads:?}. Explain material gaps alongside the affected finding. Never infer an outage. State what could not be verified and flag truncated results. If there are no results, say so. Do not suggest model setup for local limits. Never claim a draft was applied.",
+            "Host stop reason ({gap}): {} {shown} This is the final turn: answer in plain language from the conversation and its tool results. Call no tools and emit no tool-call markup. Never infer tool availability or remaining counts from this turn. Never say a completed lookup did not run. Failed operations: {failed_reads:?}. Explain material gaps alongside the affected finding. Never infer an outage. State what could not be verified and flag truncated results. If there are no results, say so. Do not suggest model setup for local limits. Never claim a draft was applied.",
             stop_reason(gap)
         )
     };
@@ -2606,6 +2606,52 @@ async fn a_tool_call_in_the_last_turn_never_runs() {
         .unwrap();
     assert!(text.starts_with("Partial answer. I reached the tool call limit."));
     assert_eq!(*sent.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn synthesis_tool_markup_is_replaced_by_a_plain_result() {
+    let limits = crate::limits::Policy::default().resolve("quick");
+    let budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    budget.record(
+        "list_dir",
+        json!({"entries":[{"path":"src/main.rs"}]}).to_string(),
+    );
+    budget.state.lock().unwrap().ledger.calls = limits.calls;
+    let send = |_| {
+        std::future::ready(Ok(json!({
+            "usage":{"prompt_tokens":50,"completion_tokens":50,"cost":0.001},
+            "choices":[{"finish_reason":"stop","message":{"role":"assistant",
+                "content":"to=list_dir<|message|>atem:function_calls\n<atem:invoke name=\"list_dir\"></atem:invoke>"
+            }}]
+        })))
+    };
+    let outcome = budget
+        .exchange(
+            lookups(),
+            "provider/test".into(),
+            &send,
+            &|_, _| None,
+            false,
+        )
+        .await;
+    assert_eq!(outcome.unwrap_err(), Failure::Stopped(Gap::Incomplete));
+    let text = budget
+        .finish(
+            "provider/test",
+            "List source files",
+            &send,
+            Some(Failure::Stopped(Gap::Incomplete)),
+        )
+        .await
+        .unwrap();
+    assert!(text.contains("I reached the tool call limit."));
+    assert!(text.contains("Completed checks (1) include list_dir"));
+    assert!(!text.contains("atem:"));
 }
 
 #[tokio::test]

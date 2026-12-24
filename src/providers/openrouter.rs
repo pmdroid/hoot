@@ -975,7 +975,9 @@ fn validate_priced(
         ensure(
             !text.trim().is_empty()
                 && text.len() <= crate::limits::ANSWER_BYTES
-                && !text.contains('\0'),
+                && !text.contains('\0')
+                && !text.contains("<|start|>assistant to=")
+                && !(text.contains("atem:function_calls") && text.contains("<atem:invoke")),
             "invalid_text",
         )?;
         // A string never authorizes an operation, even if it contains JSON.
