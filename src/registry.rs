@@ -55,13 +55,21 @@ static DEFAULTS: LazyLock<BTreeMap<String, Vec<u8>>> = LazyLock::new(|| {
             |v: &Value, key: &str| v.as_array().unwrap().iter().find(|p| p[key] == id).cloned();
         let provider = find(&tools["providers"], "id");
         let entry = find(&setup["plugins"], "id");
+        let skill = find(&skills["plugins"], "plugin").or_else(|| {
+            broker::Registry::bundled()
+                .get(id)
+                .ok()?
+                .repository
+                .as_ref()?;
+            Some(json!({"plugin":id,"skills":[]}))
+        });
         let data = json!({
             "plugin.js":source,
             "manifest.json":{
                 "id":id,
                 "tools":{"providers":provider.into_iter().collect::<Vec<_>>(),"version":2},
                 "setup":{"plugins":entry.into_iter().collect::<Vec<_>>(),"version":1},
-                "skills":find(&skills["plugins"],"plugin")
+                "skills":skill
             }
         });
         defaults.insert(id.to_owned(), serde_json::to_vec(&data).unwrap());

@@ -18,6 +18,7 @@ import { forgetChannels } from "./Shell";
 import { SignIn } from "./SignIn";
 import { Mark } from "./shared";
 import { PLUGIN_ID } from "./setup";
+import { isGitHubCodeMethod } from "./githubCode";
 import type { Page, Settings, LoginSession, Session } from "./types";
 
 const invited = new URLSearchParams(location.search).get("setup_channel");
@@ -39,7 +40,9 @@ function appDestination(): { page: Page; message?: string } | undefined {
     page: ("app:" + id) as Page,
     message:
       result === "connected"
-        ? "Connected. Saving did not share this app with any channel. Review channel access in Activation."
+        ? isGitHubCodeMethod(id)
+          ? "GitHub Code connected. Repository access follows each channel's policy."
+          : "Connected. Saving did not share this app with any channel. Review channel access in Activation."
         : result === "failed"
           ? "The connection was not completed. Check the app's settings and try again."
           : undefined,

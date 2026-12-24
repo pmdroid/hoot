@@ -56,6 +56,7 @@ pub(crate) struct Declaration {
     #[serde(default, rename = "routeFields")]
     pub route_fields: Vec<String>,
     pub connection: Option<Connection>,
+    pub repository: Option<super::repository::Source>,
 }
 
 /// A single HTTPS origin supplied by an administrator before installation.
@@ -562,6 +563,9 @@ impl Declaration {
 
     /// Structural validation independent of any approval.
     pub fn check(&self) -> Result<()> {
+        if let Some(source) = &self.repository {
+            source.validate(self)?;
+        }
         ensure!(self.version == VERSION, "unsupported access manifest");
         ensure!(name(&self.plugin), "invalid plugin id");
         ensure!(!self.origins.is_empty(), "no origins");

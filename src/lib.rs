@@ -24,6 +24,7 @@ mod mcp_skill_store;
 mod notes;
 mod plan;
 mod plugins;
+mod repositories;
 #[doc(hidden)]
 pub use plugins::plugin_worker;
 pub use plugins::{Isolation, isolation as plugin_isolation};
@@ -68,6 +69,7 @@ pub struct App {
     pub http: reqwest::Client,
     /// For destinations chosen by a plugin or an admin. Reaches only public addresses.
     pub(crate) egress: egress::Client,
+    pub(crate) repository_cache: Arc<repositories::Cache>,
     #[cfg(test)]
     pub(crate) broker_endpoint: Option<String>,
     pub slack: Arc<dyn Slack>,
@@ -115,6 +117,7 @@ impl App {
             config,
             http,
             egress: egress::Client::new()?,
+            repository_cache: Arc::default(),
             #[cfg(test)]
             broker_endpoint: None,
             policy: Arc::new(TeamPolicy),

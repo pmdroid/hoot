@@ -38,6 +38,13 @@ async fn setup_broker(app: &crate::App, plugin: &str) -> Result<broker::Broker> 
 /// Setup discovery on a bundled plugin's own MCP server. The broker runs the
 /// planner and pins the tool, destination and protocol version of its call.
 fn discovers(plugin: &str, operation: &str) -> bool {
+    let registry = broker::Registry::bundled();
+    if let Ok(declaration) = registry.get(plugin)
+        && declaration.repository.is_some()
+        && operation == "setup_validate"
+    {
+        return declaration.operations.contains_key(operation);
+    }
     operation.starts_with("setup_")
         && broker::Registry::bundled()
             .get(plugin)
@@ -57,9 +64,11 @@ impl Reads for Pg {
     }
 
     fn serves(&self, plugin: &str) -> bool {
-        broker::Registry::bundled()
-            .get(plugin)
-            .is_ok_and(|d| d.connection.is_some() || plugin == providers::connection::id())
+        broker::Registry::bundled().get(plugin).is_ok_and(|d| {
+            d.connection.is_some()
+                || d.repository.is_some()
+                || plugin == providers::connection::id()
+        })
     }
 
     async fn connected_test(&self, plugin: &str, account: &str) -> Result<Option<Value>> {
@@ -90,13 +99,17 @@ impl Reads for Pg {
         let limit = options.get("limit").and_then(Value::as_u64).unwrap_or(50);
         ensure!((1..=100).contains(&limit), "invalid limit");
         if self.plans(plugin, operation) {
+            ensure!(
+                credentials.is_some() || settings::grants::bundled_repository_oauth(plugin),
+                "missing credential"
+            );
             return broker
                 .setup_read(
                     plugin,
                     broker::SHARED,
                     operation,
                     Value::Object(options.clone()),
-                    Some(credentials.context("missing token")?),
+                    credentials,
                 )
                 .await;
         }

@@ -10,9 +10,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
-use super::manifest::{
-    AuthChoice, AuthKind, ByteKind, Condition, Entry, Field, Kind, MAX_MULTIPLE, Scalar,
-};
+use super::manifest::{AuthChoice, ByteKind, Condition, Entry, Field, Kind, MAX_MULTIPLE, Scalar};
 
 pub(crate) type Fields = BTreeMap<String, Zeroizing<Vec<u8>>>;
 /// Longest value accepted for a dynamic option or source input.
@@ -349,7 +347,7 @@ pub(crate) fn credentials(
     raw: BTreeMap<String, Zeroizing<String>>,
 ) -> Result<Fields> {
     ensure!(
-        choice.kind == AuthKind::ApiKey,
+        choice.stored_fields(),
         "use the credential flow for this sign-in method"
     );
     credential_fields(choice, raw)
@@ -402,7 +400,7 @@ pub(crate) fn redacted(entry: &Entry, saved: &Saved) -> Value {
     let credentials: Map<String, Value> = entry
         .auth
         .iter()
-        .filter(|c| c.kind == AuthKind::ApiKey || saved.credentials.contains_key(&c.id))
+        .filter(|c| c.stored_fields() || saved.credentials.contains_key(&c.id))
         .map(|c| {
             (
                 c.id.clone(),

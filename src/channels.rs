@@ -5,6 +5,7 @@ pub(crate) mod images;
 pub(crate) mod mockups;
 mod queue;
 pub(crate) mod quick_checks;
+pub(crate) mod repositories;
 use crate::{ApiError, App, Job, audit, auth};
 use axum::{
     Json, Router,
@@ -50,6 +51,10 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/channels/{id}/participation", post(update_behavior))
         .route("/api/channels/{id}/locks", post(update_behavior))
         .route("/api/channels/{id}/access", get(access))
+        .route(
+            "/api/channels/{id}/github-cache",
+            get(repositories::get).post(repositories::save),
+        )
         .route("/api/channels/{id}/quick-checks", post(quick_checks::save))
         .route("/api/channels/{id}/mockups", post(mockups::save))
         .route("/api/channels/{id}/image-generation", post(images::save))
@@ -1027,7 +1032,7 @@ async fn access(
                     .collect()
             })
             .unwrap_or_default();
-        let operations: Vec<String> = if matching.is_empty() {
+        let mut operations: Vec<String> = if matching.is_empty() {
             declared
                 .map(|d| {
                     d.operations
@@ -1040,6 +1045,16 @@ async fn access(
         } else {
             matching.iter().map(|(name, _)| (*name).clone()).collect()
         };
+        if access == crate::broker::manifest::Access::Read
+            && declared.is_some_and(|d| d.repository.is_some())
+            && grant
+                .capabilities
+                .contains(&crate::broker::repository::read_capability(
+                    &grant.plugin_id,
+                ))
+        {
+            operations.push("repository".into());
+        }
         let capability_ok = grant
             .capabilities
             .iter()
@@ -1188,6 +1203,7 @@ async fn access(
     links.dedup_by(|a, b| {
         a["responsible_plugin"] == b["responsible_plugin"] && a["template"] == b["template"]
     });
+    let repository_cache = repositories::state(&app, &id).await?;
     let quick_checks = quick_checks::state(&app, &id).await?;
     let mockups = mockups::state(&app, &id).await?;
     let image_generation = images::state(&app, &id).await?;
@@ -1195,6 +1211,7 @@ async fn access(
         "channel": id,
         "behavior_revision": channel.behavior_revision,
         "access_revision": channel.scope_revision,
+        "github_cache": repository_cache,
         "quick_checks": quick_checks,
         "mockups": mockups,
         "image_generation": image_generation,
@@ -2162,6 +2179,11 @@ pub(crate) fn canonical_network_origin(raw: &str) -> Option<String> {
 fn declared_network_origins(app: &App) -> BTreeSet<String> {
     let mut origins = BTreeSet::new();
     for declaration in app.tools.registry.declarations() {
+        if let Some(source) = &declaration.repository {
+            origins.insert(source.origin.clone());
+            origins.extend(source.redirect_origin.clone());
+            origins.extend(declaration.origins.iter().cloned());
+        }
         for operation in declaration.operations.values() {
             if let Some(origin) = canonical_network_origin(&operation.origin) {
                 origins.insert(origin);
@@ -2180,6 +2202,17 @@ fn declared_network_origins(app: &App) -> BTreeSet<String> {
 // not egress grants. The projection has no credential or tool access.
 async fn approved_network_origins(app: &App) -> Result<BTreeSet<String>, sqlx::Error> {
     let mut origins = declared_network_origins(app);
+    if let Ok(view) = crate::registry::load(app, None).await {
+        for source in view
+            .tools
+            .registry
+            .declarations()
+            .filter_map(|d| d.repository.as_ref())
+        {
+            origins.insert(source.origin.clone());
+            origins.extend(source.redirect_origin.clone());
+        }
+    }
     let configured: Vec<String> =
         sqlx::query_scalar("SELECT * FROM public.hoot_configured_mcp_origins($1,$2)")
             .bind(&app.config.team_id)
@@ -2192,6 +2225,24 @@ async fn approved_network_origins(app: &App) -> Result<BTreeSet<String>, sqlx::E
             .filter_map(|origin| canonical_network_origin(origin)),
     );
     Ok(origins)
+}
+
+pub(crate) async fn workspace_network_allowed(
+    app: &App,
+    origin: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM workspace_network_rules WHERE team_id=$1 AND generation=$2
+         ) OR EXISTS (
+             SELECT 1 FROM workspace_network_rules WHERE team_id=$1 AND generation=$2 AND origin=$3
+         )",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(origin)
+    .fetch_one(&app.db)
+    .await
 }
 
 pub(crate) async fn network_allowed(

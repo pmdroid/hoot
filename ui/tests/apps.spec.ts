@@ -95,6 +95,10 @@ type Api = {
   apps: AppsResponse;
   pawsNotifications: "available" | "pending" | "connected";
   pawsNotificationProject?: string | null;
+  repositoryChannels: Record<
+    string,
+    { name: string; repositories: string[] | null; revision: number }
+  >;
   set: (state: AppState) => void;
   /** Queue an expected POST. Every queued POST must arrive, in order, with this body. */
   expect: (post: Partial<Post> & { path: string; body: object | null }) => void;
@@ -107,6 +111,7 @@ const test = base.extend<{ api: Api }>({
     const posts: Post[] = [];
     const api: Api = {
       pawsNotifications: "available",
+      repositoryChannels: {},
       apps: {
         version: 1,
         connection: "shared",
@@ -176,8 +181,22 @@ const test = base.extend<{ api: Api }>({
         });
       if (path === "/api/settings")
         return route.fulfill({
-          json: { revision: 1, active: true, openrouter: null, channel: "C123" },
+          json: {
+            revision: 1,
+            active: true,
+            openrouter: null,
+            channel: "C123",
+            channels: Object.entries(api.repositoryChannels).map(([id, { name }]) => ({
+              id,
+              name,
+            })),
+          },
         });
+      const repoPolicy = /^\/api\/channels\/([^/]+)\/github-cache$/.exec(path);
+      if (repoPolicy && api.repositoryChannels[repoPolicy[1]]) {
+        const { repositories, revision } = api.repositoryChannels[repoPolicy[1]];
+        return route.fulfill({ json: { repositories, revision } });
+      }
       if (path === "/api/apps/mcp-oauth-apps")
         return route.fulfill({ status: 404, json: { error: "Unavailable" } });
       if (path === "/api/apps/mcp-connections") return route.fulfill({ json: { connections: [] } });
@@ -1800,4 +1819,167 @@ test("an admin can mark a tool without a server mark as a read", async ({ page, 
   });
   await catalog.getByRole("button", { name: "Remove read marks" }).click();
   await expect(catalog.getByText("Your read marks")).not.toBeVisible();
+});
+
+test("GitHub Code opens one page with connection methods and channel repository selection", async ({
+  page,
+  api,
+}) => {
+  const method = (
+    id: string,
+    display_name: string,
+    auth: PluginEntry["auth"][number],
+  ): PluginEntry => ({
+    ...sample,
+    id,
+    display_name,
+    auth: [{ ...auth, id }],
+    sections: [],
+    sources: [],
+  });
+  const token = method("github_code", "GitHub Code", {
+    id: "github_code",
+    kind: "apiKey",
+    label: "Fine-grained GitHub token",
+    fields: [{ name: "api_key", label: "GitHub token", kind: "secret", max_bytes: 1024 }],
+  });
+  const installation = method("github_code_app", "GitHub Code · App installation", {
+    id: "github_code_app",
+    kind: "githubApp",
+    label: "GitHub App installation",
+    fields: [
+      { name: "issuer", label: "App ID", kind: "text", max_bytes: 20 },
+      { name: "installation", label: "Installation ID", kind: "text", max_bytes: 20 },
+      { name: "private_key", label: "Private key", kind: "file", accept: ".pem", max_bytes: 8192 },
+    ],
+  });
+  const oauth = method("github_code_oauth", "GitHub Code · Admin OAuth", github.auth[1]!);
+  oauth.actions = [{ id: "connect", label: "Authorize on GitHub" }];
+  const callback = "https://hoot.local/auth/plugins/github_code_oauth/callback";
+  api.apps.plugins.push(state(token), state(installation), {
+    ...state(oauth),
+    callback,
+    connected: false,
+  });
+
+  api.repositoryChannels = {
+    C123: { name: "engineering", repositories: null, revision: 1 },
+    C456: { name: "docs", repositories: [], revision: 1 },
+  };
+  await page.goto("/?connections");
+  await expect(card(page, "GitHub Code")).toHaveCount(1);
+  await expect(page.getByRole("heading", { name: /GitHub Code ·/ })).toHaveCount(0);
+  await card(page, "GitHub Code").getByRole("button", { name: "Connect" }).click();
+  await expect(page).toHaveURL(/\?app=github_code$/);
+  await expect(page.getByRole("dialog", { name: "Manage GitHub Code" })).toHaveCount(0);
+  const view = page.getByRole("main");
+  const picker = view.getByRole("combobox", { name: "Connection method" });
+  await expect(picker.locator("option")).toHaveText([
+    "Fine-grained GitHub token",
+    "GitHub App installation",
+    "Admin OAuth",
+  ]);
+
+  await view.getByLabel("GitHub token", { exact: true }).fill("unsaved-token");
+  await picker.selectOption(installation.id);
+  await expect(view.getByLabel("Installation ID")).toBeVisible();
+  await expect(view.getByLabel("GitHub token", { exact: true })).toHaveCount(0);
+  await picker.selectOption(oauth.id);
+  await expect(view.getByLabel("Client secret")).toBeVisible();
+  await expect(view.getByText("Callback URL · " + callback)).toBeVisible();
+  await picker.selectOption(token.id);
+  await expect(view.getByLabel("GitHub token", { exact: true })).toHaveValue("");
+
+  const installed = state(installation, {
+    revision: 1,
+    schema_revision: installation.revision,
+    auth: installation.id,
+    credentials: { [installation.id]: true },
+  });
+  const pem = Buffer.from("fixture key");
+  await picker.selectOption(installation.id);
+  await view.getByLabel("App ID").fill("123");
+  await view.getByLabel("Installation ID").fill("42");
+  await view.getByLabel("Private key").setInputFiles({
+    name: "app.pem",
+    mimeType: "application/x-pem-file",
+    buffer: pem,
+  });
+  api.expect({
+    path: "apps/setup/github_code_app/save",
+    body: {
+      revision: 0,
+      schema_revision: installation.revision,
+      auth: installation.id,
+      values: {},
+      credentials: {
+        action: "replace",
+        fields: { issuer: "123", installation: "42", private_key: pem.toString("base64") },
+      },
+    },
+    response: installed,
+    after: () => api.set(installed),
+  });
+  api.expect({
+    path: "apps/setup/github_code_app/repositories",
+    body: { page: 1 },
+    response: { repositories: ["acme/api", "acme/docs"], next_page: 2 },
+  });
+  await view.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(page).toHaveURL(/\?app=github_code_app$/);
+  await expect(page.getByRole("heading", { name: "GitHub Code" })).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "Connection method" })).toHaveValue(
+    installation.id,
+  );
+
+  const repositoryPanel = page.getByRole("region", { name: "Repositories" });
+  await expect(repositoryPanel.getByText("acme/api", { exact: true })).toBeVisible();
+  api.expect({
+    path: "apps/setup/github_code_app/repositories",
+    body: { page: 2 },
+    response: { repositories: ["acme/website"], next_page: null },
+  });
+  await repositoryPanel.getByRole("button", { name: "Load more repositories" }).click();
+  await expect(repositoryPanel.getByText("acme/website", { exact: true })).toBeVisible();
+  const mode = repositoryPanel.getByLabel("Repository access");
+  await mode.selectOption("selected");
+  await repositoryPanel.getByRole("checkbox", { name: "acme/api", exact: true }).check();
+  api.expect({
+    path: "channels/C123/github-cache",
+    body: { revision: 1, mode: "selected", repositories: ["acme/api"] },
+    response: { repositories: ["acme/api"], revision: 2 },
+    after: () => {
+      api.repositoryChannels.C123 = {
+        name: "engineering",
+        repositories: ["acme/api"],
+        revision: 2,
+      };
+    },
+  });
+  await repositoryPanel.getByRole("button", { name: "Save repository access" }).click();
+  await expect(repositoryPanel.getByRole("status")).toHaveText("Repository access saved.");
+  const channel = repositoryPanel.getByRole("combobox", { name: "Slack channel" });
+  await channel.selectOption("C456");
+  await expect(mode).toHaveValue("off");
+  await channel.selectOption("C123");
+  await expect(
+    repositoryPanel.getByRole("checkbox", { name: "acme/api", exact: true }),
+  ).toBeChecked();
+
+  api.set({
+    ...state(oauth, { revision: 1, auth: oauth.id }),
+    connected: true,
+    callback,
+  });
+  api.expect({
+    path: "apps/setup/github_code_oauth/repositories",
+    body: { page: 1 },
+    response: { repositories: ["acme/oauth"], next_page: null },
+  });
+  await page.goto("/?app=github_code_oauth&connect=connected");
+  await expect(page.getByRole("heading", { name: "GitHub Code" })).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "Connection method" })).toHaveValue(oauth.id);
+  await expect(
+    page.getByText("GitHub Code connected. Repository access follows each channel's policy."),
+  ).toBeVisible();
 });

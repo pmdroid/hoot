@@ -1,9 +1,18 @@
 import { McpToolCatalog } from "./McpToolCatalog";
 import { McpSkillsReview } from "./McpSkillsReview";
 import { AppDetailsDialog } from "./AppDetailsDialog";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { GitHubRepositoryAccess } from "./GitHubRepositoryAccess";
+import { GuardContext } from "./guard";
+import { useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import { RegistrationDetails } from "./RegistrationDetails";
 import { ApiError } from "./api";
+import { SelectRow } from "./controls";
+import {
+  GITHUB_CODE,
+  defaultGitHubCodeMethod,
+  githubCodeMethods,
+  isGitHubCodeMethod,
+} from "./githubCode";
 import { CredentialInput } from "./CredentialForms";
 import { OptionPicker } from "./OptionPicker";
 import { NotificationSetup } from "./NotificationSetup";
@@ -96,7 +105,9 @@ function status(connection?: Connection): [string, boolean] {
 /** The generated setup screen for one plugin, addressed as `/?app=<id>`. */
 export function AppSetup({ id, compact = false }: { id: string; compact?: boolean }) {
   const apps = useApps();
-  const { navigate } = useDashboard();
+  const { busy, navigate } = useDashboard();
+  const [method, setMethod] = useState<string>();
+  const guard = useContext(GuardContext);
   if (apps.loading) return <p role="status">Loading app settings…</p>;
   if (apps.error)
     return (
@@ -112,7 +123,12 @@ export function AppSetup({ id, compact = false }: { id: string; compact?: boolea
         </div>
       </div>
     );
-  const state = apps.data!.plugins.find((p) => p.setup.id === id);
+  const plugins = apps.data!.plugins;
+  const methods = isGitHubCodeMethod(id) ? githubCodeMethods(plugins) : [];
+  const selected =
+    methods.find((choice) => choice.id === (method ?? (id === GITHUB_CODE ? undefined : id))) ??
+    defaultGitHubCodeMethod(methods);
+  const state = selected?.state ?? plugins.find((p) => p.setup.id === id);
   const entry = state?.setup;
   const problem = !state
     ? "not installed"
@@ -142,11 +158,48 @@ export function AppSetup({ id, compact = false }: { id: string; compact?: boolea
   const connection = connectionOf(state!);
   return (
     <div className="stack">
+      {selected && (
+        <section className="panel pad stack">
+          {!compact && (
+            <div className="row">
+              <PluginMark name="GitHub Code" icon={entry.icon} />
+              <h2>GitHub Code</h2>
+            </div>
+          )}
+          <SelectRow
+            label="Connection method"
+            value={selected.id}
+            onChange={(value) => {
+              if (!guard?.dirty || window.confirm("Discard unsaved repository access changes?"))
+                setMethod(value);
+            }}
+            disabled={busy}
+            options={methods.map(({ id, label, state }) => ({
+              value: id,
+              label: connectionOf(state) ? label + " · Connected" : label,
+              disabled: !state.active || !!unsupported(state.setup),
+            }))}
+          />
+        </section>
+      )}
       {entry.notification_setup && (
         <NotificationSetup plugin={entry.id} declaration={entry.notification_setup} />
       )}
       {(!entry.notification_setup || entry.auth.length > 0 || entry.sections.length > 0) && (
-        <SetupForm state={state!} entry={entry} connection={connection} compact={compact} />
+        <SetupForm
+          key={"setup:" + entry.id}
+          state={state!}
+          entry={entry}
+          connection={connection}
+          compact={compact || !!selected}
+        />
+      )}
+      {selected && !compact && (
+        <GitHubRepositoryAccess
+          key={"repositories:" + entry.id}
+          provider={entry.id}
+          connected={!!connection}
+        />
       )}
       {state?.mcp_tool_preview && connection && !connection.needs_review && (
         <McpToolCatalog
@@ -185,6 +238,10 @@ function SetupForm({
     () => entry.auth.find((a) => a.id === connection?.auth) ?? entry.auth[0],
   );
   const shared = state.connected !== undefined;
+  const repositoryProvider = isGitHubCodeMethod(entry.id);
+  const storedFields =
+    auth?.kind === "apiKey" ||
+    (auth?.kind === "githubApp" && auth.fields.some((field) => field.name === "installation"));
   const config = state.forms?.find((f) => f.id === auth?.id);
   const configured = !!config && config.source !== "none";
   const [values, setValues] = useState<Draft>(() => initialValues(entry, connection));
@@ -393,7 +450,7 @@ function SetupForm({
       )
     )
       return;
-    const redirect = auth.kind !== "apiKey" && !!action(entry, "connect");
+    const redirect = !storedFields && !!action(entry, "connect");
     try {
       const updated = await write(async () => {
         if (redirect) return connect(state.settings.revision);
@@ -415,7 +472,9 @@ function SetupForm({
       if (redirect || signal.aborted) return;
       navigate(
         ("app:" + entry.id) as `app:${string}`,
-        entry.display_name + " settings saved. Review channel access in Activation.",
+        repositoryProvider
+          ? "GitHub Code connected. Repository access follows each channel's policy."
+          : entry.display_name + " settings saved. Review channel access in Activation.",
         updated || undefined,
       );
     } catch (error) {
@@ -446,7 +505,10 @@ function SetupForm({
       if (!signal.aborted)
         navigate(
           ("app:" + entry.id) as `app:${string}`,
-          entry.display_name + " disconnected. Review activation before resuming channel access.",
+          repositoryProvider
+            ? auth?.label + " disconnected."
+            : entry.display_name +
+                " disconnected. Review activation before resuming channel access.",
           updated,
         );
     } catch (error) {
@@ -563,6 +625,9 @@ function SetupForm({
             ) : (
               <small>Callback URL · {config.callback}</small>
             ))}
+          {state.callback && !auth?.oauth && !config && (
+            <small>Callback URL · {state.callback}</small>
+          )}
           {config?.source === "environment" && <small>Using server credentials</small>}
           {outdated && (
             <Notice message="This app's settings changed since they were saved. Review them and save again." />
@@ -650,12 +715,12 @@ function SetupForm({
             </div>
           )}
           <div className="actions">
-            {testAction && auth && (auth.kind === "apiKey" || (connection && !editing)) && (
+            {testAction && auth && (storedFields || (connection && !editing)) && (
               <button type="button" className="button" disabled={busy} onClick={() => void test()}>
                 {testAction.label}
               </button>
             )}
-            {connection && !editing && connectAction && auth && auth.kind !== "apiKey" && (
+            {connection && !editing && connectAction && auth && !storedFields && (
               <button
                 type="button"
                 className="button"
@@ -744,11 +809,13 @@ function SetupForm({
           <button type="submit" className="button primary" disabled={busy || !auth}>
             {auth?.oauth
               ? "Connect"
-              : connection
-                ? "Save changes"
-                : auth && auth.kind !== "apiKey" && connectAction
-                  ? "Save and " + connectAction.label.toLowerCase()
-                  : (connectAction?.label ?? "Save")}
+              : repositoryProvider && auth?.kind === "oauth2"
+                ? connectAction?.label
+                : connection
+                  ? "Save changes"
+                  : auth && !storedFields && connectAction
+                    ? "Save and " + connectAction.label.toLowerCase()
+                    : (connectAction?.label ?? "Save")}
           </button>
           <button type="button" className="button" disabled={busy} onClick={() => navigate("apps")}>
             Cancel
@@ -774,7 +841,7 @@ function SetupForm({
             ))}
           </ol>
         </section>
-        {!notificationOnly(entry) && (
+        {!repositoryProvider && !notificationOnly(entry) && (
           <section className="panel pad stack" aria-labelledby="app-channels">
             <h2 id="app-channels">Channel access</h2>
             <p>

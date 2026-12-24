@@ -2,6 +2,7 @@ import { AppDetailsDialog } from "./AppDetailsDialog";
 import { useEffect, useRef, useState } from "react";
 import { RegistrationDetails } from "./RegistrationDetails";
 import { appName, appSource, appState } from "./appPresentation";
+import { GITHUB_CODE, isGitHubCodeMethod } from "./githubCode";
 import { encode, safeLocation, type RegistrationReview } from "./setup";
 import { Badge, Notice, PluginMark, useDashboard } from "./shared";
 
@@ -62,6 +63,12 @@ type Release = {
     origins: string[];
     routeFields?: string[];
     noteLinks?: Record<string, string>;
+    repository?: {
+      origin: string;
+      revisionRoute: string;
+      archiveRoute: string;
+      redirectOrigin?: string;
+    };
     operations: Record<
       string,
       {
@@ -161,6 +168,7 @@ function permissions(r: Release) {
       permission("Saved link · " + label, url),
     ),
     ...r.access.origins.map((o) => permission("Destination " + o)),
+    ...(r.access.repository ? [permission("Read repository snapshots", r.access.repository)] : []),
     ...Object.entries(r.access.operations).map(([name, op]) =>
       permission(
         appName(name) +
@@ -534,6 +542,22 @@ function ReviewDetails({
           ) : (
             <p>No network destinations declared.</p>
           )}
+          {candidate.access.repository && (
+            <div className="tight">
+              <strong>Read repository snapshots</strong>
+              <small>
+                {candidate.access.repository.origin}
+                {candidate.access.repository.revisionRoute}
+              </small>
+              <small>
+                {candidate.access.repository.origin}
+                {candidate.access.repository.archiveRoute}
+              </small>
+              {candidate.access.repository.redirectOrigin && (
+                <small>Archives may redirect to {candidate.access.repository.redirectOrigin}</small>
+              )}
+            </div>
+          )}
           {credential.kind === "oauth2" && (
             <div className="tight">
               {credential.authorization_url && <p>Sign-in URL · {credential.authorization_url}</p>}
@@ -661,11 +685,13 @@ export function InstallApps() {
   const [source, setSource] = useState("npm");
   const [query, setQuery] = useState("");
   const resolver = inventory?.sources?.find((item) => item.id === source);
-  const matches = inventory?.discovery?.filter((item) =>
-    [item.plugin, item.name, item.source, item.version, item.state]
-      .join(" ")
-      .toLowerCase()
-      .includes(query.trim().toLowerCase()),
+  const matches = inventory?.discovery?.filter(
+    (item) =>
+      (item.plugin === GITHUB_CODE || !isGitHubCodeMethod(item.plugin)) &&
+      [item.plugin, item.name, item.source, item.version, item.state]
+        .join(" ")
+        .toLowerCase()
+        .includes(query.trim().toLowerCase()),
   );
   const nameFor = (plugin: string) =>
     inventory?.discovery?.find((item) => item.plugin === plugin && item.name)?.name ??

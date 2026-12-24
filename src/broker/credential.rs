@@ -118,6 +118,9 @@ pub(super) async fn setup_headers(
                     && url.origin().ascii_serialization() == exchange.origin,
                 "unapproved destination"
             );
+            if declaration.repository.is_some() {
+                broker.check_target(&url).await?;
+            }
             let data = broker.token(url.as_str(), &[], Some(&bearer(&jwt))).await?;
             let token = data[&exchange.token_field]
                 .as_str()

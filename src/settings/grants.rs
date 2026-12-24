@@ -277,19 +277,38 @@ impl Store for PgStore {
             .transpose()
     }
 
-    async fn save_grant(&self, plugin: &str, connection: &str, value: &str) -> anyhow::Result<()> {
+    async fn save_checked_grant(
+        &self,
+        plugin: &str,
+        connection: &str,
+        value: &str,
+        binding: Option<&str>,
+    ) -> anyhow::Result<()> {
         let mut tx = self.0.db.begin().await?;
         // A new consent can select a different account. Advance the vault
         // generation with the grants so even reapproval cannot revive old jobs.
         // Token refresh uses Held::replace and keeps the generation.
         let fields = vault::load_in(&self.0, &mut tx, plugin, connection).await?;
+        if let Some(binding) = binding {
+            anyhow::ensure!(
+                fields.as_ref().is_some_and(|fields| fields.binding == binding)
+                    && sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT FROM plugin_installations WHERE team_id=$1 AND plugin_id=$2 AND state='enabled')"
+                    )
+                    .bind(&self.0.config.team_id)
+                    .bind(plugin)
+                    .fetch_one(&mut *tx)
+                    .await?,
+                "repository connection changed"
+            );
+        }
         let previous = self.locked(&mut tx, plugin, connection).await?;
         if let Some(fields) = fields {
             let revision: Option<i64> = sqlx::query_scalar(
                 "UPDATE workspace SET revision=GREATEST(revision,$3)+1
-                 WHERE team_id=$1 AND generation=$2 AND EXISTS (
+                 WHERE team_id=$1 AND generation=$2 AND ($6 OR EXISTS (
                      SELECT FROM channel_grants WHERE team_id=$1 AND generation=$2
-                     AND plugin_id=$4 AND connection_id=$5 AND origin='plugin')
+                     AND plugin_id=$4 AND connection_id=$5 AND origin='plugin'))
                  RETURNING revision",
             )
             .bind(&self.0.config.team_id)
@@ -297,6 +316,7 @@ impl Store for PgStore {
             .bind(fields.revision)
             .bind(plugin)
             .bind(connection)
+            .bind(binding.is_some())
             .fetch_optional(&mut *tx)
             .await?;
             if let Some(revision) = revision {
@@ -319,6 +339,16 @@ impl Store for PgStore {
             .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn oauth_client(
+        &self,
+        plugin: &str,
+        connection: &str,
+    ) -> anyhow::Result<Option<(broker::store::Fields, String)>> {
+        Ok(vault::load(&self.0, plugin, connection)
+            .await?
+            .map(|record| (record.fields, record.binding)))
     }
 
     async fn lock_grant(
@@ -369,7 +399,30 @@ impl Store for PgStore {
     }
 }
 
-async fn broker(app: &App, plugin: &str) -> Result<Broker, ApiError> {
+pub(super) fn bundled_repository_oauth(plugin: &str) -> bool {
+    broker::Registry::bundled().get(plugin).is_ok_and(|d| {
+        d.repository.is_some()
+            && matches!(d.credential, broker::manifest::Credential::Oauth2 { .. })
+    })
+}
+
+pub(super) async fn broker(app: &App, plugin: &str) -> Result<Broker, ApiError> {
+    if bundled_repository_oauth(plugin) {
+        if crate::registry::disabled(app, plugin).await? {
+            return Err(stale());
+        }
+        let broker = Broker::new(
+            broker::Registry::bundled(),
+            std::sync::Arc::new(PgStore(app.clone())),
+            app.egress.clone(),
+        );
+        #[cfg(test)]
+        let broker = match &app.setup.endpoint {
+            Some(base) => broker.with_rewrite(base),
+            None => broker,
+        };
+        return Ok(broker);
+    }
     let snapshot = crate::registry::load(app, None).await?;
     let release = snapshot.installed.get(plugin).ok_or_else(stale)?;
     Ok(release.broker(app, plugin, None))
@@ -407,6 +460,9 @@ pub(super) async fn start(
     let req = parse(body)?;
     let plugin = plugin_id(&plugin)?;
     let connection = req.connection.as_deref().unwrap_or(broker::SHARED);
+    if bundled_repository_oauth(plugin) && connection != broker::SHARED {
+        return Err(stale());
+    }
     let url = broker::oauth::start(
         &broker(&app, plugin).await?,
         plugin,
