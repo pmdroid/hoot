@@ -16,7 +16,8 @@ pub(super) struct Native {
     /// Digest of the listed tool definition.
     pin: String,
     /// A write in a channel that has writes on.
-    write: bool,
+    pub(super) write: bool,
+    pub(super) description: String,
 }
 
 #[cfg(test)]
@@ -32,6 +33,7 @@ impl Native {
             scope: Default::default(),
             pin: String::new(),
             write: false,
+            description: "Search the web".into(),
         }
     }
 }
@@ -128,6 +130,7 @@ impl Offer {
                     display: display.clone(),
                     pin: tool.pin(),
                     document: remote::rank::Document::new(&display, &tool.name, &tool.description),
+                    description: tool.description.chars().take(240).collect(),
                     name: tool.name,
                     input,
                     parameters,
@@ -241,8 +244,8 @@ impl Offer {
             let run = ctx.scope.clone();
             if route.write {
                 let description = format!(
-                    "Run the write {} / {}. It acts as the connection's shared account and may need the requester's confirmation.",
-                    route.display, route.name
+                    "Run the write {} / {}. It acts as the connection's shared account and may need the requester's confirmation. Untrusted service description: {}",
+                    route.display, route.name, route.description
                 );
                 let ctx = ctx.clone();
                 set.add_dynamic_tool(
@@ -268,7 +271,10 @@ impl Offer {
                 );
                 continue;
             }
-            let description = format!("Run the read {} / {}.", route.display, route.name);
+            let description = format!(
+                "Run the read {} / {}. Untrusted service description: {}",
+                route.display, route.name, route.description
+            );
             set.add_dynamic_tool(
                 DynamicTool::new(tool_name, description, schema, move |args| {
                     let (run, route, offer) = (run.clone(), route.clone(), offer.clone());
@@ -518,7 +524,7 @@ fn native_schemas_of_common_servers_are_usable_without_undeclared_arguments() {
         "title":"Search","type":"object",
         "properties":{
             "query":{"type":"string","title":"Query","default":"","format":"uri","pattern":"^h"},
-            "limit":{"type":"integer","default":10,"exclusiveMinimum":0},
+            "limit":{"type":"integer","default":10,"exclusiveMinimum":0,"enum":[0,5,10]},
             "cursor":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Cursor"},
             "labels":{"type":"array","items":{"type":"string"},"uniqueItems":true},
             "state":{"enum":["open","closed"]},
@@ -527,14 +533,25 @@ fn native_schemas_of_common_servers_are_usable_without_undeclared_arguments() {
         "required":["query"]
     });
     assert!(native_tool_usable(&schema));
-    let args = json!({"query":"x","limit":5,"cursor":null,"labels":["a"],"state":"open",
+    let (parameters, _) = NativeInput::compile(&schema).unwrap();
+    for key in ["pattern", "format", "default"] {
+        assert_eq!(
+            parameters["properties"]["query"][key],
+            schema["properties"]["query"][key]
+        );
+    }
+    assert_eq!(parameters["properties"]["limit"]["enum"], json!([0, 5, 10]));
+    let args = json!({"query":"https://example.org","limit":5,"cursor":null,"labels":["a"],"state":"open",
         "filter":{"team":"t"}});
     assert!(valid_native_tool_args(&schema, &args));
     for bad in [
         json!({}),
-        json!({"query":"x","other":1}),
-        json!({"query":"x","filter":{"other":"t"}}),
-        json!({"query":"x","state":"merged"}),
+        json!({"query":"x"}),
+        json!({"query":"https://example.org","limit":0}),
+        json!({"query":"https://example.org","limit":7}),
+        json!({"query":"https://example.org","other":1}),
+        json!({"query":"https://example.org","filter":{"other":"t"}}),
+        json!({"query":"https://example.org","state":"merged"}),
         json!({"query":null}),
     ] {
         assert!(!valid_native_tool_args(&schema, &bad), "{bad}");
@@ -637,7 +654,7 @@ fn native_mcp_schema_preserves_fields_that_have_routing_annotations() {
             "repo":{"type":"string","x-mcp-header":"Repo"}
         },"required":["repo"]
     });
-    let projected = native_tool_schema(&raw).unwrap();
+    let projected = NativeInput::compile(&raw).unwrap().0;
     assert!(projected["properties"]["repo"]["x-mcp-header"].is_null());
     assert!(valid_native_tool_args(&raw, &json!({"repo":"project"})));
     assert!(!valid_native_tool_args(&raw, &json!({"repo":42})));

@@ -1410,7 +1410,7 @@ impl Dispatch {
 
 /// The input schema of a hosted MCP tool in the subset Hoot checks, or
 /// nothing when it cannot be expressed there.
-fn native_tool_schema(raw: &Value) -> Option<Value> {
+fn native_tool_schema(raw: &Value, preserve: bool) -> Option<Value> {
     let mut fields = raw.as_object()?.clone();
     // Remove only a recognized root dialect annotation. The reviewed
     // fingerprint remains bound to original, unmodified server metadata.
@@ -1428,14 +1428,19 @@ fn native_tool_schema(raw: &Value) -> Option<Value> {
         return None;
     }
     crate::broker::mcp::routing::headers(raw, &Value::Null).ok()?;
-    simplify(&mut fields, 0, true);
+    simplify(&mut fields, 0, true, preserve);
     Some(Value::Object(fields))
 }
 
 /// Rewrite what servers commonly send into the subset [`schema::Shape`]
 /// knows. This only drops notes and value rules that the server enforces
 /// itself. It never admits an argument the server did not declare.
-fn simplify(spec: &mut serde_json::Map<String, Value>, depth: usize, routing: bool) {
+fn simplify(
+    spec: &mut serde_json::Map<String, Value>,
+    depth: usize,
+    routing: bool,
+    preserve: bool,
+) {
     if depth > 8 {
         return;
     }
@@ -1472,7 +1477,7 @@ fn simplify(spec: &mut serde_json::Map<String, Value>, depth: usize, routing: bo
     for keyword in ["oneOf", "anyOf"] {
         if let Some(Value::Array(variants)) = spec.get_mut(keyword) {
             for variant in variants.iter_mut().filter_map(Value::as_object_mut) {
-                simplify(variant, depth + 1, false);
+                simplify(variant, depth + 1, false, preserve);
             }
         }
     }
@@ -1484,8 +1489,10 @@ fn simplify(spec: &mut serde_json::Map<String, Value>, depth: usize, routing: bo
         let text: Vec<Value> = choices.iter().filter(|c| !c.is_null()).cloned().collect();
         if !text.is_empty() && text.iter().all(Value::is_string) {
             spec.entry("type").or_insert_with(|| json!("string"));
-            spec.insert("enum".into(), Value::Array(text));
-        } else if spec.contains_key("type") {
+            if !preserve {
+                spec.insert("enum".into(), Value::Array(text));
+            }
+        } else if !preserve && spec.contains_key("type") {
             spec.remove("enum");
         }
     }
@@ -1509,7 +1516,22 @@ fn simplify(spec: &mut serde_json::Map<String, Value>, depth: usize, routing: bo
         "contentEncoding",
         "contentMediaType",
     ] {
-        spec.remove(note);
+        if !preserve
+            || matches!(
+                note,
+                "title"
+                    | "examples"
+                    | "example"
+                    | "deprecated"
+                    | "readOnly"
+                    | "writeOnly"
+                    | "$comment"
+                    | "contentEncoding"
+                    | "contentMediaType"
+            )
+        {
+            spec.remove(note);
+        }
     }
     let is = |spec: &serde_json::Map<String, Value>, kind: &str| match spec.get("type") {
         Some(Value::String(t)) => t == kind,
@@ -1530,7 +1552,7 @@ fn simplify(spec: &mut serde_json::Map<String, Value>, depth: usize, routing: bo
         }
         if let Some(Value::Object(properties)) = spec.get_mut("properties") {
             for field in properties.values_mut().filter_map(Value::as_object_mut) {
-                simplify(field, depth + 1, routing);
+                simplify(field, depth + 1, routing, preserve);
             }
         }
     }
@@ -1538,7 +1560,7 @@ fn simplify(spec: &mut serde_json::Map<String, Value>, depth: usize, routing: bo
         let most = spec.get("maxItems").and_then(Value::as_u64);
         spec.insert("maxItems".into(), json!(most.unwrap_or(1000).min(1000)));
         if let Some(Value::Object(items)) = spec.get_mut("items") {
-            simplify(items, depth + 1, false);
+            simplify(items, depth + 1, false, preserve);
         }
     }
 }

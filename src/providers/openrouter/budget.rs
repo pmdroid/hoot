@@ -448,6 +448,13 @@ impl Budget {
             // Plain-text notices (including drafts) are not observations.
             return;
         };
+        if name == "wait"
+            && data["waited_seconds"]
+                .as_u64()
+                .is_some_and(|seconds| seconds > 0)
+        {
+            state.ledger.after_wait();
+        }
         if data["operation_failed"] == true {
             state.failed_reads.push(name.to_owned());
             return;
@@ -634,7 +641,7 @@ impl Budget {
         }
         if reserve > 0 && !answer_retry {
             let report = format!(
-                "Remaining budget: ${:.2}, {} s, {calls} tool calls. Never repeat identical calls.",
+                "Remaining budget: ${:.2}, {} s, {calls} tool calls. Repeat a status read only after a successful wait.",
                 available as f64 / 1_000_000.0,
                 time.saturating_sub(self.closing_time).as_secs(),
             );
