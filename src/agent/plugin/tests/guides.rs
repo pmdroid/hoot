@@ -288,8 +288,7 @@ async fn scripted(
     let rig = offer
         .register(builder, Dispatch::Fake(host.clone()))
         .build();
-    let select = Some((rig.tool_server_handle().clone(), offer.clone()));
-    let pause = crate::agent::pause::Pause::new(Default::default(), select);
+    let pause = crate::agent::pause::Pause::new(Default::default());
     let ok = if resume {
         let run = rig_agent::AgentRun::new(rig_agent::completion::Message::user("Investigate"));
         rig.resume(run.max_turns(5))
@@ -312,60 +311,34 @@ async fn scripted(
     (requests, checked, ok)
 }
 
-const ALERT_TOOLS: [&str; 3] = [
-    "signals_get_monitor",
-    "signals_list_alerting_monitors",
-    "signals_search_logs",
-];
-
 #[tokio::test]
-async fn rig_activates_guide_operations_from_the_next_request() {
+async fn only_search_adds_plugin_operations_on_the_next_request() {
     let catalog = paired();
     let w = generic::read_only();
     let offer = Arc::new(catalog.offer(&w));
     let host = Host::new(w.clone());
+    let tool = "memo_fixture_count_words";
     let replies = vec![
-        batch(&[(LOAD_SKILL, json!({"id":ALERT}))]),
         batch(&[(LOAD_SKILL, json!({"id":MEMO}))]),
-        batch(&[("memo_fixture_count_words", json!({"text":"hello world"}))]),
+        batch(&[("find_tools", json!({"query":tool}))]),
+        batch(&[(tool, json!({"text":"hello world"}))]),
     ];
     let (requests, _, ok) = scripted(&offer, &host, replies, None, false).await;
     assert!(ok);
     assert_eq!(requests.len(), 4);
-    let rounds: Vec<Vec<String>> = requests.iter().map(offered).collect();
-    for names in &rounds {
-        let unique: BTreeSet<_> = names.iter().collect();
-        assert_eq!(unique.len(), names.len());
-        // No discovery command, no unauthorized write, and no guide-free
-        // operation is dropped.
-        assert!(
-            names
-                .iter()
-                .all(|n| n != "discover_tools" && n != "memo_fixture_save")
-        );
-        assert!(names.iter().any(|n| n == "signals_list_monitors"));
-        assert!(names.iter().any(|n| n == LOAD_SKILL));
-        // Operations only the unloaded latency guide names stay hidden.
-        assert!(names.iter().all(|n| n != "signals_query_metrics"));
+    for (round, request) in requests.iter().enumerate() {
+        let names = offered(request);
+        assert!(names.iter().any(|name| name == remote::SEARCH));
+        assert!(names.iter().any(|name| name == LOAD_SKILL));
+        assert!(names.iter().all(|name| name != "memo_fixture_save"));
+        assert_eq!(names.iter().any(|name| name == tool), round >= 2);
     }
-    let has = |round: usize, name: &str| rounds[round].iter().any(|n| n == name);
-    assert_eq!(rounds[0].len(), 2, "{:?}", rounds[0]);
-    // Each guide expands the next request without dropping the previous one.
-    for round in 1..4 {
-        assert!(ALERT_TOOLS.iter().all(|name| has(round, name)), "{round}");
-        assert_eq!(has(round, "memo_fixture_count_words"), round >= 2);
-    }
-    assert_eq!(rounds[3].len(), 6);
-    let (before, after) = (
-        requests[0]["tools"].to_string(),
-        requests[3]["tools"].to_string(),
-    );
-    assert!(before.len() * 2 < after.len());
     assert_eq!(host.calls.lock().unwrap().len(), 1);
-    // The selection belongs to this run only.
-    let fresh = catalog.offer(&w);
-    assert!(fresh.active("signals_list_monitors"));
-    assert!(ALERT_TOOLS.iter().all(|name| !fresh.active(name)));
+
+    let fresh = Arc::new(catalog.offer(&w));
+    let (requests, _, ok) = scripted(&fresh, &Host::new(w), vec![text()], None, false).await;
+    assert!(ok);
+    assert!(!offered(&requests[0]).iter().any(|name| name == tool));
 }
 
 #[tokio::test]
@@ -373,8 +346,7 @@ async fn hidden_or_guessed_operations_never_execute() {
     let w = generic::read_only();
     let logs = ("signals_search_logs", example("signals_search_logs"));
     for reply in [
-        // A guide selected in the same batch only applies from the next request.
-        batch(&[(LOAD_SKILL, json!({"id":ALERT})), logs.clone()]),
+        batch(&[(remote::SEARCH, json!({"query":logs.0})), logs.clone()]),
         batch(std::slice::from_ref(&logs)),
         batch(&[("signals_delete_monitor", json!({"id":1}))]),
     ] {
@@ -386,38 +358,26 @@ async fn hidden_or_guessed_operations_never_execute() {
         assert_eq!(requests.len(), 1);
         assert!(!offered(&requests[0]).iter().any(|n| n == logs.0));
         assert!(host.calls.lock().unwrap().is_empty());
-        assert!(ALERT_TOOLS.iter().all(|name| !offer.active(name)));
     }
 }
 
 #[tokio::test]
-async fn hook_allow_lists_intersect_for_advertising_and_dispatch() {
+async fn an_allow_list_cannot_activate_an_undiscovered_operation() {
     use rig_agent::agent::RequestPatch;
     let w = generic::read_only();
-    let monitors = ("signals_list_monitors", example("signals_list_monitors"));
-    let hidden = ("signals_get_monitor", example("signals_get_monitor"));
-    let cases = [
-        // Overlap: the other hook allows one hidden and one active tool.
-        (
-            vec![LOAD_SKILL, monitors.0, hidden.0],
-            monitors.clone(),
-            true,
-        ),
-        // Disjoint: nothing is advertised and a guessed name cannot run.
-        (vec![hidden.0], hidden.clone(), false),
-    ];
-    for (allow, (name, args), runs) in cases {
-        let offer = Arc::new(paired().offer(&w));
-        let host = Host::new(w.clone());
-        let patch = RequestPatch::new().active_tools(allow);
-        let replies = vec![batch(&[(name, args)])];
-        let (requests, _, ok) = scripted(&offer, &host, replies, Some(patch), false).await;
-        let names = offered(&requests[0]);
-        let expected: &[&str] = if runs { &[monitors.0, LOAD_SKILL] } else { &[] };
-        assert_eq!(names, expected);
-        assert_eq!(ok, runs);
-        assert_eq!(host.calls.lock().unwrap().len(), usize::from(runs));
-    }
+    let offer = Arc::new(paired().offer(&w));
+    let host = Host::new(w);
+    let name = "signals_get_monitor";
+    let patch = RequestPatch::new().active_tools(vec![name]);
+    let replies = vec![batch(&[(name, example(name))])];
+    let (requests, _, ok) = scripted(&offer, &host, replies, Some(patch), false).await;
+    assert!(!ok);
+    assert!(
+        requests
+            .iter()
+            .all(|request| !offered(request).iter().any(|tool| tool == name))
+    );
+    assert!(host.calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -440,6 +400,13 @@ async fn a_forced_choice_must_be_in_the_effective_selection() {
     for resume in [false, true] {
         let offer = Arc::new(paired().offer(&w));
         let host = Host::new(w.clone());
+        call(
+            &offer.tools(&host),
+            remote::SEARCH,
+            json!({"query":monitors.0}),
+        )
+        .await
+        .unwrap();
         let replies = vec![batch(std::slice::from_ref(&monitors))];
         let patch = force(monitors.0);
         let (requests, checked, ok) = scripted(&offer, &host, replies, patch, resume).await;
@@ -451,7 +418,7 @@ async fn a_forced_choice_must_be_in_the_effective_selection() {
 }
 
 #[tokio::test]
-async fn a_restored_selection_follows_the_live_scope() {
+async fn restoring_guides_leaves_operations_search_only() {
     let catalog = paired();
     let w = generic::read_only();
     let offer = Arc::new(catalog.offer(&w));
@@ -459,15 +426,13 @@ async fn a_restored_selection_follows_the_live_scope() {
     call(&offer.tools(&host), LOAD_SKILL, json!({"id":MEMO}))
         .await
         .unwrap();
-    assert!(offer.active("memo_fixture_count_words"));
     let saved = offer.discovery_state().unwrap();
-    // Resuming with the same grants keeps the selection.
     let same = Arc::new(catalog.offer(&w));
     same.restore_discovery(saved.clone()).unwrap();
     let (requests, _, ok) = scripted(&same, &Host::new(w), vec![], None, true).await;
     assert!(ok);
     assert!(
-        offered(&requests[0])
+        !offered(&requests[0])
             .iter()
             .any(|n| n == "memo_fixture_count_words")
     );
@@ -479,11 +444,6 @@ async fn a_restored_selection_follows_the_live_scope() {
     assert!(ok);
     let names = offered(&requests[0]);
     assert!(!names.iter().any(|n| n.starts_with("memo_fixture")));
-    assert!(
-        ALERT_TOOLS
-            .iter()
-            .all(|name| !names.iter().any(|n| n == name))
-    );
 }
 
 #[tokio::test]
@@ -546,37 +506,28 @@ async fn cached_schemas_require_the_same_connection_and_dispatcher_grant() -> Re
             )
             .run();
         let host = Host::new(live);
-        // The thread's stored calls name the tool, and one this run never had.
-        let digest = format!("{:x}", Sha256::digest("example/Gmail.SendEmail"));
-        let used = vec![
-            "mcp_other_gmail_sendemail".to_owned(),
-            format!("mcp_example_gmail_sendemail_{}", &digest[..10]),
-        ];
         let _refresh = remote::Refresh::new(
             server.clone(),
             offer.clone(),
             Some(Dispatch::Fake(host.clone())),
             Default::default(),
             &cached,
-            used,
         );
         assert!(server.tool_defs(None).await.unwrap().is_empty());
-        // The follow-up shares no words with the tool, yet keeps it offered.
-        let followup = server
-            .tool_defs(Some("and the other thread?".into()))
-            .await
-            .unwrap();
-        let defs = server.tool_defs(Some("send email".into())).await.unwrap();
-        assert_eq!(
-            followup.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
-            defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>()
+        let query = "send email";
+        assert!(
+            server
+                .tool_defs(Some(query.into()))
+                .await
+                .unwrap()
+                .is_empty()
         );
+        call(&offer.tools(&host), remote::SEARCH, json!({"query":query})).await?;
+        let defs = server.tool_defs(Some(query.into())).await.unwrap();
         if mode == "approved" {
             assert_eq!(defs.len(), 1);
             let alias = defs[0].name.as_str();
             assert!(alias.starts_with("mcp_example_gmail_sendemail_"));
-            // A revalidated cached route is callable on the next user turn.
-            assert!(offer.active(alias));
             assert!(matches!(offer.validate(alias, "{}"), Some(Effect::Draft)));
             assert!(!offer.valid(alias, r#"{"name":"other"}"#));
             let invocation = offer.dispatcher(alias, "{}").unwrap();
@@ -695,14 +646,7 @@ async fn rig_retrieves_bounded_matches_from_all_pages() -> Result<()> {
     )?;
     let rig = offer.register(builder, dispatch.clone()).build();
     let server = rig.tool_server_handle().clone();
-    let _refresh = remote::Refresh::new(
-        server.clone(),
-        offer.clone(),
-        Some(dispatch),
-        reads,
-        &[],
-        Vec::new(),
-    );
+    let _refresh = remote::Refresh::new(server.clone(), offer.clone(), Some(dispatch), reads, &[]);
     let count = server
         .toolset()
         .names()
@@ -717,7 +661,7 @@ async fn rig_retrieves_bounded_matches_from_all_pages() -> Result<()> {
             .iter()
             .all(|item| !item.name.as_str().starts_with("mcp_example_"))
     );
-    let pause = crate::agent::pause::Pause::new(Default::default(), Some((server, offer.clone())));
+    let pause = crate::agent::pause::Pause::new(Default::default());
     rig.prompt("Find a monitor")
         .add_hook(pause)
         .tool_concurrency(1)
@@ -729,8 +673,7 @@ async fn rig_retrieves_bounded_matches_from_all_pages() -> Result<()> {
         .into_iter()
         .filter(|n| n.starts_with("mcp_example_"))
         .collect();
-    assert_eq!(first.len(), remote::ACTIVE_LIMIT);
-    assert!(first.iter().all(|n| n.starts_with("mcp_example_monitor_")));
+    assert!(first.is_empty());
     let next: Vec<_> = offered(&requests[1])
         .into_iter()
         .filter(|n| n.starts_with("mcp_example_"))
@@ -750,7 +693,7 @@ async fn rig_retrieves_bounded_matches_from_all_pages() -> Result<()> {
 #[test]
 fn imported_overlay_does_not_unlock_an_existing_shipped_guide() {
     let mut offer = paired().offer(&generic::read_only());
-    assert!(!offer.active("memo_fixture_count_words"));
+    assert!(offer.remote_selected.lock().unwrap().is_empty());
     let id = uuid::Uuid::new_v4();
     offer
         .imports
@@ -766,5 +709,5 @@ fn imported_overlay_does_not_unlock_an_existing_shipped_guide() {
             tool_revision: "fixture".into(),
         });
     assert!(offer.imported_used());
-    assert!(!offer.active("memo_fixture_count_words"));
+    assert!(offer.remote_selected.lock().unwrap().is_empty());
 }

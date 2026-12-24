@@ -4,12 +4,11 @@ use super::*;
 use crate::{App, Job, limits::Limits, tools::Action};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rig_agent::{
-    agent::{CompletionCallAction, CompletionCallEvent, RequestPatch},
+    agent::{CompletionCallAction, CompletionCallEvent},
     completion::{
         Message,
         message::{ToolResultContent, UserContent},
     },
-    tool::server::ToolServerHandle,
 };
 use tokio::time::Instant;
 
@@ -65,15 +64,12 @@ impl Saved {
 
 pub(super) struct Pause {
     notes: Shared,
-    /// The live registrations and the run's offer that select each round's tools.
-    select: Option<(ToolServerHandle, Arc<Offer>)>,
     imports: Option<(Arc<Offer>, plugin::Dispatch)>,
 }
 impl Pause {
-    pub(super) fn new(notes: Shared, select: Option<(ToolServerHandle, Arc<Offer>)>) -> Self {
+    pub(super) fn new(notes: Shared) -> Self {
         Self {
             notes,
-            select,
             imports: None,
         }
     }
@@ -85,21 +81,6 @@ impl Pause {
     ) -> Self {
         self.imports = dispatch.map(|dispatch| (offer, dispatch));
         self
-    }
-
-    /// Rig intersects this allow-list with any other hook's, then advertises
-    /// and executes only the result. Names come from the actual registrations.
-    async fn active_tools(&self, query: Option<String>) -> Option<Result<Vec<String>, ()>> {
-        let (server, offer) = self.select.as_ref()?;
-        // Rig validates every explicitly allowed name against the tools
-        // retrieved for this turn. Use the same query as its runner, then
-        // intersect eligibility without ever enabling an unretrieved alias.
-        Some(server.tool_defs(query).await.map_err(|_| ()).map(|defs| {
-            defs.iter()
-                .map(|d| d.name.to_string())
-                .filter(|name| offer.active(name))
-                .collect()
-        }))
     }
 }
 impl AgentHook for Pause {
@@ -120,23 +101,7 @@ impl AgentHook for Pause {
             .cloned()
             .chain([Arc::new(event.prompt.clone())])
             .collect();
-        let query = self.select.as_ref().and_then(|(server, _)| {
-            if server.retrieval_keys().is_empty() {
-                return None;
-            }
-            event.prompt.rag_text().or_else(|| {
-                event
-                    .history
-                    .iter()
-                    .rev()
-                    .find_map(|message| message.rag_text())
-            })
-        });
-        match self.active_tools(query).await {
-            None => CompletionCallAction::Continue,
-            Some(Ok(names)) => CompletionCallAction::patch(RequestPatch::new().active_tools(names)),
-            Some(Err(())) => CompletionCallAction::stop("Tool selection unavailable"),
-        }
+        CompletionCallAction::Continue
     }
     async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
         let mut notes = self.notes.lock().unwrap();

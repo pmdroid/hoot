@@ -164,22 +164,6 @@ impl Initial {
         first + history::recent_start(&messages, &boundaries, self.count, tokens)
     }
 
-    /// Names of the tools the thread's stored calls used, newest first.
-    pub(crate) fn recent_tools(&self) -> Vec<String> {
-        let mut names: Vec<String> = Vec::new();
-        for message in self.tools.iter().rev().flat_map(|turn| turn.iter().rev()) {
-            if let Message::Assistant(turn) = message {
-                for call in turn.tool_calls() {
-                    let name = call.function.name.as_str();
-                    if !names.iter().any(|known| known == name) {
-                        names.push(name.to_owned());
-                    }
-                }
-            }
-        }
-        names
-    }
-
     /// The question as the conversation shows it: in a thread with several
     /// people the model must know who asks.
     pub(crate) fn question(&self, job: &Job, text: &str) -> String {

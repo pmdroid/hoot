@@ -214,13 +214,16 @@ async fn threads_workers_clock_plugin_and_duplicate_delivery(db: PgPool) -> Resu
     s.script_reply("The repository count is two words.");
     s.ask(1, "U1", "The checkout repository uses Redis.").await?;
     let inputs = s.model_inputs();
-    assert_eq!(inputs.len(), 2);
+    assert_eq!(inputs.len(), 3);
     assert!(inputs.iter().all(|i| i.actor == "U1" && i.channel == "C1" && i.root == "100.000001"));
-    assert!(inputs[1].request["messages"][3]["content"].as_str().unwrap().contains("\"words\":2"));
+    let messages = inputs.last().unwrap().request["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|message| {
+        message["role"] == "tool" && message["content"].as_str().is_some_and(|text| text.contains("\"words\":2"))
+    }));
     let receipts = s.receipts();
     assert_eq!(receipts.len(), 1);
     assert_eq!((receipts[0].actor.as_str(), receipts[0].root.as_str(), receipts[0].text.as_str()), ("U1", "100.000001", "The repository count is two words."));
-    assert_eq!(s.invocations(), Invocations { model: 2, provider: 0, slack: 1 });
+    assert_eq!(s.invocations(), Invocations { model: 3, provider: 0, slack: 1 });
     // U2 follow-up is scripted and posted under the original Slack root.
     s.script_reply("The Goembed repository lives in sample-api.");
     s.ask(2, "U2", "Where does Goembed live?").await?;
@@ -245,7 +248,7 @@ async fn threads_workers_clock_plugin_and_duplicate_delivery(db: PgPool) -> Resu
     s.pilot.step(Stage::Send).await?;
     assert_eq!(s.receipts().len(), 3);
     assert!(s.pilot.providers.prompts.lock().unwrap().last().unwrap().to_string().contains("sample-api"));
-    assert_eq!(s.invocations(), Invocations { model: 4, provider: 0, slack: 3 });
+    assert_eq!(s.invocations(), Invocations { model: 5, provider: 0, slack: 3 });
     let mut dm = super::question(30, "U2", "Remember that I use Gmail for email");
     dm.channel = "D1".into();
     assert!(crate::notes::direct_message(&s.pilot.app, &dm).await?.unwrap().contains("Updated"));

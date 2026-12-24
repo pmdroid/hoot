@@ -419,35 +419,21 @@ fn generic_declarations_fail_closed() {
 
 #[tokio::test]
 async fn the_model_receives_the_fixture_tools_through_rig() {
-    let ask = |replies| {
-        exchange_in(
-            &["memo_fixture_count_words", "memo_fixture_save"],
-            live(),
-            "Count words",
-            catalog(&memo()),
-            true,
-            replies,
-        )
-    };
+    let ask = |replies| exchange_in(&[], live(), "Count words", catalog(&memo()), true, replies);
     let (requests, result) = ask(vec![text()]).await;
     assert_eq!(result.unwrap().text, "Done.");
     let names = offered(&requests[0]);
-    assert_eq!(
-        names
-            .iter()
-            .filter(|n| *n == "memo_fixture_count_words")
-            .count(),
-        1
-    );
-    assert!(names.iter().any(|n| n == "memo_fixture_save"));
+    assert!(names.iter().any(|name| name == remote::SEARCH));
+    assert!(!names.iter().any(|name| name.starts_with("memo_fixture_")));
     assert!(requests[0].to_string().contains("- Memo fixture: "));
 
-    // A valid call passes batch validation and reaches the worker, whose live
-    // policy check fails offline: the run ends as revoked, nothing runs.
     let valid = batch(&[("memo_fixture_count_words", json!({"text":"a b"}))]);
     let (requests, result) = ask(vec![valid, text()]).await;
     assert_eq!(requests.len(), 1);
-    assert_eq!(result.err(), Some(Failure::Revoked));
+    assert_eq!(
+        result.err(),
+        Some(Failure::Stopped(crate::agent::Gap::Arguments))
+    );
 }
 
 /// `packages/sdk/fixtures/invocation.json` is the shared contract example.

@@ -815,53 +815,41 @@ impl Providers for FakeProviders {
                 .as_array()
                 .is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == name))
         };
-        // Like a model, load the advertised guide that activates a scripted
-        // operation from the next request. The scripted call waits for it.
-        let index = request["messages"][0].to_string();
-        // Installed plugins: every advertised guide of the plugin named by the prefix.
-        let listed: Vec<&str> = index
-            .split("\\n- ")
-            .filter_map(|line| line.split_once(": ").map(|(id, _)| id))
-            .filter(|id| id.contains('/'))
-            .collect();
-        let guides: Vec<String> = choice["message"]["tool_calls"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|c| c["function"]["name"].as_str())
-            .filter(|name| offered(crate::agent::LOAD_SKILL) && !offered(name))
-            .flat_map(|name| {
-                static CATALOG: std::sync::OnceLock<crate::agent::Catalog> =
-                    std::sync::OnceLock::new();
-                // Parse once on a fresh stack, not deep inside the agent's poll.
-                let catalog = CATALOG.get_or_init(|| {
-                    std::thread::spawn(|| crate::agent::Catalog::bundled().unwrap())
-                        .join()
-                        .unwrap()
-                });
-                let bundled = (catalog.guides_naming(name).into_iter())
-                    .find(|id| index.contains(&format!("- {id}: ")));
-                match bundled {
-                    Some(id) => vec![id],
-                    None => (listed.iter())
-                        .filter(|id| {
-                            id.split_once('/')
-                                .is_some_and(|(p, _)| name.starts_with(&format!("{p}_")))
-                        })
-                        .map(|id| (*id).to_owned())
-                        .collect(),
-                }
-            })
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let choice = if guides.is_empty() {
-            choice
+        let choice = if offered("tool_search") {
+            let searched = messages
+                .iter()
+                .filter_map(|message| message["tool_calls"].as_array())
+                .flatten()
+                .filter(|call| call["function"]["name"] == "tool_search")
+                .filter_map(|call| {
+                    serde_json::from_str::<Value>(call["function"]["arguments"].as_str()?).ok()
+                })
+                .filter_map(|args| args["query"].as_str().map(str::to_owned))
+                .collect::<std::collections::HashSet<_>>();
+            let calls = choice["message"]["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|call| call["function"]["name"].as_str())
+                .filter(|name| {
+                    name.contains('_')
+                        && !offered(name)
+                        && !crate::agent::reserved(name)
+                        && !searched.contains(*name)
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            if calls.is_empty() {
+                choice
+            } else {
+                let calls = calls.into_iter().enumerate().map(|(index, name)| {
+                    json!({"id":format!("find_{index}_{name}"),"type":"function",
+                        "function":{"name":"tool_search","arguments":json!({"query":name}).to_string()}})
+                }).collect::<Vec<_>>();
+                choices.push_front(choice);
+                json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":calls}})
+            }
         } else {
-            choices.push_front(choice);
-            let calls: Vec<_> = guides.iter().map(|id| json!({"id":format!("load_{}", id.replace('/', "_")),"type":"function",
-                "function":{"name":crate::agent::LOAD_SKILL,"arguments":json!({"id":id}).to_string()}})).collect();
-            json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":calls}})
+            choice
         };
         let cost = if offered("submit") || request["response_format"]["type"] == "json_object" {
             0.00004

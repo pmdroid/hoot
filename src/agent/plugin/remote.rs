@@ -10,11 +10,8 @@ use rig_core::vector_store::{
     request::{Filter, VectorSearchRequest},
 };
 
-pub(super) const SEARCH: &str = "hoot_find_mcp_tools";
-const DISCOVERY_ROUNDS: usize = 6;
+pub(crate) const SEARCH: &str = "tool_search";
 pub(super) const ACTIVE_LIMIT: usize = 8;
-// Tools that ran earlier in the thread or run keep at most this many slots.
-const CONTINUITY: usize = 4;
 const CATALOG_LIMIT: usize = 512;
 
 #[derive(Deserialize)]
@@ -34,7 +31,7 @@ impl Query {
 
 pub(super) fn search_effect(raw: &str) -> Option<Effect> {
     serde_json::from_str::<Query>(raw).ok()?.terms()?;
-    Some(Effect::BoundedLocal(DISCOVERY_ROUNDS))
+    Some(Effect::Discovery)
 }
 
 pub(super) struct Route {
@@ -71,29 +68,28 @@ impl Route {
 }
 
 impl Offer {
-    /// A tool that ran in this run stays offered for the next steps.
-    fn ran(&self, name: &str) {
-        let mut recent = self.remote_recent.lock().unwrap();
-        recent.retain(|other| other != name);
-        recent.insert(0, name.to_owned());
-    }
-
-    /// Whether any connected server's tools can be searched.
-    fn searchable(&self) -> bool {
-        !self.remote.lock().unwrap().is_empty() || !self.native.lock().unwrap().is_empty()
-    }
-
-    pub(super) fn remote_active(&self, name: &str) -> bool {
-        name != SEARCH || self.searchable()
-    }
-
     /// The tools of every connected server that match `terms`, best first.
     fn ranked(&self, terms: &[String], limit: usize) -> Vec<(String, f64)> {
         let routes = self.remote.lock().unwrap();
         let native = self.native.lock().unwrap();
-        let documents = routes
+        let declared = self
+            .tools
             .iter()
-            .map(|(id, route)| (id.as_str(), &route.document))
+            .map(|tool| {
+                (
+                    tool.name.as_str(),
+                    rank::Document::new(&tool.provider, &tool.name, &tool.description),
+                )
+            })
+            .collect::<Vec<_>>();
+        let documents = declared
+            .iter()
+            .map(|(name, document)| (*name, document))
+            .chain(
+                routes
+                    .iter()
+                    .map(|(id, route)| (id.as_str(), &route.document)),
+            )
             .chain(
                 native
                     .iter()
@@ -105,14 +101,11 @@ impl Offer {
             .collect()
     }
 
-    pub(super) fn remote_search(self: &Arc<Self>, dispatch: Dispatch) -> Option<DynamicTool> {
-        if self.skills.dispatchers.is_empty() && !self.searchable() {
-            return None;
-        }
+    pub(super) fn remote_search(self: &Arc<Self>, dispatch: Dispatch) -> DynamicTool {
         let offer = self.clone();
-        Some(DynamicTool::new(
+        DynamicTool::new(
             ToolName::new(SEARCH).expect("stable tool name"),
-            "Find tools of the apps connected to this channel. Search by app, operation or capability, in the language of the app, usually English. Matching tools become available on the next turn. Search before you say that a connected app cannot do something.",
+            "Find tools of the apps connected to this channel. Search by app, operation or capability, in the language of the app, usually English. Use an exact operation name, such as CreateIssue, when you know it. Use a match's callable tool name when it appears on the next turn. Refine the search if none of the matches fits.",
             json!({"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":160}},"required":["query"],"additionalProperties":false}),
             move |args| {
                 let offer = offer.clone();
@@ -121,31 +114,45 @@ impl Offer {
                     offer.search_remote(&dispatch, args).await.map_err(ToolExecutionError::from_error)
                 })
             },
-        ).with_annotations(ToolAnnotations { read_only_hint: Some(true), ..Default::default() }))
+        ).with_annotations(ToolAnnotations { read_only_hint: Some(true), ..Default::default() })
     }
 
     async fn search_remote(&self, dispatch: &Dispatch, args: Value) -> Result<ToolOutput, Failure> {
         let query: Query = serde_json::from_value(args).map_err(|_| Failure::Model)?;
         let terms = query.terms().ok_or(Failure::Model)?;
         let matches = self.ranked(&terms, ACTIVE_LIMIT);
-        let route = |id: &str| self.remote.lock().unwrap().get(id).cloned();
-        let routes: Vec<_> = matches.iter().filter_map(|(id, _)| route(id)).collect();
-        let dispatchers: Vec<_> = routes.iter().map(|r| r.dispatcher.as_str()).collect();
+        let routes = {
+            let routes = self.remote.lock().unwrap();
+            matches
+                .iter()
+                .filter_map(|(id, _)| routes.get(id).cloned())
+                .collect::<Vec<_>>()
+        };
+        let dispatchers = routes
+            .iter()
+            .map(|route| route.dispatcher.as_str())
+            .chain(
+                matches
+                    .iter()
+                    .filter_map(|(name, _)| self.get(name).map(|tool| tool.name.as_str())),
+            )
+            .collect::<Vec<_>>();
         self.authorize(dispatch, &dispatchers).await?;
         let routes = self.remote.lock().unwrap();
         let native = self.native.lock().unwrap();
         let mut selected = self.remote_selected.lock().unwrap();
-        selected.clear();
+        remember_matches(&mut selected, &matches);
         let mut found = Vec::new();
         for (id, _) in matches {
-            let (app, name) = match (routes.get(&id), native.get(&id)) {
-                (Some(route), _) => (&route.plugin, &route.name),
-                (None, Some(tool)) => (&tool.display, &tool.name),
-                // A refresh removed the tool meanwhile.
-                (None, None) => continue,
+            let (app, name) = match (self.get(&id), routes.get(&id), native.get(&id)) {
+                (Some(tool), _, _) => (&tool.provider, &tool.name),
+                (_, Some(route), _) => (&route.plugin, &route.name),
+                (_, _, Some(tool)) => (&tool.display, &tool.name),
+                _ => continue,
             };
-            found.push(json!({"tool":id,"plugin":app,"name":name}));
-            selected.insert(id);
+            if selected.contains_key(&id) {
+                found.push(json!({"tool":id,"plugin":app,"name":name}));
+            }
         }
         let mut reply = json!({"matches":found,"limit":ACTIVE_LIMIT});
         if found.is_empty() {
@@ -153,6 +160,7 @@ impl Offer {
                 .values()
                 .map(|route| &route.plugin)
                 .chain(native.values().map(|tool| &tool.display))
+                .chain(self.tools.iter().map(|tool| &tool.provider))
                 .collect();
             reply["searchable_apps"] = json!(apps);
         }
@@ -192,131 +200,55 @@ impl VectorStoreIndex for Index {
         let limit = usize::try_from(req.samples())
             .unwrap_or(ACTIVE_LIMIT)
             .min(ACTIVE_LIMIT);
-        let mut selected: Vec<_> = self
-            .0
-            .remote_selected
-            .lock()
-            .unwrap()
-            .iter()
-            .cloned()
-            .collect();
-        selected.sort_unstable();
-        selected.truncate(limit);
-        let mut result: Vec<_> = selected
-            .into_iter()
-            .map(|id| VectorSearchIdResult {
-                id,
-                score: f64::MAX,
-            })
-            .collect();
-        let words = rank::tokens(&req.query().chars().take(4096).collect::<String>());
-        // Tools that already ran keep bounded slots ahead of keyword matches.
-        // Only tools in this run's live offer qualify, so a name from the
-        // thread is never a grant, and it cannot displace an explicit search.
-        {
-            let routes = self.0.remote.lock().unwrap();
-            let native = self.0.native.lock().unwrap();
-            let recent = self.0.remote_recent.lock().unwrap();
-            let live = recent
-                .iter()
-                .map(String::as_str)
-                .filter(|id| routes.contains_key(*id) || native.contains_key(*id));
-            add_recent(&mut result, limit, live);
-        }
-        for (id, score) in self.0.ranked(&words, limit) {
-            if result.len() >= limit {
-                break;
-            }
-            if !result.iter().any(|item| item.id == id) {
-                result.push(VectorSearchIdResult { id, score });
-            }
-        }
-        Ok(result)
+        let routes = self.0.remote.lock().unwrap();
+        let native = self.0.native.lock().unwrap();
+        Ok(
+            best_matches(&self.0.remote_selected.lock().unwrap(), ACTIVE_LIMIT)
+                .into_iter()
+                .filter(|name| {
+                    self.0.get(name).is_some()
+                        || routes.contains_key(name)
+                        || native.contains_key(name)
+                })
+                .take(limit)
+                .map(|id| VectorSearchIdResult {
+                    id,
+                    score: f64::MAX,
+                })
+                .collect(),
+        )
     }
 }
 
-/// Add continuity candidates, most recent first, within the live cap.
-fn add_recent<'a>(
-    result: &mut Vec<VectorSearchIdResult>,
-    limit: usize,
-    candidates: impl Iterator<Item = &'a str>,
-) {
-    let mut added = 0;
-    for id in candidates {
-        if result.len() >= limit || added == CONTINUITY {
-            return;
-        }
-        if result.iter().any(|item| item.id == id) {
-            continue;
-        }
-        result.push(VectorSearchIdResult {
-            id: id.to_owned(),
-            score: f64::MAX / 2.0,
-        });
-        added += 1;
+fn best_matches(matches: &HashMap<String, f64>, limit: usize) -> Vec<String> {
+    let mut ordered: Vec<_> = matches.iter().collect();
+    ordered.sort_unstable_by(|(a, left), (b, right)| right.total_cmp(left).then(a.cmp(b)));
+    ordered
+        .into_iter()
+        .take(limit)
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+fn remember_matches(selected: &mut HashMap<String, f64>, hits: &[(String, f64)]) {
+    for (id, score) in hits {
+        let best = selected.entry(id.clone()).or_insert(*score);
+        *best = best.max(*score);
     }
+    let keep = best_matches(selected, ACTIVE_LIMIT);
+    selected.retain(|id, _| keep.contains(id));
 }
 
 #[test]
-fn recent_tools_respect_current_offer_and_limits() {
-    let mut result = vec![VectorSearchIdResult {
-        id: "selected".into(),
-        score: f64::MAX,
-    }];
-    // A revoked or cross-thread hint cannot produce an entry because this
-    // input contains only the current live offer with matched host records.
-    let ids = ["selected", "a", "a", "b", "c", "d", "e"];
-    add_recent(&mut result, 8, ids.into_iter());
-    let names: Vec<_> = result.iter().map(|item| item.id.as_str()).collect();
-    assert_eq!(names, ["selected", "a", "b", "c", "d"]);
-    add_recent(&mut result, 5, ["would_exceed_cap"].into_iter());
-    assert_eq!(result.len(), 5);
-    let mut small = Vec::new();
-    add_recent(&mut small, 2, ids.into_iter());
-    assert_eq!(small.len(), 2);
-}
-
-#[tokio::test]
-async fn native_reads_used_earlier_stay_offered_for_an_unrelated_followup() {
-    let offer = Arc::new(Offer::default());
-    {
-        let mut native = offer.native.lock().unwrap();
-        for (id, name) in [
-            ("crawl_tool", "crawling_exa"),
-            ("search_tool", "web_search_exa"),
-            ("code_tool", "get_code_context_exa"),
-        ] {
-            native.insert(id.into(), Arc::new(native::Native::fixture("Exa", name)));
-        }
-    }
-    // The thread also used a tool that this channel no longer offers.
-    *offer.remote_recent.lock().unwrap() = ["search_tool", "removed_tool", "crawl_tool"]
-        .map(String::from)
-        .to_vec();
-    offer
-        .remote_selected
-        .lock()
-        .unwrap()
-        .insert("explicit".into());
-    let request = |query: &str| {
-        VectorSearchRequest::builder()
-            .query(query)
-            .samples(ACTIVE_LIMIT as u64)
-            .build()
-    };
-    let index = Index(offer.clone());
-    let ids =
-        |found: Vec<VectorSearchIdResult>| found.into_iter().map(|r| r.id).collect::<Vec<_>>();
-    // The explicit selection comes first; both prior reads follow by recency.
-    assert_eq!(
-        ids(index.top_n_ids(request("and then?")).await.unwrap()),
-        ["explicit", "search_tool", "crawl_tool"]
-    );
-    // BM25 still fills the remaining slots.
-    assert_eq!(
-        ids(index.top_n_ids(request("code context")).await.unwrap()),
-        ["explicit", "search_tool", "crawl_tool", "code_tool"]
-    );
+fn an_exact_match_remains_selected_after_another_search() {
+    let mut selected = HashMap::new();
+    remember_matches(&mut selected, &[("create_issue".into(), 200.0)]);
+    let related = (0..ACTIVE_LIMIT)
+        .map(|n| (format!("other_{n}"), 4.0))
+        .collect::<Vec<_>>();
+    remember_matches(&mut selected, &related);
+    assert_eq!(best_matches(&selected, 1), ["create_issue"]);
+    assert_eq!(selected.len(), ACTIVE_LIMIT);
 }
 
 // Keep the live server handle in the hook, never inside a registered
@@ -335,9 +267,7 @@ impl Refresh {
         dispatch: Option<Dispatch>,
         reads: Reads,
         cached: &[(String, String, Value)],
-        used: Vec<String>,
     ) -> Self {
-        *offer.remote_recent.lock().unwrap() = used;
         let hook = Self {
             server,
             offer,
@@ -363,11 +293,17 @@ impl Refresh {
                 }
                 true
             });
+            let native = self.offer.native.lock().unwrap();
             self.offer
                 .remote_selected
                 .lock()
                 .unwrap()
-                .retain(|alias| routes.contains_key(alias));
+                .retain(|alias, _| {
+                    self.offer.get(alias).is_some()
+                        || routes.contains_key(alias)
+                        || native.contains_key(alias)
+                });
+            drop(native);
             drop(routes);
             for item in tools {
                 self.add(&plugin, &connection, &item);
@@ -510,9 +446,6 @@ impl Refresh {
 impl AgentHook for Refresh {
     async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
         if event.tool_result().is_some_and(|r| r.is_success()) {
-            if let Some(name) = event.tool_name() {
-                self.offer.ran(name);
-            }
             self.refresh(false);
         }
         OutcomeAction::proceed()

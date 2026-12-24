@@ -627,6 +627,11 @@ async fn prepared(tools: &Arc<Catalog>, live: &Workspace, selections: &[&str]) -
                 .unwrap();
         } else {
             assert!(offer.get(selection).is_some(), "{selection}");
+            offer
+                .remote_selected
+                .lock()
+                .unwrap()
+                .insert((*selection).to_owned(), 1.0);
         }
     }
     offer
@@ -708,44 +713,15 @@ fn mixed() -> Arc<Catalog> {
 
 #[tokio::test]
 async fn host_and_sdk_runs_offer_each_name_once() {
-    let (requests, result) = exchange(
-        &[
-            "signals_recent_errors",
-            "signals_list_alerting_monitors",
-            "signals_list_monitors",
-        ],
-        mixed(),
-        true,
-        vec![text()],
-    )
-    .await;
+    let (requests, result) = exchange(&[], mixed(), true, vec![text()]).await;
     assert_eq!(result.unwrap().text, "Done.");
     let names = offered(&requests[0]);
     let unique: BTreeSet<_> = names.iter().map(String::as_str).collect();
     assert_eq!(unique.len(), names.len(), "duplicate tool names");
-    for name in [
-        "signals_recent_errors",
-        "signals_list_alerting_monitors",
-        "signals_list_monitors",
-        "slack_read_channel",
-        "artifact_create_html",
-        "hoot_list_connections",
-    ] {
+    for name in [remote::SEARCH, "slack_read_channel", "artifact_create_html"] {
         assert!(unique.contains(name), "{name}");
     }
-    // The alert summary is now an SDK tool, registered once with its declared prose.
-    let alerts = requests[0]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["function"]["name"] == "signals_list_alerting_monitors")
-        .unwrap();
-    assert!(
-        alerts["function"]["description"]
-            .as_str()
-            .unwrap()
-            .contains("signals_list_monitors")
-    );
+    assert!(!unique.iter().any(|name| name.starts_with("signals_")));
     assert!(!unique.iter().any(|n| n.starts_with("github_")
         || n.starts_with("sentry_")
         || n.starts_with("graphql_fixture_")));

@@ -182,12 +182,11 @@ async fn slack_unlocked_member_guidance_requires_same_person(db: PgPool) -> Resu
     {
         let prompts = p.providers.prompts.lock().unwrap();
         let tools = prompts.last().unwrap()["tools"].as_array().unwrap();
-        for name in ["slack_set_response_mode", "hoot_manage_connection"] {
-            assert!(
-                !tools.iter().any(|t| t["function"]["name"] == name),
-                "{name}"
-            );
-        }
+        assert!(
+            !tools
+                .iter()
+                .any(|t| t["function"]["name"] == "slack_set_response_mode")
+        );
         assert!(
             tools
                 .iter()

@@ -68,7 +68,7 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
                 .all(|name| actual.contains(&name.to_string()) == tools)
         );
         // The synthetic connector scope has no verified dashboard administrator.
-        let settings = ["slack_set_response_mode", "hoot_manage_connection"];
+        let settings = ["slack_set_response_mode"];
         assert!(settings.iter().all(|name| matrix.host.contains(*name)));
         assert!(actual.iter().all(|name| !settings.contains(&name.as_str())));
         let normal_host = matrix
@@ -166,12 +166,7 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
                         );
                     }
                 }
-                // Registered for the run, advertised once its guide is loaded.
-                let active = offer.active(name);
-                assert_eq!(actual.iter().any(|n| n == name), active, "{name}");
-                if active {
-                    expected.insert(name.to_owned());
-                }
+                assert!(!actual.iter().any(|n| n == name), "{name}");
                 seen.insert(name.to_owned());
                 let def = dynamic
                     .iter()
@@ -224,6 +219,9 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
                 }
             }
         }
+        if tools {
+            expected.insert(remote::SEARCH.to_owned());
+        }
         assert_eq!(actual, expected.into_iter().collect::<Vec<_>>());
         seen.extend(actual.iter().cloned());
         for name in matrix.removed.iter().chain(matrix.renamed.keys()) {
@@ -238,12 +236,9 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
     for inventory in matrix.providers.values() {
         assert!(inventory.keys().all(|name| seen.contains(name)));
     }
-    assert_eq!(matrix.renamed.len(), 5);
+    assert_eq!(matrix.renamed.len(), 3);
     for name in matrix.renamed.values() {
-        if matches!(
-            name.as_str(),
-            "hoot_manage_connection" | "slack_set_response_mode"
-        ) {
+        if name == "slack_set_response_mode" {
             assert!(!seen.contains(name), "admin-only tool: {name}");
         } else {
             assert!(seen.contains(name), "{name}");
@@ -279,10 +274,6 @@ fn host_boundaries_match_the_published_units() {
         assert!(offer.valid(name, &json!({(field):exact}).to_string()));
         assert!(!offer.valid(name, &json!({(field):format!("{exact}a")}).to_string()));
     }
-    assert!(!offer.valid(
-        "hoot_manage_connection",
-        r#"{"provider":"openrouter","operation":"disconnect"}"#
-    ));
     assert!(!offer.valid("slack_set_response_mode", r#"{"mode":"history"}"#));
     assert!(!offer.valid("artifact_create_html", r#"{"html":"<script></script>"}"#));
 }

@@ -88,8 +88,17 @@ impl Notes {
         data.to_string()
     }
 }
+pub(crate) fn tool_alias(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "find_tools" | "hoot_find_mcp_tools" => plugin::TOOL_SEARCH,
+        "hoot_load_imported_skill" => plugin::LOAD_IMPORTED_SKILL,
+        "hoot_probe" => probe::NAME,
+        _ => return None,
+    })
+}
+
 /// Names a hosted server's tool can never take: Hoot's own, and stored ones.
-fn reserved(name: &str) -> bool {
+pub(crate) fn reserved(name: &str) -> bool {
     !exchange::kept(name) || extra::host_owned(name) || name.starts_with(plugin::native::STORED)
 }
 type Shared = Arc<Mutex<Notes>>;
@@ -180,6 +189,7 @@ pub(crate) enum Effect {
     Draft,
     Stage,
     Render,
+    Discovery,
     /// One paid image request. Kept last so stored snapshots still load.
     Image,
 }
@@ -612,13 +622,7 @@ where
                 && crate::plugins::check_ready().await;
             let waits = interactive
                 .then(|| Arc::new(wait::Waits::new(budget.cutoff(), input.limits.duration)));
-            // Offered only when the person asked for a visual and an admin
-            // picked an image model. The channel permission, the price and
-            // the caps are checked, and audited, at the call itself.
-            let images = if interactive
-                && budget.artifact_requested
-                && crate::images::model(&scope.0).await.is_some()
-            {
+            let images = if interactive && crate::images::model(&scope.0).await.is_some() {
                 Some(Arc::new(crate::images::Images::new(budget.cutoff())))
             } else {
                 None
@@ -648,7 +652,6 @@ where
         }
     }
     let agent = builder.build();
-    let select = tools.then(|| (agent.tool_server_handle().clone(), offer.clone()));
     let remote = plugin::remote::Refresh::new(
         agent.tool_server_handle().clone(),
         offer.clone(),
@@ -658,13 +661,6 @@ where
             .history
             .map(|h| h.remote.as_slice())
             .unwrap_or_default(),
-        input
-            .history
-            .map(|h| h.recent_tools())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|name| offer.offered_name(name))
-            .collect(),
     );
     if let (Some(history), Some(scope)) = (input.history, &recalled) {
         question = history.question(&scope.1, &question);
@@ -692,8 +688,7 @@ where
     .add_hook(Refuse(budget.clone()))
     .add_hook(remote)
     .add_hook(
-        pause::Pause::new(notes.clone(), select)
-            .guard_imports(offer.clone(), remote_dispatch.clone()),
+        pause::Pause::new(notes.clone()).guard_imports(offer.clone(), remote_dispatch.clone()),
     )
     .add_hook(trace::Trace {
         stats: stats.clone(),

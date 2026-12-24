@@ -14,6 +14,7 @@ mod imports;
 pub(super) mod native;
 pub(crate) use native::native_evidence;
 pub(super) mod remote;
+pub(crate) use remote::SEARCH as TOOL_SEARCH;
 pub(crate) mod skills;
 pub(crate) use imports::NAME as LOAD_IMPORTED_SKILL;
 use std::collections::{HashMap, HashSet};
@@ -800,7 +801,6 @@ impl Catalog {
             imports: Default::default(),
             remote: Default::default(),
             remote_selected: Default::default(),
-            remote_recent: Default::default(),
             native: Default::default(),
             native_used: Default::default(),
             native_activity: Default::default(),
@@ -845,7 +845,9 @@ fn validate_tool(
         name != skills::NAME
             && name != imports::NAME
             && name != "discover_tools"
-            && name != remote::SEARCH
+            && name != TOOL_SEARCH
+            && name != super::probe::NAME
+            && super::tool_alias(&name).is_none()
             && !super::extra::host_owned(&name)
             && !name.starts_with("memory_"),
         "{name} is a host-owned tool"
@@ -1111,9 +1113,7 @@ pub(crate) struct Offer {
     imports: imports::Run,
     skills: skills::Run,
     remote: Mutex<HashMap<String, Arc<remote::Route>>>,
-    remote_selected: Mutex<HashSet<String>>,
-    /// Names of tools that ran in the thread or this run, newest first.
-    remote_recent: Mutex<Vec<String>>,
+    remote_selected: Mutex<HashMap<String, f64>>,
     native: Mutex<HashMap<String, Arc<native::Native>>>,
     native_used: std::sync::atomic::AtomicBool,
     native_activity: Mutex<native::Activity>,
@@ -1146,7 +1146,7 @@ impl Offer {
         if let Some(effect) = self.native_effect(name, raw) {
             return Some(effect);
         }
-        if name == remote::SEARCH && self.remote_active(name) {
+        if name == remote::SEARCH {
             return remote::search_effect(raw);
         }
         if name == imports::NAME {
@@ -1208,18 +1208,30 @@ impl Offer {
         builder: rig_agent::AgentBuilder,
         dispatch: Dispatch,
     ) -> rig_agent::AgentBuilder {
-        let native = self.native_definitions(&dispatch);
-        let has_native = self.native.lock().is_ok_and(|routes| !routes.is_empty());
-        let builder = builder.dynamic_tools(self.definitions(dispatch));
-        if self.skills.dispatchers.is_empty() && !has_native {
-            builder
-        } else {
-            builder.retrieved_tools(remote::ACTIVE_LIMIT, remote::Index(self.clone()), native)
+        let declared = self.declared_definitions(dispatch.clone());
+        if matches!(dispatch, Dispatch::Probe(_)) {
+            return builder.dynamic_tools(declared);
         }
+        let mut retrieved = self.native_definitions(&dispatch);
+        for tool in declared {
+            retrieved.add_dynamic_tool(tool);
+        }
+        builder
+            .dynamic_tools(self.host_definitions(dispatch))
+            .retrieved_tools(remote::ACTIVE_LIMIT, remote::Index(self.clone()), retrieved)
     }
 
-    fn definitions(self: &Arc<Self>, dispatch: Dispatch) -> Vec<DynamicTool> {
+    fn host_definitions(self: &Arc<Self>, dispatch: Dispatch) -> Vec<DynamicTool> {
         let loader = (self.load_limit() > 0).then(|| self.loader(dispatch.clone()));
+        let imported = self.import_loader(dispatch.clone());
+        loader
+            .into_iter()
+            .chain(imported)
+            .chain([self.remote_search(dispatch)])
+            .collect()
+    }
+
+    fn declared_definitions(self: &Arc<Self>, dispatch: Dispatch) -> Vec<DynamicTool> {
         self.tools
             .iter()
             .filter_map(|t| {
@@ -1250,9 +1262,6 @@ impl Offer {
                     }),
                 )
             })
-            .chain(loader)
-            .chain(self.import_loader(dispatch.clone()))
-            .chain(self.remote_search(dispatch.clone()))
             .collect()
     }
 
@@ -2087,7 +2096,10 @@ pub(super) mod fake {
 
     impl Offer {
         pub(in crate::agent) fn tools(self: &Arc<Self>, host: &Arc<Host>) -> Vec<DynamicTool> {
-            self.definitions(Dispatch::Fake(host.clone()))
+            let dispatch = Dispatch::Fake(host.clone());
+            let mut tools = self.declared_definitions(dispatch.clone());
+            tools.extend(self.host_definitions(dispatch));
+            tools
         }
     }
 }

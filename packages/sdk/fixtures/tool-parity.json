@@ -9,8 +9,6 @@
     "memory_edit",
     "thread_project",
     "schedule_thread",
-    "hoot_list_connections",
-    "hoot_manage_connection",
     "memory_read",
     "artifact_create_html",
     "artifact_render_png",
@@ -21,6 +19,11 @@
     "file_write"
   ],
   "removed": [
+    "config_connections",
+    "hoot_list_connections",
+    "hoot_manage_connection",
+    "list_connections",
+    "manage_connection",
     "artifact_upload",
     "artifact_upload_file",
     "memory_save",
@@ -97,8 +100,6 @@
   ],
   "renamed": {
     "response_behavior": "slack_set_response_mode",
-    "config_connections": "hoot_list_connections",
-    "manage_connection": "hoot_manage_connection",
     "artifact_html": "artifact_create_html",
     "artifact_render": "artifact_render_png"
   },

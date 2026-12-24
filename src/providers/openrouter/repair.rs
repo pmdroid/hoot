@@ -150,7 +150,9 @@ impl Ledger {
                     return Err(refuse("repeated_call"));
                 }
                 effects.insert(effect);
-            } else if self.effects.contains(&effect) || !effects.insert(effect) {
+            } else if effect != Effect::Discovery
+                && (self.effects.contains(&effect) || !effects.insert(effect))
+            {
                 return Err(refuse("repeated_call"));
             }
             if effect == Effect::Read {

@@ -286,7 +286,7 @@ async fn a_long_run_finishes_under_the_original_renewed_lease(pool: PgPool) -> R
                     }
                     let choice = if n <= 50 {
                         json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{
-                            "type":"function","id":format!("r{n}"),"function":{"name":"hoot_probe","arguments":json!({"minutes":n}).to_string()}
+                            "type":"function","id":format!("r{n}"),"function":{"name":"probe_connection","arguments":json!({"minutes":n}).to_string()}
                         }]}})
                     } else {
                         assert_eq!(n, 51);

@@ -1246,8 +1246,6 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
                 .execute(&db)
                 .await?;
         }
-        // Remembered catalog entries are retrieval-only: a follow-up is
-        // offered an alias when its own words match a still-known tool.
         let mut follow = question(n, "U1", "Which lookup or search tool should I use?");
         follow.mention = true;
         follow.ts = format!("300.{n:06}");
@@ -1266,13 +1264,12 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
         let input = prompt["messages"].to_string();
         assert_eq!(input.contains("known_tools"), known);
         for alias in [&lookup, &search] {
-            assert_eq!(
+            assert!(
                 prompt["tools"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|t| t["function"]["name"] == alias.as_str()),
-                known
+                    .all(|t| t["function"]["name"] != alias.as_str())
             );
         }
         // The thread's own conversation shows what ran before.

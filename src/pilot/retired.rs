@@ -155,10 +155,11 @@ async fn retired_bundle_upgrades_cleanly_and_uninstalls_on_request(db: PgPool) -
     assert!(p.slack.sent.lock().unwrap().is_empty());
 
     // New runs never pin it, keep every other grant and are told where it moved.
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[("hoot_list_connections", json!({}))]),
-        smart_reply("It moved to a native MCP connection."),
-    ]);
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("It moved to a native MCP connection."));
     p.ask(2, "U1", "What changed in the retired fixture?")
         .await?;
     let pinned: i64 = sqlx::query_scalar("SELECT count(*) FROM plugin_pins WHERE plugin_id=$1")
@@ -172,16 +173,6 @@ async fn retired_bundle_upgrades_cleanly_and_uninstalls_on_request(db: PgPool) -
         assert!(prompt.to_string().contains(
             "Retired fixture moved from a bundled app to a native MCP connection and has no tools here"
         ));
-        // The connection list names where it moved.
-        let listed = prompt["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["role"] == "tool")
-            .unwrap()
-            .to_string();
-        assert!(listed.contains("replaced"));
-        assert!(listed.contains("Retired fixture moved to a native MCP connection."));
         let tools = prompt["tools"].as_array().unwrap();
         assert!(!tools.is_empty());
         assert!(
