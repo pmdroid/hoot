@@ -1057,7 +1057,19 @@ impl Budget {
                         .ledger
                         .prepare(batch, &offered, &validate, self.limits)?;
                     state.batches += 1;
-                    if matches!(decision, repair::Decision::Refuse(_)) {
+                    if let repair::Decision::Refuse(rejection) = &decision {
+                        for call in batch.iter() {
+                            if let Some(name) = call["function"]["name"].as_str() {
+                                let reason = match rejection {
+                                    Some(r) if r.tool.as_deref() == Some(name) => {
+                                        r.cause.unwrap_or(r.reason)
+                                    }
+                                    Some(_) => "batch_skipped",
+                                    None => "already_read",
+                                };
+                                stats.record_tool(name, "skipped", Some(reason));
+                            }
+                        }
                         // Assistant prose, reasoning and provider metadata can
                         // repeat the refused arguments. Rig gets the calls only.
                         let calls = data["choices"][0]["message"]["tool_calls"].take();
@@ -1109,6 +1121,11 @@ impl Budget {
                             (tool.copied(), r.cause),
                         );
                         if r.cause.is_some() || r.reason == "unknown_tool" {
+                            stats.record_tool(
+                                tool.copied().unwrap_or("unknown"),
+                                "rejected",
+                                Some(r.cause.unwrap_or(r.reason)),
+                            );
                             stats.invalid();
                         }
                         if let Some((limit, used, max)) = r.limit {

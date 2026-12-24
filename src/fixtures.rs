@@ -11,6 +11,7 @@ pub fn config() -> Config {
     Config {
         threads: Default::default(),
         audit_days: crate::config::AUDIT_DAYS,
+        debug_transcripts: false,
         limits: Default::default(),
         council_model: None,
         team_id: "T1".into(),
@@ -898,6 +899,7 @@ pub fn job(root: &str) -> Job {
         audience: Default::default(),
         recalled: Default::default(),
         exchange: Default::default(),
+        transcript: Default::default(),
         id: uuid::Uuid::new_v4(),
         token: uuid::Uuid::new_v4(),
         team_id: "T1".into(),

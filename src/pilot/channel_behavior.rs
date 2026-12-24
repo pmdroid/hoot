@@ -31,6 +31,89 @@ async fn call(
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn debug_transcripts_require_a_recorded_public_reply_a_channel_member_and_admin_access(
+    db: PgPool,
+) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    let admin = auth::test_headers(&p.app, "U1").await;
+    let member = auth::test_headers(&p.app, "U2").await;
+    let activity = "/api/channels/C1/activity";
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Earlier answer"));
+    let prior = p.ask(1, "U2", "Earlier question").await?;
+    let older = format!("{activity}/{prior}/transcript");
+    assert_eq!(
+        call(&p.app, &admin, Method::GET, &older, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let mut config = fixtures::config();
+    config.debug_transcripts = true;
+    p.app.config = Arc::new(config);
+    assert_eq!(
+        call(&p.app, &admin, Method::GET, &older, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("tool_search", json!({"query":"private_argument_marker"}))]),
+        smart_reply("Here is the answer."),
+    ]);
+    let run = p.ask(2, "U2", "Which tools?\npassword=planted").await?;
+    let path = format!("{activity}/{run}/transcript");
+    let (status, list, _) = call(&p.app, &admin, Method::GET, activity, None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["groups"][0]["requests"][0]["transcript"], true);
+    assert!(!list.to_string().contains("Which tools?"));
+    let (_, list, _) = call(&p.app, &member, Method::GET, activity, None).await;
+    assert_eq!(list["groups"][0]["requests"][0]["transcript"], false);
+    assert_eq!(
+        call(&p.app, &member, Method::GET, &path, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, data, headers) = call(&p.app, &admin, Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(data["question"], "Which tools?\n[redacted]");
+    assert_eq!(data["answer"], "Here is the answer.");
+    assert_eq!(data["tools"][0]["tool"], "tool_search");
+    assert!(data["tools"][0]["outcome"].is_string());
+    assert!(!data.to_string().contains("private_argument_marker"));
+    *p.slack.channel_members.lock().unwrap() = Some(Default::default());
+    assert_ne!(
+        call(&p.app, &admin, Method::GET, &path, None).await.0,
+        StatusCode::OK
+    );
+    *p.slack.channel_members.lock().unwrap() = None;
+    p.app.config = Arc::new(fixtures::config());
+    assert_eq!(
+        call(&p.app, &admin, Method::GET, &path, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let mut config = fixtures::config();
+    config.debug_transcripts = true;
+    p.app.config = Arc::new(config);
+    let mut db = p.app.db.acquire().await?;
+    crate::queue::history::forget_channel(&p.app, &mut db, "C1").await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT debug_transcript IS NULL FROM queue_runs WHERE id=$1"
+        )
+        .bind(run)
+        .fetch_one(&mut *db)
+        .await?
+    );
+    drop(db);
+    assert_eq!(
+        call(&p.app, &admin, Method::GET, &path, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn channel_behavior_http_roundtrip_and_locks(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     let u1 = auth::test_headers(&p.app, "U1").await;

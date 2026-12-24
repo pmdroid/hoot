@@ -384,6 +384,8 @@ Ask `@Hoot which issues are open?` for a connected source in the selected channe
 
 ## 6. Read the logs
 
+To inspect a Slack exchange, set `HOOT_DEBUG_TRANSCRIPTS=true` on the workers and dashboard server and restart them. The default is `false`. Open the channel’s **Activity** tab and choose **View transcript** on a recorded reply. Hoot admins who belong to the channel can see the Slack question, posted answer, tool names, outcomes and error codes. Hoot stores tool metadata with the queue run and reuses its Slack text. Treat the messages as sensitive. Set the flag to `false` and restart to stop recording and hide existing transcripts.
+
 Hoot writes one line per event to standard output. systemd stores it in the journal. Under systemd, Hoot omits its own timestamp and colour codes, because journald adds a timestamp. The first line after a start shows the effective settings:
 
 ```text

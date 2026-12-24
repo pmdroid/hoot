@@ -2636,6 +2636,7 @@ function ArtifactsTab({
 }
 
 type ActivityRequest = {
+  transcript?: boolean;
   id: string;
   reference?: string;
   status?: string;
@@ -2647,6 +2648,57 @@ type ActivityRequest = {
   slack_link?: string;
 };
 
+type DebugTranscript = {
+  question: string;
+  answer: string;
+  tools: { tool: string; outcome: string; error?: string }[];
+  error?: string;
+};
+
+function Transcript({
+  csrf,
+  path,
+  onDenied,
+}: {
+  csrf: string;
+  path: string;
+  onDenied: () => void;
+}) {
+  const { data, loading, error } = useChannelResource<DebugTranscript>(csrf, path, null, onDenied);
+  if (loading) return <p role="status">Loading transcript…</p>;
+  if (!data || error) return <p role="alert">This transcript is unavailable.</p>;
+  return (
+    <section className="preview-scope stack debug-transcript" aria-label="Debug transcript">
+      <div className="tight">
+        <strong>Slack question</strong>
+        <p>{data.question}</p>
+      </div>
+      {data.tools.length > 0 && (
+        <div className="tight">
+          <strong>Tool calls</strong>
+          <ol>
+            {data.tools.map((call, index) => (
+              <li key={index}>
+                <code>{call.tool}</code> <span className="badge">{call.outcome}</span>
+                {call.error && <code> {call.error}</code>}
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+      {data.error && (
+        <p>
+          Run error · <code>{data.error}</code>
+        </p>
+      )}
+      <div className="tight">
+        <strong>Hoot reply</strong>
+        <p>{data.answer}</p>
+      </div>
+    </section>
+  );
+}
+
 function ActivityTab({
   csrf,
   channel,
@@ -2656,7 +2708,9 @@ function ActivityTab({
   channel: string;
   onDenied: () => void;
 }) {
+  const [opened, setOpened] = useState<string>();
   const resource = usePagedResource<{
+    admin?: boolean;
     groups?: Array<{ root: string; thread_link?: string; requests?: ActivityRequest[] }>;
     next_cursor?: string | null;
   }>(csrf, "channels/" + encodeURIComponent(channel) + "/activity", onDenied);
@@ -2680,8 +2734,9 @@ function ActivityTab({
   return (
     <section className="stack channel-stream-feed" aria-label="Activity">
       <p className="muted">
-        Safe summaries only. Private prompts, proposals, credentials and raw payloads are never
-        shown.
+        {resource.data?.admin && groups.some((group) => group.requests?.some((r) => r.transcript))
+          ? "Debug transcripts include Slack messages and tool outcomes. Open a run to inspect it."
+          : "Activity shows request summaries and links to Slack threads."}
       </p>
       {groups.length === 0 ? (
         <p>No retained activity for this channel.</p>
@@ -2703,6 +2758,31 @@ function ActivityTab({
                       ? `· ${request.duration_ms} ms`
                       : "· duration unavailable"}{" "}
                     {request.reference ? <code>{request.reference}</code> : null}
+                    {resource.data?.admin && request.transcript && (
+                      <div className="stack">
+                        <button
+                          className="button"
+                          type="button"
+                          aria-expanded={opened === request.id}
+                          onClick={() => setOpened(opened === request.id ? undefined : request.id)}
+                        >
+                          {opened === request.id ? "Hide transcript" : "View transcript"}
+                        </button>
+                        {opened === request.id && (
+                          <Transcript
+                            csrf={csrf}
+                            path={
+                              "channels/" +
+                              encodeURIComponent(channel) +
+                              "/activity/" +
+                              encodeURIComponent(request.id) +
+                              "/transcript"
+                            }
+                            onDenied={onDenied}
+                          />
+                        )}
+                      </div>
+                    )}
                   </li>
                 ))}
               </ul>
