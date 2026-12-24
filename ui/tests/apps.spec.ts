@@ -1801,3 +1801,116 @@ test("an admin can mark a tool without a server mark as a read", async ({ page, 
   await catalog.getByRole("button", { name: "Remove read marks" }).click();
   await expect(catalog.getByText("Your read marks")).not.toBeVisible();
 });
+
+test("GitHub Code groups its connection methods and uses the selected credentials", async ({
+  page,
+  api,
+}) => {
+  const method = (
+    id: string,
+    display_name: string,
+    auth: PluginEntry["auth"][number],
+  ): PluginEntry => ({
+    ...sample,
+    id,
+    display_name,
+    auth: [{ ...auth, id }],
+    sections: [],
+    sources: [],
+  });
+  const token = method("github_code", "GitHub Code", {
+    id: "github_code",
+    kind: "apiKey",
+    label: "Fine-grained GitHub token",
+    fields: [{ name: "api_key", label: "GitHub token", kind: "secret", max_bytes: 1024 }],
+  });
+  const installation = method("github_code_app", "GitHub Code · App installation", {
+    id: "github_code_app",
+    kind: "githubApp",
+    label: "GitHub App installation",
+    fields: [
+      { name: "issuer", label: "App ID", kind: "text", max_bytes: 20 },
+      { name: "installation", label: "Installation ID", kind: "text", max_bytes: 20 },
+      { name: "private_key", label: "Private key", kind: "file", accept: ".pem", max_bytes: 8192 },
+    ],
+  });
+  const oauth = method("github_code_oauth", "GitHub Code · Admin OAuth", github.auth[1]!);
+  oauth.actions = [{ id: "connect", label: "Authorize on GitHub" }];
+  const callback = "https://hoot.local/auth/plugins/github_code_oauth/callback";
+  api.apps.plugins.push(state(token), state(installation), {
+    ...state(oauth),
+    callback,
+    connected: false,
+  });
+
+  await page.goto("/?connections");
+  await expect(card(page, "GitHub Code")).toHaveCount(1);
+  await expect(page.getByRole("heading", { name: /GitHub Code ·/ })).toHaveCount(0);
+  await card(page, "GitHub Code").getByRole("button", { name: "Connect" }).click();
+  const drawer = page.getByRole("dialog", { name: "Manage GitHub Code" });
+  const picker = drawer.getByRole("combobox", { name: "Connection method" });
+  await expect(picker.locator("option")).toHaveText([
+    "Fine-grained GitHub token",
+    "GitHub App installation",
+    "Admin OAuth",
+  ]);
+
+  await drawer.getByLabel("GitHub token", { exact: true }).fill("unsaved-token");
+  await picker.selectOption(installation.id);
+  await expect(drawer.getByLabel("Installation ID")).toBeVisible();
+  await expect(drawer.getByLabel("GitHub token", { exact: true })).toHaveCount(0);
+  await picker.selectOption(oauth.id);
+  await expect(drawer.getByLabel("Client secret")).toBeVisible();
+  await expect(drawer.getByText("Callback URL · " + callback)).toBeVisible();
+  await picker.selectOption(token.id);
+  await expect(drawer.getByLabel("GitHub token", { exact: true })).toHaveValue("");
+
+  const installed = state(installation, {
+    revision: 1,
+    schema_revision: installation.revision,
+    auth: installation.id,
+    credentials: { [installation.id]: true },
+  });
+  const pem = Buffer.from("fixture key");
+  await picker.selectOption(installation.id);
+  await drawer.getByLabel("App ID").fill("123");
+  await drawer.getByLabel("Installation ID").fill("42");
+  await drawer.getByLabel("Private key").setInputFiles({
+    name: "app.pem",
+    mimeType: "application/x-pem-file",
+    buffer: pem,
+  });
+  api.expect({
+    path: "apps/setup/github_code_app/save",
+    body: {
+      revision: 0,
+      schema_revision: installation.revision,
+      auth: installation.id,
+      values: {},
+      credentials: {
+        action: "replace",
+        fields: { issuer: "123", installation: "42", private_key: pem.toString("base64") },
+      },
+    },
+    response: installed,
+    after: () => api.set(installed),
+  });
+  await drawer.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(page).toHaveURL(/\?app=github_code_app$/);
+  await expect(page.getByRole("heading", { name: "GitHub Code" })).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "Connection method" })).toHaveValue(
+    installation.id,
+  );
+
+  api.set({
+    ...state(oauth, { revision: 1, auth: oauth.id }),
+    connected: true,
+    callback,
+  });
+  await page.goto("/?app=github_code_oauth&connect=connected");
+  await expect(page.getByRole("heading", { name: "GitHub Code" })).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "Connection method" })).toHaveValue(oauth.id);
+  await expect(
+    page.getByText("GitHub Code connected. Repository access follows each channel's policy."),
+  ).toBeVisible();
+});

@@ -4,6 +4,13 @@ import { AppDetailsDialog } from "./AppDetailsDialog";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { RegistrationDetails } from "./RegistrationDetails";
 import { ApiError } from "./api";
+import { SelectRow } from "./controls";
+import {
+  GITHUB_CODE,
+  defaultGitHubCodeMethod,
+  githubCodeMethods,
+  isGitHubCodeMethod,
+} from "./githubCode";
 import { CredentialInput } from "./CredentialForms";
 import { OptionPicker } from "./OptionPicker";
 import { NotificationSetup } from "./NotificationSetup";
@@ -96,7 +103,8 @@ function status(connection?: Connection): [string, boolean] {
 /** The generated setup screen for one plugin, addressed as `/?app=<id>`. */
 export function AppSetup({ id, compact = false }: { id: string; compact?: boolean }) {
   const apps = useApps();
-  const { navigate } = useDashboard();
+  const { busy, navigate } = useDashboard();
+  const [method, setMethod] = useState<string>();
   if (apps.loading) return <p role="status">Loading app settings…</p>;
   if (apps.error)
     return (
@@ -112,7 +120,12 @@ export function AppSetup({ id, compact = false }: { id: string; compact?: boolea
         </div>
       </div>
     );
-  const state = apps.data!.plugins.find((p) => p.setup.id === id);
+  const plugins = apps.data!.plugins;
+  const methods = isGitHubCodeMethod(id) ? githubCodeMethods(plugins) : [];
+  const selected =
+    methods.find((choice) => choice.id === (method ?? (id === GITHUB_CODE ? undefined : id))) ??
+    defaultGitHubCodeMethod(methods);
+  const state = selected?.state ?? plugins.find((p) => p.setup.id === id);
   const entry = state?.setup;
   const problem = !state
     ? "not installed"
@@ -142,11 +155,38 @@ export function AppSetup({ id, compact = false }: { id: string; compact?: boolea
   const connection = connectionOf(state!);
   return (
     <div className="stack">
+      {selected && (
+        <section className="panel pad stack">
+          {!compact && (
+            <div className="row">
+              <PluginMark name="GitHub Code" icon={entry.icon} />
+              <h2>GitHub Code</h2>
+            </div>
+          )}
+          <SelectRow
+            label="Connection method"
+            value={selected.id}
+            onChange={setMethod}
+            disabled={busy}
+            options={methods.map(({ id, label, state }) => ({
+              value: id,
+              label: connectionOf(state) ? label + " · Connected" : label,
+              disabled: !state.active || !!unsupported(state.setup),
+            }))}
+          />
+        </section>
+      )}
       {entry.notification_setup && (
         <NotificationSetup plugin={entry.id} declaration={entry.notification_setup} />
       )}
       {(!entry.notification_setup || entry.auth.length > 0 || entry.sections.length > 0) && (
-        <SetupForm state={state!} entry={entry} connection={connection} compact={compact} />
+        <SetupForm
+          key={entry.id}
+          state={state!}
+          entry={entry}
+          connection={connection}
+          compact={compact || !!selected}
+        />
       )}
       {state?.mcp_tool_preview && connection && !connection.needs_review && (
         <McpToolCatalog
@@ -185,7 +225,7 @@ function SetupForm({
     () => entry.auth.find((a) => a.id === connection?.auth) ?? entry.auth[0],
   );
   const shared = state.connected !== undefined;
-  const repositoryProvider = ["github_code", "github_code_app", "github_code_oauth"].includes(entry.id);
+  const repositoryProvider = isGitHubCodeMethod(entry.id);
   const storedFields =
     auth?.kind === "apiKey" ||
     (auth?.kind === "githubApp" && auth.fields.some((field) => field.name === "installation"));
@@ -453,8 +493,9 @@ function SetupForm({
         navigate(
           ("app:" + entry.id) as `app:${string}`,
           repositoryProvider
-            ? entry.display_name + " disconnected."
-            : entry.display_name + " disconnected. Review activation before resuming channel access.",
+            ? auth?.label + " disconnected."
+            : entry.display_name +
+                " disconnected. Review activation before resuming channel access.",
           updated,
         );
     } catch (error) {
@@ -757,11 +798,11 @@ function SetupForm({
               ? "Connect"
               : repositoryProvider && auth?.kind === "oauth2"
                 ? connectAction?.label
-              : connection
-                ? "Save changes"
-                : auth && !storedFields && connectAction
-                  ? "Save and " + connectAction.label.toLowerCase()
-                  : (connectAction?.label ?? "Save")}
+                : connection
+                  ? "Save changes"
+                  : auth && !storedFields && connectAction
+                    ? "Save and " + connectAction.label.toLowerCase()
+                    : (connectAction?.label ?? "Save")}
           </button>
           <button type="button" className="button" disabled={busy} onClick={() => navigate("apps")}>
             Cancel

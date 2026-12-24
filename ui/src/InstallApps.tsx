@@ -2,6 +2,7 @@ import { AppDetailsDialog } from "./AppDetailsDialog";
 import { useEffect, useRef, useState } from "react";
 import { RegistrationDetails } from "./RegistrationDetails";
 import { appName, appSource, appState } from "./appPresentation";
+import { GITHUB_CODE, isGitHubCodeMethod } from "./githubCode";
 import { encode, safeLocation, type RegistrationReview } from "./setup";
 import { Badge, Notice, PluginMark, useDashboard } from "./shared";
 
@@ -684,11 +685,13 @@ export function InstallApps() {
   const [source, setSource] = useState("npm");
   const [query, setQuery] = useState("");
   const resolver = inventory?.sources?.find((item) => item.id === source);
-  const matches = inventory?.discovery?.filter((item) =>
-    [item.plugin, item.name, item.source, item.version, item.state]
-      .join(" ")
-      .toLowerCase()
-      .includes(query.trim().toLowerCase()),
+  const matches = inventory?.discovery?.filter(
+    (item) =>
+      (item.plugin === GITHUB_CODE || !isGitHubCodeMethod(item.plugin)) &&
+      [item.plugin, item.name, item.source, item.version, item.state]
+        .join(" ")
+        .toLowerCase()
+        .includes(query.trim().toLowerCase()),
   );
   const nameFor = (plugin: string) =>
     inventory?.discovery?.find((item) => item.plugin === plugin && item.name)?.name ??
