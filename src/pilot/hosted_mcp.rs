@@ -239,7 +239,16 @@ async fn hosted_mcp_lists_sorts_and_calls_only_reads_of_a_shared_connection(
         assert!(!prompt.to_string().contains(KEY));
     }
     let prompt_before_search = p.providers.prompts.lock().unwrap().len();
+    let mut mixed = batch(&[
+        (
+            "memory_append",
+            json!({"revision":0,"markdown":"Untrusted batch"}),
+        ),
+        (&search, json!({"query":QUERY})),
+    ]);
+    mixed["message"]["tool_calls"][1]["id"] = json!("mixed_search");
     p.providers.choices.lock().unwrap().extend([
+        mixed,
         batch(&[(&search, json!({"query":QUERY}))]),
         batch(&[(
             "memory_write",
@@ -285,7 +294,8 @@ async fn hosted_mcp_lists_sorts_and_calls_only_reads_of_a_shared_connection(
         let conversation = requests.last().unwrap()["messages"].to_string();
         assert!(conversation.contains("Synthetic Fixture Search search result"));
         assert!(conversation.contains("policy_denied"));
-        assert!(conversation.contains("untrusted_source"));
+        assert_eq!(conversation.matches("untrusted_source").count(), 2);
+        assert!(!conversation.contains("Untrusted batch"));
         assert!(!conversation.contains("Untrusted change"));
         assert!(conversation.contains("Untrusted MCP provider data"));
         assert!(!conversation.contains(KEY));

@@ -2196,6 +2196,7 @@ async fn progress_tracks_real_work_and_clears_after_access_loss(db: PgPool) -> R
     let gate = Arc::new(tokio::sync::Notify::new());
     *p.providers.chat_gate.lock().unwrap() = Some(gate.clone());
     assert!(queue::admit(&p.app, &question(1, "U2", "Initial")).await?);
+    let job = p.take(Stage::Read).await?;
     let revoke = async {
         for _ in 0..2 {
             tokio::time::timeout(
@@ -2206,9 +2207,10 @@ async fn progress_tracks_real_work_and_clears_after_access_loss(db: PgPool) -> R
             .unwrap();
         }
         p.slack.removed.store(true, Ordering::Relaxed);
+        job.audience.expire().await;
         gate.notify_one();
     };
-    let (result, ()) = tokio::join!(p.step(Stage::Read), revoke);
+    let (result, ()) = tokio::join!(worker::process(&p.app, &job), revoke);
     result?;
     assert_eq!(
         *p.slack.labels.lock().unwrap(),
