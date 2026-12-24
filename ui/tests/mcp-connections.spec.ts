@@ -937,7 +937,9 @@ test("a tool Hoot cannot use says so and has no setting", async ({ page }) => {
   log.unusable.push("lookup_page");
   const row = await saveForReview(page);
   const tools = row.getByRole("region", { name: "Tools", exact: true });
-  await expect(tools.getByText("Not supported by Hoot yet")).toBeVisible();
+  await expect(
+    tools.getByText("Unavailable · Hoot can’t validate this tool’s inputs"),
+  ).toBeVisible();
   await expect(tools.getByLabel("Use of lookup_page")).toHaveCount(0);
   await expect(tools.getByText("1 read · 0 write · 1 off")).toBeVisible();
   expect(log.errors).toEqual([]);

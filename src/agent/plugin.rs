@@ -12,6 +12,7 @@
 //! again at every call, replay and confirmation.
 mod imports;
 pub(super) mod native;
+mod native_input;
 pub(crate) use native::native_evidence;
 pub(super) mod remote;
 pub(crate) use remote::SEARCH as TOOL_SEARCH;
@@ -1544,13 +1545,15 @@ fn simplify(spec: &mut serde_json::Map<String, Value>, depth: usize, routing: bo
 
 /// Whether Hoot can offer a hosted tool with this input schema.
 pub(crate) fn native_tool_usable(schema: &Value) -> bool {
-    native_tool_schema(schema).is_some_and(|schema| schema::Shape::compile_native(&schema).is_ok())
+    native_input::NativeInput::compile(schema).is_some()
+}
+
+pub(crate) fn native_tool_portable(schema: &Value) -> bool {
+    native_input::NativeInput::portable(schema).is_some()
 }
 
 pub(crate) fn valid_native_tool_args(schema: &Value, args: &Value) -> bool {
-    native_tool_schema(schema)
-        .and_then(|schema| schema::Shape::compile_native(&schema).ok())
-        .is_some_and(|shape| shape.check(args))
+    native_input::NativeInput::compile(schema).is_some_and(|(_, input)| input.check(args))
 }
 
 mod schema {
