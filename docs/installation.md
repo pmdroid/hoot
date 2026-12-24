@@ -282,7 +282,7 @@ Hoot stores one encrypted `MEMORY.md` body per active channel and one private bo
 
 From **Memory**, choose a channel to view the Markdown. A channel you can access appears even when its document is empty. Authorized edits replace the body at its current revision. If a concurrent edit wins, reload and reconcile before saving. Keep requester-only results and secrets out of shared Markdown. DMs are never shown on the shared dashboard. A memory document is context, not permission to use a tool or take an action.
 
-The `memory_changes` table records who changed a channel document and how: a save in the dashboard, or a change Hoot drafted and the requester approved in Slack. Each row holds the Slack user, the kind of change, the size before and after and the time, never document text. Hoot keeps the 50 newest per document and shows them under **Recent changes** in **Memory**. DM documents are not recorded.
+The `memory_changes` table records who changed a channel document and how: a save in the dashboard, or a change someone asked Hoot for in Slack. Each row holds the Slack user, the kind of change, the size before and after and the time, never document text. Hoot keeps the 50 newest per document and shows them under **Recent changes** in **Memory**. DM documents are not recorded.
 
 ### Upgrading past the bundled GitHub, Sentry, Datadog and Linear plugins
 

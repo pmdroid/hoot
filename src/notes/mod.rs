@@ -1,6 +1,6 @@
 //! A host-scoped Markdown document, not a collection of entries.
+pub(crate) mod agent;
 pub(crate) mod dashboard;
-pub(crate) mod draft;
 pub(crate) mod links;
 mod personal;
 
@@ -71,13 +71,13 @@ const HISTORY: i64 = 50;
 pub(crate) enum Source {
     /// A member saved the document in the dashboard.
     Dashboard,
-    /// Hoot drafted the change and the requester approved its card in Slack.
-    ApprovedDraft,
+    /// Hoot saved the change for the person who asked in Slack.
+    Slack,
 }
 
 /// Who a change to a channel document is recorded for.
 pub(crate) struct Author<'a> {
-    /// The Slack user who saved or approved it.
+    /// The Slack user who saved it or asked Hoot to.
     pub(crate) actor: &'a str,
     pub(crate) source: Source,
     /// The change as the person saw it: replace, append or edit.
@@ -273,7 +273,7 @@ impl Scope {
         if let Some(author) = author {
             let source = match author.source {
                 Source::Dashboard => "dashboard",
-                Source::ApprovedDraft => "approved_draft",
+                Source::Slack => "slack",
             };
             sqlx::query(
                 "INSERT INTO memory_changes(team_id,generation,scope_key,revision,actor,source,kind,

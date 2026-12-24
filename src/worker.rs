@@ -547,6 +547,14 @@ async fn investigate_with_context(
             if claimed && !notes.memory_saved {
                 text = "I didn’t save anything. This applies only to this thread.".into();
             }
+            // Everyone in the thread sees a change to the shared document.
+            if notes.memory_saved {
+                text.push_str(if notes.memory_forgot {
+                    MEMORY_FORGOT
+                } else {
+                    MEMORY_SAVED
+                });
+            }
             if notes.setup {
                 text.push_str(&format!(
                     " Open <{}> to manage connections.",
@@ -625,6 +633,10 @@ async fn investigate_with_context(
         Err(Failure::Revoked) => anyhow::bail!("job authorization lost"),
     }
 }
+
+/// Written by Hoot under an answer, never by the model.
+pub(crate) const MEMORY_SAVED: &str = "\n\n✅ Saved in this channel’s MEMORY.md";
+pub(crate) const MEMORY_FORGOT: &str = "\n\n✅ Updated this channel’s MEMORY.md and cleared what I remember of the threads in this channel";
 
 // The reserved receipt is rendered from actual host activity, not model prose.
 // The completed Slack answer is stored as an encrypted history turn using the
@@ -1194,7 +1206,6 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                         crate::actions::Outcome::Succeeded { .. }
                         | crate::actions::Outcome::Started
                         | crate::actions::Outcome::Configured
-                        | crate::actions::Outcome::Remembered
                         | crate::actions::Outcome::BehaviorConfigured { .. } => {
                             let _ = crate::plan::done(app, job).await;
                         }

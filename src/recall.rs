@@ -49,6 +49,13 @@ pub(crate) fn pin(job: &Job, pin: (Uuid, i64)) {
     }
 }
 
+/// This run changed the document itself. The revision it read no longer counts.
+pub(crate) fn repin(job: &Job, pin: (Uuid, i64)) {
+    let mut used = job.recalled.lock().unwrap();
+    used.retain(|(scope, _)| *scope != pin.0);
+    used.push(pin);
+}
+
 pub(crate) async fn current_pin(app: &App, job: &Job) -> Option<(Uuid, i64)> {
     let (scope, document) = notes::job_document(app, job).await.ok()?;
     Some(scope.pin(document.revision))

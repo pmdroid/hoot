@@ -47,7 +47,7 @@ struct Entry {
     at: chrono::DateTime<chrono::Utc>,
     /// The Slack user who saved it in the dashboard or approved Hoot's draft.
     actor: String,
-    /// `dashboard` or `approved_draft`.
+    /// `dashboard` or `slack`.
     source: String,
     /// `replace`, `append` or `edit`.
     kind: String,

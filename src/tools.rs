@@ -250,11 +250,6 @@ args!(File {
     /// The complete text of the file.
     content: String
 });
-args!(Memory {
-    /// The MEMORY.md revision the drafted change was made from. The change
-    /// itself stays encrypted in the proposal target.
-    revision: i64
-});
 args!(Handoff {
     /// Short issue title, 1–180 UTF-8 bytes. Only LF is allowed among control characters.
     #[schemars(length(min = 1, max = 180), extend("x-maxUtf8Bytes" = 180))]
@@ -408,7 +403,6 @@ pub enum Action {
     File(File),
     /// A change the model drafted for this channel's MEMORY.md. Always a
     /// proposal: only the requester's approval saves it.
-    Memory(Memory),
     /// One picture from the workspace's image model. Never a proposal.
     Image(Picture),
     /// A manifest tool dispatched without a provider binding.
@@ -439,7 +433,6 @@ impl Action {
             | Self::Wait(_)
             | Self::React(_)
             | Self::File(_)
-            | Self::Memory(_)
             | Self::Image(_) => "local",
             Self::Plugin(_) => "plugin",
             Self::Native(_) => "native_mcp",
@@ -451,7 +444,7 @@ impl Action {
             || matches!(self, Self::Native(_) | Self::Handoff(_))
             || matches!(self,Self::Manage(m) if m.operation=="disconnect")
             || matches!(self, Self::Project(p) if p.change!=Change::Inspect)
-            || matches!(self, Self::Schedule(_) | Self::Memory(_))
+            || matches!(self, Self::Schedule(_))
             || matches!(self, Self::Behavior(m) if m.mode != "inspect")
     }
     pub fn valid(&self) -> bool {
@@ -479,7 +472,6 @@ impl Action {
             }
             // A bad name or size comes back as data with the reason.
             Self::File(_) => true,
-            Self::Memory(m) => (0..9_007_199_254_740_991).contains(&m.revision),
             Self::Image(picture) => picture.valid(),
             Self::Schedule(s) => text(&s.prompt, 500) && s.at.as_ref().is_none_or(|v| text(v, 48)),
             Self::Mockup(h) => h.problem().is_none(),

@@ -60,8 +60,7 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
         actual.sort();
         let edits = ["memory_write", "memory_append", "memory_edit"];
         assert!(edits.iter().all(|name| matrix.host.contains(*name)));
-        // A person's own run can draft a memory change. Only the requester's
-        // approval of the exact lines writes it.
+        // Only a person's own run can change the channel's memory.
         assert!(
             edits
                 .iter()

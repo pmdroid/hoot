@@ -47,7 +47,7 @@ const test = base.extend<{ api: Api }>({
           revision: 1,
           at: "2026-03-04T09:30:00Z",
           actor: "U7",
-          source: "approved_draft",
+          source: "slack",
           kind: "append",
           bytes_before: 0,
           bytes_after: 246,
@@ -234,7 +234,7 @@ test("recent changes name who saved each one and how, without document text", as
   await page.goto("/?memory");
   const changes = page.getByRole("region", { name: "Recent changes" });
   await expect(changes.getByRole("listitem")).toHaveText([
-    /Drafted by Hoot, approved in Slack by U7.*Added to · 0 → 246 bytes/,
+    /Saved by Hoot, asked in Slack by U7.*Added to · 0 → 246 bytes/,
   ]);
   await expect(changes).not.toContainText("Checkout");
   const document = documentOf(page);
@@ -243,7 +243,7 @@ test("recent changes name who saved each one and how, without document text", as
   await document.getByRole("button", { name: "Save" }).click();
   await expect(changes.getByRole("listitem")).toHaveText([
     /Saved in the dashboard by U1.*Replaced · 246 → 17 bytes/,
-    /approved in Slack by U7/,
+    /asked in Slack by U7/,
   ]);
   expect(api.writes).toEqual([{ markdown: "Use the new rota.", revision: 1 }]);
   await page.getByRole("combobox", { name: "Channel" }).selectOption("C2");
