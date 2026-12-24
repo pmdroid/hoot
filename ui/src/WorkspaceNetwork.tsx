@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiError, client } from "./api";
+import { NetworkDomain } from "./NetworkDomain";
 
 type Mode = "all" | "selected";
 type Preview = {
@@ -38,9 +39,7 @@ export function WorkspaceNetwork({
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), []);
   const choices = [...new Set([...available, ...selection])].sort();
-  const invalid =
-    mode === "selected" &&
-    (selection.length === 0 || selection.some((x) => !available.includes(x)));
+  const invalid = mode === "selected" && selection.length === 0;
   const proposed = (mode === "all" ? [] : [...selection]).sort();
   const dirty =
     mode !== modeFor(saved.origins) || proposed.join("\n") !== [...saved.origins].sort().join("\n");
@@ -118,6 +117,17 @@ export function WorkspaceNetwork({
           />
           Only selected destinations
         </label>
+        {mode === "selected" && (
+          <NetworkDomain
+            selected={selection}
+            disabled={busy || !!review}
+            onAdd={(origin) => {
+              setSelection([...selection, origin]);
+              setNotice(undefined);
+              setError(undefined);
+            }}
+          />
+        )}
         {choices.length ? (
           <ul className="plain stack" aria-label="Approved app destinations">
             {choices.map((origin) => (
@@ -126,9 +136,7 @@ export function WorkspaceNetwork({
                   <input
                     type="checkbox"
                     disabled={mode === "all"}
-                    checked={
-                      mode === "all" ? available.includes(origin) : selection.includes(origin)
-                    }
+                    checked={mode === "all" || selection.includes(origin)}
                     onChange={(event) =>
                       setSelection(
                         event.target.checked
@@ -138,7 +146,6 @@ export function WorkspaceNetwork({
                     }
                   />
                   {destination(origin)}
-                  {!available.includes(origin) && " (no longer available)"}
                 </label>
               </li>
             ))}
@@ -156,6 +163,9 @@ export function WorkspaceNetwork({
       {review ? (
         <div className="stack preview-scope" aria-label="Workspace network preview">
           <strong>Review workspace changes</strong>
+          {review.change.origins.length > 0 && (
+            <p>Allow only {review.change.origins.map(destination).join(", ")}</p>
+          )}
           {review.result.added_origins?.length ? (
             <p>Now allowed: {review.result.added_origins.map(destination).join(", ")}</p>
           ) : null}

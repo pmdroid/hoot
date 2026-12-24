@@ -21,16 +21,21 @@ const test = base.extend<{
   mode: Mode;
   writes: unknown[];
   initiallyBlockNetwork: boolean;
+  unrestrictedWorkspace: boolean;
   nativeMode: NativeMode;
 }>({
   mode: "member",
   initiallyBlockNetwork: [false, { option: true }],
+  unrestrictedWorkspace: [false, { option: true }],
   nativeMode: ["off", { option: true }],
   writes: async ({ browserName }, use) => {
     void browserName;
     await use([]);
   },
-  page: async ({ page, baseURL, mode, writes, initiallyBlockNetwork, nativeMode }, use) => {
+  page: async (
+    { page, baseURL, mode, writes, initiallyBlockNetwork, unrestrictedWorkspace, nativeMode },
+    use,
+  ) => {
     const origin = new URL(baseURL!).origin;
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
@@ -190,7 +195,10 @@ const test = base.extend<{
         writes.push(preview ? { networkPreview: body } : { network: body });
         if (body.revision !== networkRevision || body.workspace_revision !== workspaceRevision)
           return route.fulfill({ status: 409, json: { error: "Rules changed." } });
-        if (body.origins.some((origin) => !approvedOrigins.includes(origin)))
+        if (
+          !unrestrictedWorkspace &&
+          body.origins.some((origin) => !approvedOrigins.includes(origin))
+        )
           return route.fulfill({ status: 400, json: { error: "Workspace destination denied." } });
         if (!preview) {
           networkRevision += 1;
@@ -452,9 +460,9 @@ const test = base.extend<{
             policy: {
               ownership: "approved_plugins",
               workspace: {
-                restricted: true,
+                restricted: !unrestrictedWorkspace,
                 revision: workspaceRevision,
-                origins: approvedOrigins,
+                origins: unrestrictedWorkspace ? [] : approvedOrigins,
               },
               channel: {
                 mode: networkMode,
@@ -945,6 +953,32 @@ test("a member sees grant readouts without an editor", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Channel grants" })).toHaveCount(0);
 });
 
+test.describe("unrestricted workspace", () => {
+  test.use({ unrestrictedWorkspace: true });
+  test("channel network accepts an exact domain before an app is configured", async ({
+    page,
+    writes,
+  }) => {
+    await page.goto("/?channel=C123&tab=access&test-mode=admin");
+    const rules = page.getByRole("region", { name: "Network policy" });
+    await rules.getByRole("radio", { name: /Only selected destinations/ }).check();
+    await rules.getByLabel("HTTPS domain").fill("New.example.com");
+    await rules.getByRole("button", { name: "Add domain" }).click();
+    await rules.getByRole("button", { name: "Review changes" }).click();
+    await expect(rules.getByText("Allow only new.example.com")).toBeVisible();
+    await rules.getByRole("button", { name: "Save network rules" }).click();
+    await expect(page.getByText("Channel network rules saved.")).toBeVisible();
+    expect(writes).toContainEqual({
+      network: {
+        revision: 1,
+        workspace_revision: 7,
+        mode: "allowlist",
+        origins: ["https://new.example.com"],
+      },
+    });
+  });
+});
+
 test("channel network rules can be added, removed, reviewed and saved", async ({
   page,
   writes,
@@ -964,6 +998,10 @@ test("channel network rules can be added, removed, reviewed and saved", async ({
   await expect(preview).toBeDisabled();
   const picker = rules.getByRole("region", { name: "Choose channel destinations" });
   await expect(picker.getByRole("button", { name: /metrics.example.com/ })).toHaveCount(0);
+  await picker.getByLabel("HTTPS domain").fill("metrics.example.com");
+  await picker.getByRole("button", { name: "Add domain" }).click();
+  await expect(picker.getByRole("alert")).toContainText("workspace network settings first");
+  await expect(preview).toBeDisabled();
   await picker.getByLabel("Filter destinations").fill("linear");
   await expect(picker.getByRole("button", { name: "Add api.github.com" })).toHaveCount(0);
   await picker.getByRole("button", { name: "Add api.linear.app" }).click();
