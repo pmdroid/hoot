@@ -482,7 +482,7 @@ impl Action {
             Self::RepoClone(_)
             | Self::RepoSearch(_)
             | Self::RepoFindFiles(_)
-            | Self::RepoFile(_) => "github_cache",
+            | Self::RepoFile(_) => "repository_cache",
         }
     }
     pub fn preview(&self) -> bool {
@@ -531,28 +531,28 @@ impl Action {
             Self::Native(w) => w.valid(),
             Self::Handoff(h) => h.valid(),
             Self::RepoClone(a) => {
-                crate::github_cache::valid_target(&a.repository, a.provider.as_deref())
+                crate::repositories::valid_target(&a.repository, a.provider.as_deref())
             }
             Self::RepoSearch(s) => {
-                crate::github_cache::valid_target(&s.repository, s.provider.as_deref())
+                crate::repositories::valid_target(&s.repository, s.provider.as_deref())
                     && !s.pattern.trim().is_empty()
                     && s.pattern.len() <= 160
                     && !s.pattern.chars().any(char::is_control)
-                    && crate::github_cache::valid_filter(
+                    && crate::repositories::valid_filter(
                         s.path_prefix.as_deref(),
                         s.glob.as_deref(),
                     )
             }
             Self::RepoFindFiles(f) => {
-                crate::github_cache::valid_target(&f.repository, f.provider.as_deref())
-                    && crate::github_cache::valid_filter(f.path.as_deref(), f.glob.as_deref())
+                crate::repositories::valid_target(&f.repository, f.provider.as_deref())
+                    && crate::repositories::valid_filter(f.path.as_deref(), f.glob.as_deref())
                     && f.after_path
                         .as_deref()
-                        .is_none_or(crate::github_cache::valid_path)
+                        .is_none_or(crate::repositories::valid_path)
             }
             Self::RepoFile(f) => {
-                crate::github_cache::valid_target(&f.repository, f.provider.as_deref())
-                    && crate::github_cache::valid_path(&f.path)
+                crate::repositories::valid_target(&f.repository, f.provider.as_deref())
+                    && crate::repositories::valid_path(&f.path)
                     && (1..=131072).contains(&f.start_line)
                     && f.end_line
                         .is_none_or(|end| (f.start_line..=131072).contains(&end))

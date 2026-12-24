@@ -1019,9 +1019,7 @@ async fn network_restrictions_channel_modes_preview_save_and_restart(db: PgPool)
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn github_cache_repository_is_admin_managed_and_live_on_each_replica(
-    db: PgPool,
-) -> Result<()> {
+async fn repository_policy_is_admin_managed_and_live_on_each_replica(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     let admin = auth::test_headers(&p.app, "U1").await;
     let member = auth::test_headers(&p.app, "U2").await;
@@ -1032,7 +1030,7 @@ async fn github_cache_repository_is_admin_managed_and_live_on_each_replica(
     let revision = initial["github_cache"]["revision"].as_i64().unwrap();
     let replica = App::new(p.app.db.clone(), fixtures::config())?;
     let mut job = fixtures::job("100.000001");
-    let unrestricted = crate::channels::github_cache::offered(&replica, &job)
+    let unrestricted = crate::channels::repositories::offered(&replica, &job)
         .await
         .unwrap();
     assert!(unrestricted.assignment("owner/any-repo").is_some());
@@ -1055,7 +1053,7 @@ async fn github_cache_repository_is_admin_managed_and_live_on_each_replica(
         json!(["owner/private", "owner/public"])
     );
 
-    let offered = crate::channels::github_cache::offered(&replica, &job)
+    let offered = crate::channels::repositories::offered(&replica, &job)
         .await
         .unwrap();
     let private = offered.assignment("Owner/Private").unwrap();
@@ -1069,14 +1067,14 @@ async fn github_cache_repository_is_admin_managed_and_live_on_each_replica(
     assert!(offered.assignment("../unlisted").is_none());
     job.scheduled = true;
     assert!(
-        crate::channels::github_cache::offered(&replica, &job)
+        crate::channels::repositories::offered(&replica, &job)
             .await
             .is_none()
     );
     job.scheduled = false;
     job.channel = "C2".into();
     assert!(
-        crate::channels::github_cache::offered(&replica, &job)
+        crate::channels::repositories::offered(&replica, &job)
             .await
             .is_none()
     );
@@ -1095,7 +1093,7 @@ async fn github_cache_repository_is_admin_managed_and_live_on_each_replica(
     assert_eq!(status, StatusCode::OK, "{removed}");
     assert_eq!(removed["repositories"], json!([]));
     assert!(
-        crate::channels::github_cache::offered(&replica, &job)
+        crate::channels::repositories::offered(&replica, &job)
             .await
             .is_none()
     );
@@ -1111,7 +1109,7 @@ async fn github_cache_repository_is_admin_managed_and_live_on_each_replica(
     assert_eq!(status, StatusCode::OK, "{restored}");
     assert_eq!(restored["repositories"], Value::Null);
     assert!(
-        crate::channels::github_cache::offered(&replica, &job)
+        crate::channels::repositories::offered(&replica, &job)
             .await
             .unwrap()
             .assignment("owner/unlisted")
@@ -1199,7 +1197,7 @@ async fn github_code_setup_enables_repository_tools_and_disconnect_revokes_them(
 
     let job = fixtures::job("100.000001");
     assert!(
-        crate::github_cache::connections(&p.app, &job)
+        crate::repositories::connections(&p.app, &job)
             .await
             .is_none()
     );
@@ -1226,7 +1224,7 @@ async fn github_code_setup_enables_repository_tools_and_disconnect_revokes_them(
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert!(!saved.to_string().contains("fixture_repository_token"));
     assert!(
-        crate::github_cache::connections(&p.app, &job)
+        crate::repositories::connections(&p.app, &job)
             .await
             .is_some()
     );
@@ -1265,7 +1263,7 @@ async fn github_code_setup_enables_repository_tools_and_disconnect_revokes_them(
     .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert!(
-        crate::github_cache::connections(&p.app, &job)
+        crate::repositories::connections(&p.app, &job)
             .await
             .is_none()
     );

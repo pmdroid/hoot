@@ -5,8 +5,6 @@ use url::Url;
 
 use super::Assignment;
 
-const GITHUB: &str = "github_code";
-
 #[derive(Clone)]
 pub(super) struct Provider {
     pub(super) id: String,
@@ -18,24 +16,26 @@ pub(super) struct Provider {
 
 #[derive(Clone)]
 pub(crate) struct Connections {
-    pub(super) setting: channels::github_cache::Setting,
+    pub(super) setting: channels::repositories::Setting,
     providers: Vec<Provider>,
 }
 
 pub(crate) async fn connections(app: &App, job: &Job) -> Option<Connections> {
-    let setting = channels::github_cache::offered(app, job).await?;
+    let setting = channels::repositories::offered(app, job).await?;
     let mut providers = Vec::new();
-    if let Ok(github) = broker::Registry::bundled().get(GITHUB)
-        && let Some(source) = &github.repository
-        && let Ok(Some(stamp)) = stamp(app, GITHUB, broker::SHARED).await
-    {
-        providers.push(Provider {
-            id: GITHUB.into(),
-            connection: broker::SHARED.into(),
-            stamp,
-            source: source.clone(),
-            installed: None,
-        });
+    let bundled = broker::Registry::bundled();
+    for declaration in bundled.declarations() {
+        if let Some(source) = &declaration.repository
+            && let Ok(Some(stamp)) = stamp(app, &declaration.plugin, broker::SHARED).await
+        {
+            providers.push(Provider {
+                id: declaration.plugin.clone(),
+                connection: broker::SHARED.into(),
+                stamp,
+                source: source.clone(),
+                installed: None,
+            });
+        }
     }
     if !job.pinned_grants().is_empty()
         && let Ok(snapshot) = registry::load(app, Some(job)).await
@@ -172,7 +172,7 @@ impl broker::Guard for Guard {
         worker::authorized(app, job, &[Operation::ModelInput])
             .await
             .map_err(|_| super::Unavailable::Scope)?;
-        let live = channels::github_cache::offered(app, job)
+        let live = channels::repositories::offered(app, job)
             .await
             .and_then(|setting| setting.assignment(&self.assignment.name));
         let credential = stamp(app, &provider.id, &provider.connection).await?;

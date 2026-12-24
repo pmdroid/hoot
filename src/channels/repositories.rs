@@ -1,5 +1,5 @@
 use super::*;
-use crate::github_cache::{Assignment, valid_repository};
+use crate::repositories::{Assignment, valid_repository};
 use serde::Serialize;
 
 #[derive(Clone, Serialize, sqlx::FromRow)]
@@ -67,10 +67,10 @@ enum Mode {
 
 fn selected(repositories: Vec<String>) -> Result<Vec<String>, ApiError> {
     if repositories.is_empty() || repositories.len() > 32 {
-        return Err(ApiError::bad("Enter between 1 and 32 GitHub repositories."));
+        return Err(ApiError::bad("Enter between 1 and 32 repositories."));
     }
     if repositories.iter().any(|repo| !valid_repository(repo)) {
-        return Err(ApiError::bad("Enter each GitHub repository as owner/repo."));
+        return Err(ApiError::bad("Enter each repository as owner/repo."));
     }
     let mut names: Vec<_> = repositories
         .iter()
@@ -91,11 +91,10 @@ pub(super) async fn save(
     if !admin {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "Only a Hoot admin can manage GitHub repository access.",
+            "Only a Hoot admin can manage repository access.",
         ));
     }
-    let Json(change) =
-        body.map_err(|_| ApiError::bad("Invalid GitHub repository access settings."))?;
+    let Json(change) = body.map_err(|_| ApiError::bad("Invalid repository access settings."))?;
     let repositories = match change.mode {
         Mode::Any if change.repositories.is_empty() => None,
         Mode::Off if change.repositories.is_empty() => Some(Vec::new()),

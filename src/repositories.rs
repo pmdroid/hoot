@@ -268,7 +268,7 @@ pub(crate) async fn run(
     let Some(provider) = connections.provider(provider.as_deref()) else {
         return Unavailable::Source.result();
     };
-    let entry = match app.github_cache.entry(&provider.cache_key(&repo.name)) {
+    let entry = match app.repository_cache.entry(&provider.cache_key(&repo.name)) {
         Ok(entry) => entry,
         Err(reason) => return reason.result(),
     };

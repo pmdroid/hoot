@@ -2070,7 +2070,7 @@ async fn installed_repository_provider_needs_a_channel_repository_grant(db: PgPo
 
     assert!(queue::admit(&p.app, &question(1, "U1", "Find the repository README")).await?);
     let job = queue::claim(&p.app).await?.unwrap();
-    let connections = crate::github_cache::connections(&p.app, &job)
+    let connections = crate::repositories::connections(&p.app, &job)
         .await
         .unwrap();
     assert!(connections.description().contains("queue"));
@@ -2081,7 +2081,7 @@ async fn installed_repository_provider_needs_a_channel_repository_grant(db: PgPo
     }
     room.grants = Some(sqlx::types::Json(original_grants));
     assert!(
-        crate::github_cache::connections(&p.app, &room)
+        crate::repositories::connections(&p.app, &room)
             .await
             .is_none()
     );

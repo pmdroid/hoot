@@ -1,10 +1,10 @@
 //! Membership-scoped Slack channel directory, versioned behavior service,
 //! effective access read model and read-only channel tabs.
-pub(crate) mod github_cache;
 pub(crate) mod images;
 pub(crate) mod mockups;
 mod queue;
 pub(crate) mod quick_checks;
+pub(crate) mod repositories;
 mod request_limits;
 use crate::{ApiError, App, Job, audit, auth};
 use axum::{
@@ -50,7 +50,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/channels/{id}/participation", post(update_behavior))
         .route("/api/channels/{id}/locks", post(update_behavior))
         .route("/api/channels/{id}/access", get(access))
-        .route("/api/channels/{id}/github-cache", post(github_cache::save))
+        .route("/api/channels/{id}/github-cache", post(repositories::save))
         .route("/api/channels/{id}/quick-checks", post(quick_checks::save))
         .route("/api/channels/{id}/mockups", post(mockups::save))
         .route("/api/channels/{id}/image-generation", post(images::save))
@@ -1199,7 +1199,7 @@ async fn access(
     links.dedup_by(|a, b| {
         a["responsible_plugin"] == b["responsible_plugin"] && a["template"] == b["template"]
     });
-    let github_cache = github_cache::state(&app, &id).await?;
+    let repository_cache = repositories::state(&app, &id).await?;
     let quick_checks = quick_checks::state(&app, &id).await?;
     let mockups = mockups::state(&app, &id).await?;
     let image_generation = images::state(&app, &id).await?;
@@ -1207,7 +1207,7 @@ async fn access(
         "channel": id,
         "behavior_revision": channel.behavior_revision,
         "access_revision": channel.scope_revision,
-        "github_cache": github_cache,
+        "github_cache": repository_cache,
         "quick_checks": quick_checks,
         "mockups": mockups,
         "image_generation": image_generation,

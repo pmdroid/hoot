@@ -62,7 +62,7 @@ impl Source {
 
     fn url(&self, repository: &str, revision: Option<&str>) -> Result<Url> {
         ensure!(
-            crate::github_cache::valid_repository(repository),
+            crate::repositories::valid_repository(repository),
             "invalid repository"
         );
         let (owner, repo) = repository.split_once('/').context("invalid repository")?;

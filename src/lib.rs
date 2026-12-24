@@ -13,7 +13,6 @@ mod channels;
 pub mod config;
 pub(crate) mod diag;
 mod egress;
-mod github_cache;
 mod images;
 pub mod init;
 pub mod keyring;
@@ -22,6 +21,7 @@ mod mcp_skill_store;
 mod notes;
 mod plan;
 mod plugins;
+mod repositories;
 #[doc(hidden)]
 pub use plugins::plugin_worker;
 pub use plugins::{Isolation, isolation as plugin_isolation};
@@ -66,7 +66,7 @@ pub struct App {
     pub http: reqwest::Client,
     /// For destinations chosen by a plugin or an admin. Reaches only public addresses.
     pub(crate) egress: egress::Client,
-    pub(crate) github_cache: Arc<github_cache::Cache>,
+    pub(crate) repository_cache: Arc<repositories::Cache>,
     #[cfg(test)]
     pub(crate) broker_endpoint: Option<String>,
     pub slack: Arc<dyn Slack>,
@@ -114,7 +114,7 @@ impl App {
             config,
             http,
             egress: egress::Client::new()?,
-            github_cache: Arc::default(),
+            repository_cache: Arc::default(),
             #[cfg(test)]
             broker_endpoint: None,
             policy: Arc::new(TeamPolicy),
