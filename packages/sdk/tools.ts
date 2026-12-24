@@ -420,6 +420,12 @@ function canonical(value: unknown): unknown {
   return value;
 }
 
+export function defineRepositoryTools<const Operation extends string>(
+  options: Omit<ProviderOptions<Operation>, "tools">,
+): ProviderTools & { readonly skills: readonly [] } {
+  return Object.freeze({ ...defineTools({ ...options, tools: [] }), skills: [] as const });
+}
+
 /**
  * The versioned, deterministic tool manifest. It holds names, prose, schemas
  * and bindings only. Credentials, runtime data and functions are never copied.

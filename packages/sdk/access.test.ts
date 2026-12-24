@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { accessManifest, credential, defineAccess, DESTINATION_ORIGIN, http } from "./access";
 import { defineHttpPlugin } from "./index";
+import { defineRepositoryTools, toolManifest } from "./tools";
 import fixtures, { keys, oauth, signed } from "./fixtures/http/access";
 import planner from "./fixtures/http/index";
 
@@ -626,4 +627,20 @@ test("repository providers pin their revision and archive routes", () => {
       repository: { ...repository, redirectOrigin: "https://unapproved.example" },
     }),
   ).toThrow();
+});
+
+test("repository-only providers can declare setup operations without agent tools", () => {
+  const plugin = defineHttpPlugin("forge", {
+    setup_validate: { project: () => ({ connected: true }) },
+  });
+  const provider = defineRepositoryTools({
+    plugin,
+    displayName: "Forge",
+    description: "Read repository snapshots.",
+  });
+  expect(provider.skills).toEqual([]);
+  expect(JSON.parse(toolManifest([provider])).providers[0]).toMatchObject({
+    operations: ["setup_validate"],
+    tools: [],
+  });
 });
