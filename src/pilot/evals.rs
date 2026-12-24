@@ -416,7 +416,10 @@ async fn memory_lifecycle(
         .fetch_one(&p.app.db)
         .await
     };
-    ensure!(old_turns().await? > 0, "old recall thread was not persisted");
+    ensure!(
+        old_turns().await? > 0,
+        "old recall thread was not persisted"
+    );
     ask(
         p,
         live,
@@ -432,7 +435,10 @@ async fn memory_lifecycle(
         !doc.contains(&before) && !doc.contains(&after),
         "forget did not persist"
     );
-    ensure!(old_turns().await? == 0, "old Hoot thread recall was not erased");
+    ensure!(
+        old_turns().await? == 0,
+        "old Hoot thread recall was not erased"
+    );
     let before_forget_recall = live.prompts.lock().unwrap().len();
     let answer = ask(
         p,
