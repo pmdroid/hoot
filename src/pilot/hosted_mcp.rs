@@ -1101,8 +1101,13 @@ async fn hosted_mcp_channel_shares_several_independent_connections(db: PgPool) -
     let last = p.providers.prompts.lock().unwrap().last().unwrap()["messages"].to_string();
     assert!(last.contains("Executed after approval") && last.contains("titled Synthetic"));
     assert!(
-        p.slack.updates.lock().unwrap().last().unwrap()["blocks"]
-            .to_string()
+        p.slack
+            .sent
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .3
             .contains("The record exists now.")
     );
     assert_eq!(

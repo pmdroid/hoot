@@ -1066,9 +1066,12 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     {
         let edits = p.slack.updates.lock().unwrap();
         assert!(
-            edits
+            p.slack
+                .sent
+                .lock()
+                .unwrap()
                 .iter()
-                .any(|e| e.to_string().contains("authorized step finished")),
+                .any(|s| s.3.contains("authorized step finished")),
             "missing Rig continuation"
         );
         assert_eq!(

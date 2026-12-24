@@ -733,7 +733,7 @@ async fn continue_after(
             notice.extend(original.chars().take(500));
         }
         // Reuse the encrypted private receipt and its delivery-time checks.
-        if crate::agent::pause::store_reply(app, j, &notice)
+        if crate::agent::pause::store_reply(app, j, &notice, false)
             .await
             .is_err()
         {

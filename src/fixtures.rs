@@ -62,6 +62,10 @@ pub struct FakeSlack {
     pub roots: Mutex<std::collections::HashMap<String, Value>>,
     pub thread_page: Mutex<Option<Value>>,
     pub thread_reads: AtomicUsize,
+    /// The same two, only for the next edit of a card.
+    pub edit_limit: AtomicBool,
+    pub edit_lost: AtomicBool,
+    pub refuse_post: AtomicBool,
     /// The visible lines of waiting threads, posted and changed.
     pub waiting: Mutex<Vec<String>>,
     pub paws_notices: Mutex<Vec<(String, String)>>,
@@ -405,9 +409,13 @@ impl Slack for FakeSlack {
     }
     async fn update(&self, body: &Value) -> EditDelivery {
         self.updates.lock().unwrap().push(body.clone());
-        if self.rate_limit.swap(false, Ordering::Relaxed) {
+        if self.rate_limit.swap(false, Ordering::Relaxed)
+            || self.edit_limit.swap(false, Ordering::Relaxed)
+        {
             EditDelivery::RetryAfter(90)
-        } else if self.lost.swap(false, Ordering::Relaxed) {
+        } else if self.lost.swap(false, Ordering::Relaxed)
+            || self.edit_lost.swap(false, Ordering::Relaxed)
+        {
             EditDelivery::Uncertain
         } else {
             EditDelivery::Applied(body["ts"].as_str().unwrap().into())
@@ -416,6 +424,9 @@ impl Slack for FakeSlack {
     async fn post(&self, j: &Job, text: &str) -> Delivery {
         if self.rate_limit.swap(false, Ordering::Relaxed) {
             return Delivery::Retry;
+        }
+        if self.refuse_post.swap(false, Ordering::Relaxed) {
+            return Delivery::Rejected;
         }
         let text = j
             .slack_parts

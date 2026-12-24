@@ -9,6 +9,78 @@ fn verification_error(error: anyhow::Error, reason: &'static str) -> EditDeliver
     }
 }
 
+enum Posted {
+    Yes,
+    Later(u32),
+    /// It is private, or Slack refused it. The private card carries it.
+    No,
+}
+
+async fn reply_state(app: &App, job: &Job, from: &str, to: Option<&str>) -> Result<bool> {
+    let changed = sqlx::query(
+        "UPDATE queue_runs SET reply_state=$4 WHERE id=$1 AND token=$2 AND stage='send'
+           AND reply_state=$3 AND lease_until>clock_timestamp()",
+    )
+    .bind(job.id)
+    .bind(job.token)
+    .bind(from)
+    .bind(to)
+    .execute(&app.db)
+    .await?;
+    Ok(changed.rows_affected() == 1)
+}
+
+/// Post the answer after an approval in the thread, like any other answer.
+/// It is marked as posted first, so an unclear outcome never posts it twice.
+async fn publish(app: &App, job: &Job, text: &str) -> Result<Posted> {
+    if !reply_state(app, job, "public", Some("posted")).await? {
+        let posted: Option<bool> =
+            sqlx::query_scalar("SELECT reply_state='posted' FROM queue_runs WHERE id=$1")
+                .bind(job.id)
+                .fetch_one(&app.db)
+                .await?;
+        return Ok(if posted == Some(true) {
+            Posted::Yes
+        } else {
+            Posted::No
+        });
+    }
+    let mut answer = job.clone();
+    answer.proposal = None;
+    let parts = crate::slack::multipart(job, text, &app.config.public_url);
+    let count = parts.as_ref().map_or(1, Vec::len);
+    for n in 0..count {
+        if n > 0 {
+            // Slack takes about one message a second for a channel.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        answer.slack_parts = parts.as_ref().map(|parts| parts[n..].to_vec().into());
+        match app.slack.post(&answer, text).await {
+            crate::Delivery::Sent(_) => (),
+            crate::Delivery::Retry if n == 0 => {
+                reply_state(app, job, "posted", Some("public")).await?;
+                return Ok(Posted::Later(5));
+            }
+            crate::Delivery::Rejected if n == 0 => {
+                reply_state(app, job, "posted", None).await?;
+                return Ok(Posted::No);
+            }
+            _ => {
+                tracing::warn!(
+                    event = "slack.reply",
+                    outcome = "uncertain",
+                    run_id = %job.id,
+                    part = n + 1,
+                    parts = count,
+                    "answer after an approval not fully confirmed"
+                );
+                break;
+            }
+        }
+    }
+    Ok(Posted::Yes)
+}
+
 /// Version one is only dispatched inline by the consuming read lease. Never
 /// retry progress: a terminal outcome supersedes it, even after a timeout.
 pub(crate) async fn update(app: &App, job: &Job) -> Result<EditDelivery> {
@@ -86,7 +158,15 @@ pub(crate) async fn update(app: &App, job: &Job) -> Result<EditDelivery> {
                 crate::visuals::open_unlabelled(&app.config, job.id, "approved_reply", &sealed)
             && let Ok(text) = String::from_utf8(raw)
         {
-            crate::slack::append_result(&mut body, &text, job);
+            match publish(app, job, &text).await? {
+                Posted::Yes => (),
+                Posted::Later(delay) if job.attempts < MAX_ATTEMPTS => {
+                    return Ok(RetryAfter(delay));
+                }
+                Posted::Later(_) | Posted::No => {
+                    crate::slack::append_result(&mut body, &text, job);
+                }
+            }
         }
         body["user"] = serde_json::json!(job.actor);
         body["thread_ts"] = serde_json::json!(job.root);

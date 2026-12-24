@@ -67,6 +67,56 @@ async fn approve(p: &Pilot, n: u32, id: Uuid) -> Result<Job> {
     p.take(Stage::Read).await
 }
 
+/// The last message everyone in the thread can read.
+fn posted(p: &Pilot) -> String {
+    p.slack.sent.lock().unwrap().last().unwrap().3.clone()
+}
+
+/// Slack can be busy, refuse the answer or leave its fate open.
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn the_answer_after_an_approval_is_never_posted_twice(db: PgPool) -> Result<()> {
+    let (p, log) = writer(db).await?;
+    let slack = &p.slack;
+    for (n, trouble, answers) in [
+        (1, &slack.rate_limit, 1),
+        (3, &slack.refuse_post, 0),
+        (5, &slack.lost, 1),
+    ] {
+        let id = proposal(&p, n).await?;
+        let read = approve(&p, n + 1, id).await?;
+        let answer = format!("Answer {n}");
+        p.providers
+            .choices
+            .lock()
+            .unwrap()
+            .push_back(smart_reply(&answer));
+        worker::process(&p.app, &read).await?;
+        trouble.store(true, Ordering::Relaxed);
+        p.step(Stage::Send).await?;
+        if n == 1 {
+            assert!(queue::claim(&p.app).await?.is_none());
+            sqlx::query("UPDATE queue_runs SET ready_at=now() WHERE id=$1")
+                .bind(read.id)
+                .execute(&p.app.db)
+                .await?;
+            p.step(Stage::Send).await?;
+        }
+        let sent = slack.sent.lock().unwrap();
+        assert_eq!(
+            sent.iter().filter(|s| s.3.contains(&answer)).count(),
+            answers
+        );
+        // A refused answer is not lost: the requester gets it under the card.
+        let edits = slack.updates.lock().unwrap();
+        let card = edits.last().unwrap()["blocks"].to_string();
+        assert_eq!(card.contains(&answer), answers == 0, "{n}: {card}");
+    }
+    assert!(queue::claim(&p.app).await?.is_none());
+    assert_eq!(writes(&log), 3);
+    Ok(())
+}
+
 fn writes(log: &super::http::Requests) -> usize {
     super::http::writes(log)
 }
@@ -244,7 +294,8 @@ async fn interrupted_approval_never_replays_or_expires(db: PgPool) -> Result<()>
         assert!(!last.to_string().contains("button"));
     }
     assert_eq!(writes(&log), 1);
-    assert_eq!(p.slack.sent.lock().unwrap().len(), 4);
+    // One answer after the write that went through, and four cards.
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 5);
     Ok(())
 }
 
@@ -266,7 +317,7 @@ async fn boundary_retry_and_revoked_actor(db: PgPool) -> Result<()> {
     let id = proposal(&p, 3).await?;
     let read = approve(&p, 4, id).await?;
     worker::process(&p.app, &read).await?;
-    p.slack.rate_limit.store(true, Ordering::Relaxed);
+    p.slack.edit_limit.store(true, Ordering::Relaxed);
     p.step(Stage::Send).await?;
     let delayed: bool = sqlx::query_scalar(
         "SELECT ready_at>now()+interval '80 seconds' FROM queue_runs WHERE id=$1",
@@ -290,7 +341,8 @@ async fn boundary_retry_and_revoked_actor(db: PgPool) -> Result<()> {
         assert!(!last["blocks"].to_string().contains(secret));
     }
     assert_eq!(writes(&log), 1);
-    assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
+    // Two cards and the answer, which the retried edit did not repeat.
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 3);
     Ok(())
 }
 
@@ -340,7 +392,7 @@ async fn recheck_target_installation_and_grants_before_editing(db: PgPool) -> Re
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn approved_result_resumes_rig_privately(db: PgPool) -> Result<()> {
+async fn the_answer_after_an_approval_is_for_everyone(db: PgPool) -> Result<()> {
     let (p, log) = writer(db).await?;
     let id = proposal(&p, 1).await?;
     let card: Value = sqlx::query_scalar("SELECT proposal FROM queue_runs WHERE id=$1")
@@ -358,7 +410,7 @@ async fn approved_result_resumes_rig_privately(db: PgPool) -> Result<()> {
     worker::process(&p.app, &j).await?;
     p.step(Stage::Send).await?;
     assert_eq!(writes(&log), 1);
-    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
     let last = p.providers.prompts.lock().unwrap().last().unwrap().clone();
     assert!(
         last["messages"]
@@ -370,11 +422,7 @@ async fn approved_result_resumes_rig_privately(db: PgPool) -> Result<()> {
                 && m.to_string().contains("created")),
         "missing tool result"
     );
-    assert!(
-        p.slack.updates.lock().unwrap().last().unwrap()["blocks"]
-            .to_string()
-            .contains("tracker returned")
-    );
+    assert!(posted(&p).contains("tracker returned"));
     sqlx::query("UPDATE channel_settings SET reply_mode='smart'")
         .execute(&p.app.db)
         .await?;
@@ -389,7 +437,7 @@ async fn approved_result_resumes_rig_privately(db: PgPool) -> Result<()> {
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
     assert_eq!(writes(&log), 1);
-    assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 3);
     Ok(())
 }
 
@@ -648,9 +696,8 @@ async fn the_thread_remembers_what_was_approved_and_cancelled(db: PgPool) -> Res
         .await?;
     assert!(!String::from_utf8_lossy(&sealed).contains("Confidential"));
 
-    // Everyone in the thread gets the fact and the result. Only the person
-    // who approved gets the text that Hoot wrote under their private card.
-    for (n, actor, private) in [(3, "U1", false), (4, "U2", true)] {
+    // Everyone in the thread gets the fact, the result and the answer.
+    for (n, actor) in [(3, "U1"), (4, "U2")] {
         reply("Yes.");
         p.ask(n, actor, "Did you create it?").await?;
         let wire = p.providers.prompts.lock().unwrap().last().unwrap().clone();
@@ -659,7 +706,7 @@ async fn the_thread_remembers_what_was_approved_and_cancelled(db: PgPool) -> Res
         assert!(texts[1].starts_with(&format!(
             "U2 approved `{CREATE}` “Confidential title” and it ran."
         )));
-        assert_eq!(texts[1].contains("The owner is still open."), private);
+        assert!(texts[1].contains("The owner is still open."));
         let messages = wire["messages"].to_string();
         assert!(messages.contains("Executed after approval"), "{messages}");
     }
@@ -706,11 +753,7 @@ async fn successive_plugin_writes_get_distinct_private_approvals(db: PgPool) -> 
         .push_back(smart_reply("Both done."));
     p.ask(3, "U2", &format!("confirm {second}")).await?;
     assert_eq!(writes(&log), 2);
-    assert!(
-        p.slack.updates.lock().unwrap().last().unwrap()["blocks"]
-            .to_string()
-            .contains("Both done.")
-    );
+    assert!(posted(&p).contains("Both done."));
     Ok(())
 }
 
@@ -955,11 +998,7 @@ async fn mixed_batch_approval_keeps_read_and_resumes_once(db: PgPool) -> Result<
             "missing {id}"
         );
     }
-    assert!(
-        p.slack.updates.lock().unwrap().last().unwrap()["blocks"]
-            .to_string()
-            .contains("Created the item")
-    );
+    assert!(posted(&p).contains("Created the item"));
     Ok(())
 }
 
