@@ -60,6 +60,7 @@ async fn a_written_file_is_posted_once_with_the_answer_and_then_forgotten(
         .lock()
         .unwrap()
         .extend([write("id\nENG-1\n"), smart_reply("Here are the tickets.")]);
+    p.slack.retry_share.store(true, Ordering::Relaxed);
     let run = p.ask(1, "U1", "Send me the tickets as a CSV").await?;
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
     {

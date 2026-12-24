@@ -571,10 +571,16 @@ async fn hosted_mcp_search_only_offers_a_write_after_discovery(db: PgPool) -> Re
     let args = json!({"title":"Synthetic note","team":"ENG"});
     p.providers.choices.lock().unwrap().extend([
         discovery,
+        batch(&[(
+            "file_write",
+            json!({"name":"draft.csv","content":"preview only"}),
+        )]),
         // The name a provider's documentation uses, not the offered one.
         batch(&[("Fixture_Notes_fixture_create_note", args.clone())]),
     ]);
     let run = p.ask(1, "U1", "Try now").await?;
+    assert!(p.slack.shared.lock().unwrap().is_empty());
+    assert_eq!(crate::files::waiting(&p.app, run).await?, 0);
     {
         let prompts = p.providers.prompts.lock().unwrap();
         let tools = |request: &Value| {

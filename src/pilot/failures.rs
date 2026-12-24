@@ -29,6 +29,7 @@ pub(super) async fn check(
             text,
             eligible,
             incomplete: true,
+            ..
         } = worker::investigate(
             &p.app,
             &job,

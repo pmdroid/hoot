@@ -744,6 +744,16 @@ pub(crate) async fn complete_turn(
     answer: &str,
     eligible: bool,
 ) -> Result<()> {
+    complete_with_files(app, job, answer, eligible, &[]).await
+}
+
+pub(crate) async fn complete_with_files(
+    app: &App,
+    job: &Job,
+    answer: &str,
+    eligible: bool,
+    files: &[crate::files::Written],
+) -> Result<()> {
     ensure!(
         answer.len() <= crate::limits::ANSWER_BYTES,
         "answer too large"
@@ -751,6 +761,7 @@ pub(crate) async fn complete_turn(
     let parts = crate::slack::multipart(job, answer, &app.config.public_url).map(sqlx::types::Json);
     let recalled = job.recalled.lock().unwrap().clone();
     let exchange = history::seal_exchange(app, job)?;
+    let mut tx = app.db.begin().await?;
     let updated = sqlx::query(
         "WITH owned AS MATERIALIZED (
             SELECT id,lease_until FROM queue_runs WHERE id=$1 AND token=$2 FOR UPDATE
@@ -769,9 +780,13 @@ pub(crate) async fn complete_turn(
     .bind(sqlx::types::Json(recalled))
     .bind(parts)
     .bind(exchange)
-    .execute(&app.db)
+    .execute(&mut *tx)
     .await?;
     ensure!(updated.rows_affected() == 1, "read lease or scope lost");
+    if !files.is_empty() || job.attempts > 1 {
+        crate::files::save(&mut tx, app, job, files).await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 

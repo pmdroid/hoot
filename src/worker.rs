@@ -483,9 +483,6 @@ async fn investigate_with_context(
     match result {
         Ok(answer) => {
             let notes = answer.notes;
-            if !notes.files.is_empty() {
-                crate::files::save(app, job, &notes.files).await?;
-            }
             if notes.render_failed {
                 // A channel without the Mockups permission is not a failure
                 // of the renderer, and the log says which of the two it was.
@@ -571,6 +568,7 @@ async fn investigate_with_context(
                         "investigation result"
                     );
                     Read::Answer {
+                        files: notes.files,
                         text,
                         eligible: !notes.setup,
                         incomplete: false,
@@ -578,6 +576,7 @@ async fn investigate_with_context(
                 }
                 Some(gap) => explain(job, gap, Some(text)),
                 None => Read::Answer {
+                    files: notes.files,
                     text,
                     eligible: !notes.setup,
                     incomplete: false,
@@ -679,6 +678,7 @@ fn native_sources_footer_is_host_owned() {
 pub(crate) enum Read {
     Edit(crate::actions::Outcome),
     Answer {
+        files: Vec<crate::files::Written>,
         text: String,
         eligible: bool,
         incomplete: bool,
@@ -689,6 +689,7 @@ pub(crate) enum Read {
 impl Read {
     fn notice(text: String) -> Self {
         Self::Answer {
+            files: Vec::new(),
             text,
             eligible: false,
             incomplete: false,
@@ -697,6 +698,7 @@ impl Read {
 
     fn incomplete(text: String) -> Self {
         Self::Answer {
+            files: Vec::new(),
             text,
             eligible: false,
             incomplete: true,
@@ -1227,6 +1229,7 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                     result
                 }
                 Ok(Read::Answer {
+                    files,
                     text: answer,
                     eligible,
                     incomplete,
@@ -1251,7 +1254,12 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                     } else {
                         let _ = crate::plan::done(app, job).await;
                     }
-                    queue::complete_turn(app, job, &answer, eligible).await?;
+                    let attachments = if eligible && !incomplete {
+                        files.as_slice()
+                    } else {
+                        &[]
+                    };
+                    queue::complete_with_files(app, job, &answer, eligible, attachments).await?;
                     tracing::info!(
                         event = "run.read",
                         outcome = "answered",
@@ -1290,9 +1298,11 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 finish("cancelled", "delivery_denied", started);
                 return Ok(());
             }
-            crate::files::deliver(app, job).await?;
             if let Some(visual) = crate::visuals::stored(app, job).await? {
                 return crate::visuals::deliver(app, job, visual, started).await;
+            }
+            if job.proposal.is_none() && job.edit_of.is_none() {
+                crate::files::deliver(app, job).await?;
             }
             let delivery = queue::dispatch_reply(app, job, answer).await?;
             settle(app, job, delivery, started).await
@@ -1486,6 +1496,7 @@ mod tests {
             text: reply,
             eligible: false,
             incomplete: true,
+            ..
         } = (async { explain(&job, Gap::Incomplete, None) })
             .instrument(telemetry::run_span(&job))
             .await

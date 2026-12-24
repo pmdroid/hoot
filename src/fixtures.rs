@@ -75,6 +75,7 @@ pub struct FakeSlack {
     pub reactions: Mutex<Vec<(String, String)>>,
     /// Files posted in a thread: root, name and bytes.
     pub shared: Mutex<Vec<(String, String, Vec<u8>)>>,
+    pub retry_share: AtomicBool,
     pub reject_reaction: AtomicBool,
     pub rate_limit: AtomicBool,
     pub audience_limit: AtomicBool,
@@ -165,6 +166,9 @@ impl Slack for FakeSlack {
         Ok(())
     }
     async fn share_file(&self, j: &Job, name: &str, data: Vec<u8>) -> Result<(), FileError> {
+        if self.retry_share.swap(false, Ordering::Relaxed) {
+            return Err(FileError::Retry);
+        }
         if self.missing_files_scope.load(Ordering::Relaxed) {
             return Err(FileError::MissingScope);
         }
