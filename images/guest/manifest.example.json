@@ -1,0 +1,56 @@
+{
+  "daemon": {
+    "kind": "guestd",
+    "path": "/usr/libexec/hoot/hoot-guestd",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "version": "0.1.0"
+  },
+  "image": {
+    "debian_snapshot": "20261215T000000Z",
+    "debian_suite": "trixie",
+    "name": "hoot-guest",
+    "source_date_epoch": 1797292800,
+    "version": "2026.12.0"
+  },
+  "initrd": {
+    "file": "initrd.img",
+    "sha256": "729d38ebe60187ab1038d5aab0ea98616dd3177838a1a6eca2b295c0ddbc0906",
+    "size": 23
+  },
+  "kernel": {
+    "cmdline": "console=hvc0 root=UUID=6f1d3b52-8a0e-4c6e-9d6b-1f6f2b7c4a10 rootfstype=ext4 ro init=/usr/lib/hoot/init panic=-1 quiet",
+    "file": "vmlinuz",
+    "sha256": "9b97be9e39d43dd52fd2791d4047d1527e758d469a6a5770a4b76af9be10ec9c",
+    "size": 20,
+    "version": "6.12.57+deb13-cloud-amd64"
+  },
+  "packages": {
+    "file": "packages.lock",
+    "sha256": "83f9097a0502d0e9efc05c4c26e2bd8b85575d557ae23aa94730d7e47a8b9c64",
+    "size": 208
+  },
+  "requirements": {
+    "qemu_min": "8.2",
+    "sandbox_uid": 1000
+  },
+  "rootfs": {
+    "file": "rootfs.ext4",
+    "filesystem": "ext4",
+    "format": "raw",
+    "sha256": "2a2ab5e57a5db2e73987cd97b55e15d7694dcc0b5a85041bc9f60b42aa13e1cd",
+    "size": 24,
+    "uuid": "6f1d3b52-8a0e-4c6e-9d6b-1f6f2b7c4a10"
+  },
+  "runtimes": {
+    "bash": "5.2.37-2",
+    "chromium": "143.0.7499.40-1~deb13u1",
+    "coreutils": "9.7-3",
+    "gcc": "4:14.2.0-1",
+    "git": "1:2.47.3-0+deb13u1",
+    "node": "20.19.2+dfsg-1",
+    "playwright": "1.66.1",
+    "python": "3.13.5-1",
+    "ripgrep": "14.1.1-1+b4"
+  },
+  "schema": 1
+}

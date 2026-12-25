@@ -36,6 +36,17 @@ jobs:
           persist-credentials: false
       - run: sh tests/check-installer.sh
 
+  guest-image:
+    name: Guest image tools
+    # The manifest writer and verifier, and a syntax check of the image's
+    # scripts. Building and booting the image need a Debian host and KVM.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: python3 -I -m unittest discover -s images/guest/tests -v
+
   typescript:
     name: Oxfmt and Oxlint
     runs-on: ubuntu-latest

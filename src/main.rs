@@ -311,6 +311,13 @@ async fn run(command: &str) -> Result<()> {
             Ok(layers) => println!("Plugin worker isolation: {layers}."),
             Err(_) => println!("Plugin worker isolation: unavailable on this host."),
         }
+        // Informational: sandbox tools stay off until every check passes, and
+        // the rest of Hoot never needs them.
+        let sandbox = hoot::sandbox::readiness::Settings::from_env(|name| env::var_os(name));
+        print!(
+            "{}",
+            tokio::task::spawn_blocking(move || hoot::sandbox::readiness::check(&sandbox)).await?
+        );
         // A key that was removed while rows still depend on it would only
         // surface later, one failed feature at a time.
         let unusable = hoot::rekey::unusable(&app.db, &app.config).await?;

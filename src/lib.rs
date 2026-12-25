@@ -31,6 +31,7 @@ pub use plugins::{Isolation, isolation as plugin_isolation};
 mod recall;
 pub mod registry;
 pub mod rekey;
+pub mod sandbox;
 pub use agent::plugin::archive;
 mod notification_setup;
 mod oauth_flow;

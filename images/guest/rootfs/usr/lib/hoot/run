@@ -1,0 +1,43 @@
+#!/bin/sh
+# Started by tini after init. Runs the guest's one job, then powers off.
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+# Drop to the workload account with no way back to root.
+as_sandbox() {
+	setpriv --reuid=1000 --regid=1000 --init-groups --no-new-privs \
+		--inh-caps=-all --bounding-set=-all --reset-env -- "$@"
+}
+
+poweroff_now() {
+	sync
+	echo 1 >/proc/sys/kernel/sysrq 2>/dev/null
+	echo o >/proc/sysrq-trigger 2>/dev/null
+	# Without ACPI power-off the guest reboots, and QEMU started with
+	# -no-reboot exits on that.
+	echo b >/proc/sysrq-trigger 2>/dev/null
+	sleep 5
+}
+
+case "${1:-daemon}" in
+smoke)
+	# The smoke test writes only to the workspace and prints its own result.
+	as_sandbox env HOME=/home/sandbox PATH=/usr/bin:/bin \
+		/usr/bin/python3 -I /usr/lib/hoot/smoke >/dev/console 2>&1
+	poweroff_now
+	;;
+daemon)
+	if [ -x /usr/libexec/hoot/hoot-guestd ]; then
+		/usr/libexec/hoot/hoot-guestd
+	else
+		/usr/libexec/hoot/guestd-fixture
+	fi
+	echo "hoot-guest: daemon exited with status $?" >/dev/console
+	poweroff_now
+	;;
+*)
+	echo "hoot-guest: unknown hoot.mode" >/dev/console
+	poweroff_now
+	;;
+esac
