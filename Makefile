@@ -1,5 +1,5 @@
 .PHONY: bootstrap ts-tools format format-check-ts format-check lint lint-ts test check test-db test-ui \
-	require-database bun-version check-archives
+	require-database bun-version check-archives test-kvm
 
 # TypeScript and JavaScript sources checked by Oxfmt and Oxlint. New plugins
 # under plugins/ are covered without changes here. Ignore files and
@@ -77,6 +77,14 @@ test-db: require-database
 # bytes differ. Needs the pinned Bun and npm ci in packages/sdk.
 check-archives:
 	tests/archives.sh
+
+# The KVM smoke test for disposable sandboxes (docs/sandbox.md). Needs a
+# Linux x86-64 host with KVM and the guest from
+# scripts/sandbox/build-smoke-guest.sh. Run it as the service account.
+test-kvm:
+	@test -n "$$HOOT_SANDBOX_GUEST" || \
+		(echo "Set HOOT_SANDBOX_GUEST to the directory scripts/sandbox/build-smoke-guest.sh wrote." >&2; exit 1)
+	HOOT_SANDBOX_SMOKE=1 cargo test --locked --all-features --lib sandbox::smoke -- --exact --nocapture sandbox::smoke::microvm_boots_offline_and_tears_down
 
 test-ui:
 	npm --prefix ui test

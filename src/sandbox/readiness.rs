@@ -83,7 +83,7 @@ impl Settings {
             qemu: path("HOOT_SANDBOX_QEMU").unwrap_or_else(|| "qemu-system-x86_64".into()),
             qemu_img: path("HOOT_SANDBOX_QEMU_IMG").unwrap_or_else(|| "qemu-img".into()),
             workspace_bytes: DEFAULT_WORKSPACE_BYTES,
-            kvm: "/dev/kvm".into(),
+            kvm: super::qemu::KVM_DEVICE.into(),
             cgroup_root: "/sys/fs/cgroup".into(),
             self_cgroup: "/proc/self/cgroup".into(),
         }
