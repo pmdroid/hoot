@@ -48,6 +48,28 @@ Every command has an operation ID that stays the same across transport retries.
 - The client never resends anything by itself. A connection lost before `accepted` returns `Ambiguous`, and one lost while streaming returns `Interrupted`. The caller decides whether to resume.
 - The daemon keeps the output of a bounded number of operations. It remembers the IDs and arguments of older ones and answers `expired` instead of running them again.
 
+## File edits
+
+The protocol has no file operations. An edit is a command: the host runs `/usr/libexec/hoot/hoot-guestd edit --workspace /workspace PATCH` as the workload account, and the helper prints one JSON result (`applied` with the changed paths, `conflict` or `refused`). Because the patch is part of the command, an edit gets the same operation IDs, replays and `rerun_of` as any other command, and a retried edit is never applied twice. The patch types live in `hoot_sandbox_protocol::edit`.
+
+A patch (at most 24 KiB, 32 changes) adds, updates, moves or deletes files by path relative to the workspace. An update replaces text by context: each hunk's `old` text must appear exactly once in the file as it stands, so an edit made against a stale copy is a conflict. Files are UTF-8 and at most 1 MiB.
+
+- Both sides refuse absolute paths, `.` and `..`, empty components, control characters, backslashes and two changes to the same file or to a file and its directory.
+- The helper walks every path from the workspace one component at a time with `O_NOFOLLOW` and refuses any path that goes through a symbolic link, so an edit never leaves the workspace.
+- It checks every change before it writes anything, writes each file through a temporary file and a rename, and puts back what it already wrote if a later write fails. A refused or conflicting patch leaves the workspace as it was.
+
+The host checks the helper's answer against the patch it sent and treats an answer that names other paths as unknown, never as applied.
+
+## Commands and edits from a turn
+
+`src/sandbox/ops.rs` holds the operations behind `sandbox_exec` and `sandbox_edit`. They are not offered to a turn yet: that waits for `sandbox_open` (PAS-4559) and the VM lease (PAS-4542, PAS-4543).
+
+- Each operation asks the sandbox policy again (`policy::recheck` with `Exec` or `Edit`) before anything reaches the guest.
+- Operations of one sandbox run one at a time, in the order they were asked for.
+- A command runs through `/bin/sh -c` in the workspace, or a workspace-relative `cwd`, for the shorter of 120 seconds and what the run has left. Cancelling stops its process group in the guest.
+- The report gives the terminal state, exit code, elapsed time and the first and last 6 KiB of each stream, with control characters dropped and truncation counted, and marks the output as untrusted. The guest keeps at most 1 MiB of each stream from the start.
+- The caller supplies each operation ID. The same ID with the same arguments replays the result; with other arguments it is refused before the guest. A new ID with the same arguments as an earlier operation is sent as a deliberate rerun. A lost result is reported as lost and never sent again by itself.
+
 ## Bounds
 
 The host treats every guest frame as untrusted. Output past the requested limit, offsets out of order, responses for requests that are not pending, wrong operations and inconsistent summaries close the session. The client offers only the protocol's operations and never runs a host command or touches a host path for the guest.

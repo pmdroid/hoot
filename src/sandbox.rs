@@ -6,6 +6,8 @@
 //! turn yet: the guest daemon, supervision and the tools come in later
 //! changes.
 //!
+//! - [`ops`] runs commands and applies file edits in an open sandbox, for
+//!   `sandbox_exec` and `sandbox_edit`.
 //! - [`policy`] decides who may open and use a sandbox and deliver its result.
 //! - [`qemu`] owns the launch arguments, the KVM preflight and teardown.
 //! - [`qmp`] is the host's small, fixed QEMU Machine Protocol client.
@@ -14,6 +16,7 @@
 //!   ready.
 //!
 //! See docs/sandbox.md for the KVM smoke test and the supported deployment.
+pub mod ops;
 pub mod policy;
 pub mod qemu;
 pub mod qmp;

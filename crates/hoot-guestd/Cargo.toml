@@ -8,5 +8,6 @@ publish = false
 [dependencies]
 hoot-sandbox-protocol = { path = "../hoot-sandbox-protocol" }
 libc = "0.2"
+serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4"] }

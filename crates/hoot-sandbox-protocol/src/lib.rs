@@ -25,6 +25,7 @@
 //! host commands or host paths.
 
 pub mod client;
+pub mod edit;
 mod frame;
 mod ids;
 mod message;

@@ -60,6 +60,7 @@ zeroize = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+hoot-guestd = { path = "crates/hoot-guestd" }
 rsa = "0.10"
 # The random number generator that rsa 0.10 accepts. Hoot itself uses rand 0.8.
 rand10 = { package = "rand", version = "0.10" }

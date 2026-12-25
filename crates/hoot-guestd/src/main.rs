@@ -82,9 +82,40 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
     Ok(options)
 }
 
+/// `hoot-guestd edit --workspace DIR PATCH_JSON`, run by the daemon as the
+/// workload account. Prints one edit outcome as JSON and never opens the
+/// control device.
+fn edit(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let (Some(flag), Some(workspace), Some(patch), None) =
+        (args.next(), args.next(), args.next(), args.next())
+    else {
+        eprintln!("usage: hoot-guestd edit --workspace DIR PATCH_JSON");
+        return ExitCode::from(2);
+    };
+    if flag != "--workspace" {
+        eprintln!("usage: hoot-guestd edit --workspace DIR PATCH_JSON");
+        return ExitCode::from(2);
+    }
+    let outcome = hoot_guestd::edit::run(std::path::Path::new(&workspace), &patch);
+    match serde_json::to_string(&outcome) {
+        Ok(text) => println!("{text}"),
+        Err(_) => return ExitCode::FAILURE,
+    }
+    ExitCode::from(hoot_guestd::edit::exit_code(&outcome))
+}
+
+fn main() -> ExitCode {
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().map(String::as_str) == Some(hoot_sandbox_protocol::edit::EDIT_COMMAND) {
+        args.next();
+        return edit(args);
+    }
+    daemon(args)
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
-    let options = match parse(std::env::args().skip(1)) {
+async fn daemon(args: impl Iterator<Item = String>) -> ExitCode {
+    let options = match parse(args) {
         Ok(options) => options,
         Err(message) => {
             eprintln!("hoot-guestd: {message}");
