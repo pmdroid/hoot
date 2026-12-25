@@ -1106,6 +1106,45 @@ test("the operator's council model is visible without changing the primary model
   await expect(page.getByText("Currently saved: " + flash.id, { exact: true })).toBeVisible();
 });
 
+test("admins can give the Implementer a tool-capable model", async ({ page, api }) => {
+  api.role = "admin";
+  api.serveModelCatalog = true;
+  const inherited = {
+    ...live,
+    implementer: { mode: "inherit" as const, model: null, effective_model: flash.id },
+  };
+  const selected = {
+    ...inherited,
+    revision: 5,
+    implementer: { mode: "selected" as const, model: flash.id, effective_model: flash.id },
+  };
+  api.settings = inherited;
+  api.expectPost(
+    "settings/implementer",
+    { revision: 4, mode: "selected", model: flash.id },
+    selected,
+  );
+
+  await page.setViewportSize(desktopViewport);
+  await page.goto("/?settings=intelligence");
+  const implementer = page.getByRole("region", { name: "Implementer model" });
+  await expect(implementer.getByText(/Currently using/)).toContainText(flash.id);
+  const mode = implementer.getByRole("combobox", { name: "Implementer model" });
+  const save = implementer.getByRole("button", { name: "Save Implementer model" });
+  await expect(mode).toHaveValue("inherit");
+  await expect(save).toBeDisabled();
+  await mode.selectOption("selected");
+  await expect(save).toBeDisabled();
+  await implementer.getByRole("button", { name: "Load models" }).click();
+  await expect(implementer.getByRole("button", { name: /Gemini Flash/ })).toBeVisible();
+  // Text-only models cannot run the Implementer's tools, so they are not offered.
+  await expect(implementer.getByRole("button", { name: /DeepSeek R1/ })).toHaveCount(0);
+  await implementer.getByRole("button", { name: /Gemini Flash/ }).click();
+  await save.click();
+  await expect(mode).toHaveValue("selected");
+  await expect(save).toBeDisabled();
+});
+
 test("an admin picks the image model and sees the spend limits", async ({ page, api }) => {
   api.role = "admin";
   api.serveModelCatalog = true;

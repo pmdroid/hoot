@@ -232,6 +232,7 @@ export function OpenRouter({ inSettings = false }: { inSettings?: boolean }) {
       {inSettings ? (
         <>
           <CouncilSettings />
+          <ImplementerSettings />
           <ImageModelSettings />
         </>
       ) : (
@@ -313,6 +314,87 @@ function CouncilSettings() {
             )}
             <button className="button primary" type="submit" disabled={!dirty || !valid}>
               Save council
+            </button>
+          </fieldset>
+          <Notice error={error} message="" good={false} />
+          {Boolean(error) && (
+            <button type="button" className="link" onClick={() => void reload()}>
+              Reload settings
+            </button>
+          )}
+        </form>
+      )}
+    </section>
+  );
+}
+
+function ImplementerSettings() {
+  const { settings, session, request, write, navigate, busy, reload } = useDashboard();
+  const saved = settings.implementer;
+  const primary = settings.openrouter?.model;
+  const picker = useModelPicker(saved?.model ?? undefined, undefined, true);
+  const [mode, setMode] = useState<"inherit" | "selected">(saved?.mode ?? "inherit");
+  const [error, setError] = useState<unknown>();
+  const model = picker.catalog.selected?.id ?? saved?.model;
+  const enabled = mode === "selected";
+  const dirty = mode !== saved?.mode || (enabled && model !== saved?.model);
+  const valid = !enabled || !!model;
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    if (!saved || !dirty || !valid || busy) return;
+    setError(undefined);
+    try {
+      const updated = await write(() =>
+        request<Settings>("settings/implementer", {
+          revision: settings.revision,
+          mode,
+          ...(enabled ? { model } : {}),
+        }),
+      );
+      navigate("intelligence", "Implementer model saved.", updated);
+    } catch (failure) {
+      setError(failure);
+    }
+  }
+
+  return (
+    <section className="panel pad stack" aria-labelledby="implementer-heading">
+      <h2 id="implementer-heading">Implementer model</h2>
+      <p>
+        The model that background coding jobs use. It needs tool calls. A job keeps the model it
+        started with, so a change here applies to jobs started afterwards.
+      </p>
+      <p>
+        {saved?.effective_model ? (
+          <>
+            Currently using <code>{saved.effective_model}</code>.
+          </>
+        ) : (
+          "No chat model is set up yet."
+        )}
+      </p>
+      {saved && (session.role === "owner" || session.role === "admin") && (
+        <form className="stack" onSubmit={save}>
+          <fieldset className="stack" disabled={busy}>
+            <label>
+              Implementer model
+              <select value={mode} onChange={(event) => setMode(event.target.value as typeof mode)}>
+                <option value="inherit">Use the chat model</option>
+                <option value="selected" disabled={!primary}>
+                  Choose a model with tool calls
+                </option>
+              </select>
+            </label>
+            {enabled && (
+              <ModelPicker
+                picker={picker}
+                reload={() => void picker.load()}
+                showPrimaryGuidance={false}
+              />
+            )}
+            <button className="button primary" type="submit" disabled={!dirty || !valid}>
+              Save Implementer model
             </button>
           </fieldset>
           <Notice error={error} message="" good={false} />

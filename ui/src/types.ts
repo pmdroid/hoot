@@ -89,6 +89,11 @@ export type Settings = {
     effective_model: string | null;
     default_model: string | null;
   };
+  implementer?: {
+    mode: "inherit" | "selected";
+    model: string | null;
+    effective_model: string | null;
+  };
   image_generation?: {
     model: string | null;
     price_cap_micro_usd: number;
