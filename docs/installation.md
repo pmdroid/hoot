@@ -296,6 +296,44 @@ stored secrets and grants. Nothing is copied into native connections. See
 [Upgrading past the bundled plugins](https://github.com/pmdroid/hoot/blob/main/docs/upgrading-bundled-plugins.md) for
 setup, scoping and rollback.
 
+### Upgrading past Quick Checks and Mockups
+
+Hoot no longer runs model-written scripts or renders HTML on the host. The
+`Allow quick checks in this channel` and `Allow mockups in this channel`
+switches are gone from **Channels**, and the host no longer needs Chromium,
+a browser sandbox or unprivileged user namespaces for rendering. Plugin
+workers keep their own isolation, which `hoot check` reports as before.
+
+- **Upgrade.** No migration runs and no setting needs changing. A channel
+  saved with either switch on offers nothing more: no saved combination of
+  the two switches offers or runs a retired tool, and a retired tool that a
+  model calls from an older conversation is refused before it runs. Answers
+  that would have used a quick check work the calculation out in text and
+  say that nothing was executed. A requested mockup is described in text.
+- **Hosts without hardware virtualization** behave the same as every other
+  host. Nothing in this release executes code or needs KVM. Repository and
+  app reads, scheduled replies and generated images work as before.
+- **Mockups made before the upgrade** keep **Download HTML** for the
+  requester until they expire, 24 hours after they were made. Their
+  **Regenerate** button explains privately that the mockup can't be
+  rendered again. A mockup that was rendered but not yet posted at the
+  upgrade is posted once from the stored picture.
+- **Data.** The `quick_checks`, `quick_checks_revision`, `mockups` and
+  `mockups_revision` columns of `channel_settings` stay in place and are no
+  longer read, so an older release can still run against the database.
+  Audit rows with the operation `QuickCheck` or `Mockup`, and switch changes
+  in `channel_behavior_audit`, stay readable. Stored visuals keep their
+  24-hour expiry. A later release drops the four columns with a new forward
+  migration, once no replica older than this release can start against the
+  database. Applied migrations are never edited.
+- **Rollback.** Because this release adds no migration, an older executable
+  starts against the same database without `Migration mismatch`. Stop every
+  replica first, as for any upgrade. The older release reads the saved
+  switches again, so a channel that had Quick checks or Mockups on gets them
+  back; turn them off in **Channels** after the rollback if you don't want
+  that. Generated images posted by either release keep working buttons on
+  the other.
+
 ### App credentials
 
 Bundled app credentials can come from the environment or from **Apps**. Each form saved in **Apps**, such as a client ID and secret or GitHub App details, takes precedence over its environment settings as a unit. Changes take effect without a restart. Hoot never displays saved values. A matching client ID cannot prove that a replacement secret is valid. Verify refresh before retiring the old secret, and keep the registered callback URLs unchanged. Disconnect before switching identities or deleting credentials used by a grant. Disconnecting removes the grant separately from the saved app configuration.

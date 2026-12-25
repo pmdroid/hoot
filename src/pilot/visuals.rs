@@ -303,3 +303,60 @@ async fn a_mockup_pending_delivery_at_the_upgrade_is_posted_once(db: PgPool) -> 
     assert_eq!(stage, "sent");
     Ok(())
 }
+
+// Upgrades from every saved combination of the retired switches: none of
+// them offers a retired tool or runs one, and ordinary answers still post.
+// The columns stay in place, so an older release still reads them after a
+// rollback.
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn no_saved_combination_of_the_retired_switches_offers_a_retired_tool(
+    db: PgPool,
+) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let combinations = [(false, false), (true, false), (false, true), (true, true)];
+    for (n, (checks, mockups)) in combinations.into_iter().enumerate() {
+        sqlx::query("UPDATE channel_settings SET quick_checks=$1, mockups=$2")
+            .bind(checks)
+            .bind(mockups)
+            .execute(&p.app.db)
+            .await?;
+        let asked = p.providers.prompts.lock().unwrap().len();
+        let answer = format!("Answer {n}");
+        p.providers.choices.lock().unwrap().extend([
+            batch(&[
+                (
+                    "check_run",
+                    json!({"script":"return 6 * 7","input":"{\"a\":1}"}),
+                ),
+                ("artifact_create_html", json!({"html":RULECHECK})),
+            ]),
+            smart_reply(&answer),
+        ]);
+        p.mention(n as u32 + 1, "U1", ASK).await?;
+        let prompts = p.providers.prompts.lock().unwrap();
+        for name in PAGE_TOOLS.into_iter().chain(["check_run"]) {
+            assert!(
+                !prompts[asked..].iter().any(|r| offered(r, name)),
+                "{name} with quick_checks={checks} mockups={mockups}"
+            );
+        }
+        drop(prompts);
+        let sent = p.slack.sent.lock().unwrap();
+        assert!(!crate::artifacts::has_markup(&sent.last().unwrap().3));
+    }
+    assert!(p.posted().is_empty());
+    assert_eq!(versions(&p).await?, 0);
+    let decisions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE operation IN ('QuickCheck','Mockup')",
+    )
+    .fetch_one(&p.app.db)
+    .await?;
+    assert_eq!(decisions, 0);
+    let saved: (bool, bool) =
+        sqlx::query_as("SELECT quick_checks, mockups FROM channel_settings WHERE channel='C1'")
+            .fetch_one(&p.app.db)
+            .await?;
+    assert_eq!(saved, (true, true));
+    Ok(())
+}
