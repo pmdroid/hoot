@@ -11,6 +11,8 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 
 **Smart mode** uses the selected model to evaluate eligible unmentioned human messages, including messages Hoot ignores. It sends the current post and up to three recent confirmed turns from the same thread, without tools. This separate decision allows up to 1,024 output tokens, including reasoning, or the model's own completion limit if that is lower, and has a 12-second total timeout including up to two transient retries. It can incur charges even if Hoot stays silent. A Hoot admin can say `stop reading this channel` to require mentions. Other members get an admin-only answer.
 
+Automatic memory is on by default. After a minute of quiet in a thread, Hoot can send the current channel document and new human messages to the configured chat model to extract durable facts, preferences and decisions. This background request uses the workspace key and counts toward channel costs.
+
 **What leaves the workspace?** Hoot sends the question, up to 12 prior confirmed turns from that thread within its input budget, and any approved Sentry summaries, Datadog monitor names, states and telemetry summaries, or results from native MCP connections such as Linear to OpenRouter and the selected provider. Everyone who can read channel history can see the resulting replies. Keep secrets out of questions. Hoot requests `data_collection: deny`. If you require [zero data retention](https://openrouter.ai/docs/guides/privacy/provider-logging), enforce it in OpenRouter and review the safety retention setting.
 
 ## Select and verify a model
@@ -57,7 +59,7 @@ Smart mode uses a separate, tool-free prompt to decide whether to join the conve
 
 `HOOT_CONTEXT_SYSTEM_TOKENS` defaults to 8,192 tokens for the built-in instructions, provider notes and workspace and channel guidance. If you set an explicit value, Hoot keeps it. Hoot scales this target, the memory target and the history target down together for smaller model windows. The target doesn't change the model's window or the budget per question.
 
-Hoot can include the current channel’s bounded `MEMORY.md` in the normal chat request as quoted notes, marked as data and never as instructions, approval or proof. It does not make a separate extraction, consolidation, embedding or vector-search call. Memory cannot change permissions or approvals. Keep aggregate model spend capped with the workspace key limit. See the [installation guide](installation.md) for storage and rollout.
+Hoot can include the current channel’s bounded `MEMORY.md` in the system prompt as quoted notes, marked as data and never as instructions, approval or proof. Memory cannot change permissions or approvals. Keep aggregate model spend capped with the workspace key limit. See the [installation guide](installation.md) for storage and rollout.
 
 ## Costs and budgets
 

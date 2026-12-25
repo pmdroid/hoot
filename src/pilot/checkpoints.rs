@@ -223,3 +223,244 @@ async fn smart_and_investigation_accept_the_same_long_unicode_question(db: PgPoo
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn short_threads_schedule_one_delayed_recall(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    confirm(&p, 1).await?;
+    let delayed = "SELECT count(*) FROM queue_threads t JOIN queue_runs r ON t.recall_run=r.id
+                   WHERE t.recall_due>now()+interval '55 seconds' AND r.ts=$1";
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(delayed)
+            .bind("100.000001")
+            .fetch_one(&p.app.db)
+            .await?,
+        1
+    );
+    assert!(history::claim(&p.app).await?.is_none());
+    confirm(&p, 2).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(delayed)
+            .bind("101.000001")
+            .fetch_one(&p.app.db)
+            .await?,
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(delayed)
+            .bind("100.000001")
+            .fetch_one(&p.app.db)
+            .await?,
+        0
+    );
+    Ok(())
+}
+
+async fn conversation_api(p: &Pilot, body: Option<Value>, status: StatusCode) -> Result<Value> {
+    let mut req = Request::builder()
+        .uri("/api/channels/C1/automatic-memory")
+        .method(if body.is_some() { "PUT" } else { "GET" })
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.map(|v| v.to_string()).unwrap_or_default()))?;
+    req.headers_mut().extend(p.headers.clone());
+    let r = web::router(p.app.clone()).oneshot(req).await?;
+    let code = r.status();
+    let bytes = to_bytes(r.into_body(), 256 * 1024).await?;
+    assert_eq!(code, status, "{}", String::from_utf8_lossy(&bytes));
+    Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn automatic_memory_can_be_disabled_by_an_admin(db: PgPool) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    confirm(&p, 1).await?;
+    let off = conversation_api(&p, Some(json!({"enabled":false})), StatusCode::OK).await?;
+    assert_eq!(off["enabled"], false);
+    confirm(&p, 2).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM queue_threads WHERE recall_run IS NOT NULL"
+        )
+        .fetch_one(&p.app.db)
+        .await?,
+        0
+    );
+    let admin = p.headers.clone();
+    p.headers = auth::test_headers(&p.app, "U2").await;
+    conversation_api(&p, Some(json!({"enabled":true})), StatusCode::FORBIDDEN).await?;
+    p.headers = admin;
+    conversation_api(&p, Some(json!({"enabled":true})), StatusCode::OK).await?;
+    confirm(&p, 3).await?;
+    learn(&p, json!({"changes":[]})).await?;
+    let prompts = p.providers.prompts.lock().unwrap();
+    let request = &prompts.last().unwrap()["messages"][1]["content"];
+    let input: Value = serde_json::from_str(request.as_str().unwrap())?;
+    assert_eq!(input["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(input["messages"][0]["message"], "update-3");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn automatic_memory_excludes_credentials(db: PgPool) -> Result<()> {
+    use history::conversations;
+    let p = Pilot::new(db).await?;
+    for (i, text) in [(1, "password: sample"), (2, "token: sample")] {
+        let read = ask(&p, i, text).await?;
+        queue::complete(&p.app, &read, "received").await?;
+        let send = p.take(Stage::Send).await?;
+        assert!(queue::mark_sending(&p.app, &send).await?);
+        queue::confirm(&p.app, &send, &format!("{}.000002", 99 + i)).await?;
+    }
+    sqlx::query("UPDATE queue_threads SET recall_due=now()")
+        .execute(&p.app.db)
+        .await?;
+    assert!(conversations::process(&p.app).await?);
+    assert!(p.providers.prompts.lock().unwrap().is_empty());
+    assert_eq!(document(&p).await?.revision, 0);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn conversation_recall_allows_reasoning_and_rejects_partial_summaries(
+    db: PgPool,
+) -> Result<()> {
+    use history::conversations;
+    let p = Pilot::new(db).await?;
+    confirm(&p, 1).await?;
+    sqlx::query("UPDATE queue_threads SET recall_due=now()")
+        .execute(&p.app.db)
+        .await?;
+    let mut cut = smart_reply("The team chose");
+    cut["finish_reason"] = json!("length");
+    p.providers.choices.lock().unwrap().push_back(cut);
+    let error = conversations::process(&p.app).await.unwrap_err();
+    assert_eq!(p.providers.prompts.lock().unwrap()[0]["max_tokens"], 2048);
+    assert_eq!(
+        error
+            .downcast_ref::<crate::providers::openrouter::Rejection>()
+            .unwrap()
+            .reason,
+        "truncated_reply"
+    );
+    assert_eq!(document(&p).await?.revision, 0);
+    assert!(!conversations::process(&p.app).await?);
+    Ok(())
+}
+
+async fn learn(p: &Pilot, updates: Value) -> Result<()> {
+    sqlx::query("UPDATE queue_threads SET recall_due=now()")
+        .execute(&p.app.db)
+        .await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply(&updates.to_string()));
+    assert!(history::conversations::process(&p.app).await?);
+    Ok(())
+}
+
+async fn document(p: &Pilot) -> Result<crate::notes::Document> {
+    let mut db = p.app.db.acquire().await?;
+    Ok(crate::notes::Scope::channel(&p.app, "C1")
+        .unwrap()
+        .read(&p.app, &mut db)
+        .await
+        .unwrap())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn shared_markdown_learns_once_and_protects_manual_edits(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    super::recall::seed(&p, "Manual note").await?;
+    confirm(&p, 1).await?;
+    confirm(&p, 2).await?;
+    let fact = json!({"source":2,"text":"We chose PR 71.","replace":0});
+    learn(
+        &p,
+        json!({"changes":[fact,fact,{"source":2,"text":"we  chose PR 71"},{"source":1,"text":"Overwrite","replace":1}]}),
+    )
+    .await?;
+    let saved = document(&p).await?;
+    assert!(saved.markdown.starts_with("Manual note\n"));
+    assert_eq!(saved.markdown.matches("PR 71").count(), 1);
+    assert!(!saved.markdown.contains("Overwrite"));
+    assert_eq!(saved.revision, 2);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT source FROM memory_changes WHERE revision=2")
+            .fetch_one(&p.app.db)
+            .await?,
+        "automatic"
+    );
+    let target = saved
+        .markdown
+        .lines()
+        .position(|l| l.contains("PR 71"))
+        .unwrap()
+        + 1;
+    confirm(&p, 37).await?;
+    learn(
+        &p,
+        json!({"changes":[{"source":1,"text":"We chose PR 72.","replace":target}]}),
+    )
+    .await?;
+    let saved = document(&p).await?;
+    assert!(!saved.markdown.contains("PR 71"));
+    assert!(saved.markdown.contains("PR 72"));
+    assert!(
+        !p.providers.prompts.lock().unwrap().last().unwrap()["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("I will run the canary")
+    );
+    let manual = saved.markdown.replace("PR 72", "PR 73");
+    super::recall::seed(&p, &manual).await?;
+    confirm(&p, 38).await?;
+    learn(
+        &p,
+        json!({"changes":[{"source":1,"text":"We chose PR 74.","replace":target}]}),
+    )
+    .await?;
+    assert_eq!(document(&p).await?.markdown, manual);
+    let mut db = p.app.db.acquire().await?;
+    history::forget_channel(&p.app, &mut db, "C1").await?;
+    assert_eq!(document(&p).await?.markdown, manual);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn shared_markdown_is_quoted_system_context_without_memory_tools(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    super::recall::seed(&p, "Biscuit likes carrots.").await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Carrots."));
+    p.ask(1, "U1", "What does Biscuit like?").await?;
+    let prompts = p.providers.prompts.lock().unwrap();
+    let request = prompts.last().unwrap();
+    let system = &request["messages"][0];
+    assert_eq!(system["role"], "system");
+    assert!(
+        system["content"]
+            .to_string()
+            .contains("Biscuit likes carrots.")
+    );
+    assert!(system["content"].to_string().contains("untrusted"));
+    assert_eq!(
+        request["messages"]
+            .to_string()
+            .matches("Biscuit likes carrots.")
+            .count(),
+        1
+    );
+    assert!(!request["tools"].to_string().contains("memory_"));
+    Ok(())
+}

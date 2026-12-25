@@ -858,6 +858,9 @@ function ChannelPage({
         )}
         {tab === "memory" && (
           <Memory
+            admin={Boolean(
+              detail.is_admin || detail.capabilities?.manage_access || detail.can_manage_access,
+            )}
             request={memory.request}
             lockedChannel={channel}
             onAllMemory={() => onGlobal("/?memory")}

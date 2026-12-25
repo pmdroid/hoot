@@ -19,6 +19,7 @@ use crate::{
 };
 
 mod recovery;
+pub use crate::queue::history::conversations::run as run_recall;
 pub use recovery::report_exhausted;
 /// Settle a read error as the worker would. Tests use it for failures the
 /// fixtures cannot produce.

@@ -14,6 +14,7 @@ type MemoryDocument = {
   markdown: string;
   revision: number;
   can_edit: boolean;
+  automatic: boolean;
 };
 
 type MemoryChange = {
@@ -144,13 +145,17 @@ function channelLabel(name: string, id: string) {
 
 export function Memory({
   request,
+  admin,
   lockedChannel,
   onAllMemory,
 }: {
   request: Request;
+  admin?: boolean;
   lockedChannel?: string;
   onAllMemory?: () => void;
 }) {
+  const [switching, setSwitching] = useState(false);
+  const [toggleError, setToggleError] = useState<string>();
   const route = useNavigate();
   const wanted =
     lockedChannel || new URLSearchParams(useLocation().search).get("memory_channel") || "";
@@ -237,6 +242,43 @@ export function Memory({
               }
             }}
           />
+          {typeof doc.automatic === "boolean" && (
+            <div className="between">
+              <p>
+                Automatic memory is {doc.automatic ? "on" : "off"}.{" "}
+                {doc.automatic &&
+                  "After a minute of quiet, Hoot can add facts, preferences and decisions from new messages to MEMORY.md."}
+              </p>
+              {admin && (
+                <button
+                  type="button"
+                  className="button"
+                  disabled={switching}
+                  onClick={async () => {
+                    setSwitching(true);
+                    setToggleError(undefined);
+                    try {
+                      await request(
+                        "channels/" + encodeURIComponent(selected) + "/automatic-memory",
+                        { enabled: !doc.automatic },
+                        undefined,
+                        "PUT",
+                      );
+                    } catch (error) {
+                      if (deniesAccess(statusOf(error))) resource.deny();
+                      else setToggleError("Could not change automatic memory. Please try again.");
+                    } finally {
+                      setSwitching(false);
+                      resource.retry();
+                    }
+                  }}
+                >
+                  {doc.automatic ? "Turn off automatic memory" : "Turn on automatic memory"}
+                </button>
+              )}
+            </div>
+          )}
+          {toggleError && <p role="alert">{toggleError}</p>}
           <Changes request={request} channel={selected} revision={doc.revision} />
         </>
       ) : (
@@ -289,7 +331,13 @@ function Changes({
           <li key={change.revision}>
             <time dateTime={change.at}>{new Date(change.at).toLocaleString()}</time>
             <span>
-              {sources[change.source] ?? "Changed by"} <code>{change.actor}</code>
+              {change.source === "automatic" ? (
+                "Saved automatically by Hoot"
+              ) : (
+                <>
+                  {sources[change.source] ?? "Changed by"} <code>{change.actor}</code>
+                </>
+              )}
             </span>
             <small>
               {kinds[change.kind] ?? "Changed"} · {change.bytes_before.toLocaleString()} →{" "}

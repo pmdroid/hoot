@@ -286,11 +286,11 @@ Image generation stays off until an admin picks an image model and turns the Ima
 
 ### Plain Markdown memory
 
-Hoot stores one encrypted `MEMORY.md` body per active channel and one private body per verified direct message. There are no entry rows, per-entry metadata, or background learning and consolidation. Conversation summaries still belong to individual threads.
+Hoot stores one encrypted `MEMORY.md` body per active channel and one private body per verified direct message. Each document holds up to 16 KiB.
 
 From **Memory**, choose a channel to view the Markdown. A channel you can access appears even when its document is empty. Authorized edits replace the body at its current revision. If a concurrent edit wins, reload and reconcile before saving. Keep requester-only results and secrets out of shared Markdown. DMs are never shown on the shared dashboard. A memory document is context, not permission to use a tool or take an action.
 
-The `memory_changes` table records who changed a channel document and how: a save in the dashboard, or a change someone asked Hoot for in Slack. Each row holds the Slack user, the kind of change, the size before and after and the time, never document text. Hoot keeps the 50 newest per document and shows them under **Recent changes** in **Memory**. DM documents are not recorded.
+The `memory_changes` table records who changed a channel document and how. The dashboard distinguishes manual saves from automatic updates. Each row holds the Slack user, the kind of change, the size before and after and the time, never document text. Hoot keeps the 50 newest per document and shows them under **Recent changes** in **Memory**. DM documents are not recorded.
 
 ### Upgrading past the bundled GitHub, Sentry, Datadog and Linear plugins
 
@@ -823,6 +823,14 @@ The periodic cleanup calls the function `hoot_expire_audit_log` once a minute an
 
 A failed Slack sign-in is recorded as `login_denied` only when the browser had started that sign-in on this installation, and at most 30 times an hour. Later failures in the same hour appear in the log as `auth.login` with `reason="audit_limit"` and a `suppressed` count. A sign-in return without a matching start is refused and not recorded. Expired sign-in attempts and dashboard sessions are removed by the same periodic cleanup.
 
+## Automatic channel memory
+
+Automatic updates start enabled for active channels. Each confirmed reply to a new human message resets a 60-second timer for the thread. After that pause, one worker sends the channel’s current `MEMORY.md` and up to 12 new human messages within 8 KiB to the configured chat model. This request counts toward [OpenRouter costs](openrouter.md). The worker excludes assistant replies, tool results and private DMs.
+
+Hoot adds durable facts, preferences and decisions with the speaker’s Slack ID. It can correct its own entries. Editing a line in the dashboard protects it from automatic replacement. The notes remain until edited or cleared, independently of thread retention. Hoot includes the channel document as quoted data in the system prompt, subject to the model’s context budget.
+
+Workspace admins who belong to the channel can turn **Automatic memory** off in **Memory**. Turning it off cancels pending updates and keeps the document. Turning it on starts with new exchanges. Look for `conversation.extract` warnings if updates stop.
+
 ## Shared Slack thread history
 
 Set the same environment on every replica and restart them together. Omitted values use the defaults below. Empty, signed, nonnumeric or out-of-range values fail startup.
@@ -843,7 +851,7 @@ The encrypted checkpoint belongs to a single thread and audience. It carries the
 
 On restart a shorter finite policy caps existing deadlines from the original question time, including turns previously kept indefinitely. A longer policy or zero applies to new confirmations and cannot extend an existing deadline. To retire indefinite storage, restart with a finite policy. Expired evidence becomes unreadable immediately and cleanup normally runs every minute. A checkpoint expires at the earliest evidence boundary and is discarded on purge. Loss of channel access, changed grants, a paused channel or a replaced installation can remove history sooner, even under indefinite retention. Muting and the follow-up window still control participation.
 
-Raw jobs, watches and delivery payloads remain on the 24-hour queue clock. Approval buttons still expire after ten minutes. Confirmed exchanges that use only the channel’s MEMORY.md are available to eligible participants in the same thread while channel access still matches. Editing the document keeps them, and they take part in summaries. Asking Hoot to forget something, or clearing the document, deletes the stored history of every thread in the channel. Existing requester-only history keeps its original audience. An approved or cancelled action is stored once it is decided, with its result. Hoot excludes private recall, open proposals, settings changes, watch notifications and unconfirmed sends from shared history. The queue and Slack can hold their own copies. Forgetting stored history does not delete Slack messages, independent memory documents or backups. The database retains routing, grant, timestamp and sequence metadata alongside authenticated ciphertext. Protect snapshots and WAL archives, keep the installation key and key ID separately, and apply your deletion policy to restored backups before serving traffic. Monitor disk usage when opting into indefinite storage.
+Raw jobs, watches and delivery payloads remain on the 24-hour queue clock. Approval buttons still expire after ten minutes. Confirmed exchanges that use only the channel’s MEMORY.md are available to eligible participants in the same thread while channel access still matches. Editing the document keeps them, and they take part in summaries. Clearing the document in the dashboard deletes the stored history of every thread in the channel. Existing requester-only history keeps its original audience. An approved or cancelled action is stored once it is decided, with its result. Hoot excludes private recall, open proposals, settings changes, watch notifications and unconfirmed sends from shared history. The queue and Slack can hold their own copies. Forgetting stored history does not delete Slack messages, independent memory documents or backups. The database retains routing, grant, timestamp and sequence metadata alongside authenticated ciphertext. Protect snapshots and WAL archives, keep the installation key and key ID separately, and apply your deletion policy to restored backups before serving traffic. Monitor disk usage when opting into indefinite storage.
 
 ## Queue budgets and fair sharing
 
