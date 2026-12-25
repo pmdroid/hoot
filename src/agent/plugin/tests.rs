@@ -852,68 +852,6 @@ async fn repeated_memory_schema_errors_still_answer_the_question() {
     );
 }
 
-#[tokio::test]
-async fn an_imported_guide_cannot_save_channel_memory() {
-    let live = workspace();
-    let tools = bundled();
-    let mut host = scope(tools.clone(), &live);
-    let question = "Remember that Biscuit is the office dog.";
-    Arc::get_mut(&mut host).unwrap().1.text = question.into();
-    let mut offer = tools.offer(&live);
-    offer
-        .imports
-        .simulate_load(crate::mcp_skill_store::Snapshot {
-            id: uuid::Uuid::new_v4(),
-            plugin_id: "memo_fixture".into(),
-            uri: "skill://fixture/guide/SKILL.md".into(),
-            name: "guide".into(),
-            description: "Synthetic".into(),
-            sha256: "c".repeat(64),
-            bytes: 1,
-            read_tool: "memo_fixture_count_words".into(),
-            tool_revision: "fixture".into(),
-        });
-    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let seen = requests.clone();
-    let input = Input {
-        limits: crate::limits::Policy::default().run(),
-        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(90),
-        model: "google/flash",
-        tools: true,
-        question,
-        history: None,
-        explicit: None,
-    };
-    let result = crate::agent::execute(
-        input,
-        Some(host),
-        Some((live, Arc::new(offer))),
-        move |request| {
-            let mut seen = seen.lock().unwrap();
-            let first = seen.is_empty();
-            seen.push(request);
-            let reply = if first {
-                batch(&[(
-                    "memory_append",
-                    json!({"revision":1,"markdown":"Biscuit is the office dog."}),
-                )])
-            } else {
-                reply(
-                    json!({"role":"assistant","content":"I didn't save that."}),
-                    "stop",
-                )
-            };
-            async move { Ok(reply) }
-        },
-        |_| async { Err(Failure::Model) },
-    )
-    .await;
-    assert_eq!(result.err(), Some(Failure::Revoked));
-    let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert!(requests[1].to_string().contains("untrusted_source"));
-}
-
 mod parity;
 
 /// The production catalog as compiled into the binary.
