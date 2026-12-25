@@ -788,3 +788,168 @@ async fn qemu_guests_follow_the_lease_and_a_restart_reaps_them(db: sqlx::PgPool)
     drop(std::mem::ManuallyDrop::into_inner(session));
     Ok(())
 }
+
+/// One command in a leased guest, through the same operations layer the
+/// model's tools use. Returns the report as JSON.
+async fn run_in(
+    session: &mut Session<Qemu>,
+    op: Uuid,
+    command: &'static str,
+) -> Result<Outcome, OpError> {
+    use crate::sandbox::ops::{self, ExecArgs, Gate};
+    use crate::sandbox::policy::{Action, Decision};
+
+    /// The lease session has already asked the policy.
+    struct Checked;
+    #[async_trait]
+    impl Gate for Checked {
+        async fn allow(&self, _action: Action) -> Decision {
+            Decision {
+                allowed: true,
+                reason: "leased",
+            }
+        }
+    }
+
+    session
+        .operate(op, Kind::Exec, move |guest| {
+            Box::pin(async move {
+                let ops = ops::Session::new(crate::sandbox::qualify::Client(guest.client()));
+                let id = hoot_sandbox_protocol::OperationId::new(op.simple().to_string())?;
+                let args = ExecArgs {
+                    command: command.into(),
+                    cwd: None,
+                    timeout_secs: Some(60),
+                };
+                let report = ops
+                    .exec(
+                        &Checked,
+                        id,
+                        &args,
+                        Duration::from_secs(90),
+                        std::future::pending::<()>(),
+                    )
+                    .await;
+                Ok(serde_json::to_value(&report)?)
+            })
+        })
+        .await
+}
+
+fn stdout(outcome: &Outcome) -> String {
+    let (Outcome::Done(report) | Outcome::Sealed(report)) = outcome else {
+        panic!("no report: {outcome:?}");
+    };
+    report["stdout"]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// PAS-4547: a Slack turn from admission to delivery with a real guest
+/// daemon behind the fake QEMU. The guest computes the answer from inline
+/// data, an operation repeated under the same ID is never run twice, the
+/// guest is gone before the answer is sealed, and the reply goes out once
+/// from its own delivery lease. A second turn loses the sandbox mid-way and
+/// its guest is torn down at once.
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_scratch_turn_runs_from_queue_to_delivery_in_a_guest(db: sqlx::PgPool) -> Result<()> {
+    use crate::sandbox::testing::{empty, fixture, manager};
+    let Some(fixture) = fixture("ok") else {
+        return Ok(());
+    };
+    let mut app = fixtures::app(db).await;
+    let slack = Arc::new(FakeSlack::default());
+    app.slack = slack.clone();
+    sqlx::query(
+        "UPDATE workspace SET active=true, reply_mode='threads', channel='C1',
+            model='google/flash', tools=true WHERE team_id='T1'",
+    )
+    .execute(&app.db)
+    .await?;
+    fixtures::activate_channel(&app).await;
+    toggle(&app, true).await?;
+    let (qemu, _) = Qemu::start(&app, manager(&fixture)).await?;
+    let event = |root: &str| Event {
+        team_id: "T1".into(),
+        event_id: format!("E{root}"),
+        actor: "U1".into(),
+        channel: "C1".into(),
+        root: root.into(),
+        ts: root.into(),
+        text: "Total these sales: north,3,2.50 south,5,1.25 north,2,2.50".into(),
+        mention: true,
+    };
+
+    // The turn is admitted and claimed for reading; its guest boots empty.
+    assert!(queue::admit(&app, &event("950.000001")).await?);
+    let read = queue::claim(&app).await?.expect("a read");
+    let binding = Binding::new(&read, qemu.host(), Mode::Scratch, None).unwrap();
+    let mut session = Session::open(&app, qemu.clone(), binding, revision(&app).await?, TIMING)
+        .await
+        .unwrap();
+    let vm = session.id();
+    let listing = run_in(&mut session, Uuid::new_v4(), "ls -A").await.unwrap();
+    assert_eq!(stdout(&listing).trim(), "");
+
+    // The inline data becomes a CSV and Python totals it. Each run appends a
+    // line to a log, so a second dispatch would show.
+    let compute = Uuid::new_v4();
+    let script = "printf 'region,units,price\\nnorth,3,2.50\\nsouth,5,1.25\\nnorth,2,2.50\\n' > sales.csv \
+        && echo ran >> runs.log \
+        && python3 -B -c \"import csv; print(sum(int(r['units'])*float(r['price']) for r in csv.DictReader(open('sales.csv'))))\"";
+    let first = run_in(&mut session, compute, script).await.unwrap();
+    assert!(matches!(first, Outcome::Done(_)), "{first:?}");
+    assert_eq!(stdout(&first).trim(), "18.75");
+    let again = run_in(&mut session, compute, script).await.unwrap();
+    assert!(matches!(again, Outcome::Sealed(_)), "{again:?}");
+    assert_eq!(stdout(&again).trim(), "18.75");
+    let runs = run_in(&mut session, Uuid::new_v4(), "wc -l < runs.log")
+        .await
+        .unwrap();
+    assert_eq!(stdout(&runs).trim(), "1", "the sealed operation ran again");
+    assert_eq!(
+        op_state(&app, compute).await?.map(|(s, _)| s),
+        Some("sealed".into())
+    );
+
+    // Closing stops the guest and leaves nothing on the host.
+    assert!(session.close().await);
+    assert_eq!(vm_state(&app, vm).await?, "stopped");
+    assert!(empty(&fixture.base.0));
+    assert!(empty(&fixture.cgroups.0));
+
+    // The answer is sealed and delivered once, from the delivery lease.
+    queue::complete(&app, &read, "The sales total 18.75.").await?;
+    let send = queue::claim(&app).await?.expect("a delivery");
+    assert_eq!((send.id, send.stage), (read.id, Stage::Send));
+    check_delivery(&app, &send).await?;
+    crate::worker::process(&app, &send).await?;
+    let sent = slack.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].3.contains("18.75"), "{sent:?}");
+    assert_eq!(stage(&app, read.id).await?, "sent");
+
+    // A second turn: the sandbox is turned off while its guest is up. The
+    // next operation is refused and the guest is torn down at once.
+    assert!(queue::admit(&app, &event("951.000001")).await?);
+    let read = queue::claim(&app).await?.expect("a read");
+    let binding = Binding::new(&read, qemu.host(), Mode::Scratch, None).unwrap();
+    let mut session = Session::open(&app, qemu.clone(), binding, revision(&app).await?, TIMING)
+        .await
+        .unwrap();
+    let vm = session.id();
+    assert!(!empty(&fixture.base.0));
+    toggle(&app, false).await?;
+    let refused = run_in(&mut session, Uuid::new_v4(), "echo late").await;
+    assert!(
+        matches!(refused, Err(OpError::Ended(Ended::Denied(_)))),
+        "{refused:?}"
+    );
+    assert_eq!(vm_state(&app, vm).await?, "stopped");
+    assert!(empty(&fixture.base.0));
+    assert!(empty(&fixture.cgroups.0));
+    drop(session);
+    Ok(())
+}

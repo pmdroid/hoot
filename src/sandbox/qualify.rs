@@ -21,9 +21,9 @@
 //!   boot latency, peak memory, cancellation time and orphan counts. See
 //!   docs/sandbox.md.
 //!
-//! The queue, the lease and Slack delivery are not part of this suite yet:
-//! they come with the lease binding (PAS-4543) and the scratch workspace
-//! (PAS-4559).
+//! The queue, the lease and Slack delivery around the same kind of turn are
+//! checked against PostgreSQL in
+//! `lease::db_tests::a_scratch_turn_runs_from_queue_to_delivery_in_a_guest`.
 use std::{
     env,
     path::Path,
@@ -61,7 +61,7 @@ impl Gate for Allow {
 }
 
 /// The guest's client, borrowed from the [`Guest`] that owns it.
-struct Client<'a>(&'a GuestClient);
+pub(super) struct Client<'a>(pub(super) &'a GuestClient);
 
 #[async_trait]
 impl ops::Guest for Client<'_> {
