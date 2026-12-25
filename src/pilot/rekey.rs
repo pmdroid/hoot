@@ -111,7 +111,7 @@ fn table<'a>(report: &'a rekey::Report, name: &str) -> &'a rekey::Table {
         .unwrap_or_else(|| panic!("{name} is not in the report"))
 }
 
-const REWRITTEN: [&str; 10] = [
+const REWRITTEN: [&str; 11] = [
     "connection_credentials",
     "plugin_credentials",
     "plugin_grants",
@@ -120,6 +120,7 @@ const REWRITTEN: [&str; 10] = [
     "channel_settings.channel_instructions",
     "workspace.workspace_instructions",
     "memory_documents",
+    "memory_history",
     "thread_turns",
     "thread_wakes",
 ];
@@ -155,6 +156,11 @@ async fn a_key_rotation_keeps_every_stored_value_readable(db: PgPool) -> Result<
         .unwrap()
         .push_back(smart_reply("Redis backs it."));
     p.ask(1, "U1", QUESTION).await?;
+    super::checkpoints::learn(
+        &p,
+        json!({"changes":[{"source":1,"historical":true,"text":"Reviewed Redis deployment."}]}),
+    )
+    .await?;
     let wake = threads::wake(&p.app, "C1", "100.000001", WAKE).await?;
     let sealed = [signer, wake];
     let audience = threads::audience(&p.app, "U1")?;
