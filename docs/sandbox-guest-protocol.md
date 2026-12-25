@@ -82,6 +82,19 @@ The host checks every answer against its request (paths inside the workspace and
 - The report gives the terminal state, exit code, elapsed time and the first and last 6 KiB of each stream, with control characters dropped and truncation counted, and marks the output as untrusted. The guest keeps at most 1 MiB of each stream from the start.
 - The caller supplies each operation ID. The same ID with the same arguments replays the result; with other arguments it is refused before the guest. A new ID with the same arguments as an earlier operation is sent as a deliberate rerun. A lost result is reported as lost and never sent again by itself.
 
+### Foreground and background commands
+
+`src/sandbox/shell.rs` holds `shell`, `shell_output` and `shell_stop`, which replace `sandbox_exec` as the model's command tools. `shell` sends the same `/bin/sh -c` command through the same session, policy check, operation IDs and limits, but starts it detached (`stream: false`) and reads it with `poll`, so a command can outlive the call that started it. The daemon needed no change: it already keeps detached operations running and pollable. Registering the tools and keeping each run's session and process table come with `sandbox_start` (PAS-4576).
+
+- A foreground command is waited for up to 30 seconds or its timeout, whichever is shorter, and reported like `sandbox_exec`. One still running after that keeps running, and the result carries a process ID and a cursor. `background: true` returns the process ID at once.
+- Every command keeps the deadline it started with: the shorter of its timeout, 120 seconds and what the run has left. The guest stops it then, and a host read that finds a command more than five seconds past its deadline stops it too.
+- `shell_output(process_id, wait_ms?, cursor?)` returns up to 12 KiB of each stream after the cursor (or after the last read), the next cursor and the state: running, completed, failed, timed out or cancelled. `wait_ms` waits at most 30 seconds for new output or the end. Reading is a `poll`: it never starts the command again and never moves its deadline.
+- `shell_stop(process_id)` cancels that operation in the guest, which stops its process group, so the command's children stop with it and other commands keep running.
+- Process IDs are 128 random bits (`proc_` and 32 hex digits), never the guest's operation ID and never reused. Each belongs to the run that started it; another run's ID reads as `unknown_process`. When the sandbox closes, `Processes::close_all` cancels every running command, and every ID reads as `expired` from then on.
+- `Processes::poll_finished` returns each process that ended exactly once, leaving out those whose end a tool result already showed. Completion notifications (PAS-4581) call it.
+- A process that left its process group (with `setsid`, say) is not reached by `shell_stop` or `close_all`; the VM's teardown ends it with the guest.
+- The guest has no network card, so a server a command starts listens only on the guest's own loopback, reachable from other commands in the same guest and from nothing on the host or beyond.
+
 ## Workspace file tools
 
 `src/sandbox/files.rs` holds the file tools that the main agent and the Implementer share: `read`, `glob`, `workspace_grep`, `edit`, `write` and `patch`. The turn's repository snapshot tools already use `grep`, `read_file` and `list_dir`, so the workspace search is `workspace_grep`. Registering the tools for a turn comes with `sandbox_start` (PAS-4576).

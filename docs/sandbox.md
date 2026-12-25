@@ -147,6 +147,18 @@ It is never evidence of KVM behavior, isolation or timing.
 Rerun the check as the dedicated `hoot` account on each production host
 before enabling sandboxes there.
 
+### Loopback servers on a real host
+
+The `shell` tests start `python3 -m http.server` on 127.0.0.1 in the
+background, check readiness from a second command, fetch a file from it, stop
+it and check that the port closed. They run the guest daemon in process on
+the test host, so they check the tools, not isolation. In a VM, the guest has
+no network card, so such a server can only be reached over the guest's own
+loopback. Once `sandbox_start` boots the production image (PAS-4576), repeat
+the check on a KVM host through the real tools, and on the host confirm that
+no new listener appeared (`ss -ltnp` before and after) and that QEMU holds no
+TCP or UDP sockets (`ss -tunap` lists none for its pid).
+
 ## Supported deployment
 
 Hoot supports one layout for sandboxes: the packaged `hoot` service account
@@ -476,3 +488,22 @@ the sandbox policy still allows it (`src/sandbox/lease.rs`).
   revoked in between, the reply, files and visuals are all withheld.
 
 Persistent disks and moving a thread to another host are not handled yet.
+
+## Scratch workspaces
+
+`sandbox_open` with no arguments opens a scratch sandbox: a VM on a new,
+empty disk made for that run alone, mounted at `/workspace`. It needs no
+repository provider, token or repository access, and it reads nothing but
+PostgreSQL before the VM is opened as "Who owns a VM" describes. A repeated
+open in the same run reaches the same workspace. When the run completes, the
+VM is stopped and its disk deleted. A later run, in the same thread or not, gets
+another new disk, so no files, environment or browser state carry over.
+
+Any argument that names or describes a repository is refused: a
+`repository`, well formed or not, and repository details such as `ref`,
+`revision` or `path` without one. The refusal is audited as a repository
+request, records no sandbox and never falls back to scratch. A run records
+its mode when it opens, so the later repository path needs its own
+authorization and its own fresh disk. The mode is stored and sent as
+`{"mode":"scratch"}`, with no repository or revision field.
+`src/sandbox/workspace.rs` holds this rule.

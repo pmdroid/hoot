@@ -19,6 +19,8 @@
 //! - [`seed`] loads an approved repository at a pinned revision into a
 //!   fresh workspace, keeping credentials and the trusted manifest on the
 //!   host.
+//! - [`shell`] runs foreground and background commands for `shell`,
+//!   `shell_output` and `shell_stop`, and keeps each sandbox's processes.
 //! - [`tools`] binds `sandbox_start` and `sandbox_stop` to the job that
 //!   calls them, and holds each attempt's open sandbox.
 //! - [`verify`] computes a repository sandbox's changes on the host, checks
@@ -26,6 +28,8 @@
 //! - [`readiness`] reports whether this host and its guest image can run
 //!   sandboxes, for `hoot check`. Sandbox tools are offered only when it is
 //!   ready.
+//! - [`workspace`] reads `sandbox_open` and opens a run's empty scratch
+//!   workspace on a fresh disk. Repository requests are refused.
 //!
 //! See docs/sandbox.md for the KVM smoke test and the supported deployment.
 pub mod cgroup;
@@ -39,8 +43,10 @@ pub mod qemu;
 pub mod qmp;
 pub mod readiness;
 pub mod seed;
+pub mod shell;
 pub mod tools;
 pub mod verify;
+pub mod workspace;
 
 #[cfg(test)]
 mod qualify;
