@@ -201,11 +201,16 @@ sudo systemd-run --pty --uid=hoot --gid=hoot -p SupplementaryGroups=kvm \
   -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes \
   --setenv=HOOT_SANDBOX_GUEST=/var/lib/hoot/sandbox-smoke \
   --setenv=HOOT_SANDBOX_RUNTIME=/run/hoot-sandbox \
+  --setenv=RUST_MIN_STACK=8388608 \
   /path/to/hoot-test-binary --exact --nocapture sandbox::smoke::microvm_boots_offline_and_tears_down
 ```
 
 Build the test binary with `cargo test --locked --all-features -p hoot --lib --no-run`
-and set `HOOT_SANDBOX_SMOKE=1` with another `--setenv`. In the report, the
+and set `HOOT_SANDBOX_SMOKE=1` with another `--setenv`. `cargo test` sets
+`RUST_MIN_STACK` from `.cargo/config.toml`, but a test binary run directly
+does not get it, so every `systemd-run` command in this document sets it;
+without it some tests overflow their stack. Where the shell has no terminal,
+use `--pipe --wait` in place of `--pty`. In the report, the
 cgroup line should list `cpu memory io pids`, the account should be `hoot`'s
 uid and the runtime base should be `/run/hoot-sandbox`.
 
@@ -327,6 +332,31 @@ service account and with the service's own permissions.
 
 Keep each step's output with the host's qualification record. Steps 1 to 3
 must pass on every host before a channel there is turned on.
+
+### Qualification results
+
+On 2026-12-25, on the KVM host in the smoke test's "Results so far" (Ubuntu
+kernel 7.0.0-38, QEMU 10.2.1, the qboot firmware), with the real guest image
+`hoot-guest 2026.12.0` (manifest sha256 `a1fd5372…e0e1b7a`) and the
+qualification's `systemd-run` permissions, run by the operator:
+
+| Run | Result |
+| --- | --- |
+| Scratch workflow, four guests (`HOOT_SANDBOX_QUALIFY_VMS=4`) | 2 passed. Boot 0.78 to 0.96 s, cancellation 1.7 ms, orphans 0. |
+| Scratch workflow, one guest | 2 passed. Boots 0.86 s and 0.76 s, cancellation 2.7 ms, orphans 0. |
+| Background Implementer (`implementer_runs_steers_and_stops_in_a_guest`) | 1 passed, after adding `RUST_MIN_STACK` (the first try overflowed its stack). Boot 1.04 s, Stop press to VM gone 68 ms, orphans 0. |
+
+The Implementer run's line:
+
+```text
+implementer qualification (KVM): boot 1.038651623s (runner start to VM ready) and 923.209109ms (queued to VM ready), first command 56.333962ms, stop press to VM gone 67.516769ms, teardown 60.458154ms (last model turn to VM stopped), orphans: runtime directories and cgroups 0, unstopped VM rows 0
+```
+
+The report did not record which account ran them; rerun them as the
+dedicated `hoot` account on each production host. These runs give boot and
+cancellation times only. The p50 and p95 command times, turns per minute and
+response budget under "Response time before turning channels on" are still
+to be measured.
 
 The suite also runs in every `cargo test`, against the fake QEMU from the
 manager's tests. There the commands run on the test host inside the same
@@ -626,7 +656,9 @@ been run on a KVM host (see "What is left" below).
 
 ### What is left
 
-- **An end-to-end run on a real KVM host**, with its report written here.
+- **An end-to-end run on a real KVM host.** It passed on 2026-12-25; the
+  report is under "Qualification results". Rerun it as the `hoot` account
+  on each production host.
   The scenario is `pilot::implementer::kvm::implementer_runs_steers_and_stops_in_a_guest`
   (`src/pilot/implementer/kvm.rs`). It goes through the real chat turn,
   admission, runner, lease-bound VM, Stop button and delivery, with a
