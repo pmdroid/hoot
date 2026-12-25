@@ -18,9 +18,8 @@ environment variable `HOOT_EVAL_MODEL` to an exact tool-capable `:free`
 model ID (the workflow defaults to `z-ai/glm-5.3:free`, subject to availability).
 The **Agent evaluations** workflow runs nightly and can be dispatched manually
 for a reviewed candidate once the workflow exists on the default branch.
-Before that first merge, run the local command below from the reviewed draft
-checkout with a dedicated key and disposable PostgreSQL. GitHub does not
-allow manual dispatch of a workflow absent from the default branch.
+Use the local command below to test a reviewed checkout with a dedicated key
+and disposable PostgreSQL.
 The workflow is intentionally not required for generic PR CI: fork code
 must not see the key. A missing secret, unavailable model, quota exhaustion
 or failed scenario is not a green evaluation.
@@ -42,7 +41,7 @@ fallback models/routes, requires zero listed token prices, and enforces
 zero prompt, completion and request price ceilings. Hoot's existing privacy
 settings are retained. Each response must report zero cost. Keep a separate
 provider-side spending restriction as defense in depth. The dedicated key
-never goes into fixture configuration, prompts or reports. Each suite caps requests at 36 per invocation and globally spaces request starts four seconds apart, including council reviewers. The 11-suite full run can use up to 396 requests; check the key’s actual daily free quota first. Set the protected environment variable `HOOT_EVAL_NIGHTLY_SUITE=rotate` to run one suite per day under a smaller quota. The
+never goes into fixture configuration, prompts or reports. Each suite caps requests at 36 per invocation and globally spaces request starts four seconds apart, including council reviewers. The 11-suite full run can use up to 396 requests; check the key’s actual daily free quota first. Nightly runs rotate one suite per day by default; set the protected environment variable `HOOT_EVAL_NIGHTLY_SUITE=all` only when the dedicated key has sufficient quota. The
 free tier's quota and provider availability may change; see
 [OpenRouter limits](https://openrouter.ai/docs/api_reference/limits).
 Do not retry an entire failed suite repeatedly or substitute a paid model.
@@ -82,8 +81,8 @@ Run one group with `HOOT_EVAL_SUITE=repository make eval-agent` or run all
 groups sequentially with `make eval-agent-all`. The latter writes one JSON
 report per group in `HOOT_EVAL_REPORT_DIR` (default `/tmp/hoot-agent-evals`).
 All groups run on fresh, independent databases and do not stop after the
-first failed group. Actions runs all by default; choose one group manually
-or set the nightly variable to `rotate` for a lower daily quota.
+first failed group. Actions defaults to `memory` for manual runs and rotates one group per night.
+Choose `all` explicitly or configure the nightly variable to `all` only after checking quota.
 
 | Group | Agent-driven behaviors and independent assertions |
 | --- | --- |
