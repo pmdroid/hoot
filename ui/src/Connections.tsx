@@ -414,7 +414,7 @@ export function Connections() {
     pendingAccess: false,
   }));
   const rows = [...core, ...connectionRows(apps.data, installs.data), ...hosted];
-  const githubRows = rows.filter((row) => row.plugin === GITHUB_CODE || row.capability);
+  const githubRows = rows.filter((row) => isGitHubCodeMethod(row.plugin) || row.capability);
   const github = githubRows.map((row) => (row.capability ? row : sourceAccess(row)));
   const needle = query.trim().toLowerCase();
   const found = (row: ConnectionRow, extra = "") =>
