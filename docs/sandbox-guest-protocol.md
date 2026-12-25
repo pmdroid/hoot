@@ -5,6 +5,17 @@ Hoot talks to `hoot-guestd`, the daemon inside each sandbox VM, over a private v
 - `crates/hoot-sandbox-protocol` holds the message types, the framing and the host client (`client::GuestClient`).
 - `crates/hoot-guestd` holds the daemon. The guest image builds and installs only this crate.
 
+## Building and running
+
+Build a static binary for the guest image (`images/guest/build.sh` takes it as `GUESTD`):
+
+```sh
+RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked \
+  -p hoot-guestd --target x86_64-unknown-linux-gnu
+```
+
+The image's `/usr/lib/hoot/run` starts it as `hoot-guestd --run-as 1000:1000 --workspace /workspace --home /home/sandbox`. It refuses to start without `--run-as` naming an unprivileged user, and refuses a control port that anyone but root could open.
+
 ## Transport
 
 QEMU backs the port `org.hoot.guestd.0` with `guestd.sock` in the VM's private runtime directory, which only the Hoot worker can open (see [sandbox.md](sandbox.md) and `src/sandbox/qemu.rs`, whose `GUESTD_PORT` comes from this crate). QMP keeps its own socket and never carries this protocol.
