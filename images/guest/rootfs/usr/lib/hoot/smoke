@@ -58,9 +58,10 @@ def check(name):
     return wrap
 
 
-def run(args, cwd=None, stdin=None):
+def run(args, cwd=None, stdin=None, extra=None):
     """Run a command offline and return its standard output."""
-    env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/home/sandbox"), "LANG": "C.UTF-8"}
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": os.environ.get("HOME", "/home/sandbox"), "LANG": "C.UTF-8"}
+    env.update(extra or {})
     done = subprocess.run(
         args,
         cwd=cwd,
@@ -225,12 +226,33 @@ def _():
         f.write("import test from 'node:test';\nimport assert from 'node:assert';\ntest('add', () => assert.equal(2 + 2, 4));\n")
     with open(os.path.join(suite, "add.c"), "w") as f:
         f.write("int main(void) { return 2 + 2 == 4 ? 0 : 1; }\n")
+    with open(os.path.join(suite, "mul.cpp"), "w") as f:
+        f.write("#include <vector>\nint main() { std::vector<int> v{2, 3}; return v[0] * v[1] == 6 ? 0 : 1; }\n")
     with open(os.path.join(suite, "Makefile"), "w") as f:
-        f.write("test: add\n\t./add\nadd: add.c\n\tcc -O1 -o add add.c\n")
+        f.write("test: add mul\n\t./add\n\t./mul\nadd: add.c\n\tcc -O1 -o add add.c\nmul: mul.cpp\n\tc++ -O1 -o mul mul.cpp\n")
     run(["python3", "-I", "-m", "unittest", "-q"], cwd=suite)
     run(["node", "--test", "calc.test.mjs"], cwd=suite)
     run(["make", "-s", "test"], cwd=suite)
-    return "python unittest, node --test and make with cc"
+    return "python unittest, node --test and make with cc and c++"
+
+
+# mise keeps its cache and state under the workspace, never the home.
+MISE_STATE = {f"XDG_{kind}_HOME": os.path.join(scratch, "mise", kind.lower()) for kind in ("CACHE", "CONFIG", "DATA", "STATE")}
+
+
+@check("mise_offline")
+def _():
+    # The workload home has to stay empty for the credentials check below.
+    extra = MISE_STATE
+    reported = first_line(run(["mise", "--version"], cwd=scratch, extra=extra))
+    for setting in ("offline", "paranoid"):
+        value = run(["mise", "settings", "get", setting], cwd=scratch, extra=extra).strip()
+        expect(value == "true", f"mise {setting} is {value!r}, not true")
+    for setting in ("auto_install", "exec_auto_install", "not_found_auto_install", "task.run_auto_install"):
+        value = run(["mise", "settings", "get", setting], cwd=scratch, extra=extra).strip()
+        expect(value == "false", f"mise {setting} is {value!r}, not false")
+    expect(not os.listdir(os.environ.get("HOME", "/home/sandbox")), "mise wrote to the workload home")
+    return f"{reported}, offline with automatic installs off"
 
 
 @check("playwright_installed")
@@ -253,9 +275,9 @@ def _():
     return "none found"
 
 
-def version(name, args, parse=first_line):
+def version(name, args, parse=first_line, extra=None):
     try:
-        versions[name] = parse(run(args))
+        versions[name] = parse(run(args, extra=extra))
     except Exception as error:
         versions[name] = f"unavailable: {type(error).__name__}"
 
@@ -267,6 +289,8 @@ version("git", ["git", "--version"])
 version("ripgrep", ["rg", "--version"])
 version("chromium", ["chromium", "--version"])
 version("bash", ["bash", "--version"])
+version("gcc", ["gcc", "--version"])
+version("mise", ["mise", "--version"], parse=lambda out: first_line(out).split()[0], extra=MISE_STATE)
 try:
     with open(os.path.join(PLAYWRIGHT, "package.json")) as f:
         versions["playwright"] = json.load(f)["version"]

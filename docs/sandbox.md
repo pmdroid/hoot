@@ -285,6 +285,100 @@ QEMU and qemu-img versions, the private runtime base in
 controllers. Each failing check names its reason. Sandbox tools stay off
 until none is unavailable, and the section never fails `hoot check`.
 
+## Language runtimes from mise.toml
+
+The guest image keeps Python, Node.js, Git, ripgrep, the shell utilities,
+fonts, Chromium and `playwright-core`, and adds Debian's `build-essential`
+(`gcc`, `g++`, `make`, `libc6-dev`, `dpkg-dev`) and a pinned `mise`
+(`images/guest/mise/package-lock.json`, checked by its sha512 when the image
+is built). The image's `/etc/mise/config.toml` keeps mise offline, with
+`paranoid` on and every automatic install off. No other language toolchain
+is in the image. A job that needs one gets it from a selection the host
+makes before the VM boots (`src/sandbox/runtimes.rs`):
+
+1. With no repository, no file and nothing configured, the job has the
+   image's own runtimes and nothing is downloaded.
+2. `HOOT_SANDBOX_TOOLS_DEFAULT`, the operator's installation default,
+   replaces the image's runtime for each tool it names.
+3. A repository's root `mise.toml`, read only from the pinned baseline that
+   Hoot seeded on the host and checked against the digest recorded for it.
+   A file in the guest is never read, so a guest edit cannot change the
+   job's selection or authorize a download.
+4. For scratch only, versions that `sandbox_start` asks for, when they are
+   in the operator's `HOOT_SANDBOX_TOOLS_START` allowlist. With a
+   repository, its file decides.
+
+Only plain `[tools]` entries are read, as data, and nothing in the file is
+evaluated on the host:
+
+```toml
+[tools]
+node = "24"
+bun = "1.3.14"
+rust = "stable"
+```
+
+`[env]`, `[tasks]`, `[hooks]`, `[plugins]`, `[settings]`, `[alias]`,
+`[vars]`, every other table and every key outside a table are excluded and
+listed by kind. A tool entry is rejected with a fixed reason when it uses a
+backend such as `npm:`, `ubi:`, `cargo:` or `github:` (`custom_backend`),
+tool options or an array (`tool_options`), a template (`template`), a `$`
+expansion (`environment_expansion`), a `path:` or `ref:` version or any
+version outside its grammar (`unsupported_version`), or names a tool without
+an approved source (`not_approved`). A file over 64 KiB, with more than 64
+entries, or one whose strings and brackets cannot be split safely is refused
+whole. Rejected and unavailable tools are reported, never silently dropped.
+
+| Tool | Requests | Approved source | Artifact and digest |
+| --- | --- | --- | --- |
+| `node` | `24`, `24.1`, `24.11.0`, `lts`, `latest` | `nodejs.org/dist/index.json` | `node-vX.Y.Z-linux-x64.tar.xz`, SHA-256 from that release's `SHASUMS256.txt` |
+| `bun` | `1`, `1.3`, `1.3.14`, `latest` | npm registry, `@oven/bun-linux-x64` | the registry tarball, SHA-512 from its `integrity` |
+| `rust` | `stable` (`latest`), `1.85`, `1.85.1` | `static.rust-lang.org/dist/channel-rust-*.toml` | `rust-X.Y.Z-x86_64-unknown-linux-gnu.tar.xz`, SHA-256 from the channel |
+
+Each request is resolved once per run to one exact version for `linux-x64`,
+the artifact's URL and its digest. An index that points the artifact
+anywhere but the source's own place for that version is refused
+(`source_unreadable`). Resolution only fetches metadata; the runtime cache
+(PAS-4551) downloads, verifies and provides the artifacts read-only.
+
+### Turning downloads on
+
+Nothing is fetched until the operator approves a source:
+
+```sh
+# Sources Hoot may fetch runtime metadata from. Empty by default.
+HOOT_SANDBOX_TOOL_SOURCES=node,bun,rust
+# Optional: what every job gets in place of the image's runtime.
+HOOT_SANDBOX_TOOLS_DEFAULT="node@24"
+# Optional: versions sandbox_start may ask for in scratch. tool@* allows any.
+HOOT_SANDBOX_TOOLS_START="node@22 node@24 bun@1.3.14 rust@*"
+```
+
+A default or allowlist entry needs an approved source, and a malformed
+setting is refused whole rather than read in part.
+
+Each fetch is a sandbox action of its own, `Sandbox.Fetch`. The policy
+checks the run's lease, the channel's sandbox permission and its revision,
+and pauses, and audits the decision before every request, with no URL,
+tool, version or file content in the row. While a request runs the policy is
+checked again every two seconds, and a revocation or cancellation stops it.
+Requests go only to `nodejs.org`, `registry.npmjs.org` and
+`static.rust-lang.org`, over HTTPS through Hoot's egress client: a DNS
+answer with any private or mixed address is refused whole, no redirect is
+followed (`source_redirect`), only `GET` with one fixed `Accept` header is
+sent, nothing is uploaded and nothing the guest wrote goes into a request.
+Each answer has a byte limit (8 MiB for an index, 64 KiB for a checksum list)
+and a 20-second deadline.
+
+**What a fetch discloses.** Each source sees the Hoot host's address, the
+time, and which tool and version line was asked for, and for Node.js which
+exact release's checksums were read. No repository name, file content,
+Slack identity or credential is sent.
+
+**npm dependencies are separate.** A runtime declaration grants no package
+access, and neither does a lockfile in the guest. Project dependencies need
+their own independently approved lockfile and digest (PAS-4551).
+
 ## Qualifying a host
 
 Before any channel gets the sandbox, qualify the host it runs on, as the
@@ -322,9 +416,9 @@ service account and with the service's own permissions.
    Tools & access. Every change is audited with its sandbox revision; turning
    it off stops open guests and suppresses pending results.
 6. **Audit.** Sandbox decisions are audited as `Sandbox.Open`,
-   `Sandbox.Exec`, `Sandbox.Edit`, `Sandbox.Poll` and `Sandbox.Deliver`, with
-   the mode and revision, and never the command, source, output or
-   credentials.
+   `Sandbox.Exec`, `Sandbox.Edit`, `Sandbox.Poll`, `Sandbox.Fetch` and
+   `Sandbox.Deliver`, with the mode and revision, and never the command,
+   source, output, runtime URL or credentials.
 7. **Rollback.** Turn the sandbox off for every channel, or unset
    `HOOT_SANDBOX_IMAGE` and restart Hoot. Either way no guest is admitted and
    `hoot check` says why. Stopping the service kills every guest, because each
@@ -705,7 +799,7 @@ been run on a KVM host (see "What is left" below).
     -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes \
     --setenv=HOOT_SANDBOX_QUALIFY=1 \
     --setenv=RUST_MIN_STACK=8388608 \
-    --setenv=HOOT_SANDBOX_IMAGE=/var/lib/hoot/images/2026.12.0/manifest.json \
+    --setenv=HOOT_SANDBOX_IMAGE=/var/lib/hoot/images/2026.12.1/manifest.json \
     --setenv=HOOT_SANDBOX_IMAGE_SHA256=PUBLISHED_MANIFEST_DIGEST \
     --setenv=HOOT_SANDBOX_RUNTIME=/var/lib/hoot-sandbox \
     --setenv=HOOT_SANDBOX_MAX_VMS=4 \

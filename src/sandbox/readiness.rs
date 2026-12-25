@@ -449,11 +449,19 @@ fn image(settings: &Settings) -> (Check, Option<(Manifest, PathBuf)>) {
             }
         }
     }
-    let runtimes = ["python", "node", "git", "ripgrep", "chromium", "playwright"]
-        .iter()
-        .filter_map(|k| manifest.runtimes.get(*k).map(|v| format!("{k} {v}")))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let runtimes = [
+        "python",
+        "node",
+        "git",
+        "ripgrep",
+        "chromium",
+        "playwright",
+        "mise",
+    ]
+    .iter()
+    .filter_map(|k| manifest.runtimes.get(*k).map(|v| format!("{k} {v}")))
+    .collect::<Vec<_>>()
+    .join(", ");
     let summary = format!(
         "{} {} (Debian {} snapshot {}), kernel {}; {runtimes}",
         manifest.image.name,

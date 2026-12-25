@@ -9,7 +9,13 @@ by digest and never written to. Each VM gets its own empty workspace disk.
 - **Runtimes:** Python 3 and Node.js from Debian, for offline scratch
   calculations, with `unittest` and `node --test` for small test suites.
 - **Source tools:** Git, ripgrep, Bash and the standard shell utilities, `jq`,
-  and `make` with `gcc` for compiled test fixtures.
+  and Debian's `build-essential` (`gcc`, `g++`, `make`, `libc6-dev`,
+  `dpkg-dev`) for compiled fixtures and native builds.
+- **mise:** the release pinned in `mise/package-lock.json`, at
+  `/usr/local/bin/mise`, with `/etc/mise/config.toml` keeping it offline and
+  every automatic install off. Other language toolchains are not in the
+  image: Hoot selects and resolves approved runtimes per job (see
+  [docs/sandbox.md](../../docs/sandbox.md#language-runtimes-from-misetoml)).
 - **Browser:** Debian's Chromium, its fonts and libraries, and Playwright
   (`playwright-core`, pinned in `playwright/package-lock.json`) under
   `/opt/hoot/playwright`. Playwright drives `/usr/bin/chromium` and never
@@ -35,6 +41,7 @@ if a package brings one in, and the smoke test checks again.
 | `pins.env` | Debian snapshot, image version, timestamps and file system IDs |
 | `packages.txt` | Debian packages in the image |
 | `playwright/` | Playwright's pinned npm lockfile |
+| `mise/` | mise's pinned npm lockfile, with its sha512 |
 | `rootfs/` | Files copied over the installed packages |
 | `build.sh`, `customize.sh` | The build |
 | `manifest.py` | Writes and verifies `manifest.json` |
@@ -60,14 +67,16 @@ On a disposable Debian 13 build host, as root, with `mmdebstrap`,
 `e2fsprogs`, `npm` and `python3`:
 
 ```sh
-sudo images/guest/build.sh /srv/hoot-images/2026.12.0
+sudo images/guest/build.sh /srv/hoot-images/2026.12.1
 # with the guest daemon:
 sudo GUESTD=target/x86_64-unknown-linux-musl/release/hoot-guestd GUESTD_VERSION=0.1.0 \
-    images/guest/build.sh /srv/hoot-images/2026.12.0
+    images/guest/build.sh /srv/hoot-images/2026.12.1
 ```
 
 The build downloads packages from snapshot.debian.org at the timestamp in
-`pins.env` and Playwright from the npm registry. It prints the manifest's
+`pins.env`, and Playwright and mise from the npm registry, each checked
+against its lockfile. It runs the mise binary once on the build host to
+confirm its version. It prints the manifest's
 digest at the end. Publish that digest with the image: operators pin it.
 
 Timestamps inside the image are clamped to `SOURCE_DATE_EPOCH`, and the file
@@ -80,9 +89,9 @@ versions.
 ## Verifying
 
 ```sh
-python3 -I images/guest/manifest.py verify /srv/hoot-images/2026.12.0/manifest.json \
+python3 -I images/guest/manifest.py verify /srv/hoot-images/2026.12.1/manifest.json \
     --sha256 PUBLISHED_MANIFEST_DIGEST
-images/guest/boot-smoke.sh /srv/hoot-images/2026.12.0 PUBLISHED_MANIFEST_DIGEST
+images/guest/boot-smoke.sh /srv/hoot-images/2026.12.1 PUBLISHED_MANIFEST_DIGEST
 ```
 
 `boot-smoke.sh` needs `/dev/kvm`. It never falls back to emulation. It boots
@@ -107,11 +116,11 @@ virtio-mmio, block, console and ext4 drivers from the initrd.
 ## Installing on a Hoot host
 
 1. Copy the output directory to the host, owned by root and readable by the
-   Hoot service account, for example `/var/lib/hoot/images/2026.12.0`.
+   Hoot service account, for example `/var/lib/hoot/images/2026.12.1`.
 2. Point Hoot at it and pin the manifest digest:
 
    ```sh
-   HOOT_SANDBOX_IMAGE=/var/lib/hoot/images/2026.12.0/manifest.json
+   HOOT_SANDBOX_IMAGE=/var/lib/hoot/images/2026.12.1/manifest.json
    HOOT_SANDBOX_IMAGE_SHA256=PUBLISHED_MANIFEST_DIGEST
    HOOT_SANDBOX_RUNTIME=/run/hoot-sandbox     # private (0700), owned by the service account
    ```
@@ -143,7 +152,10 @@ account. It refuses a disk that already holds anything else.
 Keep each image in its own versioned directory and never change one in place.
 
 1. Change `pins.env` (a newer snapshot for security updates, a new
-   `IMAGE_VERSION`), `packages.txt` or `playwright/` in a reviewed commit.
+   `IMAGE_VERSION`), `packages.txt`, `playwright/` or `mise/` in a
+   reviewed commit. To move mise to a new release, change its version in
+   `mise/package.json` and run
+   `npm install --package-lock-only --ignore-scripts` in `mise/`.
 2. Build into a new directory, verify it and run `boot-smoke.sh` on a KVM
    host.
 3. On each Hoot host, copy the new directory next to the old one, set
@@ -163,4 +175,5 @@ rollback as above.
 ```sh
 python3 -I -m unittest discover -s images/guest/tests
 cargo test --lib sandbox::readiness
+cargo test --lib sandbox::runtimes
 ```

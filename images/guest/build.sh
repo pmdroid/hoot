@@ -8,8 +8,8 @@
 #
 # Run it as root on a disposable Debian 13 (trixie) build host with
 # mmdebstrap, e2fsprogs, npm and python3. The build downloads packages from
-# snapshot.debian.org and Playwright from the npm registry. The guest itself
-# never downloads anything. Without GUESTD, the image carries the development
+# snapshot.debian.org, and Playwright and mise from the npm registry, each
+# checked against its lockfile. The guest itself never downloads anything. Without GUESTD, the image carries the development
 # fixture in place of hoot-guestd, and Hoot reports it as not ready for a
 # pilot. See README.md for verifying, upgrading and rolling back.
 set -eu
@@ -63,6 +63,21 @@ cp "$here/playwright/package.json" "$here/playwright/package-lock.json" "$work/p
 (cd "$work/playwright" && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
 	npm ci --ignore-scripts --omit=dev --no-audit --no-fund --loglevel=error)
 
+# mise from its lockfile, which pins the release and its sha512. The image
+# carries the binary and a system configuration that keeps it offline; Hoot
+# resolves every runtime a job uses on the host (src/sandbox/runtimes.rs).
+mkdir "$work/mise"
+cp "$here/mise/package.json" "$here/mise/package-lock.json" "$work/mise/"
+(cd "$work/mise" && npm ci --ignore-scripts --omit=dev --no-audit --no-fund --loglevel=error)
+mise_bin=$work/mise/node_modules/@jdxcode/mise-linux-x64/bin/mise
+mise_version=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["packages"]["node_modules/@jdxcode/mise-linux-x64"]["version"])' "$here/mise/package-lock.json")
+[ -f "$mise_bin" ] || die "the mise package has no bin/mise"
+mise_reported=$(env -i HOME="$work/mise-home" PATH=/usr/bin:/bin MISE_OFFLINE=1 "$mise_bin" --version)
+case "$mise_reported" in
+"$mise_version "*) ;;
+*) die "mise reports '$mise_reported', the lockfile pins $mise_version" ;;
+esac
+
 packages=$(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$here/packages.txt" | tr -d ' \t' | paste -sd, -)
 snapshot=https://snapshot.debian.org/archive
 image_id="$IMAGE_NAME-$IMAGE_VERSION"
@@ -82,6 +97,7 @@ mmdebstrap \
 	--customize-hook="sync-in '$work/rootfs' /" \
 	--customize-hook="mkdir -p \"\$1/opt/hoot/playwright\"" \
 	--customize-hook="sync-in '$work/playwright' /opt/hoot/playwright" \
+	--customize-hook="install -D -m 0755 '$mise_bin' \"\$1/usr/local/bin/mise\"" \
 	--customize-hook="echo '$image_id' > \"\$1/usr/lib/hoot/image-id\"" \
 	--customize-hook="'$here/customize.sh' \"\$1\" '$SANDBOX_UID' '$guestd'" \
 	--customize-hook="mkdir -p '$work/boot' && cp \"\$1\"/boot/vmlinuz-* \"\$1\"/boot/initrd.img-* '$work/boot/'" \
@@ -117,6 +133,7 @@ e2fsck -fn "$out/rootfs.ext4" >/dev/null
 python3 -I "$here/manifest.py" create "$out" \
 	--pins "$here/pins.env" \
 	--playwright-lock "$here/playwright/package-lock.json" \
+	--mise-lock "$here/mise/package-lock.json" \
 	--kernel-version "$kernel_version" \
 	$daemon_args
 python3 -I "$here/manifest.py" verify "$out/manifest.json"

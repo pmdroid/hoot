@@ -1,0 +1,8 @@
+{
+  "name": "hoot-guest-mise",
+  "private": true,
+  "description": "The pinned mise binary for the offline guest image. The guest never installs a tool itself: Hoot resolves and provides every runtime it uses.",
+  "dependencies": {
+    "@jdxcode/mise-linux-x64": "2026.12.18"
+  }
+}

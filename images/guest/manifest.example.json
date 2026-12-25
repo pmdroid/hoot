@@ -10,7 +10,7 @@
     "debian_suite": "trixie",
     "name": "hoot-guest",
     "source_date_epoch": 1797292800,
-    "version": "2026.12.0"
+    "version": "2026.12.1"
   },
   "initrd": {
     "file": "initrd.img",
@@ -43,10 +43,14 @@
   },
   "runtimes": {
     "bash": "5.2.37-2",
+    "build-essential": "12.12",
     "chromium": "143.0.7499.40-1~deb13u1",
     "coreutils": "9.7-3",
+    "g++": "4:14.2.0-1",
     "gcc": "4:14.2.0-1",
     "git": "1:2.47.3-0+deb13u1",
+    "make": "4.4.1-2",
+    "mise": "2026.12.18",
     "node": "20.19.2+dfsg-1",
     "playwright": "1.66.1",
     "python": "3.13.5-1",

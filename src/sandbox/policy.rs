@@ -74,6 +74,10 @@ pub enum Action {
     Read,
     /// Read the output of a command that yielded.
     Poll,
+    /// Fetch runtime metadata from an approved source for the run's sandbox,
+    /// before its VM boots ([`super::runtimes`]). Never a URL or version in
+    /// the audit row.
+    Fetch,
     /// Post the run's sandbox result, reply, files and visuals together.
     Deliver,
 }
@@ -86,6 +90,7 @@ impl Action {
             Self::Edit => "Sandbox.Edit",
             Self::Read => "Sandbox.Read",
             Self::Poll => "Sandbox.Poll",
+            Self::Fetch => "Sandbox.Fetch",
             Self::Deliver => "Sandbox.Deliver",
         }
     }

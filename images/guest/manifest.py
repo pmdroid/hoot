@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Write and verify the guest image manifest.
 
-    manifest.py create OUT --pins pins.env --packages OUT/packages.lock \
-        --kernel-version 6.12.x-cloud-amd64 --daemon fixture
+    manifest.py create OUT --pins pins.env --playwright-lock playwright/package-lock.json \
+        --mise-lock mise/package-lock.json --kernel-version 6.12.x-cloud-amd64 \
+        --daemon fixture
     manifest.py create OUT ... --daemon guestd --daemon-version 0.1.0 \
         --daemon-sha256 HEX
     manifest.py verify OUT/manifest.json [--sha256 HEX]
 
 create reads the artifacts in OUT (vmlinuz, initrd.img, rootfs.ext4 and
-packages.lock) and writes OUT/manifest.json and OUT/SHA256SUMS. verify
-recomputes every digest and, given --sha256, checks the manifest's own digest
+packages.lock) and the Playwright and mise lockfiles, and writes
+OUT/manifest.json and OUT/SHA256SUMS. verify recomputes every digest and, given --sha256, checks the manifest's own digest
 too. Hoot runs the same checks in `hoot check` (src/sandbox/readiness.rs).
 
 The output depends only on its inputs, so two builds from the same pins give
@@ -41,7 +42,12 @@ RUNTIMES = {
     "bash": "bash",
     "coreutils": "coreutils",
     "gcc": "gcc",
+    "g++": "g++",
+    "make": "make",
+    "build-essential": "build-essential",
 }
+# The npm package that carries the image's pinned mise binary.
+MISE_PACKAGE = "node_modules/@jdxcode/mise-linux-x64"
 # The root is found by its fixed UUID, so the order of the virtio disks does
 # not matter. The host appends hoot.mode=smoke for the smoke test.
 KERNEL_CMDLINE = "console=hvc0 root=UUID={uuid} rootfstype=ext4 ro init=/usr/lib/hoot/init panic=-1 quiet"
@@ -95,6 +101,10 @@ def create(args):
     packages = read_lock(os.path.join(args.out, ARTIFACTS["packages"]))
     with open(args.playwright_lock) as f:
         playwright = json.load(f)["packages"]["node_modules/playwright-core"]["version"]
+    with open(args.mise_lock) as f:
+        mise = json.load(f)["packages"][MISE_PACKAGE]
+    if not mise.get("version") or not str(mise.get("integrity", "")).startswith("sha512-"):
+        raise SystemExit(f"{args.mise_lock} must pin {MISE_PACKAGE} with a sha512 integrity")
     missing = [pkg for pkg in RUNTIMES.values() if pkg not in packages]
     if missing:
         raise SystemExit(f"packages.lock lacks {', '.join(missing)}")
@@ -127,7 +137,7 @@ def create(args):
         "rootfs": rootfs,
         "packages": artifact(args.out, ARTIFACTS["packages"]),
         "daemon": daemon,
-        "runtimes": {name: packages[pkg] for name, pkg in RUNTIMES.items()} | {"playwright": playwright},
+        "runtimes": {name: packages[pkg] for name, pkg in RUNTIMES.items()} | {"playwright": playwright, "mise": mise["version"]},
         "requirements": {"qemu_min": pins["QEMU_MIN"], "sandbox_uid": int(pins["SANDBOX_UID"])},
     }
     text = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
@@ -173,6 +183,7 @@ def main(argv):
     c.add_argument("out")
     c.add_argument("--pins", required=True)
     c.add_argument("--playwright-lock", required=True)
+    c.add_argument("--mise-lock", required=True)
     c.add_argument("--kernel-version", required=True)
     c.add_argument("--daemon", choices=("fixture", "guestd"), required=True)
     c.add_argument("--daemon-version")
