@@ -6,6 +6,22 @@ disposable workspace and no network card. This page covers the foundation
 that exists so far, the KVM smoke test, and the one supported deployment.
 Nothing here runs from a Slack turn yet, and every sandbox setting is off.
 
+## Turning the sandbox on for a channel
+
+Each channel has its own **Sandbox** switch on its Tools & access tab in the
+dashboard. It is off for every channel, existing ones included, until a Hoot
+admin turns it on there; members see its state but cannot change it, and a
+member's attempt is refused and audited. Repository access, image generation
+and app permissions never turn it on. A save names the revision the admin
+saw, so a stale page cannot undo a newer change, and every change raises the
+revision, which stops sandbox work that has not been delivered yet.
+
+The panel also says whether this host can start a sandbox. On a host without
+`/dev/kvm`, or where the service account cannot open it, no sandbox starts
+whatever is saved, and ordinary replies and reads keep working. Sandboxes
+only ever get an empty scratch workspace for now; a request for a repository
+is refused.
+
 ## What the launch looks like
 
 `src/sandbox/qemu.rs` builds the whole QEMU argument list. Nothing else is
