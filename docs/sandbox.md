@@ -156,3 +156,19 @@ Hoot through its environment or `LoadCredential=`. It still runs as the same
 account as Hoot. Separate execution identities or equivalent confinement,
 per-guest cgroups and storage quotas are the next step (PAS-4542), and the
 sandbox stays off until they exist.
+
+## Guest image and host readiness
+
+The production guest is built from `images/guest`: a pinned Debian 13 kernel,
+initrd and read-only root with a manifest of every artifact digest. See
+[images/guest/README.md](../images/guest/README.md) for building, verifying,
+upgrading and rolling it back. Its kernel loads the virtio-mmio, block,
+console and ext4 drivers from the initrd, so the launch above gains `-initrd`
+when it boots this image.
+
+`hoot check` prints a `Sandbox:` section for the host: the image pinned by
+`HOOT_SANDBOX_IMAGE` and `HOOT_SANDBOX_IMAGE_SHA256`, `/dev/kvm` access, the
+QEMU and qemu-img versions, the private runtime base in
+`HOOT_SANDBOX_RUNTIME`, seccomp and Landlock, and delegated cgroup v2
+controllers. Each failing check names its reason. Sandbox tools stay off
+until none is unavailable, and the section never fails `hoot check`.
