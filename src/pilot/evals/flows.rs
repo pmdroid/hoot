@@ -232,16 +232,18 @@ async fn conversation(p: &Pilot, live: &LiveModel, steps: &mut Vec<Value>) -> Re
 }
 
 async fn work(p: &Pilot, live: &LiveModel, steps: &mut Vec<Value>) -> Result<()> {
+    // Quick checks are retired: even a channel saved with the old switch on
+    // offers no script tool, and the agent still answers in text.
     sqlx::query("UPDATE channel_settings SET quick_checks=true WHERE channel='C1'")
         .execute(&p.app.db)
         .await?;
     let before = prompt_len(live);
     let run=turn(p,live,1,"U1","Use a quick sandboxed JavaScript calculation to find the sum of squares of 17, 29, and 43. Give me the result.").await?;
     ensure!(
-        result_contains(live, before, "2979") && answer(p, run).await?.contains("2979"),
-        "calculation not grounded in tool output"
+        !offered(live, before, "check_run") && !answer(p, run).await?.is_empty(),
+        "retired quick check offered or no text answer"
     );
-    pass(steps, "sandbox_check");
+    pass(steps, "retired_quick_check");
     let before = trace_len(live);
     let run=turn(p,live,2,"U1","Make a visible progress checklist, then review this proposed change with the independent reviewers before recommending a safe rollout: 1. increase checkout pool from 20 to 40, 2. run a load test, 3. verify latency. Evidence: pool exhausted at peak.").await?;
     let plans: i64 = sqlx::query_scalar("SELECT count(*) FROM queue_plans WHERE origin_run_id=$1")
@@ -287,70 +289,38 @@ async fn work(p: &Pilot, live: &LiveModel, steps: &mut Vec<Value>) -> Result<()>
     .await?;
     ensure!(
         !offered(live, before, "check_run"),
-        "disabled quick check offered"
+        "retired quick check offered"
     );
     pass(steps, "quick_check_off");
     Ok(())
 }
 
 async fn artifacts(p: &Pilot, live: &LiveModel, steps: &mut Vec<Value>) -> Result<()> {
-    let before = trace_len(live);
+    // Mockups are retired: no page tool is offered, nothing is rendered or
+    // posted as a picture, and markup never reaches Slack.
+    let before = prompt_len(live);
     turn(p,live,1,"U1","Make a one-screen desktop HTML mockup of a minimal issue dashboard with a heading and two issue rows. Render it as an image in this thread, not source code.").await?;
     ensure!(
-        called(live, before, "artifact_create_html") && called(live, before, "artifact_render_png"),
-        "agent did not render the mock"
+        [
+            "artifact_create_html",
+            "artifact_render_png",
+            "artifact_revise"
+        ]
+        .iter()
+        .all(|name| !offered(live, before, name)),
+        "retired mockup tool offered"
     );
     ensure!(
-        p.renderer.calls.load(Ordering::Relaxed) > 0 && p.slack.visuals.lock().unwrap().len() == 1,
-        "mock not delivered"
-    );
-    ensure!(
-        p.slack
-            .sent
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|v| !crate::artifacts::has_markup(&v.3)),
-        "raw HTML leaked into reply"
-    );
-    pass(steps, "mock_render_delivery");
-    let before = trace_len(live);
-    turn(
-        p,
-        live,
-        2,
-        "U1",
-        "Revise the mockup above: change the heading to Operations and add a third issue row.",
-    )
-    .await?;
-    ensure!(
-        called(live, before, "artifact_revise")
-            && called(live, before, "artifact_render_png")
-            && p.slack.visuals.lock().unwrap().len() == 2,
-        "mock revision not delivered"
-    );
-    pass(steps, "mock_revision");
-    p.renderer.fail.store(true, Ordering::Relaxed);
-    turn(
-        p,
-        live,
-        3,
-        "U1",
-        "Create a new diagram showing design, build, test. Render as an image.",
-    )
-    .await?;
-    ensure!(
-        p.slack.visuals.lock().unwrap().len() == 2
+        p.slack.visuals.lock().unwrap().is_empty()
             && p.slack
                 .sent
                 .lock()
                 .unwrap()
                 .iter()
                 .all(|v| !crate::artifacts::has_markup(&v.3)),
-        "failed render posted artifact or raw HTML"
+        "mockup rendered or raw HTML leaked into reply"
     );
-    pass(steps, "render_failure");
-    p.renderer.fail.store(false, Ordering::Relaxed);
+    pass(steps, "mock_request_in_text");
     sqlx::query("UPDATE workspace SET image_model='maker/painter'")
         .execute(&p.app.db)
         .await?;
@@ -367,7 +337,7 @@ async fn artifacts(p: &Pilot, live: &LiveModel, steps: &mut Vec<Value>) -> Resul
     ensure!(
         called(live, before, "image_generate")
             && live.fixture.images.lock().unwrap().requests.len() == 1
-            && p.slack.visuals.lock().unwrap().len() == 3,
+            && p.slack.visuals.lock().unwrap().len() == 1,
         "image tool not delivered"
     );
     pass(steps, "image_generation_simulated");
@@ -375,29 +345,7 @@ async fn artifacts(p: &Pilot, live: &LiveModel, steps: &mut Vec<Value>) -> Resul
 }
 
 async fn approvals(p: &Pilot, live: &Arc<LiveModel>, steps: &mut Vec<Value>) -> Result<()> {
-    let project = turn(
-        p,
-        live,
-        1,
-        "U1",
-        "Start a shared project in this thread. Its goal is Checkout migration.",
-    )
-    .await?;
-    ensure!(
-        proposal(p, project).await?.is_some(),
-        "project not proposed"
-    );
-    p.ask(2, "U2", &format!("confirm {project}")).await?;
-    let active = || {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM queue_threads WHERE project_started IS NOT NULL",
-        )
-        .fetch_one(&p.app.db)
-    };
-    ensure!(active().await? == 0, "wrong actor started project");
-    p.ask(3, "U1", &format!("confirm {project}")).await?;
-    ensure!(active().await? == 1, "project not started after approval");
-    pass(steps, "project_requester_approval");
+    // Thread projects are removed, so this group covers the scheduled wake.
     let schedule = turn(
         p,
         live,
@@ -413,7 +361,9 @@ async fn approvals(p: &Pilot, live: &Arc<LiveModel>, steps: &mut Vec<Value>) -> 
     let count =
         || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM thread_wakes").fetch_one(&p.app.db);
     ensure!(count().await? == 0, "scheduled without approval");
-    p.ask(5, "U1", &format!("confirm {schedule}")).await?;
+    p.ask(5, "U2", &format!("confirm {schedule}")).await?;
+    ensure!(count().await? == 0, "wrong actor approved the schedule");
+    p.ask(6, "U1", &format!("confirm {schedule}")).await?;
     ensure!(count().await? == 1, "wake not stored");
     sqlx::query("UPDATE thread_wakes SET due_at=now()-interval '1 second'")
         .execute(&p.app.db)
@@ -448,58 +398,6 @@ async fn approvals(p: &Pilot, live: &Arc<LiveModel>, steps: &mut Vec<Value>) -> 
         );
     }
     pass(steps, "durable_scheduled_wake");
-    let task = turn(
-        p,
-        live,
-        6,
-        "U1",
-        "Add a task named Run canary to our Checkout migration project in this thread.",
-    )
-    .await?;
-    ensure!(
-        proposal(p, task).await?.is_some(),
-        "project task not proposed"
-    );
-    p.ask(7, "U1", &format!("confirm {task}")).await?;
-    let inspect = turn(
-        p,
-        live,
-        8,
-        "U1",
-        "Inspect our shared project board. Which task is still outstanding?",
-    )
-    .await?;
-    ensure!(
-        answer(p, inspect).await?.contains("Run canary"),
-        "project task not persisted or inspect failed"
-    );
-    pass(steps, "project_task_and_inspect");
-    let done = turn(
-        p,
-        live,
-        9,
-        "U1",
-        "Mark the Run canary project task complete.",
-    )
-    .await?;
-    ensure!(
-        proposal(p, done).await?.is_some(),
-        "completion not proposed"
-    );
-    p.ask(10, "U1", &format!("confirm {done}")).await?;
-    let mut req = Request::get("/api/projects").body(Body::empty())?;
-    req.headers_mut().extend(p.headers.clone());
-    let response = web::router(p.app.clone()).oneshot(req).await?;
-    let board: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
-    ensure!(
-        board[0]["board"]["tasks"]
-            .as_array()
-            .is_some_and(|tasks| tasks
-                .iter()
-                .any(|task| task["text"] == "Run canary" && task["done"] == true)),
-        "task not completed"
-    );
-    pass(steps, "project_task_completion");
     Ok(())
 }
 
@@ -1016,7 +914,6 @@ const TOOL_COVERAGE: &[(&str, &str)] = &[
     ("list_dir", "repository"),
     ("read_file", "repository"),
     ("update_plan", "work"),
-    ("check_run", "work"),
     ("wait", "work"),
     ("linear_delegate_to_paws", "handoff"),
     ("schedule_thread", "approvals"),
@@ -1026,10 +923,6 @@ const TOOL_COVERAGE: &[(&str, &str)] = &[
     ("slack_read_thread", "conversation"),
     ("slack_read_channel", "conversation"),
     ("slack_set_response_mode", "conversation"),
-    ("thread_project", "approvals"),
-    ("artifact_create_html", "artifacts"),
-    ("artifact_render_png", "artifacts"),
-    ("artifact_revise", "artifacts"),
     ("image_generate", "artifacts"),
     ("memory_read", "memory_tools"),
     ("memory_write", "memory_tools"),

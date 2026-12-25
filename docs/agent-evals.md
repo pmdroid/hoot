@@ -90,16 +90,16 @@ or set the nightly variable to `rotate` for a lower daily quota.
 | memory | Remember, restart, recall, correction, channel isolation, multi-speaker thread and forget; persisted document and model inputs |
 | memory_tools | Read, replace, append and surgical edit the actual Markdown document without losing unrelated content |
 | conversation | Expand the thread, search recent posts, read channel history, react, deliver exact CSV, deny member setting changes, approve admin participation change |
-| work | Execute a real isolated quick check, publish a plan, collect independent council feedback, wait then re-read, hide disabled check |
-| artifacts | Stage and render HTML, revise, fail a render without raw HTML, choose image tool; synthetic renderer/image boundary, real persistence and delivery |
-| approvals | Thread project requester approval, task add/inspect/complete, denied coworker confirmation, one scheduled wake, restricted scheduled tools |
+| work | Offer no retired quick check, publish a plan, collect independent council feedback, wait then re-read |
+| artifacts | Answer a mockup request without page tools or raw HTML, choose image tool; synthetic image boundary, real persistence and delivery |
+| approvals | Denied coworker confirmation, one scheduled wake after requester approval, restricted scheduled tools |
 | mcp | BM25 discovery before offering remote tools, real MCP read against localhost, write preview, wrong requester, approved write, replay, writes Off/Allow, forbidden team |
 | repository | List available repo, snapshot, list root, grep, read exact line, token never reaches model |
 | handoff | Independent review, Linear requester's personal identity and scoped delegate, approval, lost successful mutation response, one verified origin receipt, signed callback delivered to original requester once |
 | plugin | SDK bundled guide, approved imported reference load, generic private picker, wrong requester selection, same-run resume then separate write approval, redacted failed read |
 | recovery | Duplicate Slack admission, uncertain delivery reconciliation, native Stop fences the old worker lease |
 
-All 29 ordinary internal agent tools are assigned to groups in the
+All 24 ordinary internal agent tools are assigned to groups in the
 source-checked inventory. Reports list which assigned tools the model
 actually requested. A missing assigned tool fails the group; being offered or requested alone is not a pass.
 Each scenario checks observable effects independently. The dedicated
@@ -109,8 +109,7 @@ commands, OAuth consent, webhook signature verification, migration and
 admin UI setup) retain their existing offline tests; they are not evidence of
 agent behavior. Real infrastructure Slack/Linear OAuth and live vendors
 are separate test-tenant canaries. These tests do not prove actual image
-generation or Chromium rendering: the renderer and image vendor are stubbed,
-and only the free chat model is live.
+generation: the image vendor is stubbed, and only the free chat model is live.
 
 ### Evidence limits
 

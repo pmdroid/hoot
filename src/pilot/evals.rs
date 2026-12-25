@@ -327,7 +327,6 @@ async fn memory_lifecycle(
     let mut restart = App::new(p.app.db.clone(), fixtures::config())?;
     restart.slack = p.slack.clone();
     restart.providers = live.clone();
-    restart.renderer = p.renderer.clone();
     restart.tools = p.app.tools.clone();
     restart.http = p.app.http.clone();
     restart.broker_endpoint = p.app.broker_endpoint.clone();
