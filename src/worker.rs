@@ -274,6 +274,7 @@ pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Resul
     }
     if ops.contains(&Operation::Deliver) && job.stage == Stage::Send {
         crate::settings::native_mcp_channel::check_delivery(app, job).await?;
+        crate::sandbox::lease::check_delivery(app, job).await?;
     }
     crate::recall::recheck(app, job).await
 }

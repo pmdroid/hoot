@@ -1,0 +1,904 @@
+//! Ties a disposable VM to its queue run: the run's lease, its sandbox
+//! authorization and its thread.
+//!
+//! A VM lives only while the run that opened it still holds the read token it
+//! had at start and the sandbox policy still allows it. [`Session`] is that VM
+//! as a worker sees it.
+//!
+//! - [`Binding`] names the owner: the run and its token, this host, the thread
+//!   and the mode. It refuses combinations the policy never allows, such as
+//!   repository fields on a scratch sandbox or an unattended run.
+//! - [`Session::open`] asks [`policy::open`], then claims the thread in
+//!   `sandbox_vms`. At most one VM per thread is not yet proven stopped, so a
+//!   second worker gets [`Refused::Busy`] until the supervisor has proven the
+//!   old guest gone. A VM whose stop could not be proven keeps the thread
+//!   until [`reconcile`] reaps it.
+//! - [`Session::operate`] records the operation ID before it dispatches
+//!   anything to the guest, runs it while a watchdog rechecks the lease and the
+//!   policy, and seals the result only while the run still holds the same
+//!   token. Output from a stale owner is discarded and the operation is
+//!   interrupted. A repeated operation ID never dispatches again: a sealed
+//!   result is returned as it was, and an interrupted one stays interrupted.
+//! - Slack Stop, a lost lease, revoked access, a paused channel or Hoot, the
+//!   local deadline or an unreadable database stops the VM. A session that is
+//!   dropped, for example when the lease guard abandons the read, stops its VM
+//!   in the background.
+//! - [`reconcile`] runs when a worker starts, before it opens a session. It
+//!   reaps every VM, reservation, socket and disk this host still holds and
+//!   marks their dispatched operations interrupted.
+//! - [`check_delivery`] runs from the delivery lease before the reply, files
+//!   and visuals go out together. It rechecks the revisions recorded when the
+//!   sandbox opened, so the expired read token is never needed.
+//!
+//! The VM process belongs to a [`Supervisor`]: [`Qemu`] for the QEMU
+//! manager, which reconciles the host before it hands out the supervisor.
+//! This module needs only the few calls on that trait. Persistent disks and routing a thread to
+//! another host are not handled here: every VM is disposable and every thread
+//! stays on the host that started its VM.
+use super::policy::{self, Action, Decision, Mode};
+use crate::{App, Job, Stage};
+use async_trait::async_trait;
+use futures_util::future::BoxFuture;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
+use tokio::time::Instant;
+use uuid::Uuid;
+
+/// The largest result an operation may seal. Callers bound guest output first.
+pub const RESULT_BYTES: usize = 256 * 1024;
+
+/// Who owns a VM.
+#[derive(Clone, Debug)]
+pub struct Binding {
+    pub run_id: Uuid,
+    pub token: Uuid,
+    pub host: String,
+    pub team_id: String,
+    pub generation: i64,
+    pub channel: String,
+    pub root: String,
+    pub actor: String,
+    pub scope_revision: i64,
+    pub mode: Mode,
+    deadline: chrono::DateTime<chrono::Utc>,
+    cancelled: Arc<AtomicBool>,
+}
+
+/// A combination a sandbox never accepts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Invalid {
+    /// Repository sandboxes are not available yet.
+    Repository,
+    /// A scratch sandbox was given repository fields.
+    RepositoryOnScratch,
+    /// The run is not a claimed read.
+    Stage,
+    /// Scheduled and watch runs never open a sandbox.
+    Unattended,
+    /// The host, channel, thread or requester is missing or malformed, or the
+    /// host is not the supervisor's.
+    Identity,
+}
+
+impl Binding {
+    /// The owner of a VM for a claimed read on `host`. `repository` is
+    /// whatever repository field the caller was given, if any.
+    pub fn new(
+        job: &Job,
+        host: &str,
+        mode: Mode,
+        repository: Option<&str>,
+    ) -> Result<Self, Invalid> {
+        match (mode, repository) {
+            (Mode::Repository, _) => return Err(Invalid::Repository),
+            (Mode::Scratch, Some(_)) => return Err(Invalid::RepositoryOnScratch),
+            (Mode::Scratch, None) => {}
+        }
+        if job.stage != Stage::Read {
+            return Err(Invalid::Stage);
+        }
+        if job.scheduled || job.watch_parent.is_some() {
+            return Err(Invalid::Unattended);
+        }
+        if !valid_host(host)
+            || !job.channel.starts_with('C')
+            || job.root.is_empty()
+            || job.actor.is_empty()
+        {
+            return Err(Invalid::Identity);
+        }
+        Ok(Self {
+            run_id: job.id,
+            token: job.token,
+            host: host.into(),
+            team_id: job.team_id.clone(),
+            generation: job.generation,
+            channel: job.channel.clone(),
+            root: job.root.clone(),
+            actor: job.actor.clone(),
+            scope_revision: job.scope_revision,
+            mode,
+            deadline: job.deadline,
+            cancelled: job.paused.clone(),
+        })
+    }
+
+    fn request(&self, action: Action, offered: i64) -> policy::Request<'_> {
+        policy::Request {
+            team_id: &self.team_id,
+            generation: self.generation,
+            channel: &self.channel,
+            root: &self.root,
+            actor: &self.actor,
+            run_id: self.run_id,
+            token: self.token,
+            scope_revision: self.scope_revision,
+            action,
+            mode: self.mode,
+            offered,
+        }
+    }
+}
+
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 64
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// The stable name this host records its VMs under: `HOOT_INSTANCE` if set,
+/// otherwise the host name. Unlike the log instance it has no process ID, so
+/// a restarted worker finds what its predecessor left. Each Hoot process on
+/// one machine needs its own `HOOT_INSTANCE`.
+pub fn this_host() -> String {
+    let explicit = std::env::var(crate::telemetry::INSTANCE_ENV).ok();
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok());
+    [explicit, host]
+        .into_iter()
+        .flatten()
+        .map(|name| {
+            name.trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                .take(64)
+                .collect::<String>()
+        })
+        .find(|name| !name.is_empty())
+        .unwrap_or_else(|| "hoot".into())
+}
+
+/// What a VM is started for. The supervisor names the VM's private resources
+/// by `vm`, so [`Supervisor::held`] can report them after a restart.
+#[derive(Clone, Debug)]
+pub struct Spec {
+    pub vm: Uuid,
+    pub run: Uuid,
+    pub mode: Mode,
+}
+
+/// The calls this module needs from the VM supervisor.
+#[async_trait]
+pub trait Supervisor: Send + Sync + 'static {
+    type Vm: Send + Sync + 'static;
+
+    /// The stable name of this host, as [`this_host`] gives it.
+    fn host(&self) -> &str;
+
+    /// Reserve capacity, boot and wait for the guest daemon. The supervisor
+    /// bounds the boot. On error nothing of the VM remains.
+    async fn start(&self, spec: &Spec) -> anyhow::Result<Self::Vm>;
+
+    /// Stop the guest, force it if it does not stop in time, release its
+    /// reservation and delete its disposable resources. `Ok` proves the guest
+    /// is gone.
+    async fn stop(&self, vm: Self::Vm) -> anyhow::Result<()>;
+
+    /// Every VM this host still holds anything for: a process, a reservation,
+    /// a socket or a disk.
+    async fn held(&self) -> anyhow::Result<Vec<Uuid>>;
+
+    /// Stop and delete whatever this host holds for `vm`. `Ok` proves it is
+    /// gone, also when nothing was held.
+    async fn reap(&self, vm: Uuid) -> anyhow::Result<()>;
+}
+
+/// How often a running operation is rechecked, and the longest a VM lives.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    pub tick: Duration,
+    pub lifetime: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            tick: Duration::from_secs(2),
+            lifetime: Duration::from_secs(30 * 60),
+        }
+    }
+}
+
+/// Why a VM stopped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ended {
+    /// The worker finished with it.
+    Closed,
+    /// The run was stopped or paused locally.
+    Cancelled,
+    /// The local deadline passed.
+    Deadline,
+    /// The policy denied: a [`Decision`] reason such as `lease`, `paused`,
+    /// `sandbox_off`, `stale_sandbox` or `unavailable`.
+    Denied(&'static str),
+}
+
+/// Why a VM was not opened.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refused {
+    Invalid(Invalid),
+    Denied(&'static str),
+    /// Another VM for this thread is not yet proven stopped.
+    Busy,
+    /// The supervisor could not boot the guest.
+    Boot,
+}
+
+/// What an operation may do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Exec,
+    Edit,
+    Poll,
+}
+
+impl Kind {
+    fn action(self) -> Action {
+        match self {
+            Self::Exec => Action::Exec,
+            Self::Edit => Action::Edit,
+            Self::Poll => Action::Poll,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Exec => "exec",
+            Self::Edit => "edit",
+            Self::Poll => "poll",
+        }
+    }
+}
+
+/// The result of one operation ID.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    /// Dispatched now and sealed.
+    Done(serde_json::Value),
+    /// Sealed earlier. Returned again, never dispatched again.
+    Sealed(serde_json::Value),
+    /// Dispatched earlier with an uncertain outcome. Never dispatched again.
+    Interrupted,
+}
+
+#[derive(Debug)]
+pub enum OpError {
+    /// The VM stopped. Nothing more runs in it.
+    Ended(Ended),
+    /// The operation ID belongs to another run.
+    Conflict,
+    /// The guest call failed. The operation is interrupted.
+    Failed(anyhow::Error),
+}
+
+/// One run's VM.
+pub struct Session<S: Supervisor> {
+    app: App,
+    supervisor: Arc<S>,
+    binding: Binding,
+    vm_id: Uuid,
+    vm: Option<S::Vm>,
+    deadline: Instant,
+    timing: Timing,
+    ended: Option<Ended>,
+}
+
+impl<S: Supervisor> Session<S> {
+    /// Open a VM for the run in `binding`, offered the sandbox under sandbox
+    /// revision `offered`.
+    pub async fn open(
+        app: &App,
+        supervisor: Arc<S>,
+        binding: Binding,
+        offered: i64,
+        timing: Timing,
+    ) -> Result<Self, Refused> {
+        if binding.host != supervisor.host() {
+            return Err(Refused::Invalid(Invalid::Identity));
+        }
+        let left = (binding.deadline - chrono::Utc::now())
+            .to_std()
+            .unwrap_or_default();
+        let deadline = Instant::now() + left.min(timing.lifetime);
+        let decision = policy::check(app, &binding.request(Action::Open, offered)).await;
+        if !decision.allowed {
+            return Err(Refused::Denied(decision.reason));
+        }
+        let vm_id = Uuid::new_v4();
+        match claim(app, &binding, vm_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(match lease_held(app, &binding).await {
+                    Ok(true) => Refused::Busy,
+                    Ok(false) => Refused::Denied("lease"),
+                    Err(_) => Refused::Denied("unavailable"),
+                });
+            }
+            Err(_) => return Err(Refused::Denied("unavailable")),
+        }
+        let spec = Spec {
+            vm: vm_id,
+            run: binding.run_id,
+            mode: binding.mode,
+        };
+        let vm = match tokio::time::timeout_at(deadline, supervisor.start(&spec)).await {
+            Ok(Ok(vm)) => vm,
+            _ => {
+                if supervisor.reap(vm_id).await.is_ok() {
+                    let _ = mark_stopped(app, vm_id).await;
+                }
+                return Err(Refused::Boot);
+            }
+        };
+        let mut session = Self {
+            app: app.clone(),
+            supervisor,
+            binding,
+            vm_id,
+            vm: Some(vm),
+            deadline,
+            timing,
+            ended: None,
+        };
+        let running = sqlx::query(
+            "UPDATE sandbox_vms v SET state='running' FROM queue_runs r
+             WHERE v.vm_id=$1 AND v.state='starting' AND r.id=v.run_id AND r.token=v.token AND r.stage='read'
+               AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()"
+        )
+        .bind(vm_id)
+        .execute(&app.db)
+        .await;
+        match running {
+            Ok(r) if r.rows_affected() == 1 => Ok(session),
+            Ok(_) => {
+                session.end(Ended::Denied("lease")).await;
+                Err(Refused::Denied("lease"))
+            }
+            Err(_) => {
+                session.end(Ended::Denied("unavailable")).await;
+                Err(Refused::Denied("unavailable"))
+            }
+        }
+    }
+
+    /// The VM's ID, as recorded in `sandbox_vms`.
+    pub fn id(&self) -> Uuid {
+        self.vm_id
+    }
+
+    /// Why the VM stopped, once it has.
+    pub fn ended(&self) -> Option<Ended> {
+        self.ended
+    }
+
+    /// Recheck the lease and the policy now, and stop the VM if either no
+    /// longer holds. For callers between operations.
+    pub async fn check(&mut self) -> Result<(), Ended> {
+        if let Some(ended) = self.ended {
+            return Err(ended);
+        }
+        match self.watch().await {
+            Some(ended) => {
+                self.end(ended).await;
+                Err(ended)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Run operation `op` in the VM once. `run` gets the VM and returns the
+    /// bounded result. It is called only if `op` was never dispatched before,
+    /// after the operation is recorded, and its result counts only while the
+    /// run still owns the VM.
+    pub async fn operate<F>(&mut self, op: Uuid, kind: Kind, run: F) -> Result<Outcome, OpError>
+    where
+        F: for<'a> FnOnce(&'a S::Vm) -> BoxFuture<'a, anyhow::Result<serde_json::Value>>,
+    {
+        if let Some(ended) = self.ended {
+            return Err(OpError::Ended(ended));
+        }
+        if let Some(ended) = self.local_end() {
+            self.end(ended).await;
+            return Err(OpError::Ended(ended));
+        }
+        let decision = policy::check(&self.app, &self.binding.request(kind.action(), 0)).await;
+        if !decision.allowed {
+            let ended = Ended::Denied(decision.reason);
+            self.end(ended).await;
+            return Err(OpError::Ended(ended));
+        }
+        match self.record(op, kind).await {
+            Ok(Recorded::New) => {}
+            Ok(Recorded::Sealed(value)) => return Ok(Outcome::Sealed(value)),
+            Ok(Recorded::Interrupted) => return Ok(Outcome::Interrupted),
+            Ok(Recorded::Foreign) => return Err(OpError::Conflict),
+            Ok(Recorded::NotOwner) => {
+                let ended = Ended::Denied("lease");
+                self.end(ended).await;
+                return Err(OpError::Ended(ended));
+            }
+            Err(_) => {
+                let ended = Ended::Denied("unavailable");
+                self.end(ended).await;
+                return Err(OpError::Ended(ended));
+            }
+        }
+        let finished = {
+            let vm = self.vm.as_ref().expect("an open session holds its VM");
+            let work = run(vm);
+            tokio::pin!(work);
+            loop {
+                let next = (Instant::now() + self.timing.tick).min(self.deadline);
+                tokio::select! {
+                    biased;
+                    result = &mut work => break Ok(result),
+                    _ = tokio::time::sleep_until(next) => {
+                        if let Some(ended) = self.watch().await {
+                            break Err(ended);
+                        }
+                    }
+                }
+            }
+        };
+        let value = match finished {
+            Err(ended) => {
+                let _ = interrupt(&self.app, op).await;
+                self.end(ended).await;
+                return Err(OpError::Ended(ended));
+            }
+            Ok(Err(e)) => {
+                let _ = interrupt(&self.app, op).await;
+                return Err(OpError::Failed(e));
+            }
+            Ok(Ok(value)) => value,
+        };
+        if value.to_string().len() > RESULT_BYTES {
+            let _ = interrupt(&self.app, op).await;
+            return Err(OpError::Failed(anyhow::anyhow!("sandbox result too large")));
+        }
+        let sealed = sqlx::query(
+            "UPDATE sandbox_operations o SET state='sealed', result=$2,
+                finished_at=clock_timestamp()
+             FROM sandbox_vms v, queue_runs r
+             WHERE o.op_id=$1 AND o.state='dispatched' AND v.vm_id=o.vm_id
+               AND v.state='running' AND r.id=v.run_id AND r.token=v.token AND r.stage='read'
+               AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()",
+        )
+        .bind(op)
+        .bind(&value)
+        .execute(&self.app.db)
+        .await;
+        match sealed {
+            Ok(r) if r.rows_affected() == 1 => Ok(Outcome::Done(value)),
+            other => {
+                // Output from an owner that lost the run is never used.
+                let _ = interrupt(&self.app, op).await;
+                let ended = Ended::Denied(if other.is_ok() {
+                    "lease"
+                } else {
+                    "unavailable"
+                });
+                self.end(ended).await;
+                Err(OpError::Ended(ended))
+            }
+        }
+    }
+
+    /// Stop the VM. `true` once the supervisor proved the guest gone and the
+    /// stop is recorded.
+    pub async fn close(mut self) -> bool {
+        self.end(Ended::Closed).await
+    }
+
+    fn local_end(&self) -> Option<Ended> {
+        if self.binding.cancelled.load(Ordering::Acquire) {
+            Some(Ended::Cancelled)
+        } else if Instant::now() >= self.deadline {
+            Some(Ended::Deadline)
+        } else {
+            None
+        }
+    }
+
+    async fn watch(&self) -> Option<Ended> {
+        if let Some(ended) = self.local_end() {
+            return Some(ended);
+        }
+        let Decision { allowed, reason } =
+            policy::peek(&self.app, &self.binding.request(Action::Poll, 0)).await;
+        (!allowed).then_some(Ended::Denied(reason))
+    }
+
+    async fn end(&mut self, ended: Ended) -> bool {
+        self.ended.get_or_insert(ended);
+        match self.vm.take() {
+            Some(vm) => stop(&self.app, &*self.supervisor, self.vm_id, vm).await,
+            None => false,
+        }
+    }
+
+    async fn record(&self, op: Uuid, kind: Kind) -> sqlx::Result<Recorded> {
+        let earlier: Option<(Uuid, String, Option<serde_json::Value>)> =
+            sqlx::query_as("SELECT run_id, state, result FROM sandbox_operations WHERE op_id=$1")
+                .bind(op)
+                .fetch_optional(&self.app.db)
+                .await?;
+        if let Some(earlier) = earlier {
+            return Ok(recorded(self.binding.run_id, earlier));
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO sandbox_operations(op_id,vm_id,run_id,kind,state)
+             SELECT $1, v.vm_id, v.run_id, $3, 'dispatched'
+             FROM sandbox_vms v JOIN queue_runs r ON r.id=v.run_id
+             WHERE v.vm_id=$2 AND v.state='running' AND r.id=v.run_id AND r.token=v.token AND r.stage='read'
+               AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
+             ON CONFLICT (op_id) DO NOTHING"
+        )
+        .bind(op)
+        .bind(self.vm_id)
+        .bind(kind.as_str())
+        .execute(&self.app.db)
+        .await?;
+        if inserted.rows_affected() == 1 {
+            return Ok(Recorded::New);
+        }
+        // A concurrent call may have recorded the same ID first.
+        let earlier: Option<(Uuid, String, Option<serde_json::Value>)> =
+            sqlx::query_as("SELECT run_id, state, result FROM sandbox_operations WHERE op_id=$1")
+                .bind(op)
+                .fetch_optional(&self.app.db)
+                .await?;
+        Ok(earlier.map_or(Recorded::NotOwner, |e| recorded(self.binding.run_id, e)))
+    }
+}
+
+impl<S: Supervisor> Drop for Session<S> {
+    fn drop(&mut self) {
+        let Some(vm) = self.vm.take() else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (app, supervisor, id) = (self.app.clone(), self.supervisor.clone(), self.vm_id);
+        runtime.spawn(async move {
+            stop(&app, &*supervisor, id, vm).await;
+        });
+    }
+}
+
+enum Recorded {
+    New,
+    Sealed(serde_json::Value),
+    Interrupted,
+    Foreign,
+    NotOwner,
+}
+
+fn recorded(
+    run: Uuid,
+    (owner, state, result): (Uuid, String, Option<serde_json::Value>),
+) -> Recorded {
+    match (owner == run, state.as_str(), result) {
+        (false, _, _) => Recorded::Foreign,
+        (true, "sealed", Some(value)) => Recorded::Sealed(value),
+        _ => Recorded::Interrupted,
+    }
+}
+
+/// Claim the thread for a new VM, while the run still holds its read lease.
+/// `false` when the lease is gone or another VM still holds the thread.
+async fn claim(app: &App, binding: &Binding, vm_id: Uuid) -> sqlx::Result<bool> {
+    let inserted = sqlx::query(
+        "INSERT INTO sandbox_vms(vm_id,run_id,token,host,team_id,generation,channel,root,mode,state)
+         SELECT $1, r.id, r.token, $4, r.team_id, r.generation, r.channel, r.root, $5, 'starting'
+         FROM queue_runs r
+         WHERE r.id=$2 AND r.token=$3 AND r.stage='read'
+           AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
+           AND (r.team_id,r.generation,r.channel,r.root)=($6,$7,$8,$9)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(vm_id)
+    .bind(binding.run_id)
+    .bind(binding.token)
+    .bind(&binding.host)
+    .bind(binding.mode.as_str())
+    .bind(&binding.team_id)
+    .bind(binding.generation)
+    .bind(&binding.channel)
+    .bind(&binding.root)
+    .execute(&app.db)
+    .await?;
+    Ok(inserted.rows_affected() == 1)
+}
+
+async fn lease_held(app: &App, binding: &Binding) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM queue_runs WHERE id=$1 AND token=$2 AND stage='read'
+            AND lease_until > clock_timestamp() AND expires_at > clock_timestamp())",
+    )
+    .bind(binding.run_id)
+    .bind(binding.token)
+    .fetch_one(&app.db)
+    .await
+}
+
+/// Mark an operation whose outcome is uncertain. It is never dispatched again.
+async fn interrupt(app: &App, op: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE sandbox_operations SET state='interrupted', finished_at=clock_timestamp()
+         WHERE op_id=$1 AND state='dispatched'",
+    )
+    .bind(op)
+    .execute(&app.db)
+    .await?;
+    Ok(())
+}
+
+/// The supervisor proved the guest gone: free the thread and interrupt what
+/// was still dispatched.
+async fn mark_stopped(app: &App, vm_id: Uuid) -> sqlx::Result<()> {
+    let mut tx = app.db.begin().await?;
+    sqlx::query(
+        "UPDATE sandbox_operations SET state='interrupted', finished_at=clock_timestamp()
+         WHERE vm_id=$1 AND state='dispatched'",
+    )
+    .bind(vm_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE sandbox_vms SET state='stopped', stopped_at=clock_timestamp()
+         WHERE vm_id=$1 AND state<>'stopped'",
+    )
+    .bind(vm_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+/// Stop a VM. The thread is freed only once the supervisor proves the guest
+/// gone; until then the row says `stopping` and [`reconcile`] reaps it.
+async fn stop<S: Supervisor>(app: &App, supervisor: &S, vm_id: Uuid, vm: S::Vm) -> bool {
+    let _ = sqlx::query(
+        "UPDATE sandbox_vms SET state='stopping' WHERE vm_id=$1 AND state IN ('starting','running')",
+    )
+    .bind(vm_id)
+    .execute(&app.db)
+    .await;
+    if let Err(e) = supervisor.stop(vm).await {
+        tracing::warn!(event = "sandbox.stop", outcome = "unproven", vm = %vm_id, error = %e, "sandbox stop not proven; the thread stays held until reconciled");
+        return false;
+    }
+    match mark_stopped(app, vm_id).await {
+        Ok(()) => true,
+        Err(_) => {
+            tracing::warn!(event = "sandbox.stop", outcome = "unrecorded", vm = %vm_id, "sandbox stopped but not recorded; reconciled at the next start");
+            false
+        }
+    }
+}
+
+/// The QEMU supervisor as this module uses it. Each VM's runtime directory
+/// and cgroup are named after its row in `sandbox_vms`.
+pub struct Qemu {
+    manager: Arc<super::manager::Manager>,
+    host: String,
+}
+
+impl Qemu {
+    /// The supervisor for `manager` on this host, after [`reconcile`] has
+    /// reaped what an earlier process left. This is the only way to get one,
+    /// so no session opens before the host is clean.
+    pub async fn start(
+        app: &App,
+        manager: Arc<super::manager::Manager>,
+    ) -> anyhow::Result<(Arc<Self>, Reconciled)> {
+        let qemu = Arc::new(Self {
+            manager,
+            host: this_host(),
+        });
+        let done = reconcile(app, &*qemu).await?;
+        Ok((qemu, done))
+    }
+}
+
+/// At startup: if this host is ready for sandboxes, build the QEMU manager in
+/// the service's delegated cgroup, reap what an earlier process left and
+/// return the supervisor. A host that is not ready, or whose manager or
+/// cleanup fails, gets none and runs without sandboxes.
+pub async fn prepare(app: &App) -> Option<Arc<Qemu>> {
+    let settings = super::readiness::Settings::from_env(|name| std::env::var_os(name));
+    let checked = settings.clone();
+    let report = tokio::task::spawn_blocking(move || super::readiness::check(&checked))
+        .await
+        .ok()?;
+    if !report.ready() {
+        tracing::info!(
+            event = "sandbox.start",
+            outcome = "off",
+            "this host is not ready for sandboxes; hoot check says why"
+        );
+        return None;
+    }
+    let manager = super::manager::Config::from_env(&settings, |name| std::env::var_os(name))
+        .map_err(anyhow::Error::msg)
+        .and_then(|config| {
+            let tree = super::cgroup::Tree::delegate(
+                std::path::Path::new("/sys/fs/cgroup"),
+                std::path::Path::new("/proc/self/cgroup"),
+            )?;
+            super::manager::Manager::new(config, tree)
+        });
+    let started = match manager {
+        Ok(manager) => Qemu::start(app, manager).await,
+        Err(e) => Err(e),
+    };
+    match started {
+        Ok((qemu, done)) => {
+            tracing::info!(
+                event = "sandbox.start",
+                outcome = "ready",
+                reaped = done.reaped,
+                failed = done.failed,
+                "sandbox host ready"
+            );
+            Some(qemu)
+        }
+        Err(e) => {
+            tracing::warn!(
+                event = "sandbox.start",
+                outcome = "unavailable",
+                error = %e,
+                "sandboxes are off on this host"
+            );
+            None
+        }
+    }
+}
+
+fn guest_id(vm: Uuid) -> String {
+    vm.simple().to_string()
+}
+
+#[async_trait]
+impl Supervisor for Qemu {
+    type Vm = super::manager::Guest;
+
+    fn host(&self) -> &str {
+        &self.host
+    }
+
+    async fn start(&self, spec: &Spec) -> anyhow::Result<Self::Vm> {
+        let reservation = self.manager.reserve()?;
+        let job = hoot_sandbox_protocol::JobId::new(spec.run.to_string())?;
+        self.manager
+            .boot(reservation, &guest_id(spec.vm), job)
+            .await
+    }
+
+    async fn stop(&self, vm: Self::Vm) -> anyhow::Result<()> {
+        let stopped = vm.stop().await;
+        let id = vm.id().to_owned();
+        // Dropping the guest releases its share of the host.
+        drop(vm);
+        // A stop that failed part way still leaves only its cgroup and files.
+        self.reap_now(id).await?;
+        stopped.map(drop)
+    }
+
+    async fn held(&self) -> anyhow::Result<Vec<Uuid>> {
+        let manager = self.manager.clone();
+        let ids = tokio::task::spawn_blocking(move || manager.held()).await??;
+        let mut vms = vec![];
+        for id in ids {
+            match Uuid::try_parse(&id) {
+                Ok(vm) => vms.push(vm),
+                // Not a leased VM, so no row can name it. Reap it now.
+                Err(_) => self.reap_now(id).await?,
+            }
+        }
+        Ok(vms)
+    }
+
+    async fn reap(&self, vm: Uuid) -> anyhow::Result<()> {
+        self.reap_now(guest_id(vm)).await
+    }
+}
+
+impl Qemu {
+    async fn reap_now(&self, id: String) -> anyhow::Result<()> {
+        let manager = self.manager.clone();
+        tokio::task::spawn_blocking(move || manager.reap(&id)).await?
+    }
+}
+
+/// What [`reconcile`] did.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Reconciled {
+    pub reaped: usize,
+    pub failed: usize,
+}
+
+/// After a worker or host restart, before any session opens on this host:
+/// reap every VM this host recorded and never proved stopped, and everything
+/// the supervisor still holds, then free their threads and interrupt their
+/// dispatched operations. A VM that cannot be reaped keeps its thread.
+pub async fn reconcile<S: Supervisor>(app: &App, supervisor: &S) -> anyhow::Result<Reconciled> {
+    let recorded: Vec<Uuid> =
+        sqlx::query_scalar("SELECT vm_id FROM sandbox_vms WHERE host=$1 AND state<>'stopped'")
+            .bind(supervisor.host())
+            .fetch_all(&app.db)
+            .await?;
+    let mut all: std::collections::BTreeSet<Uuid> = recorded.into_iter().collect();
+    all.extend(supervisor.held().await?);
+    let mut done = Reconciled::default();
+    for vm in all {
+        match supervisor.reap(vm).await {
+            Ok(()) => {
+                mark_stopped(app, vm).await?;
+                done.reaped += 1;
+            }
+            Err(e) => {
+                tracing::warn!(event = "sandbox.reconcile", outcome = "failed", vm = %vm, error = %e, "sandbox could not be reaped");
+                done.failed += 1;
+            }
+        }
+    }
+    sqlx::query(
+        "DELETE FROM sandbox_vms WHERE host=$1 AND state='stopped'
+           AND stopped_at < clock_timestamp() - interval '7 days'",
+    )
+    .bind(supervisor.host())
+    .execute(&app.db)
+    .await?;
+    Ok(done)
+}
+
+/// Before a run's reply, files and visuals go out together: if the run opened
+/// a sandbox, recheck it from this delivery lease against the revisions
+/// recorded at open. A denial withholds the whole delivery.
+pub async fn check_delivery(app: &App, job: &Job) -> anyhow::Result<()> {
+    if !policy::opened(&app.db, job.id).await? {
+        return Ok(());
+    }
+    let decision = policy::recheck(app, job, Action::Deliver).await;
+    if !decision.allowed {
+        tracing::info!(
+            event = "policy.deny",
+            operation = "Sandbox.Deliver",
+            reason = decision.reason,
+            "sandbox result withheld"
+        );
+        anyhow::bail!("sandbox delivery denied");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod db_tests;
+#[cfg(test)]
+mod tests;
