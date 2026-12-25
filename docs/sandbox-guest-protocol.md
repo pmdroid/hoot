@@ -17,10 +17,12 @@ Each frame is a four-byte big-endian length and that many bytes of JSON, at most
 
 ## Session
 
-1. The host sends `hello` with its version range and the job ID. The daemon picks the highest common version, binds itself to the job on the first hello and answers `hello_ok` with its instance ID and limits. Without a common version, or for another job, it answers an error and closes the session. The client also refuses a `hello_ok` outside its range.
+1. The host sends `hello` with its version range and the job ID. Its request ID is random, so the client can drop frames a previous connection left on the port before the hello is answered. The daemon picks the highest common version, binds itself to the job on the first hello and answers `hello_ok` with its instance ID and limits. Without a common version, or for another job, it answers an error and closes the session. The client also refuses a `hello_ok` outside its range.
 2. `exec` starts a command (argv, optional cwd and environment, deadline, per-stream output limit). With `stream` set, the daemon pushes `output` chunks with contiguous offsets and then one `finished`. Without it, the host reads output with `poll`.
 3. `poll` reads retained output from given offsets. An offset past the retained output, an unknown operation or another job is refused. Polling never starts a command again and never moves its deadline.
 4. `cancel` stops a running command: SIGTERM to its process group, then SIGKILL after a grace period.
+
+The daemon keeps the port open for its whole life, so data the host sends between sessions waits instead of being dropped. A virtio-serial port does not reliably tell the guest that the host disconnected, so a `hello` inside a session counts as a new connection: the daemon stops the old session's streams, drops their unsent frames and starts counting request IDs again. Commands keep running.
 
 `finished` reports the terminal state (`exited` with its code, `signaled`, `timed_out`, `cancelled` or `spawn_failed`), the elapsed time, and for each stream the bytes kept, the bytes written and whether output was truncated.
 
@@ -41,6 +43,8 @@ The host treats every guest frame as untrusted. Output past the requested limit,
 
 Memory stays bounded on both sides: frames are capped, each command keeps at most its output limit per stream, the daemon retains a fixed number of operations and limits concurrent commands, and a slow host only slows its own stream while the command keeps running and extra output is counted and dropped.
 
-## Still to check in a real VM
+## Checked in a microVM, still to check on KVM
 
-The tests run the daemon and client over in-memory streams and a Unix socket pair. Once the microVM boots (PAS-4538), the readiness handshake and a streamed fixture still need to run through QEMU's virtio-serial port, with the guest image (PAS-4540) installing the daemon, its udev rule for the device and its service unit, and the supervisor (PAS-4542) creating the socket.
+The tests run the daemon and client over in-memory streams and a Unix socket pair. The daemon has also run inside a microVM started with the exact QEMU arguments from `src/sandbox/qemu.rs`, under software emulation (TCG) with an Ubuntu 6.8 kernel and a BusyBox root: the handshake, a streamed fixture with its exit code, output truncation, cancellation, a replay over a new connection, job binding and version refusal all worked, commands ran as uid 65534, and they could not open the control port, which devtmpfs creates as root with mode 0600.
+
+Still open: a run on a KVM host (PAS-4538), the production guest image installing the daemon with a udev rule and service unit (PAS-4540), and the supervisor connecting to `guestd.sock` (PAS-4542).

@@ -7,8 +7,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{InstanceId, JobId, MAX_ARGS, MAX_COMMAND_BYTES, MAX_ENV_VARS, OperationId};
 
-/// Strictly increasing within one session, starting at 1. Zero marks a guest
-/// error about the connection as a whole.
+/// Strictly increasing after each hello. Zero marks a guest error about the
+/// connection as a whole.
 pub type RequestId = u64;
 
 /// A message from the host to the guest.
@@ -23,7 +23,11 @@ pub struct HostFrame {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     /// Opens the session. Answered by [`Response::HelloOk`] or an error,
-    /// after which the guest closes the session.
+    /// after which the guest closes the session. A hello inside a session
+    /// means the host reconnected: the guest stops that session's streams,
+    /// drops their unsent frames and starts again, and request IDs count from
+    /// this hello. The guest cannot always see the host disconnect on a
+    /// virtio-serial port.
     Hello {
         min_version: u16,
         max_version: u16,
@@ -300,8 +304,6 @@ pub enum ErrorCode {
     UnsupportedVersion,
     /// A request came before the hello. The session closes.
     NotNegotiated,
-    /// A second hello in one session. The session closes.
-    AlreadyNegotiated,
     /// A frame did not decode. The session closes.
     MalformedFrame,
     /// A frame was larger than the limit. The session closes.

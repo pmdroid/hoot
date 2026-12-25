@@ -91,9 +91,9 @@ async fn main() -> ExitCode {
     };
     let daemon = Daemon::new(options.config);
     eprintln!("hoot-guestd: instance {} starting", daemon.instance());
-    loop {
-        let stream = match device::open_device(&options.device, options.check_device) {
-            Ok(stream) => stream,
+    let device = loop {
+        match device::open_device(&options.device, options.check_device) {
+            Ok(device) => break device,
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                 // Fail closed: a control device that workloads could open is
                 // never served.
@@ -103,15 +103,23 @@ async fn main() -> ExitCode {
             Err(error) => {
                 eprintln!("hoot-guestd: cannot open the control device: {error}");
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
+            }
+        }
+    };
+    loop {
+        let stream = match device::session_stream(&device) {
+            Ok(stream) => stream,
+            Err(error) => {
+                eprintln!("hoot-guestd: cannot use the control device: {error}");
+                return ExitCode::FAILURE;
             }
         };
         match daemon.serve(stream).await {
             SessionEnd::Closed => {}
             SessionEnd::Failed(reason) => eprintln!("hoot-guestd: session closed: {reason}"),
         }
-        // When no host is connected the port reads as closed at once; wait a
-        // little before opening it again.
+        // While no host is connected the port reads as closed at once, so
+        // wait a little before the next session.
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }

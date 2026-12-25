@@ -16,6 +16,7 @@ mod operation;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -98,6 +99,9 @@ enum Reply {
 
 type Handled = Result<Reply, ErrorBody>;
 
+/// A frame and the session epoch it belongs to.
+pub(crate) type Outgoing = (u64, GuestFrame);
+
 /// Cuts text to the protocol's limit on a character boundary.
 pub(crate) fn clip(mut text: String) -> String {
     if text.len() > MAX_TEXT_CHARS {
@@ -152,19 +156,31 @@ impl Daemon {
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
         let (mut reader, mut writer) = tokio::io::split(stream);
-        let (tx, mut rx) = mpsc::channel::<GuestFrame>(32);
-        let writer_task = tokio::spawn(async move {
-            while let Some(frame) = rx.recv().await {
-                if write_frame(&mut writer, &frame, MAX_FRAME_BYTES)
-                    .await
-                    .is_err()
-                {
-                    return;
+        // A virtio-serial port does not reliably tell the guest that the host
+        // went away, so a new host connection can arrive inside this session.
+        // It always starts with a hello, which starts a new epoch: the old
+        // epoch's streams stop and its queued frames are dropped unsent.
+        let epoch = Arc::new(AtomicU64::new(0));
+        let (tx, mut rx) = mpsc::channel::<Outgoing>(32);
+        let writer_task = {
+            let epoch = epoch.clone();
+            tokio::spawn(async move {
+                while let Some((sent_in, frame)) = rx.recv().await {
+                    if sent_in != epoch.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    if write_frame(&mut writer, &frame, MAX_FRAME_BYTES)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
-            }
-        });
+            })
+        };
         let mut followers = JoinSet::new();
         let mut negotiated = false;
+        let mut current: u64 = 0;
         let mut last_id: RequestId = 0;
 
         let end = loop {
@@ -183,22 +199,30 @@ impl Daemon {
                         _ => ErrorCode::MalformedFrame,
                     };
                     let reason = failure.to_string();
-                    let _ = tx.send(error_frame(0, error(code, reason.clone()))).await;
+                    let _ = tx
+                        .send((current, error_frame(0, error(code, reason.clone()))))
+                        .await;
                     break SessionEnd::Failed(reason);
                 }
             };
-            if frame.id <= last_id {
+            let is_hello = matches!(frame.request, Request::Hello { .. });
+            if is_hello && last_id != 0 {
+                followers.abort_all();
+                while followers.join_next().await.is_some() {}
+                current += 1;
+                epoch.store(current, Ordering::SeqCst);
+                negotiated = false;
+            } else if !is_hello && frame.id <= last_id || frame.id == 0 {
                 let reason = format!("request {} after request {last_id}", frame.id);
-                let _ = tx
-                    .send(error_frame(0, error(ErrorCode::OutOfOrder, reason.clone())))
-                    .await;
+                let body = error(ErrorCode::OutOfOrder, reason.clone());
+                let _ = tx.send((current, error_frame(0, body))).await;
                 break SessionEnd::Failed(reason);
             }
             last_id = frame.id;
 
             let result = match (negotiated, frame.request) {
                 (
-                    false,
+                    _,
                     Request::Hello {
                         min_version,
                         max_version,
@@ -209,10 +233,6 @@ impl Daemon {
                     negotiated = result.is_ok();
                     result
                 }
-                (true, Request::Hello { .. }) => Err(error(
-                    ErrorCode::AlreadyNegotiated,
-                    "the session already said hello",
-                )),
                 (false, _) => Err(error(ErrorCode::NotNegotiated, "say hello first")),
                 (true, Request::Ping {}) => Ok(Reply::One(Response::Pong {})),
                 (true, Request::Exec(request)) => self.exec(request),
@@ -220,34 +240,33 @@ impl Daemon {
                 (true, Request::Cancel { job, op }) => self.cancel(&job, &op),
             };
 
+            let id = frame.id;
             match result {
                 Ok(Reply::One(response)) => {
-                    let frame = GuestFrame {
-                        id: frame.id,
-                        response,
-                    };
-                    if tx.send(frame).await.is_err() {
+                    if tx
+                        .send((current, GuestFrame { id, response }))
+                        .await
+                        .is_err()
+                    {
                         break SessionEnd::Failed("the writer stopped".into());
                     }
                 }
                 Ok(Reply::Stream(response, op)) => {
-                    let id = frame.id;
-                    if tx.send(GuestFrame { id, response }).await.is_err() {
+                    if tx
+                        .send((current, GuestFrame { id, response }))
+                        .await
+                        .is_err()
+                    {
                         break SessionEnd::Failed("the writer stopped".into());
                     }
-                    followers.spawn(operation::follow(op, id, tx.clone()));
+                    followers.spawn(operation::follow(op, id, current, tx.clone()));
                 }
                 Err(body) => {
-                    // A failed hello or a request out of sequence closes the
+                    // A failed hello or a request before one closes the
                     // session. Refusing one request does not.
-                    let fatal = matches!(
-                        body.code,
-                        ErrorCode::UnsupportedVersion
-                            | ErrorCode::NotNegotiated
-                            | ErrorCode::AlreadyNegotiated
-                    ) || (body.code == ErrorCode::JobMismatch && !negotiated);
+                    let fatal = !negotiated;
                     let reason = body.message.clone();
-                    let _ = tx.send(error_frame(frame.id, body)).await;
+                    let _ = tx.send((current, error_frame(id, body))).await;
                     if fatal {
                         break SessionEnd::Failed(reason);
                     }

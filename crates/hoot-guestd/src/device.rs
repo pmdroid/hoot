@@ -3,7 +3,7 @@
 //! A virtio console port can be open only once, so reads and writes share one
 //! non-blocking descriptor driven by Tokio's reactor.
 
-use std::fs::{Metadata, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -128,8 +128,11 @@ pub fn check_device_permissions(metadata: &Metadata) -> Result<(), String> {
 }
 
 /// Opens the control device for reading and writing. The descriptor is
-/// close-on-exec, so commands never inherit it.
-pub fn open_device(path: &Path, check_permissions: bool) -> io::Result<FdStream> {
+/// close-on-exec, so commands never inherit it. Keep the returned file open
+/// for the daemon's whole life and give each session a duplicate: while the
+/// port stays open, data the host sends between sessions waits for the next
+/// one instead of being dropped.
+pub fn open_device(path: &Path, check_permissions: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -139,7 +142,12 @@ pub fn open_device(path: &Path, check_permissions: bool) -> io::Result<FdStream>
         check_device_permissions(&file.metadata()?)
             .map_err(|why| io::Error::new(io::ErrorKind::PermissionDenied, why))?;
     }
-    FdStream::new(OwnedFd::from(file))
+    Ok(file)
+}
+
+/// A stream for one session over a duplicate of the device's descriptor.
+pub fn session_stream(device: &File) -> io::Result<FdStream> {
+    FdStream::new(OwnedFd::from(device.try_clone()?))
 }
 
 #[cfg(test)]
