@@ -186,4 +186,17 @@ UPDATE sandbox_vms SET state='stopped', stopped_at=now() WHERE false;
 SELECT vm_id FROM sandbox_vms WHERE false;
 DELETE FROM sandbox_vms WHERE false;
 
+-- Implementer jobs are admitted, locked, steered and closed by the runtime role.
+INSERT INTO implementer_jobs(id,team_id,generation,channel,root,actor,origin,model,task,
+        deadline,max_tool_calls,max_spend_micros)
+    VALUES ('00000000-0000-0000-0000-000000004560','DCR_RUNTIME_TEST',1,'C1','1.1','U1','Ev1',
+        'model','task',now()+interval '1 hour',1,1);
+SELECT id FROM implementer_jobs WHERE team_id='DCR_RUNTIME_TEST' FOR UPDATE;
+INSERT INTO implementer_directions(job_id,event_id,actor,text)
+    VALUES ('00000000-0000-0000-0000-000000004560','Es1','U1','direction');
+UPDATE implementer_directions SET state='too_late', settled_at=now()
+    WHERE job_id='00000000-0000-0000-0000-000000004560';
+UPDATE implementer_jobs SET state='stopped', finished_at=now()
+    WHERE id='00000000-0000-0000-0000-000000004560';
+
 ROLLBACK;

@@ -237,54 +237,6 @@ QEMU and qemu-img versions, the private runtime base in
 controllers. Each failing check names its reason. Sandbox tools stay off
 until none is unavailable, and the section never fails `hoot check`.
 
-## Who owns a VM
-
-A VM lives only while the run that started it holds the same read token and
-the sandbox policy still allows it (`src/sandbox/lease.rs`).
-
-- **One writer per thread.** `sandbox_vms` allows one VM per Slack thread
-  that is not yet proven stopped. A second worker on the same thread waits
-  until the supervisor has proven the old guest gone. A stop that cannot be
-  proven keeps the thread held until the next restart reaps it.
-- **Stops.** Slack Stop, a lost or handed-over lease, a paused channel or
-  Hoot, the sandbox turned off or turned off and on again, the run's deadline
-  and an unreadable database stop the VM. A running command is rechecked
-  every two seconds.
-- **Operations.** Every command, edit and poll is recorded in
-  `sandbox_operations` before it reaches the guest. Its result is sealed only
-  while the run still owns the VM; late output from an owner that lost the run
-  is dropped. Repeating an operation ID returns the sealed result, or reports
-  the operation interrupted, and never runs it again.
-- **Restarts.** `lease::reconcile` reaps every VM, reservation, socket and
-  disk its host still holds and marks their unfinished operations
-  interrupted. The worker runs it at start once the VM supervisor is wired
-  in. VMs are recorded under `HOOT_INSTANCE`, or the host name, so
-  give each Hoot process on one machine its own `HOOT_INSTANCE`.
-- **Delivery.** The delivery worker rechecks the sandbox from its own lease
-  against the revisions recorded when the sandbox opened. If access was
-  revoked in between, the reply, files and visuals are all withheld.
-
-Persistent disks and moving a thread to another host are not handled yet.
-
-## Scratch workspaces
-
-`sandbox_open` with no arguments opens a scratch sandbox: a VM on a new,
-empty disk made for that run alone, mounted at `/workspace`. It needs no
-repository provider, token or repository access, and it reads nothing but
-PostgreSQL before the VM is opened as "Who owns a VM" describes. A repeated
-open in the same run reaches the same workspace. When the run completes, the
-VM is stopped and its disk deleted. A later run, in the same thread or not, gets
-another new disk, so no files, environment or browser state carry over.
-
-Any argument that names or describes a repository is refused: a
-`repository`, well formed or not, and repository details such as `ref`,
-`revision` or `path` without one. The refusal is audited as a repository
-request, records no sandbox and never falls back to scratch. A run records
-its mode when it opens, so the later repository path needs its own
-authorization and its own fresh disk. The mode is stored and sent as
-`{"mode":"scratch"}`, with no repository or revision field.
-`src/sandbox/workspace.rs` holds this rule.
-
 ## Qualifying a host
 
 Before any channel gets the sandbox, qualify the host it runs on, as the
@@ -424,3 +376,99 @@ authorization live, verifies the patch again from the sealed data and a
 fresh download, since the editing VM is gone by then, and discards the
 result without showing anything if access was revoked. A scratch sandbox
 has no repository and never reaches a provider for any of this.
+
+## Background Implementer jobs (not enabled)
+
+A background Implementer job is a coding run that works on its own while the
+thread goes on. Nothing starts one yet: Slack controls, the run loop and the
+workspace's Implementer model setting come later. `src/implementer/jobs.rs`
+holds the durable rules they will use, kept in PostgreSQL
+(`implementer_jobs` and `implementer_directions`).
+
+- **Admission.** A thread has at most one queued or running job. A second
+  start in a busy thread gets that job's status instead of a new job. A
+  start is tied to the Slack turn that asked for it, so a replayed event,
+  even after the job finished, returns the job it started and never a second
+  one. Each installation runs a set number of jobs at once, queued or
+  running (four by default); a start beyond that is refused with
+  `queue_full`. Admission is one transaction under a per-installation lock,
+  and a unique index keeps two active jobs out of one thread even if that
+  lock were bypassed.
+- **What a job keeps.** Its own id, the requester, channel and thread root,
+  the progress message once it is posted, the pinned model id, an absolute
+  deadline and its tool-call and spend limits. These are stored once at
+  admission. A retry keeps the deadline, the limits and what was already
+  used, and a replayed start cannot change them.
+- **Status** reads the stored state (queued, working, blocked, then
+  succeeded, failed, stopped, expired or interrupted) and touches no VM.
+- **Steering** is text only, at most 4,000 bytes and never empty. Directions
+  are kept in order and deduplicated by Slack event id. The worker takes all
+  pending directions, each exactly once, before its next model turn. When a
+  job ends, directions that arrived in time keep a successful job with time
+  and budget left going; otherwise they are marked too late and returned, so
+  the requester can be told. A direction cannot change the model, the
+  target, permissions or approval: there is no field for them.
+- **Stop** ends a queued or running job at once. It clears the lease, so a
+  worker in any process loses it on its next renewal, and signals a worker
+  in the same process right away. Pending directions become too late.
+- **Binding.** Status, steer and stop name one exact job and must come from
+  its requester in its own thread. Anything else is refused with a fixed
+  reason (`unknown_job`, `wrong_thread`, `not_requester`). A control on a
+  job that already finished is refused with `job_finished` and cannot reach
+  a later job in the same thread or any chat turn. Controls do not go
+  through admission, so they work while the queue is full.
+- **Restart.** On startup, jobs whose lease ran out while they worked are
+  marked interrupted (or expired, past their deadline). They never run
+  again, so no write or post repeats. Queued jobs stay queued; a queued job
+  past its deadline expires instead of starting.
+
+## Who owns a VM
+
+A VM lives only while the run that started it holds the same read token and
+the sandbox policy still allows it (`src/sandbox/lease.rs`).
+
+- **One writer per thread.** `sandbox_vms` allows one VM per Slack thread
+  that is not yet proven stopped. A second worker on the same thread waits
+  until the supervisor has proven the old guest gone. A stop that cannot be
+  proven keeps the thread held until the next restart reaps it.
+- **Stops.** Slack Stop, a lost or handed-over lease, a paused channel or
+  Hoot, the sandbox turned off or turned off and on again, the run's deadline
+  and an unreadable database stop the VM. A running command is rechecked
+  every two seconds.
+- **Operations.** Every command, edit and poll is recorded in
+  `sandbox_operations` before it reaches the guest. Its result is sealed only
+  while the run still owns the VM; late output from an owner that lost the run
+  is dropped. Repeating an operation ID returns the sealed result, or reports
+  the operation interrupted, and never runs it again.
+- **Restarts.** Each guest's runtime directory and cgroup are named after
+  its VM row. When `hoot serve` starts on a host that `hoot check` reports
+  ready, it builds the VM manager and, before any VM opens, reaps every guest
+  the host still holds: it kills what runs in the guest's cgroup, removes the
+  cgroup and runtime directory, frees the thread and marks unfinished
+  operations interrupted. A host that is not ready runs without sandboxes.
+  VMs are recorded under `HOOT_INSTANCE`, or the host name, so give each
+  Hoot process on one machine its own `HOOT_INSTANCE`.
+- **Delivery.** The delivery worker rechecks the sandbox from its own lease
+  against the revisions recorded when the sandbox opened. If access was
+  revoked in between, the reply, files and visuals are all withheld.
+
+Persistent disks and moving a thread to another host are not handled yet.
+
+## Scratch workspaces
+
+`sandbox_open` with no arguments opens a scratch sandbox: a VM on a new,
+empty disk made for that run alone, mounted at `/workspace`. It needs no
+repository provider, token or repository access, and it reads nothing but
+PostgreSQL before the VM is opened as "Who owns a VM" describes. A repeated
+open in the same run reaches the same workspace. When the run completes, the
+VM is stopped and its disk deleted. A later run, in the same thread or not, gets
+another new disk, so no files, environment or browser state carry over.
+
+Any argument that names or describes a repository is refused: a
+`repository`, well formed or not, and repository details such as `ref`,
+`revision` or `path` without one. The refusal is audited as a repository
+request, records no sandbox and never falls back to scratch. A run records
+its mode when it opens, so the later repository path needs its own
+authorization and its own fresh disk. The mode is stored and sent as
+`{"mode":"scratch"}`, with no repository or revision field.
+`src/sandbox/workspace.rs` holds this rule.

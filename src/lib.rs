@@ -17,6 +17,7 @@ pub(crate) mod diag;
 mod egress;
 mod files;
 mod images;
+mod implementer;
 pub mod init;
 pub mod keyring;
 mod limits;
@@ -83,6 +84,9 @@ pub struct App {
     pub(crate) tools: Arc<agent::Catalog>,
     /// Limits sign-in requests before they reach the database.
     pub(crate) sign_in: Arc<auth::SignIn>,
+    /// The sandbox host, when this host is ready for sandboxes. Set once at
+    /// startup, after leftovers from an earlier process were reaped.
+    pub sandbox: Option<Arc<sandbox::lease::Qemu>>,
 }
 
 impl App {
@@ -124,6 +128,7 @@ impl App {
             setup: Arc::new(settings::setup::Setup::bundled()?),
             tools,
             sign_in: Arc::default(),
+            sandbox: None,
         })
     }
 }

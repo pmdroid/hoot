@@ -30,8 +30,9 @@
 //!   and visuals go out together. It rechecks the revisions recorded when the
 //!   sandbox opened, so the expired read token is never needed.
 //!
-//! The VM process belongs to a [`Supervisor`]. This module needs only the few
-//! calls on that trait from it. Persistent disks and routing a thread to
+//! The VM process belongs to a [`Supervisor`]: [`Qemu`] for the QEMU
+//! manager, which reconciles the host before it hands out the supervisor.
+//! This module needs only the few calls on that trait. Persistent disks and routing a thread to
 //! another host are not handled here: every VM is disposable and every thread
 //! stays on the host that started its VM.
 use super::policy::{self, Action, Decision, Mode};
@@ -197,7 +198,7 @@ pub trait Supervisor: Send + Sync + 'static {
     /// Stop the guest, force it if it does not stop in time, release its
     /// reservation and delete its disposable resources. `Ok` proves the guest
     /// is gone.
-    async fn stop(&self, vm: &Self::Vm) -> anyhow::Result<()>;
+    async fn stop(&self, vm: Self::Vm) -> anyhow::Result<()>;
 
     /// Every VM this host still holds anything for: a process, a reservation,
     /// a socket or a disk.
@@ -537,7 +538,7 @@ impl<S: Supervisor> Session<S> {
     async fn end(&mut self, ended: Ended) -> bool {
         self.ended.get_or_insert(ended);
         match self.vm.take() {
-            Some(vm) => stop(&self.app, &*self.supervisor, self.vm_id, &vm).await,
+            Some(vm) => stop(&self.app, &*self.supervisor, self.vm_id, vm).await,
             None => false,
         }
     }
@@ -585,7 +586,7 @@ impl<S: Supervisor> Drop for Session<S> {
         };
         let (app, supervisor, id) = (self.app.clone(), self.supervisor.clone(), self.vm_id);
         runtime.spawn(async move {
-            stop(&app, &*supervisor, id, &vm).await;
+            stop(&app, &*supervisor, id, vm).await;
         });
     }
 }
@@ -681,7 +682,7 @@ async fn mark_stopped(app: &App, vm_id: Uuid) -> sqlx::Result<()> {
 
 /// Stop a VM. The thread is freed only once the supervisor proves the guest
 /// gone; until then the row says `stopping` and [`reconcile`] reaps it.
-async fn stop<S: Supervisor>(app: &App, supervisor: &S, vm_id: Uuid, vm: &S::Vm) -> bool {
+async fn stop<S: Supervisor>(app: &App, supervisor: &S, vm_id: Uuid, vm: S::Vm) -> bool {
     let _ = sqlx::query(
         "UPDATE sandbox_vms SET state='stopping' WHERE vm_id=$1 AND state IN ('starting','running')",
     )
@@ -698,6 +699,140 @@ async fn stop<S: Supervisor>(app: &App, supervisor: &S, vm_id: Uuid, vm: &S::Vm)
             tracing::warn!(event = "sandbox.stop", outcome = "unrecorded", vm = %vm_id, "sandbox stopped but not recorded; reconciled at the next start");
             false
         }
+    }
+}
+
+/// The QEMU supervisor as this module uses it. Each VM's runtime directory
+/// and cgroup are named after its row in `sandbox_vms`.
+pub struct Qemu {
+    manager: Arc<super::manager::Manager>,
+    host: String,
+}
+
+impl Qemu {
+    /// The supervisor for `manager` on this host, after [`reconcile`] has
+    /// reaped what an earlier process left. This is the only way to get one,
+    /// so no session opens before the host is clean.
+    pub async fn start(
+        app: &App,
+        manager: Arc<super::manager::Manager>,
+    ) -> anyhow::Result<(Arc<Self>, Reconciled)> {
+        let qemu = Arc::new(Self {
+            manager,
+            host: this_host(),
+        });
+        let done = reconcile(app, &*qemu).await?;
+        Ok((qemu, done))
+    }
+}
+
+/// At startup: if this host is ready for sandboxes, build the QEMU manager in
+/// the service's delegated cgroup, reap what an earlier process left and
+/// return the supervisor. A host that is not ready, or whose manager or
+/// cleanup fails, gets none and runs without sandboxes.
+pub async fn prepare(app: &App) -> Option<Arc<Qemu>> {
+    let settings = super::readiness::Settings::from_env(|name| std::env::var_os(name));
+    let checked = settings.clone();
+    let report = tokio::task::spawn_blocking(move || super::readiness::check(&checked))
+        .await
+        .ok()?;
+    if !report.ready() {
+        tracing::info!(
+            event = "sandbox.start",
+            outcome = "off",
+            "this host is not ready for sandboxes; hoot check says why"
+        );
+        return None;
+    }
+    let manager = super::manager::Config::from_env(&settings, |name| std::env::var_os(name))
+        .map_err(anyhow::Error::msg)
+        .and_then(|config| {
+            let tree = super::cgroup::Tree::delegate(
+                std::path::Path::new("/sys/fs/cgroup"),
+                std::path::Path::new("/proc/self/cgroup"),
+            )?;
+            super::manager::Manager::new(config, tree)
+        });
+    let started = match manager {
+        Ok(manager) => Qemu::start(app, manager).await,
+        Err(e) => Err(e),
+    };
+    match started {
+        Ok((qemu, done)) => {
+            tracing::info!(
+                event = "sandbox.start",
+                outcome = "ready",
+                reaped = done.reaped,
+                failed = done.failed,
+                "sandbox host ready"
+            );
+            Some(qemu)
+        }
+        Err(e) => {
+            tracing::warn!(
+                event = "sandbox.start",
+                outcome = "unavailable",
+                error = %e,
+                "sandboxes are off on this host"
+            );
+            None
+        }
+    }
+}
+
+fn guest_id(vm: Uuid) -> String {
+    vm.simple().to_string()
+}
+
+#[async_trait]
+impl Supervisor for Qemu {
+    type Vm = super::manager::Guest;
+
+    fn host(&self) -> &str {
+        &self.host
+    }
+
+    async fn start(&self, spec: &Spec) -> anyhow::Result<Self::Vm> {
+        let reservation = self.manager.reserve()?;
+        let job = hoot_sandbox_protocol::JobId::new(spec.run.to_string())?;
+        self.manager
+            .boot(reservation, &guest_id(spec.vm), job)
+            .await
+    }
+
+    async fn stop(&self, vm: Self::Vm) -> anyhow::Result<()> {
+        let stopped = vm.stop().await;
+        let id = vm.id().to_owned();
+        // Dropping the guest releases its share of the host.
+        drop(vm);
+        // A stop that failed part way still leaves only its cgroup and files.
+        self.reap_now(id).await?;
+        stopped.map(drop)
+    }
+
+    async fn held(&self) -> anyhow::Result<Vec<Uuid>> {
+        let manager = self.manager.clone();
+        let ids = tokio::task::spawn_blocking(move || manager.held()).await??;
+        let mut vms = vec![];
+        for id in ids {
+            match Uuid::try_parse(&id) {
+                Ok(vm) => vms.push(vm),
+                // Not a leased VM, so no row can name it. Reap it now.
+                Err(_) => self.reap_now(id).await?,
+            }
+        }
+        Ok(vms)
+    }
+
+    async fn reap(&self, vm: Uuid) -> anyhow::Result<()> {
+        self.reap_now(guest_id(vm)).await
+    }
+}
+
+impl Qemu {
+    async fn reap_now(&self, id: String) -> anyhow::Result<()> {
+        let manager = self.manager.clone();
+        tokio::task::spawn_blocking(move || manager.reap(&id)).await?
     }
 }
 

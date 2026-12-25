@@ -100,6 +100,8 @@ GRANT SELECT, INSERT, UPDATE ON sandbox_runs TO hoot_app;
 -- are pruned after a week by the host that ran them.
 GRANT SELECT, INSERT, UPDATE, DELETE ON sandbox_vms TO hoot_app;
 GRANT SELECT, INSERT, UPDATE ON sandbox_operations TO hoot_app;
+-- Background Implementer jobs and the directions sent to them.
+GRANT SELECT, INSERT, UPDATE ON implementer_jobs, implementer_directions TO hoot_app;
 GRANT SELECT, INSERT, DELETE ON plugin_reviews TO hoot_app;
 GRANT UPDATE (id, payload, digest, evidence) ON plugin_reviews TO hoot_app;
 
