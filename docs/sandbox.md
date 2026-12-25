@@ -289,9 +289,17 @@ must pass on every host before a channel there is turned on.
 The suite also runs in every `cargo test`, against the fake QEMU from the
 manager's tests. There the commands run on the test host inside the same
 Landlock confinement a QEMU gets, and a shell command stands in for the edit,
-because the fake has no guest image. The queue, the lease and Slack delivery
-join this suite with the lease binding (PAS-4543) and the scratch workspace
-(PAS-4559).
+because the fake has no guest image.
+
+A database test, `a_scratch_turn_runs_from_queue_to_delivery_in_a_guest` in
+`src/sandbox/lease/db_tests.rs`, runs a whole Slack turn the same way: the
+run is admitted and claimed, its leased guest computes the answer from inline
+data, an operation repeated under the same ID returns its sealed result
+without running again, the guest is gone before the answer is sealed, and the
+reply goes out once from its own delivery lease. A second turn has the
+sandbox turned off while its guest is up; the next operation is refused and
+the guest is torn down at once. `make test-db` runs it with the other
+PostgreSQL tests, against the fake QEMU only.
 
 
 ## Repository seeding (not enabled)
