@@ -46,6 +46,10 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -I -m unittest discover -s images/guest/tests -v
+      - name: Build the static guest daemon the image carries
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --locked --release -p hoot-guestd --target x86_64-unknown-linux-musl
 
   typescript:
     name: Oxfmt and Oxlint

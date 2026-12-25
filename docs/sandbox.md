@@ -22,6 +22,36 @@ whatever is saved, and ordinary replies and reads keep working. Sandboxes
 only ever get an empty scratch workspace for now; a request for a repository
 is refused.
 
+## Starting and stopping a workspace
+
+The model gets two tools for the sandbox itself, `sandbox_start` and
+`sandbox_stop`. They are offered only in a run a person started (not in
+scheduled, watch or resumed runs), only while the channel's switch is on,
+and only on a worker whose host passed `hoot check` for sandboxes at
+startup. On such a host Hoot backs both tools with the QEMU supervisor
+(`src/sandbox/live.rs`); elsewhere it offers neither tool.
+
+- `sandbox_start` takes no arguments and starts an empty, offline scratch
+  workspace at `/workspace` on a new disk. Its result names the shell
+  (`/bin/sh`) and the runtimes the guest image's manifest lists. A second
+  start in the same request returns the same workspace. A repository, pinned
+  or not, is refused and audited as a repository request; so are arguments
+  that describe one. Arguments that pick a VM, disk or host are refused: the
+  host binds the workspace to the run and lease token it claimed.
+- Every start and every later operation checks the lease, the channel and
+  the sandbox revision again, so turning the switch off, pausing the channel
+  or losing the lease stops the next call.
+- Each VM is bound to the queue lease of the run that started it
+  (`sandbox_vms`, one per thread). Before every call to its guest, and every
+  two seconds while it is idle, Hoot checks that lease and the policy again,
+  so a lost lease, a paused or revoked channel, a turned-off switch, a
+  cancelled run or the VM's 30-minute lifetime stops the guest even when
+  nothing calls it.
+- `sandbox_stop` stops the VM and deletes its disk, and can be called more
+  than once. A stopped workspace is not started again in the same request.
+  When a request ends, however it ends, Hoot stops its workspace. A stop the
+  supervisor could not confirm is tried again then.
+
 ## What the launch looks like
 
 `src/sandbox/qemu.rs` builds the whole QEMU argument list. Nothing else is
@@ -124,6 +154,18 @@ It is never evidence of KVM behavior, isolation or timing.
 Rerun the check as the dedicated `hoot` account on each production host
 before enabling sandboxes there.
 
+### Loopback servers on a real host
+
+The `shell` tests start `python3 -m http.server` on 127.0.0.1 in the
+background, check readiness from a second command, fetch a file from it, stop
+it and check that the port closed. They run the guest daemon in process on
+the test host, so they check the tools, not isolation. In a VM, the guest has
+no network card, so such a server can only be reached over the guest's own
+loopback. Once `sandbox_start` boots the production image (PAS-4576), repeat
+the check on a KVM host through the real tools, and on the host confirm that
+no new listener appeared (`ss -ltnp` before and after) and that QEMU holds no
+TCP or UDP sockets (`ss -tunap` lists none for its pid).
+
 ## Supported deployment
 
 Hoot supports one layout for sandboxes: the packaged `hoot` service account
@@ -162,19 +204,64 @@ sudo systemd-run --pty --uid=hoot --gid=hoot -p SupplementaryGroups=kvm \
   /path/to/hoot-test-binary --exact --nocapture sandbox::smoke::microvm_boots_offline_and_tears_down
 ```
 
-Build the test binary with `cargo test --locked --all-features --lib --no-run`
+Build the test binary with `cargo test --locked --all-features -p hoot --lib --no-run`
 and set `HOOT_SANDBOX_SMOKE=1` with another `--setenv`. In the report, the
 cgroup line should list `cpu memory io pids`, the account should be `hoot`'s
 uid and the runtime base should be `/run/hoot-sandbox`.
 
-### Credentials
+### Credentials and isolation
 
 QEMU starts with an empty environment, closed standard streams and only its
 own runtime files, so it inherits none of Hoot's credentials, which reach
-Hoot through its environment or `LoadCredential=`. It still runs as the same
-account as Hoot. Separate execution identities or equivalent confinement,
-per-guest cgroups and storage quotas are the next step (PAS-4542), and the
-sandbox stays off until they exist.
+Hoot through its environment or `LoadCredential=`. Every QEMU runs as the
+service account, so Landlock keeps it apart from Hoot and from other guests,
+as the next section describes.
+
+## Supervision and limits
+
+`src/sandbox/manager.rs` runs each guest. Before it spawns anything it
+reserves the guest's share of the host, and it refuses with a reason when the
+host is full:
+
+| Variable | Default | What it sets |
+| --- | --- | --- |
+| `HOOT_SANDBOX_VCPUS` | 2 | vCPUs per guest. |
+| `HOOT_SANDBOX_MEMORY_MIB` | 2048 | Guest memory. QEMU gets 256 MiB on top. |
+| `HOOT_SANDBOX_WORKSPACE_GIB` | 8 | The empty workspace disk each guest gets. |
+| `HOOT_SANDBOX_MAX_VMS` | 2 | Guests at once on this host. |
+| `HOOT_SANDBOX_MEMORY_BUDGET_MIB` | enough for `MAX_VMS` guests | The total memory all guests and their QEMUs may hold. |
+| `HOOT_SANDBOX_STORAGE_BUDGET_GIB` | enough for `MAX_VMS` guests | The total disk all workspaces and runtime files may hold, 512 MiB of runtime files per guest included. |
+
+A reservation also needs that much free space on the runtime file system.
+The guest image is shared and read-only, so it takes no per-guest space.
+Size these from what the host can spare after Hoot, PostgreSQL and the
+operating system.
+
+Each guest's QEMU then:
+
+- **joins its own cgroup** before it executes. Hoot moves itself into a
+  `hoot` leaf of its delegated service cgroup and makes a `sandbox` sibling
+  with one `vm-<id>` group per guest. A group caps CPU at the guest's vCPUs,
+  memory at guest memory plus QEMU's 256 MiB with no swap, and tasks at 256.
+  A missing `cpu`, `memory` or `pids` controller stops the launch.
+- **is confined with Landlock** (ABI 4 or newer). It may read and execute the
+  system directories, read its own guest image, use `/dev/kvm` and a few
+  pseudo-devices, and write only inside its own runtime directory. It cannot
+  read Hoot's configuration or credentials, another guest's disk or sockets,
+  or anything under `/etc` beyond the dynamic loader's cache. It can make no
+  TCP connection and reach no abstract unix socket, and it cannot signal a
+  process outside itself. A kernel without Landlock ABI 4 cannot run
+  sandboxes, and `hoot check` says so.
+- **inherits no descriptors** beyond its standard streams, gets
+  `no_new_privs`, dumps no core and keeps QEMU's own seccomp filter.
+- **has 30 seconds** from its start to the guest daemon's handshake. A guest
+  that does not answer is stopped. A QEMU that exits early is reported with
+  its own error output.
+- **is stopped with QMP `quit`**, then killed after 5 seconds. A disposable
+  guest keeps nothing, so it gets no graceful shutdown.
+
+Stopping a guest, or any failed boot, deletes only that guest's runtime
+directory and cgroup and releases its reservation.
 
 ## Guest image and host readiness
 
@@ -191,3 +278,477 @@ QEMU and qemu-img versions, the private runtime base in
 `HOOT_SANDBOX_RUNTIME`, seccomp and Landlock, and delegated cgroup v2
 controllers. Each failing check names its reason. Sandbox tools stay off
 until none is unavailable, and the section never fails `hoot check`.
+
+## Qualifying a host
+
+Before any channel gets the sandbox, qualify the host it runs on, as the
+service account and with the service's own permissions.
+
+1. **Host checks.** `hoot check` shows `Sandbox: ready`, with every check
+   ready: the pinned image, `/dev/kvm`, QEMU and qemu-img, the private
+   runtime base, seccomp with Landlock ABI 4 or newer, and the `cpu`,
+   `memory` and `pids` controllers delegated to the service.
+2. **Smoke test.** `make test-kvm` passes, including its last boot under the
+   QEMU confinement.
+3. **Scratch workflow.** `make test-sandbox-qualify` passes. It boots the real
+   image under KVM and runs the scratch scenario in `src/sandbox/qualify.rs`:
+   - an empty workspace,
+   - inline CSV data totalled by Python and checked by Node.js,
+   - a failing test, an edit, and the identical command passing under a new
+     operation ID,
+   - the first operation ID replaying its own failing result,
+   - the result file read back,
+   - outside traffic failing,
+   - a running command cancelled,
+   - teardown with no runtime directory or cgroup left.
+
+   Then it runs `HOOT_SANDBOX_QUALIFY_VMS` guests side by side (default 4),
+   checks that none sees another's files and that one more is refused, and
+   tears them all down. Its report gives boot latency, cancellation time and
+   orphan counts. Set `HOOT_SANDBOX_QUALIFY_VMS` to the `HOOT_SANDBOX_MAX_VMS`
+   you plan to use.
+4. **Sizing.** Hoot runs 16 workers per process, and each sandbox job holds
+   one guest. Set `HOOT_SANDBOX_MAX_VMS` from what the host can spare: each
+   guest takes its memory plus 256 MiB for QEMU, its workspace disk and
+   512 MiB of runtime files. Jobs beyond that count are refused, not queued,
+   until a guest stops.
+5. **Opt-in.** A Hoot admin turns the sandbox on per channel under Channels,
+   Tools & access. Every change is audited with its sandbox revision; turning
+   it off stops open guests and suppresses pending results.
+6. **Audit.** Sandbox decisions are audited as `Sandbox.Open`,
+   `Sandbox.Exec`, `Sandbox.Edit`, `Sandbox.Poll` and `Sandbox.Deliver`, with
+   the mode and revision, and never the command, source, output or
+   credentials.
+7. **Rollback.** Turn the sandbox off for every channel, or unset
+   `HOOT_SANDBOX_IMAGE` and restart Hoot. Either way no guest is admitted and
+   `hoot check` says why. Stopping the service kills every guest, because each
+   QEMU is in the service's cgroup tree, and removes the private runtime
+   directory. Ordinary reads and text answers keep working without KVM.
+
+Keep each step's output with the host's qualification record. Steps 1 to 3
+must pass on every host before a channel there is turned on.
+
+The suite also runs in every `cargo test`, against the fake QEMU from the
+manager's tests. There the commands run on the test host inside the same
+Landlock confinement a QEMU gets, and a shell command stands in for the edit,
+because the fake has no guest image.
+
+A database test, `a_scratch_turn_runs_from_queue_to_delivery_in_a_guest` in
+`src/sandbox/lease/db_tests.rs`, runs a whole Slack turn the same way: the
+run is admitted and claimed, its leased guest computes the answer from inline
+data, an operation repeated under the same ID returns its sealed result
+without running again, the guest is gone before the answer is sealed, and the
+reply goes out once from its own delivery lease. A second turn has the
+sandbox turned off while its guest is up; the next operation is refused and
+the guest is torn down at once. `make test-db` runs it with the other
+PostgreSQL tests, against the fake QEMU only.
+
+
+## Calculations and data checks
+
+The sandbox replaces the retired Quick Checks tool. When
+`sandbox_start` is offered, the tool guidance tells the model to save the
+data in a file with `write` and read it from a short Python or JavaScript
+script with `shell`, and to say a calculation was not executed when there is
+no sandbox. Scratch is the only mode, so a thread that worked on a repository
+before still gets an empty workspace, and nothing is fetched.
+
+The old Quick Checks cases run in every `cargo test` as scratch commands
+(`scratch_checks_*` in `src/sandbox/tools/tests.rs`): arithmetic in Python and
+Node.js, JSON filtering and a CSV summary compared as structured values,
+invalid input, an endless loop stopped at its timeout, large output that is
+bounded and says what it left out, a cancelled check, and the sandbox still
+serving afterwards. The old one-second script limit is now the command's own
+`timeout`, which the model sets.
+
+### Response time before turning channels on
+
+Record these on a qualified host before relying on the sandbox for
+calculations in a busy channel:
+
+- **Budget.** Agree a Slack response budget for a calculation turn, for
+  example p95 under 15 seconds from the mention to the reply, and keep the
+  measurements that support it with the host's qualification record.
+- **Boot and execution apart.** `make test-sandbox-qualify` reports boot
+  latency; a turn's trace shows the time of each `shell` call. Measure p50
+  and p95 of both, for one turn at a time and for `HOOT_SANDBOX_MAX_VMS`
+  turns at once, and the turns per minute the host sustains.
+- **Comparison.** Quick Checks is already gone, so compare against latency
+  recorded for Quick Checks before PAS-4563, where it exists.
+- **Rollback.** As in step 7 above: turn the sandbox off for the channel or
+  the host. The model then answers without running code and says so.
+
+## Repository seeding (not enabled)
+
+A repository sandbox starts from one named repository at one pinned commit,
+on a disk that was never used before. Nothing turns this on yet: the
+sandbox policy still refuses repository sandboxes, and scratch sandboxes
+never reach a repository provider.
+
+`src/sandbox/seed.rs` holds the one seed operation that interactive turns
+and background Implementer jobs will share. It resolves the channel's
+repository selection and connection, rechecks them before and after every
+provider call (grant, connection version, channel scope, repository policy
+revision and network rules, including archive redirects), pins the commit,
+and downloads the archive through the same guarded broker as the read-only
+cache, which stays as it is.
+
+The host reads the archive in memory and refuses it, with a fixed reason,
+when it is over 24 MiB compressed, 192 MiB of content, 25,000 entries or
+384-byte paths, or when it has duplicate paths, traversal, links that leave
+the tree or are walked through, hard links, devices, a `.git` directory,
+submodules, Git LFS pointers or `.gitattributes` export rules, because a
+faithful baseline cannot be built from such an archive. A truncated or
+changed download is refused, and a pax comment that names another commit is
+refused. Binaries, executable bits, links, tracked ignored files and files
+over 128 KiB are kept.
+
+The host keeps the trusted manifest (path, Git mode, size, link target and
+SHA-256 of every entry) and binds the job, disk, repository, connection and
+commit together. A follow-up instruction cannot change that target. The
+guest receives only a normalized tar of paths, modes and contents, so no
+token, provider URL or Hoot secret can reach it. A guest-written disk is
+never mounted on the host.
+
+To fill the workspace, the host gzips that tar and sends it to
+`hoot-guestd seed` in 20 KiB chunks, each an ordinary command that appends
+at the next offset of a staging file in the guest's `/tmp`. The last step
+checks the staged size and SHA-256 against what the host sent, unpacks into
+the empty workspace and commits everything, ignored files included, as one
+Git baseline tagged `hoot-base` with hooks and global configuration off. The
+helper accepts only regular files and relative links that stay in the tree,
+never writes below a link or a file, and empties the workspace again if any
+step fails. A workspace that was not empty is refused and left alone. The
+host checks each answer (the staged size, then the number of files and
+links) and refuses the seed otherwise; the VM is then stopped and its disk
+is never used again. The guest's Git is a convenience for the model:
+verification always compares against the host's manifest.
+
+## Verifying repository changes (not enabled)
+
+`src/sandbox/verify.rs` holds the host side of checking what a repository
+sandbox changed and keeping the result until it is delivered. Nothing turns
+it on yet: the sandbox policy still refuses repository sandboxes, collecting
+the final workspace from the guest is a later change, and nothing here is
+reachable from Slack.
+
+The host treats the guest's final workspace listing as untrusted and
+compares it with the trusted manifest from the seed itself, so the model
+never needs to ask for a diff. It finds added, modified, removed and renamed
+paths (a rename is a removed and an added path with the same non-empty
+content), executable-bit changes, files turned into links and back, link
+target changes and binary content. Untracked paths below a top-level
+`target/`, `node_modules/`, `dist/`, `build/` or `.pytest_cache/`
+directory, or below a `__pycache__/` directory anywhere, are generated
+output and left out. A path the manifest tracks is never left out, so an
+edit to a tracked ignored file such as `build/keep.log` counts. Content the
+host cannot represent, such as an invalid path, a `.git` path, a link that
+leaves the tree, a path below a link or file, a device or socket, or a file
+over 16 MiB, is listed as unsupported and makes the result unverifiable.
+
+The patch is a JSON format the host defines, not a diff from the guest. It
+names the base commit and manifest digest from the seed binding and has one
+operation per path with the full new content (base64 for binary files), the
+new mode, and the old mode and SHA-256 as preconditions. Like files posted
+with an answer, it may change at most 5 paths with at most 200,000 bytes of
+new content in all. A larger patch is refused whole with `patch_too_large`.
+
+Verification downloads the pinned commit a second time through the same
+provider checks and reads it as the seed does. That tree must match the
+trusted manifest exactly, and the patch's base must be the binding's; a
+base the guest claims counts for nothing. The host applies the patch to
+that clean tree in memory, refuses it if any precondition fails, and
+requires the result to equal the intended final tree. It records the
+result's manifest digest and the SHA-256 of the patch.
+
+The sealed result stays on the host. It holds the job, requester, team,
+channel and thread, base commit, changed paths, patch and its digest, and
+the commands the host saw run. Each command is bound to the tree it ran on,
+so a check that passed before a later edit is reported as
+`unverified_on_final_tree`. Failed and skipped checks and missing offline
+dependencies are reported apart from patch verification. Delivery refuses
+a result that has expired, has a newer result for the same job or thread,
+or is asked for by another person or in another thread. It rechecks
+authorization live, verifies the patch again from the sealed data and a
+fresh download, since the editing VM is gone by then, and discards the
+result without showing anything if access was revoked. A scratch sandbox
+has no repository and never reaches a provider for any of this.
+
+## Background Implementer jobs
+
+A background Implementer job is a coding run that works on its own while the
+thread goes on. `src/implementer/jobs.rs` holds its durable rules, kept in
+PostgreSQL (`implementer_jobs` and `implementer_directions`). The chat tools,
+the Slack controls and the run loop that use them are described in the next
+section. They run on hosts that pass the sandbox readiness checks.
+
+- **Admission.** A thread has at most one queued or running job. A second
+  start in a busy thread gets that job's status instead of a new job. A
+  start is tied to the Slack turn that asked for it, so a replayed event,
+  even after the job finished, returns the job it started and never a second
+  one. Each installation runs a set number of jobs at once, queued or
+  running (four by default); a start beyond that is refused with
+  `queue_full`. Admission is one transaction under a per-installation lock,
+  and a unique index keeps two active jobs out of one thread even if that
+  lock were bypassed.
+- **What a job keeps.** Its own id, the requester, channel and thread root,
+  the progress message once it is posted, the pinned model id, an absolute
+  deadline and its tool-call and spend limits. These are stored once at
+  admission. A retry keeps the deadline, the limits and what was already
+  used, and a replayed start cannot change them.
+- **Status** reads the stored state (queued, working, blocked, then
+  succeeded, failed, stopped, expired or interrupted) and touches no VM.
+- **Steering** is text only, at most 4,000 bytes and never empty. Directions
+  are kept in order and deduplicated by Slack event id. The worker takes all
+  pending directions, each exactly once, before its next model turn. When a
+  job ends, directions that arrived in time keep a successful job with time
+  and budget left going; otherwise they are marked too late and returned, so
+  the requester can be told. A direction cannot change the model, the
+  target, permissions or approval: there is no field for them.
+- **Stop** ends a queued or running job at once. It clears the lease, so a
+  worker in any process loses it on its next renewal, and signals a worker
+  in the same process right away. Pending directions become too late.
+- **Binding.** Status, steer and stop name one exact job and must come from
+  its requester in its own thread. Anything else is refused with a fixed
+  reason (`unknown_job`, `wrong_thread`, `not_requester`). A control on a
+  job that already finished is refused with `job_finished` and cannot reach
+  a later job in the same thread or any chat turn. Controls do not go
+  through admission, so they work while the queue is full.
+- **Restart.** On startup, jobs whose lease ran out while they worked are
+  marked interrupted (or expired, past their deadline). They never run
+  again, so no write or post repeats. Queued jobs stay queued; a queued job
+  past its deadline expires instead of starting.
+
+## Background Implementer
+
+Each process has an Implementer runner. While it is off, the loop claims
+nothing and the chat tools are not offered. `hoot serve` turns it on at
+startup in the same step that turns on the chat sandbox tools
+(`sandbox::live::install`): only on a host that passed every readiness check
+(`hoot check`), whose leftover VMs were reaped, and that has a QEMU
+supervisor. On a host without KVM, or that is not ready for another reason,
+both stay off and nothing else changes. Jobs whose lease ran out are closed
+at startup either way.
+
+The run loop is tested against a scripted model with this host's real QEMU
+supervisor code driving a fake QEMU that serves the real guest daemon. The
+same scenario that `make test-db` runs against the fake QEMU runs against
+real KVM and the real image with `make test-implementer-kvm`; it has not yet
+been run on a KVM host (see "What is left" below).
+
+- **Chat tools.** `implementation_start`, `implementation_status`,
+  `implementation_steer` and `implementation_stop` are offered in an
+  ordinary chat turn exactly where the sandbox tools are: in a turn a person
+  started, on a host with a VM supervisor, in a channel whose sandbox
+  permission is on, and only once the runner is on.
+- **Starting.** A start takes only a task. The job works in an empty scratch
+  workspace; a repository, a branch, a target or a VM in the arguments is
+  refused with the same reasons `sandbox_start` gives, because repository
+  mode stays denied. The Implementer model is pinned at admission (the
+  chosen model, or the chat model) and stored with the job, never with a
+  key, together with the channel's scope and sandbox revisions the turn was
+  offered the tools under. The tool answers as soon as the job is queued, so
+  the chat turn ends with a short acknowledgement. A second start from the
+  same message, or in a thread whose job is still running, returns that
+  job's status.
+- **Progress message and Stop.** When a job is queued, Hoot posts one
+  progress message in the thread with a Stop button bound to that job. A
+  click is honoured only on that exact message, in that thread, from the
+  person who started the job. It stops the job directly, never through the
+  chat queue, so it works while the queue is full and while a chat turn runs
+  in the same thread. Anyone else, or a click on a job that already ended,
+  is told so privately and nothing changes. The message is updated as the
+  job starts and ends, and loses its button once the job ends.
+- **The run.** A worker claims one queued job at a time under the job's own
+  lease, renewed every ten seconds, and its absolute deadline. It starts the
+  job's own scratch VM and runs a Rig agent with three tools only:
+  `sandbox_exec` (a shell command, in the foreground or the background),
+  `sandbox_poll` (more output of a command still running) and
+  `sandbox_edit` (add, change or delete files). They are the same shell and
+  edit code the chat sandbox tools use. The agent has no chat memory, MCP,
+  connectors, nested agents, Slack or GitHub writes, and any other tool name
+  is refused when the model asks for it. Every sandbox operation asks the
+  policy again, against the job's lease and the revisions stored with it.
+- **Before every model turn** the worker checks the stop signal, rechecks
+  the pinned model against the live catalog (a model that left the catalog,
+  lost tool calls or got more expensive stops the job), checks the deadline
+  and the job's tool-call and spend limits, and then takes the requester's
+  directions in order. Directions join the agent's instructions; they cannot
+  change its tools, the workspace or the model. Each tool call is counted
+  before it runs. Each model request is counted in the channel's daily costs
+  (Settings, Costs) like a chat turn's request, and each reply's cost is also
+  added to the job, whose own spend limit stops it. A job's requests count
+  toward the channel's monthly budget once made, but the budget does not stop
+  a job that is already running; its own limit does.
+- **The job's VM.** The VM is bound to the job's own lease in
+  `implementer_jobs` the way a chat turn's VM is bound to its read lease in
+  `queue_runs`, with the same rules described under "Who owns a VM" below.
+  The VM lives only while the job is working (or blocked) with the token it
+  had at start, before its lease runs out and before its deadline, and while
+  the channel still allows the sandbox under the scope and sandbox revisions
+  stored with the job. The VM's own watchdog checks this every two seconds
+  and before every call into the guest, so a Stop (in this process or
+  another), a lost lease, a reconciled job, the deadline, a paused channel or
+  Hoot, or the sandbox turned off stops the VM even while a command runs.
+  The worker also tears it down when the run ends. The VM gets a fresh disk,
+  is never reused after teardown, and there is no fallback to running on the
+  host. Repository mode stays denied.
+- **One VM per thread.** A thread has one sandbox writer at a time, a job's
+  or a chat turn's. While a job's VM holds the thread, a chat turn's
+  `sandbox_start` there is refused with `implementer_holds_sandbox`, and the
+  model is told the job's status, steer and stop tools still work. Any other
+  start in a thread whose VM is not yet proven stopped is refused with
+  `thread_sandbox_busy`. A job whose thread is held by a chat turn's VM
+  waits for it rather than failing, because the chat turn that started the
+  job often still holds its own sandbox: its status note says "Waiting for
+  this thread's sandbox", and status, steering and Stop keep working while it
+  waits. It waits at most 15 minutes (the longest a chat turn runs by
+  default) and never past its deadline: then it ends as `thread_sandbox_busy`
+  or expires. While a job waits, the runner in that process runs no other
+  job.
+- **Ending.** When the model answers, the job closes, unless directions
+  arrived meanwhile: then it goes on with them. Directions that arrive when
+  the job can no longer apply them are reported as too late. A stop, from
+  the button, the chat tool or another process, cancels the running command
+  and ends the run before the next model turn. However the run ends, the VM
+  is stopped and its disk deleted before anything is posted.
+- **The result.** Hoot posts a short plain-text summary in the thread: how
+  the job ended, each command with the exit status the guest reported, the
+  files the edits touched, the model's own closing words (marked as not
+  verified) and any directions that came too late. Before posting, after the
+  VM is gone, it checks again that the channel and Hoot are not paused, the
+  scope is unchanged and the sandbox is still on at the same revision. If
+  not, nothing is posted. A stopped job posts no summary.
+- **Restart.** Each process closes jobs whose lease ran out at startup, as
+  described above, and then runs queued jobs once its runner is on. Before
+  that, the host reaps every VM an earlier process left, a job's included, so
+  a reconciled job keeps no VM.
+
+### What is left
+
+- **An end-to-end run on a real KVM host**, with its report written here.
+  The scenario is `pilot::implementer::kvm::implementer_runs_steers_and_stops_in_a_guest`
+  (`src/pilot/implementer/kvm.rs`). It goes through the real chat turn,
+  admission, runner, lease-bound VM, Stop button and delivery, with a
+  scripted model and synthetic Slack:
+  1. A chat turn starts a job; it is queued, acknowledged and gets a progress
+     message with Stop.
+  2. The runner boots the job's VM. The model writes `revenue.py` and its
+     unit test, the test fails, a `sandbox_edit` fixes the code, and the
+     identical command passes.
+  3. A direction sent while the model works is applied once, before the next
+     model turn.
+  4. The summary is posted once, with both runs of the test and their real
+     exit statuses (1, then 0).
+  5. A second job, in another thread, runs `sleep 600`. The requester presses
+     Stop mid-command; the command is cancelled, the VM torn down and nothing
+     posted.
+  6. No runtime directory, cgroup or unstopped VM row is left, and both
+     threads are free.
+
+  Without `HOOT_SANDBOX_QUALIFY=1` it runs against the fake QEMU in
+  `make test-db`, with a `sed` command in place of the edit. With it, it uses
+  the real image and the service's delegated cgroups, as `make
+  test-sandbox-qualify` does, and fails at once with every readiness check
+  when the host is not ready.
+
+  On the KVM host, with the same permissions as the qualification (see
+  "Supported deployment"):
+
+  ```sh
+  # A disposable PostgreSQL on loopback. The test creates and drops its own
+  # database there; never point it at a production server.
+  docker run -d --name hoot-kvm-pg -e POSTGRES_HOST_AUTH_METHOD=trust \
+    -p 127.0.0.1:55432:5432 postgres:16
+
+  # Rebuild the test binary and copy it where the service account can run it.
+  BIN=$(cargo test --locked --all-features -p hoot --lib --no-run --message-format=json \
+    | jq -r 'select(.profile.test == true and .target.name == "hoot") | .executable')
+  sudo install -m 0755 "$BIN" /usr/local/libexec/hoot-smoke
+
+  sudo systemd-run --pty --uid=hoot --gid=hoot -p SupplementaryGroups=kvm \
+    -p DevicePolicy=closed -p DeviceAllow='/dev/kvm rw' -p Delegate='cpu memory io pids' \
+    -p StateDirectory=hoot-sandbox -p StateDirectoryMode=0700 \
+    -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes \
+    --setenv=HOOT_SANDBOX_QUALIFY=1 \
+    --setenv=HOOT_SANDBOX_IMAGE=/var/lib/hoot/images/2026.12.0/manifest.json \
+    --setenv=HOOT_SANDBOX_IMAGE_SHA256=PUBLISHED_MANIFEST_DIGEST \
+    --setenv=HOOT_SANDBOX_RUNTIME=/var/lib/hoot-sandbox \
+    --setenv=HOOT_SANDBOX_MAX_VMS=4 \
+    --setenv=DATABASE_URL=postgres://postgres@127.0.0.1:55432/postgres \
+    /usr/local/libexec/hoot-smoke --ignored --nocapture --test-threads=1 \
+    --exact pilot::implementer::kvm::implementer_runs_steers_and_stops_in_a_guest
+
+  docker rm -f hoot-kvm-pg
+  ```
+
+  The unit reaches PostgreSQL over the host's loopback, so do not add
+  `PrivateNetwork=yes` or an `IPAddressDeny=` to it. `HOOT_SANDBOX_RUNTIME`
+  must be the unit's own directory, not a running Hoot's: the test reaps
+  whatever it finds there at start. Without `jq`, the `--no-run` build prints
+  the binary's path on its `Executable unittests src/lib.rs` line.
+
+  A pass ends with `test result: ok. 1 passed` and, above it, one line:
+
+  ```text
+  implementer qualification (KVM): boot … (runner start to VM ready) and … (queued to VM ready), first command …, stop press to VM gone …, teardown … (last model turn to VM stopped), orphans: runtime directories and cgroups 0, unstopped VM rows 0
+  ```
+
+  Record that line here with the host, its kernel and QEMU versions and the
+  account it ran as, as for the smoke test's "Results so far". The fake QEMU
+  run prints the same line with `(fake QEMU)`; its timings say nothing about
+  KVM.
+
+### Who owns a VM
+
+A VM lives only while the run that started it holds the same token and the
+sandbox policy still allows it (`src/sandbox/lease.rs`). For a chat turn
+that is its read lease in `queue_runs`; for a background Implementer job,
+its lease in `implementer_jobs`.
+
+- **One writer per thread.** `sandbox_vms` allows one VM per Slack thread
+  that is not yet proven stopped, whether a chat turn or an Implementer job
+  owns it. A second start on the same thread is refused until the supervisor
+  has proven the old guest gone. A stop that cannot be
+  proven keeps the thread held until the next restart reaps it.
+- **Stops.** Slack Stop, a lost or handed-over lease, a paused channel or
+  Hoot, the sandbox turned off or turned off and on again, the run's deadline
+  and an unreadable database stop the VM. A running command is rechecked
+  every two seconds.
+- **Operations.** Every command, edit and poll is recorded in
+  `sandbox_operations` before it reaches the guest. Its result is sealed only
+  while the run still owns the VM; late output from an owner that lost the run
+  is dropped. Repeating an operation ID returns the sealed result, or reports
+  the operation interrupted, and never runs it again.
+- **Restarts.** Each guest's runtime directory and cgroup are named after
+  its VM row. When `hoot serve` starts on a host that `hoot check` reports
+  ready, it builds the VM manager and, before any VM opens, reaps every guest
+  the host still holds: it kills what runs in the guest's cgroup, removes the
+  cgroup and runtime directory, frees the thread and marks unfinished
+  operations interrupted. A host that is not ready runs without sandboxes.
+  VMs are recorded under `HOOT_INSTANCE`, or the host name, so give each
+  Hoot process on one machine its own `HOOT_INSTANCE`.
+- **Delivery.** The delivery worker rechecks the sandbox from its own lease
+  against the revisions recorded when the sandbox opened. If access was
+  revoked in between, the reply, files and visuals are all withheld.
+
+Persistent disks and moving a thread to another host are not handled yet.
+
+## Scratch workspaces
+
+`sandbox_open` with no arguments opens a scratch sandbox: a VM on a new,
+empty disk made for that run alone, mounted at `/workspace`. It needs no
+repository provider, token or repository access, and it reads nothing but
+PostgreSQL before the VM is opened as "Who owns a VM" describes. A repeated
+open in the same run reaches the same workspace. When the run completes, the
+VM is stopped and its disk deleted. A later run, in the same thread or not, gets
+another new disk, so no files, environment or browser state carry over.
+
+Any argument that names or describes a repository is refused: a
+`repository`, well formed or not, and repository details such as `ref`,
+`revision` or `path` without one. The refusal is audited as a repository
+request, records no sandbox and never falls back to scratch. A run records
+its mode when it opens, so the later repository path needs its own
+authorization and its own fresh disk. The mode is stored and sent as
+`{"mode":"scratch"}`, with no repository or revision field.
+`src/sandbox/workspace.rs` holds this rule.

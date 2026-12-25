@@ -7,7 +7,7 @@ use url::Url;
 pub(super) struct Provider {
     pub(super) id: String,
     connection: String,
-    stamp: (i64, String),
+    pub(super) stamp: (i64, String),
     pub(super) source: broker::repository::Source,
     installed: Option<Arc<registry::Portable>>,
     oauth: bool,

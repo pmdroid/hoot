@@ -510,7 +510,11 @@ impl Context {
             return Err(Failure::Model);
         };
         self.interactive().await?;
-        Ok(ToolOutput::text(waits.wait(wait.seconds).await.to_string()))
+        let (app, job) = &*self.scope;
+        let wake = super::sandbox::finished(app, job);
+        Ok(ToolOutput::text(
+            waits.wait_or(wait.seconds, wake).await.to_string(),
+        ))
     }
 }
 
