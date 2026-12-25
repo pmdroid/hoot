@@ -14,6 +14,9 @@
 //!   thread, records operations before they run and reaps what a restart left.
 //! - [`qemu`] owns the launch arguments, the KVM preflight and teardown.
 //! - [`qmp`] is the host's small, fixed QEMU Machine Protocol client.
+//! - [`seed`] loads an approved repository at a pinned revision into a
+//!   fresh workspace, keeping credentials and the trusted manifest on the
+//!   host.
 //! - [`readiness`] reports whether this host and its guest image can run
 //!   sandboxes, for `hoot check`. Sandbox tools are offered only when it is
 //!   ready.
@@ -28,6 +31,7 @@ pub mod policy;
 pub mod qemu;
 pub mod qmp;
 pub mod readiness;
+pub mod seed;
 
 #[cfg(test)]
 mod smoke;
