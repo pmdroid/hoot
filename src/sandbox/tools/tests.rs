@@ -612,3 +612,102 @@ fn every_refusal_has_a_hint() {
         assert_ne!(hint(reason), hint("some_other_reason"), "{reason}");
     }
 }
+
+async fn background(open: &Open, gate: &dyn Gate, owner: &str, command: &str) -> String {
+    let report = open
+        .processes
+        .shell(
+            &open.session,
+            gate,
+            owner,
+            OperationId::new(format!("bg-{}", Uuid::new_v4().simple())).unwrap(),
+            &crate::sandbox::shell::ShellArgs {
+                command: command.into(),
+                workdir: None,
+                background: Some(true),
+                timeout: Some(60),
+            },
+            Duration::from_secs(60),
+            std::future::pending(),
+        )
+        .await;
+    match report.process_id.clone() {
+        Some(id) => id,
+        None => panic!("no process: {}", report.to_json()),
+    }
+}
+
+async fn output(open: &Open, gate: &dyn Gate, owner: &str, id: &str) -> Value {
+    open.processes
+        .output(
+            &open.session,
+            gate,
+            owner,
+            &crate::sandbox::shell::ShellOutputArgs {
+                process_id: id.into(),
+                wait_ms: None,
+                cursor: None,
+            },
+            Duration::from_secs(60),
+            std::future::pending(),
+        )
+        .await
+        .to_json()
+}
+
+#[tokio::test]
+async fn stop_ends_the_shell_commands_still_running() {
+    let (_supervisor, sandboxes) = table();
+    let policy = rules();
+    let key = key();
+    let (open, _) = opened(sandboxes.start(&policy, key, THREAD, &json!({})).await);
+    let id = background(&open, &policy, "run-1", "sleep 30").await;
+    assert_eq!(
+        output(&open, &policy, "run-1", &id).await["state"],
+        "running"
+    );
+    assert_eq!(sandboxes.stop(key).await, StopOutcome::Stopped);
+    // The process table closed with the sandbox: the ID is gone for good.
+    let after = output(&open, &policy, "run-1", &id).await;
+    assert_eq!(after["state"], "refused", "{after}");
+    assert_eq!(after["error"], "expired", "{after}");
+    assert!(open.processes.is_closed());
+}
+
+#[tokio::test]
+async fn the_end_of_a_run_ends_its_shell_commands() {
+    let (_supervisor, sandboxes) = table();
+    let policy = rules();
+    let key = key();
+    let (open, _) = opened(sandboxes.start(&policy, key, THREAD, &json!({})).await);
+    let id = background(&open, &policy, "run-1", "sleep 30").await;
+    assert_eq!(sandboxes.finish(key.run).await, 0);
+    assert!(open.processes.is_closed());
+    assert_eq!(
+        output(&open, &policy, "run-1", &id).await["error"],
+        "expired"
+    );
+}
+
+#[tokio::test]
+async fn background_commands_run_through_the_shared_guest() {
+    let (_supervisor, sandboxes) = table();
+    let policy = rules();
+    let key = key();
+    let (open, _) = opened(sandboxes.start(&policy, key, THREAD, &json!({})).await);
+    let id = background(&open, &policy, "run-1", "echo ready").await;
+    let mut state = Value::Null;
+    for _ in 0..50 {
+        state = output(&open, &policy, "run-1", &id).await;
+        if state["state"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(state["state"], "completed", "{state}");
+    assert!(state.to_string().contains("ready"), "{state}");
+    // Another run cannot read it.
+    let foreign = output(&open, &policy, "run-2", &id).await;
+    assert_eq!(foreign["error"], "unknown_process", "{foreign}");
+    sandboxes.stop(key).await;
+}

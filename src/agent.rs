@@ -622,7 +622,7 @@ where
                 None
             };
             if let Some(offered) = sandbox::offered(&scope.0, &scope.1, interactive).await {
-                builder = sandbox::register(builder, scope.clone(), offered);
+                builder = sandbox::register(builder, scope.clone(), offered, budget.cutoff());
             }
             let ctx = extra::Context {
                 scope,
