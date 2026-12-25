@@ -41,7 +41,7 @@ started=$(date +%s)
 set +e
 timeout --kill-after=10 "$timeout" env -i PATH=/usr/bin:/bin "$qemu" \
 	-machine microvm,accel=kvm,pit=off,pic=off,isa-serial=off,rtc=on \
-	-cpu host -smp 2 -m 2048 \
+	-cpu host -smp 2 -m 2048 -bios qboot.rom \
 	-nodefaults -no-user-config -display none -no-reboot \
 	-nic none \
 	-sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny \

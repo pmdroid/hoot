@@ -60,6 +60,7 @@ ever passed, and no part of it comes from a guest, a model or a user.
 | Part | Setting | Why |
 | --- | --- | --- |
 | Machine | `-machine microvm,accel=kvm,pit=off,pic=off,isa-serial=off,rtc=on`, `-cpu host` | Minimal virtio-mmio machine. KVM only. |
+| Firmware | `-bios qboot.rom` | QEMU's microVM firmware. With SeaBIOS, which some distributions load by default, a 2 GiB guest's initrd overwrites the ACPI tables and the kernel hangs. |
 | Boot | `-kernel` with `console=hvc0 root=/dev/vda ro rootfstype=ext4 panic=-1` | Direct kernel boot. A guest panic ends QEMU (`-no-reboot`). |
 | Root | `virtio-blk-device` on a raw image opened `readonly=on` | The trusted root cannot change. |
 | Workspace | a second `virtio-blk-device` on a sparse raw file in the runtime directory | Empty for every guest and deleted at teardown. |

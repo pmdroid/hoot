@@ -316,6 +316,8 @@ impl Launch {
             machine.into(),
             "-cpu".into(),
             cpu.into(),
+            "-bios".into(),
+            "qboot.rom".into(),
             "-smp".into(),
             self.limits.vcpus.to_string(),
             "-m".into(),
