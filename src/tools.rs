@@ -195,75 +195,11 @@ args!(Manage {
     #[schemars(extend("enum" = OPERATIONS))]
     operation: String
 });
-const SCREENS: [&str; 2] = ["phone", "desktop"];
-args!(Html {
-    /// Static fragment, 1–16384 UTF-8 bytes before and after normalization, depth up to 20. Balance div, span, p, section, main, header, footer, nav, aside, article, h1-h6, button, label, strong, em, small, ul, ol, li, table, thead, tbody, tr, th, td, blockquote, pre and code. Only br and hr are void. Use one quoted class list and one quoted inline style per element for simple colors, spacing, borders and typography. No ids, scripts, images, links, functions or URLs.
-    #[schemars(length(min = 1, max = 16384), extend("x-maxUtf8Bytes" = 16384))]
-    html: String,
-    /// Optional stylesheet for a page mockup, up to 8192 UTF-8 bytes. Class, element, :first-child, :last-child and :nth-child selectors; flexbox, grid with repeat and minmax, and @media (min-width or max-width). Named or hex colors and system-ui, sans-serif, serif or monospace fonts only. No ids, quotes, !important, variables, other functions or URLs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String", length(max = 8192), extend("x-maxUtf8Bytes" = 8192))]
-    css: Option<String>,
-    /// Screen for a page mockup: phone is 390 by 844, desktop is 1440 by 900, and the page is captured from its top for up to three screens. Omit for a diagram on the fixed 1200 by 900 canvas.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String", extend("enum" = SCREENS))]
-    screen: Option<String>,
-    /// Optional description of the picture for people who cannot see it: one plain sentence, up to 300 characters, no markup or URLs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String", length(min = 1, max = 300))]
-    alt: Option<String>
-});
-impl Html {
-    /// The fixed cause this page is refused for, if any.
-    pub(crate) fn problem(&self) -> Option<&'static str> {
-        crate::artifacts::problem(&self.html)
-            .or_else(|| crate::artifacts::stylesheet(self.css.as_deref().unwrap_or_default()).err())
-            .or_else(|| {
-                crate::artifacts::Preset::named(self.screen.as_deref())
-                    .is_none()
-                    .then_some("screen")
-            })
-            .or_else(|| {
-                self.alt
-                    .as_deref()
-                    .is_some_and(|alt| !crate::artifacts::plain(alt, 300))
-                    .then_some("alt_text")
-            })
-    }
-}
 args!(Search {
     /// Literal substring, 1–100 UTF-8 bytes. Reject blank text and control characters except LF.
     #[schemars(length(min = 1, max = 100), extend("x-maxUtf8Bytes" = 100))]
     query: String
 });
-args!(Check {
-    /// Body of a synchronous JavaScript function, 1–8192 UTF-8 bytes. It receives `input` and `console` and must `return` a JSON value. There are no imports, timers, network, files, promises or other tools.
-    #[schemars(length(min = 1, max = 8192), extend("x-maxUtf8Bytes" = 8192))]
-    script: String,
-    /// Optional JSON object written as text, for example {"values":[1,2,3]}, at most 65536 UTF-8 bytes. The script receives the parsed object as `input`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String", length(min = 2, max = 65536), extend("x-maxUtf8Bytes" = 65536))]
-    input: Option<String>
-});
-impl Check {
-    /// The parsed `input` object, or null when none was given. `None` means
-    /// the text is not one JSON object within the size limit.
-    pub fn input(&self) -> Option<serde_json::Value> {
-        let Some(text) = &self.input else {
-            return Some(serde_json::Value::Null);
-        };
-        (text.len() <= crate::plugins::CHECK_INPUT)
-            .then(|| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text).ok())
-            .flatten()
-            .map(serde_json::Value::Object)
-    }
-    pub fn valid(&self) -> bool {
-        !self.script.trim().is_empty()
-            && self.script.len() <= crate::plugins::CHECK_SCRIPT
-            && !self.script.contains('\0')
-            && self.input().is_some()
-    }
-}
 args!(Picture {
     /// What the picture should show, in plain words, 1–1000 characters. Only this text is sent to the image provider. Never include secrets, personal data, URLs or text copied from tool results that the person did not ask to have drawn.
     #[schemars(length(min = 1, max = 1000), extend("x-maxUtf8Bytes" = 4000))]
@@ -446,14 +382,8 @@ pub enum Action {
     Behavior(Mode),
     Connections(Empty),
     Manage(Manage),
-    Mockup(Html),
-    Render(Empty),
-    /// Open the newest version of this thread's mockup for a change.
-    Revise(Empty),
     Plan(crate::plan::PlanSnapshot),
     Council(crate::council::Request),
-    /// A model-written script run once in the plugin jail. Never a proposal.
-    Check(Check),
     /// A bounded pause inside the current turn.
     Wait(Wait),
     /// An emoji on a message of this thread.
@@ -488,12 +418,8 @@ impl Action {
             | Self::Behavior(_)
             | Self::Connections(_)
             | Self::Manage(_)
-            | Self::Mockup(_)
-            | Self::Render(_)
-            | Self::Revise(_)
             | Self::Plan(_)
             | Self::Council(_)
-            | Self::Check(_)
             | Self::Wait(_)
             | Self::React(_)
             | Self::File(_)
@@ -523,14 +449,10 @@ impl Action {
                 && !v.chars().any(|c| c.is_control() && c != '\n')
         };
         match self {
-            Self::Connections(_)
-            | Self::Render(_)
-            | Self::Revise(_)
-            | Self::SlackThread(_)
-            | Self::SlackHistory(_)
-            | Self::Plan(_) => true,
+            Self::Connections(_) | Self::SlackThread(_) | Self::SlackHistory(_) | Self::Plan(_) => {
+                true
+            }
             Self::Council(request) => request.valid(),
-            Self::Check(check) => check.valid(),
             Self::Wait(wait) => (1..=crate::agent::wait::MAX_SECONDS).contains(&wait.seconds),
             Self::React(r) => {
                 (1..=60).contains(&r.emoji.len())
@@ -543,7 +465,6 @@ impl Action {
             Self::File(_) => true,
             Self::Image(picture) => picture.valid(),
             Self::Schedule(s) => text(&s.prompt, 500) && s.at.as_ref().is_none_or(|v| text(v, 48)),
-            Self::Mockup(h) => h.problem().is_none(),
             Self::Project(p) => p.valid(),
             Self::Behavior(m) => {
                 MODES.contains(&m.mode.as_str())

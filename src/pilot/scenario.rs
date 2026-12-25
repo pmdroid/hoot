@@ -64,7 +64,6 @@ impl Scenario {
         let mut replica = App::new(pilot.app.db.clone(), fixtures::config())?;
         replica.slack = pilot.slack.clone();
         replica.providers = pilot.providers.clone();
-        replica.renderer = pilot.renderer.clone();
         replica.tools = tools;
         replica.http = pilot.app.http.clone();
         replica.broker_endpoint = pilot.app.broker_endpoint.clone();

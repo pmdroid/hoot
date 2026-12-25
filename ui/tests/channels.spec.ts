@@ -1535,130 +1535,26 @@ test.describe("inactive native MCP channel", () => {
   });
 });
 
-test("an admin turns quick checks on for one channel", async ({ page }) => {
-  let state = { enabled: false, revision: 4, available: true };
-  const saves: unknown[] = [];
+test("retired quick checks and mockups switches are never shown", async ({ page }) => {
+  // An older server or a cached response may still name both switches.
   await page.route("**/api/channels/C123/access", (route) =>
     route.fulfill({
       json: {
         entries: [],
         admin: true,
-        quick_checks: state,
-        mockups: { enabled: false, revision: 4, available: true },
+        quick_checks: { enabled: true, revision: 4, available: true },
+        mockups: { enabled: true, revision: 4, available: true },
         image_generation: { enabled: false, revision: 4, available: true },
       },
     }),
   );
-  await page.route("**/api/channels/C123/quick-checks", (route) => {
-    const body = route.request().postDataJSON() as { revision: number; enabled: boolean };
-    saves.push(body);
-    if (body.revision !== state.revision)
-      return route.fulfill({
-        status: 409,
-        json: { error: "Quick checks changed. Reload and try again." },
-      });
-    state = { ...state, enabled: body.enabled, revision: state.revision + 1 };
-    return route.fulfill({ json: state });
-  });
   await page.goto("/?channel=C123&tab=access&test-mode=admin");
-  const checks = page.getByRole("region", { name: "Quick checks" });
-  await expect(checks.getByText("Off", { exact: true })).toBeVisible();
-  const allow = checks.getByRole("checkbox", { name: "Allow quick checks in this channel" });
-  await expect(allow).not.toBeChecked();
-  await expect(checks.getByRole("button", { name: "Save quick checks" })).toBeDisabled();
-  await allow.check();
-  await checks.getByRole("button", { name: "Save quick checks" }).click();
-  await expect(page.getByText("Quick checks are on for this channel.")).toBeVisible();
-  expect(saves).toEqual([{ revision: 4, enabled: true }]);
-  await expect(checks.getByText("On", { exact: true })).toBeVisible();
-  await expect(allow).toBeChecked();
+  await expect(page.getByRole("region", { name: "Image generation" })).toBeVisible();
   for (const name of ["Quick checks", "Mockups"]) {
-    const section = page.getByRole("region", { name, exact: true });
-    await expect(section.getByRole("checkbox")).toHaveCount(1);
-    await expect(section.getByRole("button", { name: "Save " + name.toLowerCase() })).toHaveCount(
-      1,
-    );
+    await expect(page.getByRole("region", { name, exact: true })).toHaveCount(0);
   }
-
-  // A change made elsewhere is reported and nothing is overwritten.
-  state = { ...state, revision: 9 };
-  await allow.uncheck();
-  await checks.getByRole("button", { name: "Save quick checks" }).click();
-  await expect(checks.getByRole("alert")).toContainText("Quick checks changed.");
-  expect(state.enabled).toBe(true);
-});
-
-test("a member sees the quick checks state without a switch", async ({ page }) => {
-  await page.route("**/api/channels/C123/access", (route) =>
-    route.fulfill({
-      json: {
-        entries: [],
-        admin: false,
-        quick_checks: { enabled: true, revision: 2, available: false },
-      },
-    }),
-  );
-  await page.goto("/?channel=C123&tab=access");
-  const checks = page.getByRole("region", { name: "Quick checks" });
-  await expect(checks.getByText("Unavailable", { exact: true })).toBeVisible();
-  await expect(checks.getByText("Only a Hoot admin can change this.")).toBeVisible();
-  await expect(checks.getByRole("checkbox")).toHaveCount(0);
-});
-
-test("an admin turns mockups on for one channel", async ({ page }) => {
-  let state = { enabled: false, revision: 4, available: true };
-  const saves: unknown[] = [];
-  await page.route("**/api/channels/C123/access", (route) =>
-    route.fulfill({ json: { entries: [], admin: true, mockups: state } }),
-  );
-  await page.route("**/api/channels/C123/mockups", (route) => {
-    const body = route.request().postDataJSON() as { revision: number; enabled: boolean };
-    saves.push(body);
-    if (body.revision !== state.revision)
-      return route.fulfill({
-        status: 409,
-        json: { error: "Mockups changed. Reload and try again." },
-      });
-    state = { ...state, enabled: body.enabled, revision: state.revision + 1 };
-    return route.fulfill({ json: state });
-  });
-  await page.goto("/?channel=C123&tab=access&test-mode=admin");
-  const mockups = page.getByRole("region", { name: "Mockups" });
-  await expect(mockups.getByText("Off", { exact: true })).toBeVisible();
-  const allow = mockups.getByRole("checkbox", { name: "Allow mockups in this channel" });
-  await expect(allow).not.toBeChecked();
-  await expect(mockups.getByRole("button", { name: "Save mockups" })).toBeDisabled();
-  await allow.check();
-  await mockups.getByRole("button", { name: "Save mockups" }).click();
-  await expect(page.getByText("Mockups are on for this channel.")).toBeVisible();
-  expect(saves).toEqual([{ revision: 4, enabled: true }]);
-  await expect(mockups.getByText("On", { exact: true })).toBeVisible();
-  await expect(allow).toBeChecked();
-
-  // A change made elsewhere is reported and nothing is overwritten.
-  state = { ...state, revision: 9 };
-  await allow.uncheck();
-  await mockups.getByRole("button", { name: "Save mockups" }).click();
-  await expect(mockups.getByRole("alert")).toContainText("Mockups changed.");
-  expect(state.enabled).toBe(true);
-});
-
-test("a member sees the mockups state without a switch", async ({ page }) => {
-  await page.route("**/api/channels/C123/access", (route) =>
-    route.fulfill({
-      json: {
-        entries: [],
-        admin: false,
-        mockups: { enabled: true, revision: 2, available: false },
-      },
-    }),
-  );
-  await page.goto("/?channel=C123&tab=access");
-  const mockups = page.getByRole("region", { name: "Mockups" });
-  await expect(mockups.getByText("Unavailable", { exact: true })).toBeVisible();
-  await expect(mockups.getByText("has not passed the sandbox test")).toBeVisible();
-  await expect(mockups.getByText("Only a Hoot admin can change this.")).toBeVisible();
-  await expect(mockups.getByRole("checkbox")).toHaveCount(0);
+  await expect(page.getByText("Allow quick checks in this channel")).toHaveCount(0);
+  await expect(page.getByText("Allow mockups in this channel")).toHaveCount(0);
 });
 
 test("an admin turns image generation on for one channel", async ({ page }) => {

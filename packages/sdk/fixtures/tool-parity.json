@@ -10,9 +10,6 @@
     "thread_project",
     "schedule_thread",
     "memory_read",
-    "artifact_create_html",
-    "artifact_render_png",
-    "artifact_revise",
     "update_plan",
     "wait",
     "slack_react",
@@ -96,12 +93,16 @@
     "github_list_deployments",
     "github_list_deployment_statuses",
     "github_checks",
-    "github_pull_request_files"
+    "github_pull_request_files",
+    "artifact_create_html",
+    "artifact_render_png",
+    "artifact_revise",
+    "artifact_html",
+    "artifact_render",
+    "check_run"
   ],
   "renamed": {
-    "response_behavior": "slack_set_response_mode",
-    "artifact_html": "artifact_create_html",
-    "artifact_render": "artifact_render_png"
+    "response_behavior": "slack_set_response_mode"
   },
   "providers": {}
 }

@@ -44,18 +44,8 @@ pub(crate) struct Notes {
     pub files: Vec<crate::files::Written>,
     pub unavailable: Vec<&'static str>,
     pub evidence: Vec<Evidence>,
-    /// The model's latest page, before rendering.
-    pub page: Option<crate::visuals::Staged>,
-    /// The rendered version this run posts: the last of up to two renders.
+    /// The generated picture this run posts.
     pub visual: Option<crate::visuals::Visual>,
-    /// Renders this run has used, whether or not they produced a picture.
-    pub renders: u8,
-    /// The stored version `artifact_revise` opened. This run's picture
-    /// becomes its next version.
-    pub revises: Option<uuid::Uuid>,
-    pub render_failed: bool,
-    /// The render was refused because the channel has no Mockups permission.
-    pub mockups_off: bool,
     /// This message used its one `image_generate` request, made or refused.
     pub image_asked: bool,
 }
@@ -189,7 +179,10 @@ pub(crate) enum Effect {
     Local,
     Read,
     Draft,
+    /// Retired with mockups and never produced. Kept so that run snapshots
+    /// saved before the upgrade still load.
     Stage,
+    /// Retired with mockups and never produced, like `Stage`.
     Render,
     Discovery,
     /// One paid image request. Kept last so stored snapshots still load.
@@ -222,12 +215,6 @@ pub(crate) fn invalid_cause(name: &str, raw: &str) -> &'static str {
     if let Some(problem) = memory::argument_problem(name, &value) {
         return problem;
     }
-    if name == "artifact_create_html"
-        && let Ok(page) = serde_json::from_value::<crate::tools::Html>(value)
-        && let Some(problem) = page.problem()
-    {
-        return problem;
-    }
     "schema"
 }
 
@@ -240,7 +227,9 @@ pub(crate) fn argument_hint(code: &str) -> &'static str {
         "schema" => {
             "Use only declared fields, required keys, exact types, enum values and ranges from the offered schema."
         }
-        _ => crate::artifacts::hint(code),
+        _ => {
+            "Use only declared fields, required keys, exact types, enum values and ranges from the offered schema."
+        }
     }
 }
 
@@ -533,11 +522,7 @@ where
             // visuals or settings. Writes to connected apps stay possible
             // and follow the channel's write setting.
             if (offer.imported_used() || offer.native_used())
-                && (memory_write_tool(name)
-                    || matches!(
-                        effect,
-                        Effect::Draft | Effect::Stage | Effect::Render | Effect::Image
-                    ))
+                && (memory_write_tool(name) || matches!(effect, Effect::Draft | Effect::Image))
                 && !(effect == Effect::Draft
                     && (offer.native_tool(name) || offer.dispatcher(name, raw).is_some()))
             {
@@ -567,17 +552,7 @@ where
         })
     };
     let mut budget = openrouter::Budget::new(input.limits, input.deadline, tools, stats.clone());
-    budget.visual = Some(notes.clone());
     budget.supplied = supplied;
-    let visual_requested = tools
-        && !resuming
-        && scope.as_ref().zip(live.as_ref()).is_some_and(|(scope, w)| {
-            !scope.1.scheduled && crate::visuals::directed(&scope.1, &w.reply_mode)
-        });
-    budget.artifact_requested = visual_requested
-        && scope
-            .as_ref()
-            .is_some_and(|scope| crate::visuals::page_requested(&scope.1.text));
     if let Some(scope) = scope.as_ref() {
         budget.behavior_guidance = crate::channels::guidance(&scope.0, &scope.1).await;
     }
@@ -627,13 +602,9 @@ where
                     .flatten()
                     .is_some())
             .then(|| budget.clone());
-            // Scheduled and watch runs are never offered either tool, and a
-            // resumed run keeps host-owned tools closed. The jail is probed
-            // only where the channel permission is on.
+            // Scheduled and watch runs are never offered interactive tools,
+            // and a resumed run keeps host-owned tools closed.
             let interactive = !resuming && !scope.1.scheduled && scope.1.watch_parent.is_none();
-            let checks = interactive
-                && crate::channels::quick_checks::offered(&scope.0, &scope.1).await
-                && crate::plugins::check_ready().await;
             let waits = interactive
                 .then(|| Arc::new(wait::Waits::new(budget.cutoff(), input.limits.duration)));
             let images = if interactive && crate::images::model(&scope.0).await.is_some() {
@@ -655,7 +626,6 @@ where
                 failure: failure.clone(),
                 plan: None,
                 council,
-                checks,
                 waits,
                 people: interactive,
                 images,
@@ -760,13 +730,10 @@ where
                 Ok(text) => text,
                 Err(Failure::Revoked) => return Err(Failure::Revoked),
                 Err(err) => {
-                    // A validated image, a text outline, or a host clarification
-                    // remain usable even if the final caption request failed.
+                    // A validated image or a host clarification remains
+                    // usable even if the final caption request failed.
                     let notes = notes.lock().unwrap();
-                    if notes.visual.is_none()
-                        && !notes.render_failed
-                        && notes.clarification.is_none()
-                    {
+                    if notes.visual.is_none() && notes.clarification.is_none() {
                         return Err(err);
                     }
                     String::new()
@@ -795,11 +762,7 @@ where
         );
     }
     collected.native_sources = offer.native_sources();
-    collected.gap = if collected.mockups_off {
-        Some(Gap::Mockups)
-    } else if collected.render_failed {
-        Some(Gap::Renderer)
-    } else if collected.clarification.is_some() {
+    collected.gap = if collected.clarification.is_some() {
         Some(Gap::Context)
     } else if !collected.unavailable.is_empty() {
         Some(Gap::Operation)

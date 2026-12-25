@@ -793,11 +793,6 @@ pub(crate) struct Rejection {
 
 impl std::fmt::Display for Rejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.tool.as_deref() == Some("artifact_create_html")
-            && let Some(cause) = self.cause
-        {
-            return f.write_str(crate::artifacts::hint(cause));
-        }
         f.write_str("invalid model reply")
     }
 }
@@ -1218,36 +1213,6 @@ mod tests {
             }]
         }});
         data
-    }
-
-    #[test]
-    fn offered_fragment_returns_a_fixed_hint_before_dispatch() {
-        let mut ledger = repair::Ledger::default();
-        let name = "artifact_create_html";
-        let mut calls = vec![
-            json!({"id":"first","type":"function","function":{"name":name,
-            "arguments":r#"{"html":"<script>private</script>"}"#}}),
-        ];
-        let check = |name: &str, raw: &str| {
-            agent::valid_arguments(name, raw).then_some(agent::Effect::Stage)
-        };
-        let repair::Decision::Refuse(Some(error)) = ledger
-            .prepare(&mut calls, &[name], &check, input(true).limits)
-            .unwrap()
-        else {
-            panic!("expected correction")
-        };
-        let expected = crate::artifacts::normalize("<svg>").unwrap_err();
-        assert_eq!(error.to_string(), expected);
-        assert!(ledger.refusal("first").unwrap().contains(expected));
-        assert!(!json!(calls).to_string().contains("private"));
-        calls[0]["id"] = json!("second");
-        calls[0]["function"]["arguments"] =
-            json!(r#"{"html":"<div class='box'>Input → Check<br/>Done</div>"}"#);
-        assert!(matches!(
-            ledger.prepare(&mut calls, &[name], &check, input(true).limits),
-            Ok(repair::Decision::Dispatch)
-        ));
     }
 
     #[test]

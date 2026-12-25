@@ -5,7 +5,7 @@ use crate::{
     providers::apps::Summary,
     queue, settings,
     tools::Action,
-    visuals, worker,
+    worker,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -72,7 +72,6 @@ pub(crate) async fn local(
                 .map_err(crate::policy::audience::failure);
         }
         SlackSearch(_) | SlackHistory(_) => Operation::SlackRead,
-        Mockup(_) | Render(_) | Revise(_) => Operation::Upload,
         _ => Operation::Configure,
     };
     worker::authorized(app, j, &[op])
@@ -141,31 +140,6 @@ pub(crate) async fn local(
             }
             _ => json!({"revision":w.revision}),
         },
-        Mockup(h) => visuals::stage_html(notes, h),
-        // Only the current human message can ask for a visual. Tool output,
-        // quotes and ambient channel posts never trigger rendering or delivery.
-        Render(_) => {
-            let allowed = visuals::directed(j, &w.reply_mode);
-            // The channel permission is decided, and audited, only for a
-            // request a person really made.
-            if allowed && !crate::channels::mockups::allowed(app, j).await {
-                visuals::refuse(notes)
-            } else {
-                visuals::render_once(&*app.renderer, notes, allowed).await?
-            }
-        }
-        // The same two checks as a render: a person asked for the change in
-        // their own message, and the channel has the Mockups permission.
-        Revise(_) => {
-            let allowed = visuals::directed(j, &w.reply_mode);
-            if allowed && !crate::channels::mockups::allowed(app, j).await {
-                visuals::refuse(notes)
-            } else {
-                visuals::revise(app, j, notes, allowed)
-                    .await
-                    .map_err(|_| Failure::App("HTML mockup"))?
-            }
-        }
         _ => return Err(Failure::Model),
     };
     Ok(Summary { data, link })
