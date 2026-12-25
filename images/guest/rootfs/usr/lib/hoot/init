@@ -37,9 +37,19 @@ for arg in $(cat /proc/cmdline); do
 	case "$arg" in root=*) root=${arg#root=} ;; esac
 done
 case "$root" in *=*) root=$(findfs "$root" 2>/dev/null || true) ;; esac
+# A verified runtime disk the host built (PAS-4551) is labelled hoot-runtimes
+# and attached read-only; it is never the workspace. A disk with that label
+# that the kernel does not see as read-only is ignored.
 ws=
+rt=
 for dev in /dev/vd[a-z]; do
-	[ -b "$dev" ] && [ "$dev" != "$root" ] && { ws=$dev; break; }
+	[ -b "$dev" ] && [ "$dev" != "$root" ] || continue
+	if [ "$(blkid -p -s LABEL -o value "$dev" 2>/dev/null)" = hoot-runtimes ] &&
+		[ "$(cat "/sys/block/${dev#/dev/}/ro" 2>/dev/null)" = 1 ]; then
+		rt=$dev
+		continue
+	fi
+	[ -n "$ws" ] || ws=$dev
 done
 if [ -n "$ws" ]; then
 	if ! blkid -p "$ws" >/dev/null 2>&1; then
@@ -60,6 +70,17 @@ else
 fi
 chown 1000:1000 /workspace
 chmod 0755 /workspace
+
+# The runtime disk, read-only, at /opt/hoot/runtimes. Writable mise and npm
+# state goes to /tmp. Without the disk the directory stays empty.
+runtimes=none
+if [ -n "$rt" ] && [ -d /opt/hoot/runtimes ]; then
+	if mount -t ext4 -o ro,nosuid,nodev,noatime "$rt" /opt/hoot/runtimes; then
+		runtimes=disk
+	else
+		say "could not mount the runtime disk $rt"
+	fi
+fi
 
 # Networking stays on loopback. The host gives the VM no NIC.
 ip link set lo up
@@ -84,5 +105,5 @@ for arg in $(cat /proc/cmdline); do
 done
 
 image=$(cat /usr/lib/hoot/image-id 2>/dev/null || echo unknown)
-say "ready image=$image mode=$mode workspace=$workspace"
+say "ready image=$image mode=$mode workspace=$workspace runtimes=$runtimes"
 exec /usr/bin/tini -s -g -- /usr/lib/hoot/run "$mode"

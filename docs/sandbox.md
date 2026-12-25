@@ -379,6 +379,82 @@ Slack identity or credential is sent.
 access, and neither does a lockfile in the guest. Project dependencies need
 their own independently approved lockfile and digest (PAS-4551).
 
+## Runtime cache and locked npm packages (not enabled)
+
+A sandbox can get more runtimes than the guest image carries, such as the
+exact Node, Bun or Rust that a repository's `mise.toml` asks for, and the npm
+packages its lockfile pins, all without network in the VM. The previous
+section resolves the runtimes to exact versions, platforms and digests;
+`toolset::Selection::from_plan` turns that plan into what the parts below
+serve. Nothing passes a selection to `sandbox_start` yet, so every sandbox
+still starts with the image alone.
+
+**The host cache** (`src/sandbox/cache.rs`) keeps immutable, content-addressed
+files in a private directory (mode 0700, files 0400). An entry is keyed by its
+policy scope, kind, name, exact version, platform and digest, so an approval
+in one channel never serves another, though two scopes that approved the same
+bytes share one file. Every use asks the caller's current authorization
+first and hashes the stored file again, so a revoked approval or a file
+changed at rest is caught on the next use; a changed file is removed. A miss
+downloads only when the start allows it, through the caller's downloader,
+which owns the network rules (`src/egress.rs` and the channel policy). The
+download is bounded, hashed as it streams and kept only when its digest
+matches; a cancelled one leaves nothing. One digest downloads once however
+many jobs ask for it at the same time.
+
+| Variable | Default | What it sets |
+| --- | --- | --- |
+| `HOOT_SANDBOX_CACHE_GIB` | 8 | Everything the cache stores. |
+| `HOOT_SANDBOX_CACHE_ENTRY_MIB` | 2048 | One entry. |
+| `HOOT_SANDBOX_CACHE_DOWNLOADS` | 2 | Downloads at once. |
+| `HOOT_SANDBOX_CACHE_RETENTION_DAYS` | 14 | How long an unused entry is kept. |
+
+The least recently used entries make room for new ones; entries a running
+guest holds stay.
+
+**The runtime disk** (`src/sandbox/toolset.rs`). The host unpacks each served
+archive into mise's data layout (`installs/<tool>/<version>/`), accepting
+only directories, regular files and relative links that stay inside the
+install, and writes a trusted mise configuration that lists exactly those
+tools. It then builds one ext4 image with `mke2fs -d` (labelled
+`hoot-runtimes`, no journal) and stores it in the cache, keyed by everything
+that went into it, so the next job with the same selection reuses it as is.
+The host needs `mke2fs` from e2fsprogs 1.43 or newer, and `xz` for Node's and
+Rust's `.tar.xz` archives; `HOOT_SANDBOX_MKE2FS` and `HOOT_SANDBOX_XZ` pick
+other ones. A Rust distribution's components are merged into one tree as its
+`install.sh` would, without the documentation. On a warm start the host
+checks the stored disk's digest and authorizes every runtime and package in
+it again, without reading the archives. The guest gets the image as one more `virtio-blk` disk
+opened `readonly=on`, which Landlock lets QEMU read and nothing else of the
+cache. The guest's init mounts it read-only at `/opt/hoot/runtimes`, only if
+the kernel also sees the disk as read-only. No host directory is shared and no
+credential reaches the guest. Commands get the selected runtimes first on
+`PATH`, mise pointed at that data with automatic installation off and its
+cache and state in `/tmp`, and npm pointed at the offline cache. Build output
+stays on the disposable workspace.
+
+**Locked npm packages** (`src/sandbox/npm.rs`) are approved separately from
+runtimes. The host starts from an approved `package-lock.json` (version 2 or
+3) whose SHA-256 it pinned and refuses it whole if the bytes differ. Each
+package must have one `sha512` integrity, an exact version and a tarball URL
+that is exactly the approved registry's own URL for that name and version.
+Packages with no integrity, Git or local sources, altered URLs, credentials
+or queries in the URL, or another registry are left out and reported by
+path with a fixed reason; workspace links inside the project and bundled
+packages need nothing. The accepted tarballs come from the cache, checked
+against their integrity, and are laid out as npm's own content cache
+(`_cacache/content-v2`) on the runtime disk. In the guest, `npm ci` then runs
+offline against that read-only cache, so lifecycle scripts run only inside
+the guest and the host never runs npm. A package that is missing makes `npm
+ci` fail offline rather than reach anything else.
+
+`sandbox_start` will report what a start actually got: each runtime's exact
+version, each tool that is missing and why (`downloads_disabled`,
+`version_unavailable`, `download_denied`, `not_authorized`,
+`digest_mismatch` and so on), and the npm packages left out. A start with
+nothing selected gets no runtime disk, so plain scratch work and Playwright
+behave as before with downloads disabled.
+
 ## Qualifying a host
 
 Before any channel gets the sandbox, qualify the host it runs on, as the

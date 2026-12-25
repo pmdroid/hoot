@@ -5,10 +5,14 @@
 //! removes a guest's private files. Nothing here is reachable from a Slack
 //! turn yet: leases and the Slack tools come in later changes.
 //!
+//! - [`cache`] keeps the verified runtime archives and npm packages that
+//!   sandboxes may use, checked again on every use.
 //! - [`files`] reads, lists, searches and edits workspace files, for `read`,
 //!   `glob`, `workspace_grep`, `edit`, `write` and `patch`.
 //! - [`manager`] reserves host capacity and boots, confines, limits and
 //!   stops each guest's QEMU, with [`cgroup`] and [`confine`].
+//! - [`npm`] checks a host-pinned npm lockfile and lays out its verified
+//!   tarballs for an offline `npm ci` in the guest.
 //! - [`ops`] runs commands and applies file edits in an open sandbox, for
 //!   `sandbox_exec` and `sandbox_edit`.
 //! - [`policy`] decides who may open and use a sandbox and deliver its result.
@@ -25,6 +29,8 @@
 //!   `shell_output` and `shell_stop`, and keeps each sandbox's processes.
 //! - [`tools`] binds `sandbox_start` and `sandbox_stop` to the job that
 //!   calls them, and holds each attempt's open sandbox.
+//! - [`toolset`] builds the read-only runtime disk a sandbox gets from
+//!   verified cache entries, and reports what a start actually got.
 //! - [`verify`] computes a repository sandbox's changes on the host, checks
 //!   the patch against an independent baseline and seals it for delivery.
 //! - [`runtimes`] selects a job's language runtimes from trusted inputs and
@@ -37,12 +43,14 @@
 //!   workspace on a fresh disk. Repository requests are refused.
 //!
 //! See docs/sandbox.md for the KVM smoke test and the supported deployment.
+pub mod cache;
 pub mod cgroup;
 pub mod confine;
 pub mod files;
 pub mod lease;
 pub mod live;
 pub mod manager;
+pub mod npm;
 pub mod ops;
 pub mod policy;
 pub mod qemu;
@@ -52,6 +60,7 @@ pub mod runtimes;
 pub mod seed;
 pub mod shell;
 pub mod tools;
+pub mod toolset;
 pub mod verify;
 pub mod workspace;
 

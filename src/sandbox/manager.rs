@@ -315,6 +315,20 @@ impl Manager {
         id: &str,
         job: JobId,
     ) -> Result<Guest> {
+        self.boot_with(reservation, id, job, None).await
+    }
+
+    /// Like [`Manager::boot`], with a verified runtime disk from
+    /// [`super::toolset`] attached read-only. QEMU may read that one file
+    /// and nothing else of the cache it lives in. The caller holds the
+    /// cache entry until the guest stops.
+    pub async fn boot_with(
+        self: &Arc<Self>,
+        reservation: Reservation,
+        id: &str,
+        job: JobId,
+        runtimes: Option<&Path>,
+    ) -> Result<Guest> {
         let id = id.to_owned();
         let config = &self.config;
         let runtime = Runtime::create(&config.runtime, &id, config.limits.workspace_bytes)?;
@@ -332,6 +346,9 @@ impl Manager {
         if let Some(initrd) = &config.image.initrd {
             image.push(initrd);
         }
+        if let Some(runtimes) = runtimes {
+            image.push(runtimes);
+        }
         let mut paths = Paths::for_qemu(&config.qemu, &image, runtime.dir(), &config.kvm);
         paths
             .read_exec
@@ -342,6 +359,7 @@ impl Manager {
             image: config.image.clone(),
             limits: config.limits,
             guest_params: vec![("mode".into(), "daemon".into())],
+            runtimes: runtimes.map(Path::to_path_buf),
         };
         let setup = ChildSetup {
             cgroup_procs: group.as_ref().map_or(-1, Group::procs_fd),
