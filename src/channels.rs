@@ -4,6 +4,7 @@ mod costs;
 pub(crate) mod images;
 mod queue;
 pub(crate) mod repositories;
+mod sandbox;
 use crate::{ApiError, App, Job, audit, auth};
 use axum::{
     Json, Router,
@@ -54,6 +55,7 @@ pub(crate) fn routes() -> Router<App> {
             get(repositories::get).post(repositories::save),
         )
         .route("/api/channels/{id}/image-generation", post(images::save))
+        .route("/api/channels/{id}/sandbox", post(sandbox::save))
         .route("/api/channels/{id}/activity", get(activity))
         .route(
             "/api/channels/{id}/activity/{run}/transcript",
@@ -1244,12 +1246,14 @@ async fn access(
     });
     let repository_cache = repositories::state(&app, &id).await?;
     let image_generation = images::state(&app, &id).await?;
+    let sandbox = sandbox::state(&app, &id).await?;
     let mut body = json!({
         "channel": id,
         "behavior_revision": channel.behavior_revision,
         "access_revision": channel.scope_revision,
         "github_cache": repository_cache,
         "image_generation": image_generation,
+        "sandbox": sandbox,
         "entries": entries,
         "destinations": request_destinations,
         "links": links,
@@ -1293,7 +1297,7 @@ fn decode_cursor(channel: &str, cursor: Option<&str>) -> Result<usize, ApiError>
 fn encode_cursor(channel: &str, offset: usize) -> String {
     URL_SAFE_NO_PAD.encode(json!({"channel": channel, "offset": offset}).to_string())
 }
-fn slack_link(channel: &str, root: &str) -> Option<String> {
+pub(crate) fn slack_link(channel: &str, root: &str) -> Option<String> {
     crate::slack::timestamp(root).then(|| {
         format!(
             "https://slack.com/archives/{}/p{}",

@@ -19,6 +19,7 @@ use crate::{
 };
 
 mod recovery;
+pub use crate::queue::history::conversations::run as run_recall;
 pub use recovery::report_exhausted;
 /// Settle a read error as the worker would. Tests use it for failures the
 /// fixtures cannot produce.
@@ -274,6 +275,7 @@ pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Resul
     }
     if ops.contains(&Operation::Deliver) && job.stage == Stage::Send {
         crate::settings::native_mcp_channel::check_delivery(app, job).await?;
+        crate::sandbox::lease::check_delivery(app, job).await?;
     }
     crate::recall::recheck(app, job).await
 }
@@ -510,17 +512,6 @@ async fn investigate_with_context(
             ) else {
                 return Ok(explain(job, Gap::Incomplete, None));
             };
-            if !notes.memory_saved && (notes.memory_failed || crate::notes::claim(&text)) {
-                text.push_str("\n\nHoot didn’t change channel memory in this turn.");
-            }
-            // Everyone in the thread sees a change to the shared document.
-            if notes.memory_saved {
-                text.push_str(if notes.memory_forgot {
-                    MEMORY_FORGOT
-                } else {
-                    MEMORY_SAVED
-                });
-            }
             if notes.setup {
                 text.push_str(&format!(
                     " Open <{}> to manage connections.",
@@ -591,11 +582,6 @@ async fn investigate_with_context(
         Err(Failure::Revoked) => anyhow::bail!("job authorization lost"),
     }
 }
-
-/// Written by Hoot under an answer, never by the model.
-pub(crate) const MEMORY_SAVED: &str =
-    "\n\n✅ Saved in this channel’s shared MEMORY.md, which everyone who uses Hoot here can read";
-pub(crate) const MEMORY_FORGOT: &str = "\n\n✅ Updated this channel’s MEMORY.md and cleared what I remember of the threads in this channel";
 
 // The reserved receipt is rendered from actual host activity, not model prose.
 // The completed Slack answer is stored as an encrypted history turn using the
@@ -828,7 +814,6 @@ async fn read_with_limits(
         && !crate::actions::stop_reading(&job.text)
         && let Some(workspace) = Some(queue::live_workspace(app, job).await?)
             .filter(|w| matches!(w.reply_mode.as_str(), "smart" | "smart_sleeping"))
-        && !(follow_up(job) && initial.active() && crate::notes::requested(&job.text))
         && !engage_addressed(app, job, &initial).await?
     {
         let started = std::time::Instant::now();
@@ -1398,7 +1383,10 @@ pub(crate) async fn run_with<F: Future<Output = ()>>(
                         delay_ms = first.then_some(job.delay_ms),
                         "run claimed"
                     );
-                    if let Err(e) = process(&app, &job).await {
+                    let processed = process(&app, &job).await;
+                    // However the attempt ended, its sandbox goes with it.
+                    app.sandboxes.finish(job.id).await;
+                    if let Err(e) = processed {
                         let c = telemetry::cause(&e);
                         tracing::warn!(
                             event = "run.interrupted",

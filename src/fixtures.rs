@@ -478,6 +478,7 @@ pub struct FakeProviders {
     pub chat_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub next_cost: Mutex<Option<f64>>,
     pub deny_chat: AtomicBool,
+    pub deny_embeddings: AtomicBool,
     pub grants: Mutex<Vec<String>>,
     pub refresh_scope: Mutex<Option<String>>,
     pub choices: Mutex<std::collections::VecDeque<Value>>,
@@ -488,6 +489,8 @@ pub struct FakeProviders {
     /// the read the scripted model makes when nothing else is queued.
     pub reads: Mutex<Vec<String>>,
     pub prompts: Mutex<Vec<Value>>,
+    /// When each chat request reached the fake, before any `chat_gate`.
+    pub arrived_at: Mutex<Vec<std::time::Instant>>,
     pub fail_issues: AtomicBool,
     pub issue_detail_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub fail_unexpected: AtomicBool,
@@ -745,6 +748,21 @@ impl Providers for FakeProviders {
             cost_micro_usd: answer?,
         })
     }
+    async fn embed(&self, _key: &str, body: &Value) -> Result<Value> {
+        anyhow::ensure!(!self.deny_embeddings.load(Ordering::Relaxed), "offline");
+        let data: Vec<_> = body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let mut embedding = vec![0.0f32; 1536];
+                embedding[usize::from(text.as_str().unwrap().contains("unrelated"))] = 1.0;
+                json!({"index":i,"embedding":embedding})
+            })
+            .collect();
+        Ok(json!({"data":data,"usage":{"prompt_tokens":5,"cost":0.000001}}))
+    }
     async fn chat(&self, _key: &str, request: &Value) -> Result<Value> {
         if self.deny_chat.load(Ordering::Relaxed) {
             return Err(
@@ -756,6 +774,10 @@ impl Providers for FakeProviders {
                 || !self.choices.lock().unwrap().is_empty(),
             "unexpected outbound model request"
         );
+        self.arrived_at
+            .lock()
+            .unwrap()
+            .push(std::time::Instant::now());
         let gate = self.chat_gate.lock().unwrap().clone();
         if let Some(gate) = gate {
             gate.notified().await;

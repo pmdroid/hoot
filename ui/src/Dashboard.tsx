@@ -259,7 +259,14 @@ export function Dashboard({
             }
           >
             <Notice message={message} error={error} good />
-            {page === "memory" ? <Memory request={request} /> : content(page)}
+            {page === "memory" ? (
+              <Memory
+                request={request}
+                admin={session.role === "owner" || session.role === "admin"}
+              />
+            ) : (
+              content(page)
+            )}
           </div>
         </main>
         {confirmPause && (

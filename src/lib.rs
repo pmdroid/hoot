@@ -17,6 +17,8 @@ pub(crate) mod diag;
 mod egress;
 mod files;
 mod images;
+mod implementer;
+pub use implementer::run::serve as implementer_worker;
 pub mod init;
 pub mod keyring;
 mod limits;
@@ -38,6 +40,7 @@ pub mod paws_webhooks;
 pub mod policy;
 pub mod providers;
 pub mod queue;
+pub mod sandbox;
 pub mod settings;
 pub mod slack;
 pub mod telemetry;
@@ -82,6 +85,15 @@ pub struct App {
     pub(crate) tools: Arc<agent::Catalog>,
     /// Limits sign-in requests before they reach the database.
     pub(crate) sign_in: Arc<auth::SignIn>,
+    /// This worker's open sandboxes. Offered to runs only once a VM
+    /// supervisor is installed.
+    pub sandboxes: Arc<sandbox::tools::Sandboxes>,
+    /// The sandbox host, when this host is ready for sandboxes. Set once at
+    /// startup, after leftovers from an earlier process were reaped.
+    pub sandbox: Option<Arc<sandbox::lease::Qemu>>,
+    /// This process's background Implementer runner. It claims no job and
+    /// its chat tools are not offered until it is enabled.
+    pub(crate) implementer: Arc<implementer::run::Host>,
 }
 
 impl App {
@@ -123,6 +135,9 @@ impl App {
             setup: Arc::new(settings::setup::Setup::bundled()?),
             tools,
             sign_in: Arc::default(),
+            sandboxes: Arc::default(),
+            sandbox: None,
+            implementer: Arc::default(),
         })
     }
 }

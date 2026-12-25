@@ -18,6 +18,7 @@ type Document = {
   markdown: string;
   revision: number;
   can_edit: boolean;
+  automatic?: boolean;
 };
 type Change = {
   revision: number;
@@ -380,4 +381,81 @@ test("Markdown renders inertly without loading embedded or linked destinations",
   await expect(document).toContainText("Safe text");
   await expect(document.locator("img, iframe, a, script")).toHaveCount(0);
   await expect(document.getByRole("button", { name: "Edit" })).toHaveCount(0);
+});
+
+test("automatic notes share the editable document and survive turning off learning", async ({
+  page,
+  api,
+}) => {
+  api.note.automatic = true;
+  api.note.markdown += "\n\n- U7 — The team uses a green label.";
+  api.changes[0].source = "automatic";
+  await page.route("**/api/channels/C1/automatic-memory", (route) => {
+    const req = route.request();
+    expect(req.headers()["x-csrf-token"]).toBe("test");
+    expect(req.method()).toBe("PUT");
+    api.note.automatic = req.postDataJSON().enabled;
+    return route.fulfill({ json: { enabled: api.note.automatic } });
+  });
+  await page.goto("/?memory");
+  await expect(page.getByText("Saved automatically by Hoot")).toBeVisible();
+  await page.getByRole("button", { name: "Turn off automatic memory" }).click();
+  await expect(page.getByText("Automatic memory is off.")).toBeVisible();
+  await expect(documentOf(page)).toContainText("The team uses a green label.");
+});
+
+test("daily history filters notes and confirms retention and deletion", async ({ page, api }) => {
+  api.note.automatic = true;
+  const note = {
+    id: "a",
+    at: "2026-12-22T08:30:00Z",
+    text: "Bruno likes rope toys",
+    thread: "https://slack.com/archives/C1/p123",
+  };
+  let entries = [note];
+  let days = 365;
+  await page.route("**/api/channels/C1/memory-history", async (route) => {
+    const req = route.request();
+    expect(req.headers()["x-csrf-token"]).toBe("test");
+    const input = req.postDataJSON();
+    if (req.method() === "PUT") {
+      if (input.action === "delete") {
+        expect(input.id).toBe(note.id);
+        entries = [];
+      } else {
+        expect(input.previous).toBe(365);
+        days = input.days;
+      }
+      return route.fulfill({ status: 204 });
+    }
+    return route.fulfill({
+      json: {
+        channel: "C1",
+        days,
+        entries: entries.filter((e) => e.text.includes(input.query)),
+        more: false,
+      },
+    });
+  });
+  await page.goto("/?memory");
+  await page.getByRole("button", { name: "Browse history" }).click();
+  const history = page.getByRole("region", { name: "Daily history" });
+  await expect(history.getByRole("link", { name: "Slack thread" })).toHaveAttribute(
+    "href",
+    note.thread,
+  );
+  await history.evaluate((element) => element.scrollIntoView());
+  await capture(page, "memory-daily");
+  await history.getByRole("searchbox").fill("cats");
+  await history.getByRole("button", { name: "Search", exact: true }).click();
+  await expect(history).toContainText("No matching notes");
+  await history.getByText("Clear search").click();
+  await expect(history).toContainText(note.text);
+  await history.getByRole("spinbutton").fill("30");
+  await history.getByText("Save and delete older notes").click();
+  await expect.poll(() => days).toBe(30);
+  await history.getByText("Delete note", { exact: true }).click();
+  await expect(history).toContainText("Remove this note for everyone?");
+  await history.getByText("Confirm deletion").click();
+  await expect(history).toContainText("No saved notes yet");
 });

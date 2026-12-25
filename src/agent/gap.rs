@@ -3,7 +3,6 @@
 pub(crate) enum Gap {
     Context,
     Arguments,
-    Memory,
     Repeated,
     Deadline,
     ProviderTimeout,
@@ -31,7 +30,6 @@ impl Gap {
             "provider_timeout" => Self::ProviderTimeout,
             "context_limit" | "token_budget" | "token_limit" => Self::Size,
             "repeated_call" => Self::Repeated,
-            "memory_arguments" => Self::Memory,
             "invalid_arguments" | "repair_limit" | "unknown_tool" | "malformed_call"
             | "tools_not_offered" => Self::Arguments,
             "truncated_reply" | "incomplete_reply" | "missing_reply" | "invalid_text"
@@ -54,7 +52,6 @@ impl Gap {
                 "invalid_arguments",
                 "I couldn't find the right tool or validate its inputs. Which app should I use?",
             ),
-            Self::Memory => ("memory_arguments", "I couldn't save that memory change."),
             Self::Repeated => (
                 "repeated_call",
                 "I stopped a duplicate request. Which check do you still need?",

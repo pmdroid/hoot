@@ -15,7 +15,6 @@ on:
         options:
           - all
           - memory
-          - memory_tools
           - conversation
           - work
           - artifacts
@@ -78,7 +77,7 @@ jobs:
           if [ "$HOOT_EVAL_SUITE" = all ]; then
             make eval-agent-all
           elif [ "$HOOT_EVAL_SUITE" = rotate ]; then
-            suites=(memory memory_tools conversation work artifacts approvals mcp repository handoff plugin recovery)
+            suites=(memory conversation work artifacts approvals mcp repository handoff plugin recovery)
             days=$(( $(date -u +%s) / 86400 ))
             export HOOT_EVAL_SUITE="${suites[$((days % ${#suites[@]}))]}"
             HOOT_EVAL_REPORT="$HOOT_EVAL_REPORT_DIR/$HOOT_EVAL_SUITE.json" make eval-agent

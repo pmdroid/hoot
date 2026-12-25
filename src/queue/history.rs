@@ -19,6 +19,8 @@ macro_rules! authorized {
     };
 }
 
+pub(crate) mod conversations;
+pub(crate) mod daily;
 pub(crate) mod rekey;
 #[derive(Clone, Serialize, FromRow, PartialEq)]
 struct Scope {
@@ -306,6 +308,22 @@ pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result
         return Ok(());
     }
     sqlx::query(
+        "WITH eligible AS (
+            UPDATE thread_turns h SET recall_eligible=true
+            FROM queue_runs r JOIN channel_settings c USING(team_id,generation,channel,scope_revision)
+            WHERE r.id=$1 AND h.run_id=r.id AND NOT r.scheduled AND r.edit_of IS NULL
+              AND r.ts NOT LIKE 'button:%' AND r.proposal IS NULL
+              AND r.watch_parent IS NULL AND c.active AND c.conversation_recall
+            RETURNING h.team_id,h.generation,h.channel,h.root,h.scope_revision,h.seq)
+         UPDATE queue_threads t SET recall_run=$1,recall_due=clock_timestamp()+interval '60 seconds'
+         FROM eligible e WHERE NOT t.muted AND e.seq>t.recall_floor AND
+          (t.team_id,t.generation,t.channel,t.root,t.scope_revision)=
+          (e.team_id,e.generation,e.channel,e.root,e.scope_revision)",
+    )
+    .bind(id)
+    .execute(&mut *db)
+    .await?;
+    sqlx::query(
         "UPDATE queue_threads t SET summary_run=$1 FROM queue_runs r
         WHERE r.id=$1
           AND EXISTS (SELECT FROM thread_turns h WHERE h.run_id=r.id)
@@ -337,6 +355,15 @@ pub async fn prepare(app: &App) -> Result<()> {
 }
 
 pub async fn purge(app: &App) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM memory_history h WHERE h.team_id=$1 AND NOT EXISTS (
+        SELECT 1 FROM channel_settings c WHERE (c.team_id,c.generation,c.channel,c.scope_revision) =
+        (h.team_id,h.generation,h.channel,h.scope_revision)
+        AND h.created_at > now()-make_interval(days=>c.memory_days))",
+    )
+    .bind(&app.config.team_id)
+    .execute(&app.db)
+    .await?;
     sqlx::query(authorized!("DELETE FROM thread_turns h WHERE h.team_id=$1 AND
         (h.expires_at<=clock_timestamp() OR NOT EXISTS (
           SELECT FROM thread_access a WHERE (a.team_id,a.generation,a.channel,a.scope_revision,a.access_scope)
@@ -573,7 +600,10 @@ pub async fn read(
     };
     // Inherit revisions so a change before delivery also invalidates derivatives.
     let inherit = |pins: Vec<(Uuid, i64)>| {
-        if !pins.iter().all(|pin| Some(*pin) == visible) {
+        if !pins
+            .iter()
+            .all(|pin| pin.1 == daily::PIN || Some(*pin) == visible)
+        {
             return false;
         }
         let mut used = job.recalled.lock().unwrap();
@@ -584,7 +614,7 @@ pub async fn read(
         }
         true
     };
-    let decode = |row: Stored| -> Result<Option<Turn>> {
+    let decode = async |row: Stored| -> Result<Option<Turn>> {
         let scope = Scope {
             access_scope: row.access_scope,
             ..s.clone()
@@ -595,19 +625,26 @@ pub async fn read(
             return Ok(Some(turn.seen_by((!background).then_some(&job.actor))));
         }
         let (turn, pins): (Turn, Vec<(Uuid, i64)>) = serde_json::from_slice(&bytes)?;
-        if turn.actor != job.actor || pins.is_empty() || !inherit(pins) {
+        if turn.actor != job.actor
+            || pins.is_empty()
+            || daily::check(app, job, &pins).await.is_err()
+            || !inherit(pins)
+        {
             return Ok(None);
         }
         Ok(Some(turn.seen_by((!background).then_some(&job.actor))))
     };
-    let root = root.map(decode).transpose()?.flatten();
+    let root = match root {
+        Some(row) => decode(row).await?,
+        None => None,
+    };
     if !background {
         rows.reverse();
     }
     let mut turns = Vec::new();
     for row in rows {
         let seq = row.seq;
-        if let Some(turn) = decode(row)? {
+        if let Some(turn) = decode(row).await? {
             turns.push((seq, turn))
         } else {
             invalid = true;
@@ -711,10 +748,11 @@ async fn erase(db: &mut PgConnection, s: &Scope, thread: Option<(&str, i64)>) ->
     let (root, revision) = thread.unzip();
     for stmt in ["UPDATE queue_threads SET forgotten_through=seq,history_version=gen_random_uuid(),
         checkpoint=NULL,checkpoint_seq=NULL,checkpoint_scope=NULL,checkpoint_format=NULL,checkpoint_until=NULL,
-        summary_run=NULL,active_until='-infinity'
+        recall_run=NULL,recall_due=NULL,summary_run=NULL,active_until='-infinity'
         WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision)",
         "UPDATE queue_runs SET exchange=NULL,debug_transcript=NULL WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision) AND (exchange IS NOT NULL OR debug_transcript IS NOT NULL)",
         "DELETE FROM mcp_context c USING queue_runs r WHERE c.run_id=r.id AND r.team_id=$1 AND r.generation=$2 AND r.channel=$3 AND r.root=coalesce($4,r.root) AND r.scope_revision=coalesce($5,r.scope_revision)",
+        "DELETE FROM memory_history WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision)",
         "DELETE FROM thread_turns WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision)"]{
         sqlx::query(stmt).bind(&s.team_id).bind(s.generation).bind(&s.channel).bind(root).bind(revision)
         .execute(&mut *db).await?;
@@ -725,12 +763,17 @@ async fn erase(db: &mut PgConnection, s: &Scope, thread: Option<(&str, i64)>) ->
 /// Serialize maintenance per root. The sent row's lease also excludes the
 /// independent Notes worker, which keeps its own pending bit.
 pub(crate) async fn claim(app: &App) -> Result<Option<Job>> {
+    claim_task(app, false).await
+}
+
+async fn claim_task(app: &App, recall: bool) -> Result<Option<Job>> {
     let token = Uuid::new_v4();
     let mut tx = app.db.begin().await?;
     let job = sqlx::query_as::<_, Job>(
         "WITH candidate AS (
-        SELECT r.id FROM queue_threads t JOIN queue_runs r ON r.id=t.summary_run
-        WHERE t.team_id=$1 AND t.generation=$2 AND NOT t.muted
+        SELECT r.id FROM queue_threads t JOIN queue_runs r ON r.id=CASE WHEN $4 THEN t.recall_run ELSE t.summary_run END
+        WHERE (NOT $4 OR t.recall_due<=clock_timestamp())
+          AND t.team_id=$1 AND t.generation=$2 AND NOT t.muted
           AND r.stage='sent' AND r.expires_at>clock_timestamp()
           AND (t.summary_until IS NULL OR t.summary_until<=clock_timestamp())
           AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp())
@@ -741,11 +784,12 @@ pub(crate) async fn claim(app: &App) -> Result<Option<Job>> {
     .bind(&app.config.team_id)
     .bind(app.config.generation)
     .bind(token)
+    .bind(recall)
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(j) = &job {
-        sqlx::query("UPDATE queue_threads SET summary_token=$2,summary_until=clock_timestamp()+interval '30 seconds' WHERE summary_run=$1")
-        .bind(j.id).bind(token).execute(&mut *tx).await?;
+        sqlx::query("UPDATE queue_threads SET summary_token=$2,summary_until=clock_timestamp()+interval '30 seconds' WHERE CASE WHEN $3 THEN recall_run ELSE summary_run END=$1")
+        .bind(j.id).bind(token).bind(recall).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     Ok(job)

@@ -1,5 +1,5 @@
 //! A host-scoped Markdown document, not a collection of entries.
-pub(crate) mod agent;
+pub(crate) mod automatic;
 pub(crate) mod dashboard;
 pub(crate) mod links;
 mod personal;
@@ -45,6 +45,8 @@ pub(crate) struct Scope {
 pub(crate) struct Document {
     pub(crate) markdown: String,
     pub(crate) revision: i64,
+    #[serde(skip)]
+    automatic_sources: Vec<(usize, String)>,
 }
 
 pub(crate) enum Change<'a> {
@@ -53,26 +55,14 @@ pub(crate) enum Change<'a> {
     Edit { old: &'a str, new: &'a str },
 }
 
-impl Change<'_> {
-    fn kind(&self) -> &'static str {
-        match self {
-            Self::Replace(_) => "replace",
-            Self::Append(_) => "append",
-            Self::Edit { .. } => "edit",
-        }
-    }
-}
-
 /// How many changes the dashboard keeps for each document.
 const HISTORY: i64 = 50;
 
 /// The path a recorded change to a channel document took.
-#[derive(Clone, Copy)]
 pub(crate) enum Source {
+    Automatic(Vec<(usize, String)>),
     /// A member saved the document in the dashboard.
     Dashboard,
-    /// Hoot saved the change for the person who asked in Slack.
-    Slack,
 }
 
 /// Who a change to a channel document is recorded for.
@@ -201,8 +191,8 @@ impl Scope {
     }
 
     pub(crate) async fn read(&self, app: &App, db: &mut PgConnection) -> Result<Document> {
-        let row: Option<(i64, Vec<u8>)> = sqlx::query_as(
-            "SELECT revision,sealed_markdown FROM memory_documents
+        let row = sqlx::query_as::<_, (i64, Vec<u8>, sqlx::types::Json<Vec<(usize, String)>>)>(
+            "SELECT revision,sealed_markdown,automatic_sources FROM memory_documents
              WHERE team_id=$1 AND generation=$2 AND scope_key=$3",
         )
         .bind(&app.config.team_id)
@@ -212,7 +202,8 @@ impl Scope {
         .await?;
         match row {
             None => Ok(Document::default()),
-            Some((revision, sealed)) => Ok(Document {
+            Some((revision, sealed, sqlx::types::Json(automatic_sources))) => Ok(Document {
+                automatic_sources,
                 markdown: self.open(app, revision, &sealed)?,
                 revision,
             }),
@@ -247,15 +238,19 @@ impl Scope {
             return Err(Error::Conflict);
         }
         let markdown = changed(&current.markdown, change)?;
+        let automatic_sources = match author.as_ref().map(|a| &a.source) {
+            Some(Source::Automatic(lines)) => lines.clone(),
+            _ => automatic::unchanged(&current, &markdown),
+        };
         let sealed = self.seal(app, revision, &markdown)?;
         let wrote = if expected == 0 {
-            sqlx::query("INSERT INTO memory_documents(team_id,generation,scope_key,revision,sealed_markdown)
-                VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
+            sqlx::query("INSERT INTO memory_documents(team_id,generation,scope_key,revision,sealed_markdown,automatic_sources)
+                VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
                 .bind(&app.config.team_id).bind(app.config.generation).bind(&self.key)
-                .bind(revision).bind(sealed).execute(&mut **tx).await?
+                .bind(revision).bind(sealed).bind(sqlx::types::Json(&automatic_sources)).execute(&mut **tx).await?
         } else {
             sqlx::query(
-                "UPDATE memory_documents SET revision=$4,sealed_markdown=$5
+                "UPDATE memory_documents SET revision=$4,sealed_markdown=$5,automatic_sources=$7
                 WHERE team_id=$1 AND generation=$2 AND scope_key=$3 AND revision=$6",
             )
             .bind(&app.config.team_id)
@@ -264,6 +259,7 @@ impl Scope {
             .bind(revision)
             .bind(sealed)
             .bind(expected)
+            .bind(sqlx::types::Json(&automatic_sources))
             .execute(&mut **tx)
             .await?
         };
@@ -273,7 +269,7 @@ impl Scope {
         if let Some(author) = author {
             let source = match author.source {
                 Source::Dashboard => "dashboard",
-                Source::Slack => "slack",
+                Source::Automatic(_) => "automatic",
             };
             sqlx::query(
                 "INSERT INTO memory_changes(team_id,generation,scope_key,revision,actor,source,kind,
@@ -301,7 +297,11 @@ impl Scope {
             .execute(&mut **tx)
             .await?;
         }
-        Ok(Document { markdown, revision })
+        Ok(Document {
+            markdown,
+            revision,
+            automatic_sources,
+        })
     }
 }
 
@@ -373,68 +373,6 @@ pub(crate) fn validate(text: &str) -> Result<()> {
         return Err(Error::Invalid);
     }
     Ok(())
-}
-
-/// A message that plainly asks to change memory needs no engagement check.
-pub(crate) fn requested(text: &str) -> bool {
-    let input = text.trim().to_ascii_lowercase();
-    let text = ["please ", "could you ", "can you "]
-        .iter()
-        .find_map(|prefix| input.strip_prefix(prefix))
-        .unwrap_or(&input);
-    // "Forget the project" and "forget this thread" erase project history,
-    // which the project tool handles. They are not memory edits.
-    if let Some(rest) = text.strip_prefix("forget ")
-        && !rest.contains("memory")
-        && rest.split_whitespace().take(3).any(|word| {
-            matches!(
-                word.trim_matches(|c: char| !c.is_alphanumeric()),
-                "project" | "thread" | "history"
-            )
-        })
-    {
-        return false;
-    }
-    [
-        "remember ",
-        "forget ",
-        "update memory.md",
-        "edit memory.md",
-        "append to memory.md",
-        "replace memory.md",
-        "clear memory.md",
-        "save to memory.md",
-        "update your memory",
-        "edit your memory",
-    ]
-    .iter()
-    .any(|prefix| text.starts_with(prefix))
-}
-
-pub(crate) fn can_write_job(job: &Job) -> bool {
-    !job.scheduled
-        && job.watch_parent.is_none()
-        && job.edit_of.is_none()
-        && job.mcp_ticket.is_none()
-}
-
-pub(crate) fn claim(text: &str) -> bool {
-    let text = text.to_lowercase().replace('’', "'");
-    [
-        "i'll remember",
-        "i will remember",
-        "saved to memory",
-        "saved in memory",
-        "saved to channel memory",
-        "saved in channel memory",
-        "saved this to memory",
-        "saved that to memory",
-        "i've remembered",
-        "i updated memory",
-        "memory.md updated",
-    ]
-    .iter()
-    .any(|s| text.contains(s))
 }
 
 pub(crate) async fn lock_workspace(app: &App, db: &mut PgConnection) -> Result<()> {

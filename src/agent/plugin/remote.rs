@@ -395,7 +395,7 @@ impl Refresh {
             &identifier[..identifier.len().min(46)],
             &digest[..10]
         );
-        if self.offer.get(&alias).is_some() || extra::host_owned(&alias) || memory::owned(&alias) {
+        if self.offer.get(&alias).is_some() || extra::host_owned(&alias) || extra::retired(&alias) {
             return None;
         }
         let key = ToolName::new(alias.clone()).ok()?;

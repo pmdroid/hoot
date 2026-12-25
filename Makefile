@@ -1,5 +1,6 @@
 .PHONY: bootstrap ts-tools format format-check-ts format-check lint lint-ts test check test-db test-ui \
-	require-database bun-version check-archives
+	require-database bun-version check-archives test-kvm test-sandbox-qualify \
+	test-implementer-kvm
 
 # TypeScript and JavaScript sources checked by Oxfmt and Oxlint. New plugins
 # under plugins/ are covered without changes here. Ignore files and
@@ -78,6 +79,35 @@ test-db: require-database
 check-archives:
 	tests/archives.sh
 
+# The KVM smoke test for disposable sandboxes (docs/sandbox.md). Needs a
+# Linux x86-64 host with KVM and the guest from
+# scripts/sandbox/build-smoke-guest.sh. Run it as the service account.
+test-kvm:
+	@test -n "$$HOOT_SANDBOX_GUEST" || \
+		(echo "Set HOOT_SANDBOX_GUEST to the directory scripts/sandbox/build-smoke-guest.sh wrote." >&2; exit 1)
+	HOOT_SANDBOX_SMOKE=1 cargo test --locked --all-features --lib sandbox::smoke -- --exact --nocapture sandbox::smoke::microvm_boots_offline_and_tears_down
+
+# The scratch workflow on a real KVM host with the real guest image
+# (docs/sandbox.md, Qualifying a host). Reads the same HOOT_SANDBOX_*
+# variables as Hoot. Run it as the service account.
+test-sandbox-qualify:
+	@test -n "$$HOOT_SANDBOX_IMAGE" || \
+		(echo "Set HOOT_SANDBOX_IMAGE, HOOT_SANDBOX_IMAGE_SHA256 and HOOT_SANDBOX_RUNTIME as for Hoot itself." >&2; exit 1)
+	HOOT_SANDBOX_QUALIFY=1 cargo test --locked --all-features -p hoot --lib sandbox::qualify -- --nocapture --test-threads=1
+
+# The background Implementer end to end on a real KVM host with the real
+# guest image (docs/sandbox.md, Background Implementer): a chat turn starts a
+# job, its VM runs a failing test, a direction and a fix, and a second job is
+# stopped mid-command. Needs the same HOOT_SANDBOX_* variables as
+# test-sandbox-qualify and a disposable PostgreSQL in DATABASE_URL. Run it as
+# the service account.
+test-implementer-kvm:
+	@test -n "$$HOOT_SANDBOX_IMAGE" || \
+		(echo "Set HOOT_SANDBOX_IMAGE, HOOT_SANDBOX_IMAGE_SHA256 and HOOT_SANDBOX_RUNTIME as for Hoot itself." >&2; exit 1)
+	@test -n "$$DATABASE_URL" || \
+		(echo "Set DATABASE_URL to a disposable PostgreSQL server, for example postgres://postgres@127.0.0.1:55432/postgres. The test creates and drops its own database there. Never use a production server." >&2; exit 1)
+	HOOT_SANDBOX_QUALIFY=1 cargo test --locked --all-features -p hoot --lib pilot::implementer::kvm -- --ignored --nocapture --test-threads=1
+
 test-ui:
 	npm --prefix ui test
 
@@ -97,7 +127,7 @@ eval-agent-all: require-database
 		test -n "$$HOOT_EVAL_MODEL"; \
 		mkdir -p "$${HOOT_EVAL_REPORT_DIR:-/tmp/hoot-agent-evals}"; \
 		failed=0; \
-		for suite in memory memory_tools conversation work artifacts approvals mcp repository handoff plugin recovery; do \
+		for suite in memory conversation work artifacts approvals mcp repository handoff plugin recovery; do \
 			HOOT_EVAL_SUITE="$$suite" HOOT_EVAL_REPORT="$${HOOT_EVAL_REPORT_DIR:-/tmp/hoot-agent-evals}/$$suite.json" $(MAKE) eval-agent || failed=1; \
 			sleep 4; \
 		done; exit $$failed

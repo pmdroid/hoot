@@ -58,13 +58,11 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
         let wire = request.to_string();
         let mut actual = offered(request);
         actual.sort();
-        let edits = ["memory_write", "memory_append", "memory_edit"];
-        assert!(edits.iter().all(|name| matrix.host.contains(*name)));
-        // Only a person's own run can change the channel's memory.
         assert!(
-            edits
+            actual
                 .iter()
-                .all(|name| actual.contains(&name.to_string()) == tools)
+                .filter(|name| name.starts_with("memory_"))
+                .all(|name| name == "memory_search")
         );
         // The synthetic connector scope has no verified dashboard administrator.
         let settings = ["slack_set_response_mode"];

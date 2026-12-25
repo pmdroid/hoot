@@ -2,6 +2,7 @@ import { useLocation, useNavigate } from "react-router";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError } from "./api";
 import { SelectRow } from "./controls";
+import { MemoryHistory } from "./MemoryHistory";
 import { Markdown } from "./Markdown";
 import type { Channel, Request } from "./types";
 
@@ -14,6 +15,7 @@ type MemoryDocument = {
   markdown: string;
   revision: number;
   can_edit: boolean;
+  automatic: boolean;
 };
 
 type MemoryChange = {
@@ -144,13 +146,17 @@ function channelLabel(name: string, id: string) {
 
 export function Memory({
   request,
+  admin,
   lockedChannel,
   onAllMemory,
 }: {
   request: Request;
+  admin?: boolean;
   lockedChannel?: string;
   onAllMemory?: () => void;
 }) {
+  const [switching, setSwitching] = useState(false);
+  const [toggleError, setToggleError] = useState<string>();
   const route = useNavigate();
   const wanted =
     lockedChannel || new URLSearchParams(useLocation().search).get("memory_channel") || "";
@@ -237,6 +243,49 @@ export function Memory({
               }
             }}
           />
+          {typeof doc.automatic === "boolean" && (
+            <div className="between">
+              <p>
+                Automatic memory is {doc.automatic ? "on" : "off"}.{" "}
+                {doc.automatic &&
+                  "After a minute of quiet, Hoot can add facts, preferences and decisions from new messages to MEMORY.md."}
+              </p>
+              {admin && (
+                <button
+                  type="button"
+                  className="button"
+                  disabled={switching}
+                  onClick={async () => {
+                    setSwitching(true);
+                    setToggleError(undefined);
+                    try {
+                      await request(
+                        "channels/" + encodeURIComponent(selected) + "/automatic-memory",
+                        { enabled: !doc.automatic },
+                        undefined,
+                        "PUT",
+                      );
+                    } catch (error) {
+                      if (deniesAccess(statusOf(error))) resource.deny();
+                      else setToggleError("Could not change automatic memory. Please try again.");
+                    } finally {
+                      setSwitching(false);
+                      resource.retry();
+                    }
+                  }}
+                >
+                  {doc.automatic ? "Turn off automatic memory" : "Turn on automatic memory"}
+                </button>
+              )}
+            </div>
+          )}
+          {toggleError && <p role="alert">{toggleError}</p>}
+          <MemoryHistory
+            key={selected + ":" + doc.revision}
+            request={request}
+            channel={selected}
+            admin={!!admin}
+          />
           <Changes request={request} channel={selected} revision={doc.revision} />
         </>
       ) : (
@@ -289,7 +338,13 @@ function Changes({
           <li key={change.revision}>
             <time dateTime={change.at}>{new Date(change.at).toLocaleString()}</time>
             <span>
-              {sources[change.source] ?? "Changed by"} <code>{change.actor}</code>
+              {change.source === "automatic" ? (
+                "Saved automatically by Hoot"
+              ) : (
+                <>
+                  {sources[change.source] ?? "Changed by"} <code>{change.actor}</code>
+                </>
+              )}
             </span>
             <small>
               {kinds[change.kind] ?? "Changed"} · {change.bytes_before.toLocaleString()} →{" "}
@@ -391,7 +446,8 @@ function Document({
           )}
           {!draft.markdown.trim() && doc.markdown.trim() && (
             <p>
-              Saving an empty document also clears what Hoot remembers of this channel’s threads.
+              Clearing this document also erases daily notes and stored thread history for everyone
+              in the channel. Only an admin can clear saved daily notes.
             </p>
           )}
           <div className="actions">

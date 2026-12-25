@@ -1,3 +1,4 @@
+mod history;
 use super::{
     Author, Change, Document, Error, HISTORY, Scope, Source, lock_channel, lock_workspace,
 };
@@ -6,13 +7,21 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
-    routing::get,
+    routing::{get, post, put},
 };
 use serde::{Deserialize, Serialize};
 
 pub(crate) fn routes() -> Router<App> {
     Router::new()
         .route("/api/memory/channels", get(channels))
+        .route(
+            "/api/channels/{channel}/memory-history",
+            post(history::list).put(history::edit),
+        )
+        .route(
+            "/api/channels/{channel}/automatic-memory",
+            put(update_recall),
+        )
         .route(
             "/api/channels/{channel}/memory-document",
             get(read).put(write),
@@ -36,6 +45,7 @@ struct View {
     channel: String,
     channel_name: String,
     can_edit: bool,
+    automatic: bool,
     #[serde(flatten)]
     document: Document,
 }
@@ -112,12 +122,12 @@ async fn channels(State(app): State<App>, headers: HeaderMap) -> Result<Json<Cho
     Ok(Json(Choices { channels }))
 }
 
-async fn channel(app: &App, actor: &str, id: &str) -> Result<(Scope, String, i64), ApiError> {
+async fn channel(app: &App, actor: &str, id: &str) -> Result<(Scope, String, i64, bool), ApiError> {
     if !allowed(app, actor, id).await {
         return Err(unavailable());
     }
-    let row: Option<(String, i64)> = sqlx::query_as(
-        "SELECT name,scope_revision FROM channel_settings
+    let row: Option<(String, i64, bool)> = sqlx::query_as(
+        "SELECT name,scope_revision,conversation_recall FROM channel_settings
          WHERE team_id=$1 AND generation=$2 AND channel=$3 AND active",
     )
     .bind(&app.config.team_id)
@@ -125,16 +135,22 @@ async fn channel(app: &App, actor: &str, id: &str) -> Result<(Scope, String, i64
     .bind(id)
     .fetch_optional(&app.db)
     .await?;
-    let (name, revision) = row.ok_or_else(unavailable)?;
-    Ok((Scope::channel(app, id).map_err(problem)?, name, revision))
+    let (name, revision, automatic) = row.ok_or_else(unavailable)?;
+    Ok((
+        Scope::channel(app, id).map_err(problem)?,
+        name,
+        revision,
+        automatic,
+    ))
 }
 
-fn view(channel: String, channel_name: String, document: Document) -> Json<View> {
+fn view(channel: String, channel_name: String, document: Document, automatic: bool) -> Json<View> {
     Json(View {
         channel,
         channel_name,
         document,
         can_edit: true,
+        automatic,
     })
 }
 
@@ -144,7 +160,7 @@ async fn read(
     Path(id): Path<String>,
 ) -> Result<Json<View>, ApiError> {
     let actor = auth::member_actor(&app, &headers, false).await?;
-    let (scope, name, channel_revision) = channel(&app, &actor, &id).await?;
+    let (scope, name, channel_revision, automatic) = channel(&app, &actor, &id).await?;
     let mut tx = app.db.begin().await?;
     lock_workspace(&app, &mut tx).await.map_err(problem)?;
     lock_channel(&app, &mut tx, &id, channel_revision)
@@ -152,7 +168,7 @@ async fn read(
         .map_err(problem)?;
     let document = scope.read(&app, &mut tx).await.map_err(problem)?;
     tx.commit().await?;
-    Ok(view(id, name, document))
+    Ok(view(id, name, document, automatic))
 }
 
 async fn write(
@@ -161,10 +177,33 @@ async fn write(
     Path(id): Path<String>,
     Json(input): Json<Put>,
 ) -> Result<Json<View>, ApiError> {
-    let actor = auth::member_actor(&app, &headers, true).await?;
-    let (scope, name, channel_revision) = channel(&app, &actor, &id).await?;
+    let session = auth::member_session(&app, &headers, true).await?;
+    let actor = session.actor.clone();
+    let (scope, name, channel_revision, automatic) = channel(&app, &actor, &id).await?;
     let mut tx = app.db.begin().await?;
-    lock_workspace(&app, &mut tx).await.map_err(problem)?;
+    if input.markdown.trim().is_empty() {
+        sqlx::query(
+            "SELECT 1 FROM workspace WHERE team_id=$1 AND generation=$2 AND active FOR UPDATE",
+        )
+        .bind(&app.config.team_id)
+        .bind(app.config.generation)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(unavailable)?;
+        let archived:bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM memory_history WHERE team_id=$1 AND generation=$2 AND channel=$3)",
+        )
+        .bind(&app.config.team_id)
+        .bind(app.config.generation)
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if archived {
+            auth::check_write(&mut tx, &session).await?;
+        }
+    } else {
+        lock_workspace(&app, &mut tx).await.map_err(problem)?;
+    }
     lock_channel(&app, &mut tx, &id, channel_revision)
         .await
         .map_err(problem)?;
@@ -185,7 +224,7 @@ async fn write(
             .map_err(|_| problem(Error::Storage))?;
     }
     tx.commit().await?;
-    Ok(view(id, name, document))
+    Ok(view(id, name, document, automatic))
 }
 
 /// Recent changes to this channel's document, newest first, for anyone who
@@ -196,7 +235,7 @@ async fn changes(
     Path(id): Path<String>,
 ) -> Result<Json<History>, ApiError> {
     let actor = auth::member_actor(&app, &headers, false).await?;
-    let (scope, _, channel_revision) = channel(&app, &actor, &id).await?;
+    let (scope, _, channel_revision, _) = channel(&app, &actor, &id).await?;
     let mut tx = app.db.begin().await?;
     lock_workspace(&app, &mut tx).await.map_err(problem)?;
     lock_channel(&app, &mut tx, &id, channel_revision)
@@ -218,4 +257,46 @@ async fn changes(
         channel: id,
         changes,
     }))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Recall {
+    enabled: bool,
+}
+
+async fn update_recall(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(channel_id): Path<String>,
+    Json(input): Json<Recall>,
+) -> Result<Json<Recall>, ApiError> {
+    let session = auth::require(&app, &headers, true).await?;
+    let (_, _, revision, _) = channel(&app, &session.actor, &channel_id).await?;
+    let mut tx = app.db.begin().await?;
+    auth::check_write(&mut tx, &session).await?;
+    lock_workspace(&app, &mut tx).await.map_err(problem)?;
+    let team = &app.config.team_id;
+    let generation = app.config.generation;
+    let enabled:bool=sqlx::query_scalar("SELECT conversation_recall FROM channel_settings
+       WHERE team_id=$1 AND generation=$2 AND channel=$3 AND active AND scope_revision=$4 FOR UPDATE")
+       .bind(team).bind(generation).bind(&channel_id).bind(revision)
+       .fetch_optional(&mut *tx).await?.ok_or_else(unavailable)?;
+    if enabled == input.enabled {
+        return Err(problem(Error::Conflict));
+    }
+    sqlx::query("UPDATE channel_settings SET conversation_recall=$4 WHERE team_id=$1 AND generation=$2 AND channel=$3")
+        .bind(team).bind(generation).bind(&channel_id).bind(input.enabled).execute(&mut *tx).await?;
+    if !input.enabled {
+        sqlx::query("UPDATE queue_threads SET recall_floor=seq,recall_run=NULL,recall_due=NULL WHERE team_id=$1 AND generation=$2 AND channel=$3")
+            .bind(team).bind(generation).bind(&channel_id).execute(&mut *tx).await?;
+    }
+    let action = if input.enabled {
+        "automatic_memory.enabled"
+    } else {
+        "automatic_memory.disabled"
+    };
+    crate::audit(&mut tx, team, &session.actor, action).await?;
+    tx.commit().await?;
+    Ok(Json(input))
 }

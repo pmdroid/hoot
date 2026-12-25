@@ -1,0 +1,88 @@
+#!/bin/sh
+# Guest init. The kernel runs this as PID 1 with a read-only root file system
+# (cmdline: init=/usr/lib/hoot/init). It mounts the disposable parts, brings up
+# loopback only, then hands PID 1 to tini so orphaned processes are reaped.
+#
+# Kernel command line options read here:
+#   hoot.mode=daemon   (default) start the guest daemon, or the fixture image's
+#                      stand-in, on the hoot.guestd virtio-serial port
+#   hoot.mode=smoke    run the image smoke test as the workload account, print
+#                      one HOOT_SMOKE_RESULT line and power off
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+say() { echo "hoot-guest: $*" >/dev/console 2>/dev/null || echo "hoot-guest: $*"; }
+
+mounted() { grep -qs " $1 " /proc/mounts; }
+
+[ -e /proc/self ] || mount -t proc -o nosuid,nodev,noexec proc /proc
+mounted /sys || mount -t sysfs -o nosuid,nodev,noexec sysfs /sys
+mounted /dev || mount -t devtmpfs -o nosuid,mode=0755 devtmpfs /dev
+mkdir -p /dev/pts /dev/shm
+mounted /dev/pts || mount -t devpts -o nosuid,noexec,gid=5,mode=0620,ptmxmode=0666 devpts /dev/pts
+mounted /dev/shm || mount -t tmpfs -o nosuid,nodev,mode=1777 shm /dev/shm
+mounted /run || mount -t tmpfs -o nosuid,nodev,mode=0755 run /run
+mount -t tmpfs -o nosuid,nodev,mode=1777 tmp /tmp
+mount -t tmpfs -o nosuid,nodev,mode=1777 vartmp /var/tmp
+mount -t tmpfs -o nosuid,nodev,mode=0700,uid=1000,gid=1000 home /home/sandbox
+
+# The workspace is the virtio disk that is not the root: a fresh, empty,
+# sparse disk the host made for this VM. A disk with no signature at all gets
+# an ext4 file system here; one this init already formatted is mounted again.
+# Anything else is refused. With no second disk (a bare kernel smoke run), a
+# RAM workspace stands in.
+root=
+for arg in $(cat /proc/cmdline); do
+	case "$arg" in root=*) root=${arg#root=} ;; esac
+done
+case "$root" in *=*) root=$(findfs "$root" 2>/dev/null || true) ;; esac
+ws=
+for dev in /dev/vd[a-z]; do
+	[ -b "$dev" ] && [ "$dev" != "$root" ] && { ws=$dev; break; }
+done
+if [ -n "$ws" ]; then
+	if ! blkid -p "$ws" >/dev/null 2>&1; then
+		mkfs.ext4 -q -F -L hoot-workspace -m 0 -E nodiscard "$ws"
+	fi
+	if [ "$(blkid -p -s TYPE -o value "$ws")" != ext4 ] ||
+		[ "$(blkid -p -s LABEL -o value "$ws")" != hoot-workspace ]; then
+		say "refusing workspace disk $ws: it is not empty"
+		echo 1 >/proc/sys/kernel/sysrq
+		echo o >/proc/sysrq-trigger
+		echo b >/proc/sysrq-trigger
+	fi
+	mount -t ext4 -o nosuid,nodev,noatime "$ws" /workspace
+	workspace=disk
+else
+	mount -t tmpfs -o nosuid,nodev,mode=0755,size=256m workspace /workspace
+	workspace=ram
+fi
+chown 1000:1000 /workspace
+chmod 0755 /workspace
+
+# Networking stays on loopback. The host gives the VM no NIC.
+ip link set lo up
+hostname sandbox
+
+# Without udev, name the virtio-serial ports here. Only root may open them,
+# so workloads cannot reach the host's control channel.
+mkdir -p /dev/virtio-ports
+for port in /sys/class/virtio-ports/*; do
+	[ -e "$port/name" ] || continue
+	name=$(cat "$port/name")
+	dev=$(basename "$port")
+	case "$name" in *[!A-Za-z0-9._-]*|'') continue ;; esac
+	chown root:root "/dev/$dev"
+	chmod 0600 "/dev/$dev"
+	ln -sf "../$dev" "/dev/virtio-ports/$name"
+done
+
+mode=daemon
+for arg in $(cat /proc/cmdline); do
+	case "$arg" in hoot.mode=*) mode=${arg#hoot.mode=} ;; esac
+done
+
+image=$(cat /usr/lib/hoot/image-id 2>/dev/null || echo unknown)
+say "ready image=$image mode=$mode workspace=$workspace"
+exec /usr/bin/tini -s -g -- /usr/lib/hoot/run "$mode"

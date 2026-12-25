@@ -97,7 +97,7 @@ async fn plain_memory_dashboard_lists_empty_documents_without_leaking_channels(
     assert_eq!(status, StatusCode::OK, "{empty}");
     assert_eq!(
         empty,
-        json!({"channel":"C1","channel_name":"Engineering","markdown":"","revision":0,"can_edit":true})
+        json!({"channel":"C1","channel_name":"Engineering","markdown":"","revision":0,"can_edit":true,"automatic":true})
     );
     let (status, _) = request(
         &app,
@@ -285,23 +285,4 @@ async fn plain_memory_history_keeps_only_recent_changes(pool: PgPool) -> anyhow:
             .await?;
     assert_eq!(kept, (HISTORY, 4, HISTORY + 3));
     Ok(())
-}
-
-#[test]
-fn project_and_thread_erasure_is_not_a_memory_edit() {
-    for text in [
-        "forget this project",
-        "Forget the project.",
-        "please forget this thread",
-        "forget our project history",
-    ] {
-        assert!(!requested(text), "{text}");
-    }
-    for text in [
-        "forget that I prefer short replies",
-        "forget the project note in MEMORY.md",
-        "remember the project codename is Owl",
-    ] {
-        assert!(requested(text), "{text}");
-    }
 }

@@ -526,6 +526,13 @@ pub trait Providers: Send + Sync {
         key: &str,
         request: &serde_json::Value,
     ) -> anyhow::Result<serde_json::Value>;
+    async fn embed(
+        &self,
+        _key: &str,
+        _request: &serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        anyhow::bail!("embeddings unavailable")
+    }
     /// Image models this key can pick. Reads the catalog and costs nothing.
     async fn image_models(&self, _key: &str) -> anyhow::Result<Vec<ImageModel>> {
         anyhow::bail!("image generation unsupported")

@@ -153,4 +153,50 @@ SELECT hoot_native_mcp_delivery_read(
     '00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000002'
 );
 
+-- The sandbox policy reads a run with its channel, workspace and recorded
+-- sandbox under a share lock, records an open idempotently and audits it.
+SELECT r.id FROM queue_runs r
+    LEFT JOIN workspace w ON (w.team_id,w.generation)=(r.team_id,r.generation)
+    LEFT JOIN channel_settings c ON (c.team_id,c.generation,c.channel)=(r.team_id,r.generation,r.channel)
+    LEFT JOIN sandbox_runs s ON s.run_id=r.id
+    WHERE false FOR SHARE OF r;
+INSERT INTO sandbox_runs(run_id,team_id,generation,channel,root,actor,mode,scope_revision,sandbox_revision)
+    SELECT NULL::uuid,'',0::bigint,'','','','scratch',0::bigint,0::bigint WHERE false
+    ON CONFLICT (run_id) DO UPDATE SET run_id=excluded.run_id;
+UPDATE channel_settings SET sandbox=sandbox, sandbox_revision=sandbox_revision WHERE false;
+INSERT INTO audit_log(team_id,actor,action,operation,reason,sandbox_mode,sandbox_revision)
+    VALUES ('DCR_RUNTIME_TEST','U1','access.deny','Sandbox.Open','sandbox_off','scratch',0);
+
+-- A VM claims its thread from the run's lease, records and seals operations
+-- fenced on the same lease, and is marked stopped, reaped and pruned.
+INSERT INTO sandbox_vms(vm_id,run_id,token,host,team_id,generation,channel,root,mode,state)
+    SELECT gen_random_uuid(), r.id, r.token, 'h', r.team_id, r.generation, r.channel, r.root,
+        'scratch', 'starting'
+    FROM queue_runs r WHERE false ON CONFLICT DO NOTHING;
+UPDATE sandbox_vms v SET state='running' FROM queue_runs r WHERE false AND r.id=v.run_id;
+INSERT INTO sandbox_operations(op_id,vm_id,run_id,kind,state)
+    SELECT gen_random_uuid(), v.vm_id, v.run_id, 'exec', 'dispatched'
+    FROM sandbox_vms v JOIN queue_runs r ON r.id=v.run_id WHERE false
+    ON CONFLICT (op_id) DO NOTHING;
+SELECT run_id, state, result FROM sandbox_operations WHERE false;
+UPDATE sandbox_operations o SET state='sealed', result='{}', finished_at=now()
+    FROM sandbox_vms v, queue_runs r WHERE false AND v.vm_id=o.vm_id AND r.id=v.run_id;
+UPDATE sandbox_operations SET state='interrupted', finished_at=now() WHERE false;
+UPDATE sandbox_vms SET state='stopped', stopped_at=now() WHERE false;
+SELECT vm_id FROM sandbox_vms WHERE false;
+DELETE FROM sandbox_vms WHERE false;
+
+-- Implementer jobs are admitted, locked, steered and closed by the runtime role.
+INSERT INTO implementer_jobs(id,team_id,generation,channel,root,actor,origin,model,task,
+        deadline,max_tool_calls,max_spend_micros,model_pin,scope_revision,sandbox_revision)
+    VALUES ('00000000-0000-0000-0000-000000004560','DCR_RUNTIME_TEST',1,'C1','1.1','U1','Ev1',
+        'model','task',now()+interval '1 hour',1,1,'{"model":"model"}',1,1);
+SELECT id FROM implementer_jobs WHERE team_id='DCR_RUNTIME_TEST' FOR UPDATE;
+INSERT INTO implementer_directions(job_id,event_id,actor,text)
+    VALUES ('00000000-0000-0000-0000-000000004560','Es1','U1','direction');
+UPDATE implementer_directions SET state='too_late', settled_at=now()
+    WHERE job_id='00000000-0000-0000-0000-000000004560';
+UPDATE implementer_jobs SET state='stopped', finished_at=now()
+    WHERE id='00000000-0000-0000-0000-000000004560';
+
 ROLLBACK;

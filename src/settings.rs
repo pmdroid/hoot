@@ -59,6 +59,7 @@ pub fn routes() -> Router<App> {
         .route("/auth/plugins/{plugin}/callback", get(grants::callback))
         .route("/api/settings", get(settings))
         .route("/api/settings/council", post(save_council))
+        .route("/api/settings/implementer", post(save_implementer))
         .route(
             "/api/settings/channel-defaults",
             post(save_channel_defaults),
@@ -212,6 +213,72 @@ async fn save_council(State(app): State<App>, headers: HeaderMap, body: Body<Cou
     response(&app, &saved).await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Implementer {
+    revision: i64,
+    mode: ImplementerMode,
+    model: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ImplementerMode {
+    Inherit,
+    Selected,
+}
+
+/// The Implementer's model: the chat model, or a tool-capable chat model
+/// from the catalog. Running jobs keep the model they were admitted with.
+async fn save_implementer(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Body<Implementer>,
+) -> Response {
+    let admin = auth::require(&app, &headers, true).await?;
+    let req = parse(body)?;
+    let w = workspace(&app).await?;
+    if w.revision != req.revision {
+        return Err(stale());
+    }
+    let chosen = match (req.mode, req.model.as_deref()) {
+        (ImplementerMode::Inherit, None) => None,
+        (ImplementerMode::Selected, Some(model))
+            if crate::providers::openrouter::valid_model(model) =>
+        {
+            let key = key_for(&app, Provider::OpenRouter, None).await?;
+            let models = app
+                .providers
+                .models(&key)
+                .await
+                .map_err(|_| ApiError::bad("Cannot load the OpenRouter catalog."))?;
+            if crate::implementer::model::offered(&models, model).is_err() {
+                return Err(ApiError::bad(
+                    "Choose an Implementer model from the available chat models with tool calls.",
+                ));
+            }
+            Some(model)
+        }
+        _ => return Err(ApiError::bad("Invalid Implementer settings.")),
+    };
+    let mut tx = app.db.begin().await?;
+    auth::check_write(&mut tx, &admin).await?;
+    let saved = sqlx::query_as::<_, Workspace>(
+        "UPDATE workspace SET implementer_model=$4,revision=revision+1
+         WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *",
+    )
+    .bind(&w.team_id)
+    .bind(w.generation)
+    .bind(req.revision)
+    .bind(chosen)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(stale)?;
+    audit(&mut tx, &w.team_id, &admin.actor, "settings.implementer").await?;
+    tx.commit().await?;
+    response(&app, &saved).await
+}
+
 /// The image models an admin may pick: those that fit Hoot's one fixed
 /// request. Reads OpenRouter's public listing with the saved key and makes
 /// no paid request.
@@ -303,6 +370,8 @@ async fn response(app: &App, w: &Workspace) -> Response {
     let council = crate::council::choice(app).await?;
     let operator_model = app.config.council_model.as_deref();
     let council_model = crate::council::selected(council.as_deref(), operator_model, &w.model);
+    let implementer = crate::implementer::model::choice(app).await?;
+    let implementer_model = crate::implementer::model::selected(implementer.as_deref(), &w.model);
     let channels:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',channel,'name',name,'active',active,'reply_mode',reply_mode,'pending_sources',pending_sources,'lock_mode',lock_mode,'lock_instructions',lock_instructions)
         FROM channel_settings WHERE team_id=$1 AND generation=$2 ORDER BY name,channel")
         .bind(&w.team_id).bind(w.generation).fetch_all(&app.db).await?;
@@ -347,6 +416,11 @@ async fn response(app: &App, w: &Workspace) -> Response {
             "model": council.as_deref().filter(|model| !model.is_empty()),
             "effective_model": council_model,
             "default_model": operator_model,
+        },
+        "implementer": {
+            "mode": if implementer.is_some() { "selected" } else { "inherit" },
+            "model": implementer,
+            "effective_model": implementer_model,
         },
         "image_generation": {
             "model": crate::images::model(app).await,

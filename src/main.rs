@@ -146,10 +146,14 @@ async fn serve(app: App, tls: Option<RustlsConfig>, schedule: bool) -> Result<()
     workers.spawn(hoot::paws_webhooks::run(app.clone(), drain.subscribe()).in_current_span());
     let mut summarizing = app.clone();
     summarizing.providers = std::sync::Arc::new(hoot::providers::new(app.http.clone()));
+    workers.spawn(worker::run_recall(summarizing.clone(), drain.subscribe()).in_current_span());
     workers.spawn(worker::run_summaries(summarizing, drain.subscribe()).in_current_span());
     for _ in 0..WORKERS {
         workers.spawn(worker::run(app.clone(), drain.subscribe()).in_current_span());
     }
+    // Closes Implementer jobs a crashed process left, then runs queued ones
+    // once this process enables its runner.
+    workers.spawn(hoot::implementer_worker(app.clone(), drain.subscribe()).in_current_span());
     // One listener wakes this process's workers when queue work is announced.
     workers.spawn(hoot::queue::events::listen(app.clone(), drain.subscribe()).in_current_span());
     let server_handle = handle.clone();
@@ -311,6 +315,13 @@ async fn run(command: &str) -> Result<()> {
             Ok(layers) => println!("Plugin worker isolation: {layers}."),
             Err(_) => println!("Plugin worker isolation: unavailable on this host."),
         }
+        // Informational: sandbox tools stay off until every check passes, and
+        // the rest of Hoot never needs them.
+        let sandbox = hoot::sandbox::readiness::Settings::from_env(|name| env::var_os(name));
+        print!(
+            "{}",
+            tokio::task::spawn_blocking(move || hoot::sandbox::readiness::check(&sandbox)).await?
+        );
         // A key that was removed while rows still depend on it would only
         // surface later, one failed feature at a time.
         let unusable = hoot::rekey::unusable(&app.db, &app.config).await?;
@@ -349,6 +360,12 @@ async fn run(command: &str) -> Result<()> {
             );
         }
     }
+    let mut app = app;
+    // Reaps what an earlier process left before any sandbox opens. A host
+    // that is not ready for sandboxes runs without them.
+    app.sandbox = hoot::sandbox::lease::prepare(&app).await;
+    // The sandbox tools are offered only once this host can start VMs.
+    hoot::sandbox::live::install(&app).await;
     serve(app, tls, role == "all").await
 }
 

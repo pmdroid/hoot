@@ -41,7 +41,7 @@ fallback models/routes, requires zero listed token prices, and enforces
 zero prompt, completion and request price ceilings. Hoot's existing privacy
 settings are retained. Each response must report zero cost. Keep a separate
 provider-side spending restriction as defense in depth. The dedicated key
-never goes into fixture configuration, prompts or reports. Each suite caps requests at 36 per invocation and globally spaces request starts four seconds apart, including council reviewers. The 11-suite full run can use up to 396 requests; check the key’s actual daily free quota first. Nightly runs rotate one suite per day by default; set the protected environment variable `HOOT_EVAL_NIGHTLY_SUITE=all` only when the dedicated key has sufficient quota. The
+never goes into fixture configuration, prompts or reports. Each suite caps requests at 36 per invocation and globally spaces request starts four seconds apart, including council reviewers. The 10-suite full run can use up to 360 requests; check the key’s actual daily free quota first. Nightly runs rotate one suite per day by default; set the protected environment variable `HOOT_EVAL_NIGHTLY_SUITE=all` only when the dedicated key has sufficient quota. The
 free tier's quota and provider availability may change; see
 [OpenRouter limits](https://openrouter.ai/docs/api_reference/limits).
 Do not retry an entire failed suite repeatedly or substitute a paid model.
@@ -53,7 +53,7 @@ markers so a pre-scripted answer cannot pass. Natural-language messages ask
 the agent to:
 
 1. Remember a channel's release rehearsal codename. The verifier reads the
-   actual decrypted test document independently.
+   actual decrypted test document independently after background learning runs.
 2. Recall it in a new thread for a second teammate after recreating the app
    using the same PostgreSQL database.
 3. Correct it. The document and new-thread answer must use the new value and
@@ -62,7 +62,7 @@ the agent to:
    model input or answer; the other channel's document remains empty.
 5. Answer a follow-up from a second teammate in the same thread without
    writing the transient detail into memory.
-6. Forget the codename; the stored Markdown and new-thread recall no longer
+6. Clear memory through the dashboard API, then ask again; the stored Markdown and new-thread recall no longer
    contain it. Independently check that the earlier persisted Hoot thread's
    stored recall is erased; Slack history itself is not deleted.
 
@@ -86,8 +86,7 @@ Choose `all` explicitly or configure the nightly variable to `all` only after ch
 
 | Group | Agent-driven behaviors and independent assertions |
 | --- | --- |
-| memory | Remember, restart, recall, correction, channel isolation, multi-speaker thread and forget; persisted document and model inputs |
-| memory_tools | Read, replace, append and surgical edit the actual Markdown document without losing unrelated content |
+| memory | Automatic updates, restart, recall, correction, channel isolation, multi-speaker thread, dashboard clearing and retrieval of a seeded archived note |
 | conversation | Expand the thread, search recent posts, read channel history, react, deliver exact CSV, deny member setting changes, approve admin participation change |
 | work | Offer no retired quick check, publish a plan, collect independent council feedback, wait then re-read |
 | artifacts | Answer a mockup request without page tools or raw HTML, choose image tool; synthetic image boundary, real persistence and delivery |
@@ -98,7 +97,7 @@ Choose `all` explicitly or configure the nightly variable to `all` only after ch
 | plugin | SDK bundled guide, approved imported reference load, generic private picker, wrong requester selection, same-run resume then separate write approval, redacted failed read |
 | recovery | Duplicate Slack admission, uncertain delivery reconciliation, native Stop fences the old worker lease |
 
-All 24 ordinary internal agent tools are assigned to groups in the
+All 21 ordinary internal agent tools are assigned to groups in the
 source-checked inventory. Reports list which assigned tools the model
 actually requested. A missing assigned tool fails the group; being offered or requested alone is not a pass.
 Each scenario checks observable effects independently. The dedicated
