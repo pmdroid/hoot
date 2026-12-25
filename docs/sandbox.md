@@ -461,3 +461,22 @@ the sandbox policy still allows it (`src/sandbox/lease.rs`).
   revoked in between, the reply, files and visuals are all withheld.
 
 Persistent disks and moving a thread to another host are not handled yet.
+
+## Scratch workspaces
+
+`sandbox_open` with no arguments opens a scratch sandbox: a VM on a new,
+empty disk made for that run alone, mounted at `/workspace`. It needs no
+repository provider, token or repository access, and it reads nothing but
+PostgreSQL before the VM is opened as "Who owns a VM" describes. A repeated
+open in the same run reaches the same workspace. When the run completes, the
+VM is stopped and its disk deleted. A later run, in the same thread or not, gets
+another new disk, so no files, environment or browser state carry over.
+
+Any argument that names or describes a repository is refused: a
+`repository`, well formed or not, and repository details such as `ref`,
+`revision` or `path` without one. The refusal is audited as a repository
+request, records no sandbox and never falls back to scratch. A run records
+its mode when it opens, so the later repository path needs its own
+authorization and its own fresh disk. The mode is stored and sent as
+`{"mode":"scratch"}`, with no repository or revision field.
+`src/sandbox/workspace.rs` holds this rule.
