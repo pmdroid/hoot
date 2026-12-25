@@ -14,7 +14,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
-use crate::{DaemonConfig, clip};
+use crate::{DaemonConfig, Outgoing, clip};
 
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const STREAMS: [StreamKind; 2] = [StreamKind::Stdout, StreamKind::Stderr];
@@ -173,7 +173,12 @@ impl Operation {
 /// Pushes an operation's retained output from offset zero, then its live
 /// output, then its terminal state, on one request of one session. A slow
 /// host makes this wait; the command itself never waits for the host.
-pub(crate) async fn follow(op: Arc<Operation>, id: RequestId, tx: mpsc::Sender<GuestFrame>) {
+pub(crate) async fn follow(
+    op: Arc<Operation>,
+    id: RequestId,
+    epoch: u64,
+    tx: mpsc::Sender<Outgoing>,
+) {
     let mut changes = op.changed.subscribe();
     let mut offsets = [0usize; 2];
     loop {
@@ -181,12 +186,11 @@ pub(crate) async fn follow(op: Arc<Operation>, id: RequestId, tx: mpsc::Sender<G
         let (chunks, finished) = op.snapshot(&offsets);
         if chunks.is_empty() {
             if let Some(finished) = finished {
-                let _ = tx
-                    .send(GuestFrame {
-                        id,
-                        response: Response::Finished(finished),
-                    })
-                    .await;
+                let frame = GuestFrame {
+                    id,
+                    response: Response::Finished(finished),
+                };
+                let _ = tx.send((epoch, frame)).await;
                 return;
             }
             if changes.changed().await.is_err() {
@@ -206,7 +210,7 @@ pub(crate) async fn follow(op: Arc<Operation>, id: RequestId, tx: mpsc::Sender<G
                     data: Bytes(data),
                 }),
             };
-            if tx.send(frame).await.is_err() {
+            if tx.send((epoch, frame)).await.is_err() {
                 return;
             }
         }

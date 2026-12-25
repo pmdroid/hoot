@@ -171,7 +171,14 @@ struct Failure {
 struct State {
     pending: HashMap<RequestId, Pending>,
     failure: Option<Failure>,
+    /// Set once the hello is answered. Until then frames for other requests
+    /// are left over from an earlier connection and are dropped.
+    ready: bool,
+    stale: usize,
 }
+
+/// The most leftover frames dropped before the hello is answered.
+const MAX_STALE_FRAMES: usize = 4096;
 
 #[derive(Default)]
 struct Shared {
@@ -262,7 +269,10 @@ impl GuestClient {
 
         let mut client = Self {
             shared,
-            outbox: Mutex::new(Outbox { next_id: 1, tx }),
+            outbox: Mutex::new(Outbox {
+                next_id: first_request_id(),
+                tx,
+            }),
             job: job.clone(),
             info: GuestInfo {
                 version: 0,
@@ -317,6 +327,7 @@ impl GuestClient {
                 "the guest advertised limits that allow no command".into(),
             ));
         }
+        client.shared.state.lock().unwrap().ready = true;
         client.info = GuestInfo {
             version: hello.version,
             instance: hello.instance,
@@ -692,6 +703,18 @@ where
         };
         let dispatch = {
             let mut state = shared.state.lock().unwrap();
+            if !state.ready && !state.pending.contains_key(&frame.id) {
+                // A virtio-serial port can still hold frames the guest sent
+                // to the previous connection.
+                state.stale += 1;
+                if state.stale > MAX_STALE_FRAMES {
+                    break (
+                        true,
+                        "too many frames before the hello was answered".to_owned(),
+                    );
+                }
+                continue;
+            }
             if frame.id == 0 {
                 match frame.response {
                     Response::Error(error) => {
@@ -905,6 +928,14 @@ fn sanitize(finished: &mut Finished) {
     if let Outcome::SpawnFailed { reason } = &mut finished.outcome {
         *reason = clip(std::mem::take(reason));
     }
+}
+
+/// The hello's request ID. Picked at random, so that answers left over from
+/// an earlier connection on the same port cannot be taken for this one's.
+fn first_request_id() -> RequestId {
+    use std::hash::BuildHasher;
+    let random = std::collections::hash_map::RandomState::new().hash_one(Instant::now());
+    (random >> 32) + 1
 }
 
 /// Keeps guest text short and printable.

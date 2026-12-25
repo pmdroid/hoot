@@ -164,7 +164,11 @@ async fn an_incompatible_host_range_fails_closed() {
     };
     let error = GuestClient::connect(host, job(), config).await.unwrap_err();
     assert!(matches!(error, ClientError::Incompatible(_)), "{error:?}");
-    assert!(matches!(session.await.unwrap(), SessionEnd::Failed(_)));
+    let end = session.await.unwrap();
+    assert!(
+        matches!(&end, SessionEnd::Failed(reason) if reason.contains("versions")),
+        "{end:?}"
+    );
 }
 
 #[tokio::test]
@@ -259,16 +263,101 @@ async fn requests_out_of_order_close_the_session() {
     let frame = recv(&mut host).await.unwrap();
     assert_eq!((frame.id, error_code(&frame)), (0, ErrorCode::OutOfOrder));
     assert!(matches!(session.await.unwrap(), SessionEnd::Failed(_)));
+}
 
-    let (mut host, session) = serve(&daemon);
+/// A virtio-serial port may not tell the guest that the host left, so a new
+/// connection's hello can arrive inside the old session. It starts over, and
+/// nothing from the old connection follows the new hello's answer.
+#[tokio::test]
+async fn a_hello_inside_a_session_starts_it_over() {
+    let (daemon, _dir) = daemon();
+    let (mut host, _session) = serve(&daemon);
     send(&mut host, 1, hello(job())).await;
-    recv(&mut host).await.unwrap();
-    send(&mut host, 2, hello(job())).await;
+    let Response::HelloOk(first) = recv(&mut host).await.unwrap().response else {
+        panic!("no hello");
+    };
+    let ticker = Request::Exec(ExecRequest {
+        job: job(),
+        op: op("ticker"),
+        instance: first.instance.clone(),
+        rerun_of: None,
+        command: sh("while :; do echo tick; sleep 0.01; done", 20_000, 1 << 20),
+        stream: true,
+    });
+    send(&mut host, 2, ticker).await;
+    // Let output pile up for the old connection.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    send(&mut host, 1, hello(job())).await;
+    loop {
+        let frame = recv(&mut host).await.unwrap();
+        if let Response::HelloOk(again) = frame.response {
+            assert_eq!(frame.id, 1);
+            assert_eq!(again.instance, first.instance);
+            break;
+        }
+        assert_eq!(
+            frame.id, 2,
+            "only the old stream may come before the answer"
+        );
+    }
+    send(&mut host, 2, Request::Ping {}).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
-        error_code(&recv(&mut host).await.unwrap()),
-        ErrorCode::AlreadyNegotiated
+        recv(&mut host).await.unwrap(),
+        GuestFrame {
+            id: 2,
+            response: Response::Pong {}
+        }
     );
-    assert!(matches!(session.await.unwrap(), SessionEnd::Failed(_)));
+    // The command kept running and can still be cancelled.
+    let cancel = Request::Cancel {
+        job: job(),
+        op: op("ticker"),
+    };
+    send(&mut host, 3, cancel).await;
+    assert!(matches!(
+        recv(&mut host).await.unwrap().response,
+        Response::CancelOk {
+            already_finished: false,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn the_client_drops_frames_left_from_an_earlier_connection() {
+    let (host, mut guest) = duplex(64 * 1024);
+    tokio::spawn(async move {
+        let frame: HostFrame = read_frame(&mut guest, MAX_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        for stale in [frame.id.wrapping_add(9), 0, 2] {
+            reply(&mut guest, stale, output("old", 0, b"old output")).await;
+        }
+        let hello = Response::HelloOk(HelloOk {
+            version: 1,
+            instance: InstanceId::new("fake").unwrap(),
+            daemon: "fake".into(),
+            limits: GuestLimits {
+                max_output_limit: 1024,
+                max_timeout_ms: 1000,
+                max_concurrent: 1,
+            },
+        });
+        reply(&mut guest, frame.id, hello).await;
+        let ping: HostFrame = read_frame(&mut guest, MAX_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ping.id, frame.id + 1);
+        reply(&mut guest, ping.id, Response::Pong {}).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let client = GuestClient::connect(host, job(), ClientConfig::default())
+        .await
+        .unwrap();
+    client.ping().await.unwrap();
 }
 
 /// A fake guest that answers the hello, reads one more request and then runs
