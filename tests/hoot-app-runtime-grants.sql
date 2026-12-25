@@ -167,4 +167,23 @@ UPDATE channel_settings SET sandbox=sandbox, sandbox_revision=sandbox_revision W
 INSERT INTO audit_log(team_id,actor,action,operation,reason,sandbox_mode,sandbox_revision)
     VALUES ('DCR_RUNTIME_TEST','U1','access.deny','Sandbox.Open','sandbox_off','scratch',0);
 
+-- A VM claims its thread from the run's lease, records and seals operations
+-- fenced on the same lease, and is marked stopped, reaped and pruned.
+INSERT INTO sandbox_vms(vm_id,run_id,token,host,team_id,generation,channel,root,mode,state)
+    SELECT gen_random_uuid(), r.id, r.token, 'h', r.team_id, r.generation, r.channel, r.root,
+        'scratch', 'starting'
+    FROM queue_runs r WHERE false ON CONFLICT DO NOTHING;
+UPDATE sandbox_vms v SET state='running' FROM queue_runs r WHERE false AND r.id=v.run_id;
+INSERT INTO sandbox_operations(op_id,vm_id,run_id,kind,state)
+    SELECT gen_random_uuid(), v.vm_id, v.run_id, 'exec', 'dispatched'
+    FROM sandbox_vms v JOIN queue_runs r ON r.id=v.run_id WHERE false
+    ON CONFLICT (op_id) DO NOTHING;
+SELECT run_id, state, result FROM sandbox_operations WHERE false;
+UPDATE sandbox_operations o SET state='sealed', result='{}', finished_at=now()
+    FROM sandbox_vms v, queue_runs r WHERE false AND v.vm_id=o.vm_id AND r.id=v.run_id;
+UPDATE sandbox_operations SET state='interrupted', finished_at=now() WHERE false;
+UPDATE sandbox_vms SET state='stopped', stopped_at=now() WHERE false;
+SELECT vm_id FROM sandbox_vms WHERE false;
+DELETE FROM sandbox_vms WHERE false;
+
 ROLLBACK;

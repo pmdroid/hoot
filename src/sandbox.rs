@@ -9,6 +9,8 @@
 //! - [`ops`] runs commands and applies file edits in an open sandbox, for
 //!   `sandbox_exec` and `sandbox_edit`.
 //! - [`policy`] decides who may open and use a sandbox and deliver its result.
+//! - [`lease`] ties each VM to its run's lease, its authorization and its
+//!   thread, records operations before they run and reaps what a restart left.
 //! - [`qemu`] owns the launch arguments, the KVM preflight and teardown.
 //! - [`qmp`] is the host's small, fixed QEMU Machine Protocol client.
 //! - [`readiness`] reports whether this host and its guest image can run
@@ -18,6 +20,7 @@
 //!   workspace on a fresh disk. Repository requests are refused.
 //!
 //! See docs/sandbox.md for the KVM smoke test and the supported deployment.
+pub mod lease;
 pub mod ops;
 pub mod policy;
 pub mod qemu;
