@@ -1,9 +1,15 @@
 //! The production backing of `sandbox_start`: VMs from this host's QEMU
-//! supervisor, each bound to the queue lease of the job that started it.
+//! supervisor, each bound to the lease of the job that started it: a chat
+//! run's read lease in `queue_runs` ([`Owner::Run`]) or a background
+//! Implementer job's lease in `implementer_jobs` ([`Owner::Implementer`]).
 //!
 //! [`Live`] implements [`Lifecycle`] over [`lease::Session`]. A start opens a
 //! lease session for the claimed job, which checks the policy, claims the
-//! thread in `sandbox_vms` and boots the guest. The tools then reach the guest
+//! thread in `sandbox_vms` and boots the guest. A thread has one VM at a time,
+//! whoever owns it: while an Implementer job's VM holds the thread, a chat
+//! turn's start is refused with [`super::tools::IMPLEMENTER_HOLDS`], and any
+//! other start in a held thread with [`super::tools::THREAD_BUSY`]. Nothing
+//! boots for a refused start. The tools then reach the guest
 //! daemon through [`Leased`], which rechecks the lease and the policy with
 //! [`lease::Session::check`] before every call, so a lost lease, a paused or
 //! revoked channel, a turned-off sandbox, a cancelled run or the VM's own
@@ -21,10 +27,12 @@ use hoot_sandbox_protocol::client::ClientError;
 use hoot_sandbox_protocol::{CommandSpec, GuestLimits, OperationId, PollResult};
 use tokio::sync::Mutex as AsyncMutex;
 
-use super::lease::{self, Binding, Supervisor, Timing};
+use super::lease::{self, Binding, Refused, Supervisor, Timing};
 use super::ops::{Guest, GuestRun};
-use super::policy::Mode;
-use super::tools::{Lifecycle, Owner, Start, Started, Target};
+use super::policy::{Lessee, Mode};
+use super::tools::{
+    IMPLEMENTER_HOLDS, Key, Lifecycle, Owner, Refusal, Start, Started, THREAD_BUSY, Target,
+};
 use crate::App;
 
 /// One open lease session, until a stop takes it.
@@ -77,21 +85,35 @@ impl<S: Client> Lifecycle for Live<S> {
         if start.target != Target::Scratch {
             anyhow::bail!("only scratch workspaces start");
         }
-        let job = owner.job;
-        if (job.id, job.token) != (start.run, start.token) {
+        let key = Key {
+            run: start.run,
+            token: start.token,
+        };
+        if owner.key() != key {
             anyhow::bail!("the start does not match the claimed job");
         }
-        let binding = Binding::new(job, self.supervisor.host(), Mode::Scratch, None)
-            .map_err(|invalid| anyhow::anyhow!("no binding: {invalid:?}"))?;
-        let session = lease::Session::open(
+        let host = self.supervisor.host();
+        let (binding, offered) = match owner {
+            Owner::Run { job, offered } => (Binding::new(job, host, Mode::Scratch, None), offered),
+            Owner::Implementer(job) => (
+                Binding::implementer(job, host, Mode::Scratch, None),
+                job.sandbox_revision,
+            ),
+        };
+        let binding = binding.map_err(|invalid| anyhow::anyhow!("no binding: {invalid:?}"))?;
+        let opened = lease::Session::open(
             &self.app,
             self.supervisor.clone(),
-            binding,
-            owner.offered,
+            binding.clone(),
+            offered,
             self.timing,
         )
-        .await
-        .map_err(|refused| anyhow::anyhow!("not opened: {refused:?}"))?;
+        .await;
+        let session = match opened {
+            Ok(session) => session,
+            Err(Refused::Busy) => return Err(busy(&self.app, &binding).await.into()),
+            Err(refused) => anyhow::bail!("not opened: {refused:?}"),
+        };
         let vm = session.id().to_string();
         let limits = match session.vm() {
             Some(running) => S::client(running).info().limits,
@@ -134,6 +156,17 @@ impl<S: Client> Lifecycle for Live<S> {
             .unwrap_or_else(|e| e.into_inner())
             .remove(vm);
         Ok(())
+    }
+}
+
+/// Why a start found its thread held. A chat turn is told when an
+/// Implementer job holds the thread's VM; anything else is the thread being
+/// busy.
+async fn busy(app: &App, binding: &Binding) -> Refusal {
+    let holder = lease::thread_holder(app, binding).await.ok().flatten();
+    match (binding.lessee, holder) {
+        (Lessee::Run, Some(Lessee::Implementer)) => Refusal(IMPLEMENTER_HOLDS),
+        _ => Refusal(THREAD_BUSY),
     }
 }
 
@@ -242,8 +275,22 @@ impl<S: Client> Guest for Leased<S> {
     }
 }
 
-/// Back `app.sandboxes` with this host's QEMU supervisor, when it has one.
-/// Returns whether the sandbox tools can now be offered.
+/// `app` for a supervisor installed in `app.sandboxes`: the supervisor never
+/// reaches the table it backs, so its copy holds none, and the two do not keep
+/// each other alive.
+pub(crate) fn without_sandboxes(app: &App) -> App {
+    let mut app = app.clone();
+    app.sandboxes = Arc::default();
+    app
+}
+
+/// Back `app.sandboxes` with this host's QEMU supervisor, when it has one,
+/// and turn on the background Implementer runner with it. Returns whether the
+/// sandbox tools can now be offered.
+///
+/// `app.sandbox` is set only on a host that passed every readiness check
+/// ([`super::readiness::check`]) and whose leftover VMs were reaped, so a host
+/// without KVM keeps both off.
 pub async fn install(app: &App) -> bool {
     let Some(qemu) = app.sandbox.clone() else {
         return false;
@@ -252,12 +299,23 @@ pub async fn install(app: &App) -> bool {
     let runtimes = tokio::task::spawn_blocking(move || super::readiness::runtimes(&settings))
         .await
         .unwrap_or_default();
-    app.sandboxes.install(Arc::new(Live::new(
-        app.clone(),
+    let installed = app.sandboxes.install(Arc::new(Live::new(
+        without_sandboxes(app),
         qemu,
         Timing::default(),
         runtimes,
-    )))
+    )));
+    if installed {
+        // Implementer jobs bind their VMs to their own lease through the same
+        // supervisor, so the runner starts only with it.
+        app.implementer.enable();
+        tracing::info!(
+            event = "implementer.runner",
+            outcome = "on",
+            "background Implementer jobs run on this host"
+        );
+    }
+    installed
 }
 
 #[cfg(test)]

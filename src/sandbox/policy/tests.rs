@@ -287,3 +287,35 @@ async fn unavailable_policy_storage_denies() {
         Decision::deny("audience")
     );
 }
+
+#[test]
+fn an_implementer_job_opens_only_under_the_revision_it_was_admitted_with() {
+    let open = request(Action::Open);
+    let allowed = decide_for(Lessee::Implementer, "T1", 1, &live(), &open);
+    assert!(allowed.allowed, "{allowed:?}");
+    // The job was admitted under revision 2; the live sandbox and the offer
+    // say 3. A chat run would record 3; the job's own row still says 2.
+    let admitted_earlier = Live {
+        opened_sandbox: Some(2),
+        ..live()
+    };
+    assert_eq!(
+        decide_for(Lessee::Implementer, "T1", 1, &admitted_earlier, &open).reason,
+        "stale_sandbox"
+    );
+    assert_eq!(
+        decide_for(Lessee::Run, "T1", 1, &admitted_earlier, &open).reason,
+        "scratch"
+    );
+    // A repository stays denied for both.
+    let repository = Request {
+        mode: Mode::Repository,
+        ..request(Action::Open)
+    };
+    for lessee in [Lessee::Run, Lessee::Implementer] {
+        assert_eq!(
+            decide_for(lessee, "T1", 1, &live(), &repository).reason,
+            "repository_unavailable"
+        );
+    }
+}

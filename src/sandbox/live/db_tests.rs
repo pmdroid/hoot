@@ -211,7 +211,7 @@ async fn a_start_without_its_claimed_job_boots_nothing(db: sqlx::PgPool) -> Resu
     assert!(live.start(&start, None).await.is_err());
     let mut other = start.clone();
     other.run = Uuid::new_v4();
-    let owner = Owner {
+    let owner = Owner::Run {
         job: &job,
         offered: 0,
     };

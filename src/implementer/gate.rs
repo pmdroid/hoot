@@ -2,7 +2,7 @@
 //! posted.
 //!
 //! The rule is the sandbox policy's own [`policy::decide`], fed from the
-//! Implementer's lease instead of a chat run's: the job's token and lease in
+//! Implementer's lease instead of a chat run's ([`Lessee::Implementer`]): the job's token and lease in
 //! `implementer_jobs`, its requester, channel and thread, and the scope and
 //! sandbox revisions the chat turn offered the Implementer under, stored with
 //! the job at admission. Every sandbox operation asks [`JobGate`] again, so a
@@ -22,25 +22,10 @@ use uuid::Uuid;
 
 use super::jobs::Lease;
 use crate::App;
+use crate::sandbox::lease::JobLease;
 use crate::sandbox::ops::Gate;
-use crate::sandbox::policy::{self, Action, Decision, Live, Mode, Request};
-use crate::sandbox::tools::Policy;
-
-/// The live state of a job, its channel and workspace, read in one query.
-const LIVE: &str = "SELECT j.team_id, j.generation, j.channel, j.root, j.actor,
-        COALESCE(j.scope_revision, -1) AS run_scope, j.token,
-        CASE WHEN j.state IN ('working','blocked') THEN 'read' ELSE j.state END AS stage,
-        COALESCE(j.lease_until > clock_timestamp() AND j.deadline > clock_timestamp(), false)
-            AS leased,
-        w.active AS workspace_active, c.active AS channel_active,
-        c.scope_revision AS channel_scope, c.sandbox, c.sandbox_revision,
-        j.scope_revision AS opened_scope, j.sandbox_revision AS opened_sandbox
-     FROM implementer_jobs j
-     LEFT JOIN workspace w ON (w.team_id,w.generation)=(j.team_id,j.generation)
-     LEFT JOIN channel_settings c
-        ON (c.team_id,c.generation,c.channel)=(j.team_id,j.generation,j.channel)
-     WHERE j.id=$1 AND j.team_id=$2 AND j.generation=$3
-     FOR SHARE OF j";
+use crate::sandbox::policy::{self, Action, Decision, Lessee, Live, Mode, Request};
+use crate::sandbox::tools::{Owner, Policy};
 
 /// The token a closed job is checked with. A closed job holds no lease; see
 /// [`deliverable`].
@@ -97,7 +82,7 @@ impl Holder {
 }
 
 /// The live state a closed job's delivery is decided on, without I/O. Its
-/// stage is the job's stored state, as [`LIVE`] reads it.
+/// stage is the job's stored state, as [`policy::IMPLEMENTER_LIVE`] reads it.
 pub(crate) fn closed_live(mut live: Live) -> Live {
     // Only the worker's own ends deliver. A stop, an interruption or a job
     // that is still running holds no delivery.
@@ -108,66 +93,19 @@ pub(crate) fn closed_live(mut live: Live) -> Live {
     live
 }
 
-async fn read(tx: &mut sqlx::PgConnection, app: &App, job: Uuid) -> sqlx::Result<Option<Live>> {
-    sqlx::query_as(LIVE)
-        .bind(job)
-        .bind(&app.config.team_id)
-        .bind(app.config.generation)
-        .fetch_optional(&mut *tx)
-        .await
-}
-
-async fn audit(
-    tx: &mut sqlx::PgConnection,
-    app: &App,
-    request: &Request<'_>,
-    decision: Decision,
-    live: &Live,
-) -> sqlx::Result<()> {
-    sqlx::query(
-        "INSERT INTO audit_log(team_id,actor,action,run_id,scope_revision,operation,reason,
-            sandbox_mode,sandbox_revision)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
-    )
-    .bind(&app.config.team_id)
-    .bind(request.actor)
-    .bind(if decision.allowed {
-        "access.allow"
-    } else {
-        "access.deny"
-    })
-    .bind(request.run_id)
-    .bind(request.scope_revision)
-    .bind(request.action.operation())
-    .bind(decision.reason)
-    .bind(request.mode.as_str())
-    .bind(live.sandbox_revision)
-    .execute(&mut *tx)
-    .await?;
-    Ok(())
-}
-
-async fn decide_and_audit(
-    app: &App,
-    holder: &Holder,
-    action: Action,
-    mode: Mode,
-    closed: bool,
-) -> sqlx::Result<Decision> {
+/// Decide and audit the delivery of a closed job, in one transaction.
+async fn decide_closed(app: &App, holder: &Holder) -> sqlx::Result<Decision> {
     let team = &app.config.team_id;
     let generation = app.config.generation;
-    let mut request = holder.request(team, generation, action, mode);
-    if closed {
-        request.token = CLOSED;
-    }
+    let mut request = holder.request(team, generation, Action::Deliver, Mode::Scratch);
+    request.token = CLOSED;
     let mut tx = app.db.begin().await?;
-    let live = match read(&mut tx, app, holder.job).await? {
-        Some(live) if closed => closed_live(live),
-        Some(live) => live,
-        None => Live::default(),
-    };
+    let live = policy::live_for(&mut tx, Lessee::Implementer, team, generation, holder.job)
+        .await?
+        .map(closed_live)
+        .unwrap_or_default();
     let decision = policy::decide(team, generation, &live, &request);
-    audit(&mut tx, app, &request, decision, &live).await?;
+    policy::audit(&mut tx, team, &request, decision, live.sandbox_revision).await?;
     tx.commit().await?;
     Ok(decision)
 }
@@ -175,18 +113,8 @@ async fn decide_and_audit(
 /// Decide `action` for the job `holder` holds, and audit it. Denies with
 /// `unavailable` when the policy cannot be read or recorded.
 pub(crate) async fn check(app: &App, holder: &Holder, action: Action, mode: Mode) -> Decision {
-    if holder.actor == app.config.bot_user_id {
-        return Decision {
-            allowed: false,
-            reason: "audience",
-        };
-    }
-    decide_and_audit(app, holder, action, mode, false)
-        .await
-        .unwrap_or(Decision {
-            allowed: false,
-            reason: "unavailable",
-        })
+    let request = holder.request(&app.config.team_id, app.config.generation, action, mode);
+    policy::check_for(app, Lessee::Implementer, &request).await
 }
 
 /// Whether the closed job may post its result in its thread now. Asked after
@@ -198,18 +126,18 @@ pub(crate) async fn deliverable(app: &App, holder: &Holder) -> Decision {
             reason: "audience",
         };
     }
-    decide_and_audit(app, holder, Action::Deliver, Mode::Scratch, true)
-        .await
-        .unwrap_or(Decision {
-            allowed: false,
-            reason: "unavailable",
-        })
+    decide_closed(app, holder).await.unwrap_or(Decision {
+        allowed: false,
+        reason: "unavailable",
+    })
 }
 
-/// The sandbox policy of one claimed Implementer job.
+/// The sandbox policy of one claimed Implementer job. A start through it
+/// names the job's lease, so the VM supervisor binds the VM to that lease.
 pub(crate) struct JobGate<'a> {
     pub app: &'a App,
     pub holder: &'a Holder,
+    pub lease: &'a JobLease,
 }
 
 #[async_trait]
@@ -223,6 +151,10 @@ impl Gate for JobGate<'_> {
 impl Policy for JobGate<'_> {
     async fn open(&self, mode: Mode) -> Decision {
         check(self.app, self.holder, Action::Open, mode).await
+    }
+
+    fn owner(&self) -> Option<Owner<'_>> {
+        Some(Owner::Implementer(self.lease))
     }
 }
 

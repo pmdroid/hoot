@@ -107,3 +107,79 @@ async fn a_host_without_sandbox_settings_starts_without_sandboxes() {
     }
     assert!(prepare(&fixtures::offline_app()).await.is_none());
 }
+
+fn implementer() -> JobLease {
+    JobLease {
+        job: uuid::Uuid::from_u128(1),
+        token: uuid::Uuid::from_u128(2),
+        team_id: "T1".into(),
+        generation: 1,
+        channel: "C1".into(),
+        root: "100.000001".into(),
+        actor: "U2".into(),
+        scope_revision: 3,
+        sandbox_revision: 5,
+        deadline: chrono::Utc::now() + chrono::Duration::minutes(10),
+        stopped: Arc::default(),
+    }
+}
+
+#[test]
+fn an_implementer_job_owns_a_scratch_vm_under_its_own_lease() {
+    let job = implementer();
+    let binding = Binding::implementer(&job, "host-1", Mode::Scratch, None).unwrap();
+    assert_eq!((binding.run_id, binding.token), (job.job, job.token));
+    assert_eq!(binding.lessee, Lessee::Implementer);
+    assert_eq!(binding.actor, "U2");
+    assert_eq!(binding.scope_revision, 3);
+    // The job's stop flag is the binding's local stop.
+    job.stopped.store(true, Ordering::Release);
+    assert!(binding.cancelled.load(Ordering::Acquire));
+    // A chat run's binding names the queue lease.
+    assert_eq!(
+        Binding::new(&read(), "host-1", Mode::Scratch, None)
+            .unwrap()
+            .lessee,
+        Lessee::Run
+    );
+}
+
+#[test]
+fn an_implementer_job_never_owns_a_repository_vm_or_a_malformed_thread() {
+    let job = implementer();
+    let refused = |job: &JobLease, host: &str, mode, repository| {
+        Binding::implementer(job, host, mode, repository).unwrap_err()
+    };
+    assert_eq!(
+        refused(&job, "h", Mode::Repository, Some("acme/api")),
+        Invalid::Repository
+    );
+    assert_eq!(
+        refused(&job, "h", Mode::Repository, None),
+        Invalid::Repository
+    );
+    assert_eq!(
+        refused(&job, "h", Mode::Scratch, Some("acme/api")),
+        Invalid::RepositoryOnScratch
+    );
+    assert_eq!(refused(&job, "", Mode::Scratch, None), Invalid::Identity);
+    for broken in [
+        JobLease {
+            channel: "D1".into(),
+            ..implementer()
+        },
+        JobLease {
+            root: String::new(),
+            ..implementer()
+        },
+        JobLease {
+            actor: String::new(),
+            ..implementer()
+        },
+    ] {
+        assert_eq!(
+            refused(&broken, "h", Mode::Scratch, None),
+            Invalid::Identity
+        );
+    }
+}
