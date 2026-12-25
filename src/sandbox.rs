@@ -17,6 +17,8 @@
 //! - [`seed`] loads an approved repository at a pinned revision into a
 //!   fresh workspace, keeping credentials and the trusted manifest on the
 //!   host.
+//! - [`shell`] runs foreground and background commands for `shell`,
+//!   `shell_output` and `shell_stop`, and keeps each sandbox's processes.
 //! - [`tools`] binds `sandbox_start` and `sandbox_stop` to the job that
 //!   calls them, and holds each attempt's open sandbox.
 //! - [`readiness`] reports whether this host and its guest image can run
@@ -34,6 +36,7 @@ pub mod qemu;
 pub mod qmp;
 pub mod readiness;
 pub mod seed;
+pub mod shell;
 pub mod tools;
 
 #[cfg(test)]
