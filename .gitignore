@@ -11,3 +11,7 @@
 /packages/sdk/node_modules/
 /packages/sdk/dist/
 /packages/sdk/*.tgz
+
+# Python bytecode, such as from images/guest/tests.
+__pycache__/
+*.pyc

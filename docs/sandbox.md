@@ -529,6 +529,13 @@ cancellation times only. The p50 and p95 command times, turns per minute and
 response budget under "Response time before turning channels on" are still
 to be measured.
 
+Image `hoot-guest 2026.12.1`, built from main after PRs 408 and 409 (manifest
+sha256 `c75fc6c952480beb254bf80446a0157a340bd8f169e45b8eb0ec80b144bc77f2`),
+passed `images/guest/boot-smoke.sh` on 2026-12-25, run by the operator: all
+11 checks ok, exit 0, the guest done in 3 s. Only the smoke test has run on
+it. The four-guest, one-guest and Implementer runs above used 2026.12.0, so
+repeat them on 2026.12.1 with a test binary rebuilt from current main.
+
 The suite also runs in every `cargo test`, against the fake QEMU from the
 manager's tests. There the commands run on the test host inside the same
 Landlock confinement a QEMU gets, and a shell command stands in for the edit,
