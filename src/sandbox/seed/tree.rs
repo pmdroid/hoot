@@ -145,11 +145,12 @@ pub fn sha256(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
-/// A path below the root: the read-only cache's rule, with no `.git`
-/// component, so the workspace's own Git baseline cannot be replaced.
+/// A path below the root: the read-only cache's rule and the guest's own
+/// path rule (at most 32 components), with no `.git` component, so the workspace's own Git baseline cannot be replaced.
 pub fn valid_path(path: &str) -> bool {
     path.len() <= PATH_BYTES
         && crate::repositories::valid_path(path)
+        && hoot_sandbox_protocol::edit::check_path(path).is_ok()
         && path
             .split('/')
             .all(|part| !part.eq_ignore_ascii_case(".git"))
