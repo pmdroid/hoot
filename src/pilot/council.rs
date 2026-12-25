@@ -1,7 +1,9 @@
 use super::*;
 
 #[sqlx::test(migrations = "./migrations")]
-async fn the_council_reviews_a_draft_with_the_chat_model_and_no_tools(db: PgPool) -> Result<()> {
+async fn a_requested_review_asks_three_reviewers_with_the_chat_model_and_no_tools(
+    db: PgPool,
+) -> Result<()> {
     let p = Pilot::new(db).await?;
     p.connected().await?;
     p.providers.choices.lock().unwrap().extend([
@@ -14,11 +16,18 @@ async fn the_council_reviews_a_draft_with_the_chat_model_and_no_tools(db: PgPool
         smart_reply("FEEDBACK three"),
         smart_reply("Raise the pool, then watch it."),
     ]);
-    p.ask(1, "U2", "PLANTED-THREAD-TEXT").await?;
+    p.ask(
+        1,
+        "U2",
+        "Ask the council to review the plan. PLANTED-THREAD-TEXT",
+    )
+    .await?;
+    assert_eq!(billed(&p).await?, (1, 5));
     let prompts = p.providers.prompts.lock().unwrap();
     assert!(prompts[0]["tools"].to_string().contains("ask_council"));
     assert_eq!(prompts.len(), 5);
     for request in &prompts[1..4] {
+        assert!(reviewer(request));
         assert_eq!(request["model"], prompts[0]["model"]);
         assert!(request.get("tools").is_none());
         let request = request.to_string();
@@ -31,6 +40,81 @@ async fn the_council_reviews_a_draft_with_the_chat_model_and_no_tools(db: PgPool
     }
     assert!(!p.providers.completed.load(Ordering::Relaxed));
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+async fn billed(p: &Pilot) -> Result<(i64, i64)> {
+    Ok(
+        sqlx::query_as("SELECT sum(questions)::bigint,sum(requests)::bigint FROM channel_costs")
+            .fetch_one(&p.app.db)
+            .await?,
+    )
+}
+
+fn reviewer(prompt: &Value) -> bool {
+    prompt["messages"][0]["content"]
+        .to_string()
+        .contains("You review a colleague's draft")
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_ordinary_plan_is_answered_without_a_review(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.providers.choices.lock().unwrap().push_back(smart_reply(
+        "Plan: raise the pool to 40, then watch errors.",
+    ));
+    p.ask(1, "U2", "Plan how to stop the checkout timeouts")
+        .await?;
+    assert_eq!(billed(&p).await?, (1, 1));
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    let system = prompts[0]["messages"][0]["content"].to_string();
+    let tool = prompts[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "ask_council")
+        .unwrap()["function"]["description"]
+        .as_str()
+        .unwrap();
+    for rule in [
+        "only when the requester asks for a review, a second opinion or the council, or before delegating work to Paws.",
+        "Otherwise give a plan, recommendation, root cause or research answer directly.",
+        "alone in its turn.",
+    ] {
+        assert!(system.contains(rule) && tool.contains(rule), "{rule}");
+    }
+    assert!(!tool.contains("on your own"));
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_council_turned_off_sends_no_review(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    sqlx::query("UPDATE workspace SET council_model=''")
+        .execute(&p.app.db)
+        .await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[(
+            "ask_council",
+            json!({"goal":"Stop the timeouts.","draft":"Raise the pool."}),
+        )]),
+        smart_reply("Raise the pool, then watch it."),
+    ]);
+    p.ask(1, "U2", "Ask the council to review the plan").await?;
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert!(!prompts[0]["tools"].to_string().contains("ask_council"));
+    assert!(!prompts.iter().any(reviewer));
+    assert!(
+        !prompts
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("\"status\":\"reviewed\"")
+    );
     Ok(())
 }
 

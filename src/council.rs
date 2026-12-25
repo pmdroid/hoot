@@ -125,8 +125,10 @@ pub(crate) async fn run(
     budget: &openrouter::Budget,
     request: Request,
 ) -> Result<String, Failure> {
-    let Ok(Some(model)) = model_for(app, &job.model).await else {
-        return Ok(unavailable("disabled"));
+    let model = match model_for(app, &job.model).await {
+        Ok(Some(model)) => model,
+        Ok(None) => return Ok(unavailable("disabled")),
+        Err(_) => return Ok(unavailable("settings_unavailable")),
     };
     auth(app, job).await?;
     let Ok(key) = crate::settings::run_secret(app, "openrouter", job.scope_revision).await else {
@@ -141,30 +143,41 @@ pub(crate) async fn run(
     crate::worker::progress(crate::worker::ProgressPhase::Council);
     let send = |body| {
         let key = &key;
-        let model = &model;
         async move {
             auth(app, job).await?;
-            if model_for(app, &job.model).await.ok().flatten().as_ref() != Some(model) {
-                return Err(Failure::Revoked);
-            }
             crate::costs::chat(app, job, key, &body)
                 .await
                 .map_err(Failure::model_error)
         }
     };
     let result = ask(&model, &request, |body| {
-        budget.council_exchange(body, window, &send)
+        let model = &model;
+        let send = &send;
+        async move {
+            if !current(model_for(app, &job.model).await, model)? {
+                return Ok(None);
+            }
+            budget.council_exchange(body, window, send).await.map(Some)
+        }
     })
     .await;
     auth(app, job).await?;
     result
 }
 
+fn current(lookup: anyhow::Result<Option<String>>, model: &str) -> Result<bool, Failure> {
+    match lookup {
+        Ok(Some(selected)) if selected == model => Ok(true),
+        Ok(_) => Err(Failure::Revoked),
+        Err(_) => Ok(false),
+    }
+}
+
 /// One request per reviewer, all at once. A reviewer that fails is left out.
 async fn ask<F, T>(model: &str, request: &Request, send: F) -> Result<String, Failure>
 where
     F: Fn(Value) -> T,
-    T: Future<Output = Result<String, Failure>>,
+    T: Future<Output = Result<Option<String>, Failure>>,
 {
     let input = json!(request).to_string();
     let replies = futures_util::future::join_all(MEMBERS.iter().map(|(_, task)| {
@@ -178,17 +191,23 @@ where
     }))
     .await;
     let mut feedback = Vec::new();
+    let mut skipped = false;
     for ((member, _), reply) in MEMBERS.iter().zip(replies) {
         match reply {
             Err(Failure::Revoked) => return Err(Failure::Revoked),
-            Ok(text) if !text.trim().is_empty() => {
+            Ok(Some(text)) if !text.trim().is_empty() => {
                 feedback.push(json!({"reviewer":member,"feedback":text.trim()}));
             }
+            Ok(None) => skipped = true,
             _ => (),
         }
     }
     if feedback.is_empty() {
-        return Ok(unavailable("no_reply"));
+        return Ok(unavailable(if skipped {
+            "settings_unavailable"
+        } else {
+            "no_reply"
+        }));
     }
     Ok(json!({
         "status":"reviewed",
@@ -253,7 +272,7 @@ mod tests {
             ready(if bodies.len() == 2 {
                 Err(Failure::Model)
             } else {
-                Ok(format!("Feedback {}", bodies.len()))
+                Ok(Some(format!("Feedback {}", bodies.len())))
             })
         })
         .await
@@ -276,6 +295,91 @@ mod tests {
             assert!(body.get("tools").is_none() && body.get("models").is_none());
             assert!(body["messages"][1].to_string().contains("pool exhausted"));
         }
+    }
+
+    #[test]
+    fn only_a_real_settings_change_stops_the_run() {
+        let model = "example/reviewer";
+        assert_eq!(current(Ok(Some(model.into())), model), Ok(true));
+        assert_eq!(
+            current(Ok(Some("example/other".into())), model),
+            Err(Failure::Revoked)
+        );
+        assert_eq!(current(Ok(None), model), Err(Failure::Revoked));
+        assert_eq!(
+            current(Err(anyhow::anyhow!("pool timed out")), model),
+            Ok(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_settings_skip_reviewers_and_claim_no_review() {
+        let none = ask("example/reviewer", &request(), |_| ready(Ok(None))).await;
+        assert_eq!(none, Ok(unavailable("settings_unavailable")));
+        let calls = Mutex::new(0);
+        let some = ask("example/reviewer", &request(), |_| {
+            let mut calls = calls.lock().unwrap();
+            *calls += 1;
+            ready(Ok((*calls == 1).then(|| "Feedback".to_owned())))
+        })
+        .await
+        .unwrap();
+        let some: Value = serde_json::from_str(&some).unwrap();
+        assert_eq!(some["status"], "reviewed");
+        assert_eq!(some["missing"], 2);
+    }
+
+    fn budget(attempts: usize) -> openrouter::Budget {
+        let mut limits = crate::limits::Policy::default().run();
+        limits.attempts = attempts;
+        openrouter::Budget::new(
+            limits,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            true,
+            std::sync::Arc::default(),
+        )
+    }
+
+    async fn review(budget: &openrouter::Budget, sent: &Mutex<usize>) -> Result<String, Failure> {
+        let send = |body: Value| {
+            *sent.lock().unwrap() += 1;
+            ready(Ok(json!({
+                "model":body["model"],
+                "usage":{"prompt_tokens":80,"completion_tokens":5,"cost":0.001},
+                "choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Advice"}}]
+            })))
+        };
+        ask("example/reviewer", &request(), |body| async {
+            budget
+                .council_exchange(body, (None, None), &send)
+                .await
+                .map(Some)
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_requested_review_bills_three_reviewers_to_the_question() {
+        let budget = budget(crate::limits::Policy::default().run().attempts);
+        let sent = Mutex::new(0);
+        let output: Value = serde_json::from_str(&review(&budget, &sent).await.unwrap()).unwrap();
+        assert_eq!(output["status"], "reviewed");
+        assert_eq!(output["council"].as_array().unwrap().len(), 3);
+        assert_eq!(*sent.lock().unwrap(), 3);
+        let state = budget.snapshot().unwrap();
+        assert_eq!(state["requests"], 3);
+        assert_eq!(state["spent_micros"], 3_000);
+    }
+
+    #[tokio::test]
+    async fn without_budget_for_a_review_nothing_is_sent_and_the_answer_keeps_its_room() {
+        let budget = budget(1);
+        let sent = Mutex::new(0);
+        assert_eq!(review(&budget, &sent).await, Ok(unavailable("no_reply")));
+        assert_eq!(*sent.lock().unwrap(), 0);
+        let state = budget.snapshot().unwrap();
+        assert_eq!(state["requests"], 0);
+        assert_eq!(state["spent_micros"], 0);
     }
 
     #[tokio::test]
