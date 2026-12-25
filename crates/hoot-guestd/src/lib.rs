@@ -12,6 +12,7 @@
 //! while commands keep running and their extra output is counted and dropped.
 
 pub mod device;
+pub mod edit;
 mod operation;
 
 use std::collections::{HashMap, VecDeque};
