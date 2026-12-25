@@ -946,15 +946,23 @@ Notifications need a session-level connection. A transaction-pooling proxy, such
 
 ## How Hoot picks MCP tools
 
-A request carries at most eight tools of connected MCP servers. Hoot fills these
-places in this order: tools the model found with `hoot_find_mcp_tools`, up to
-four tools that already ran in the thread or the current run, and then tools
-whose name or description shares words with the question. The search covers every
-server the channel shares, installed or hosted.
+The model finds the tools of connected apps with `tool_search`. Hoot also
+accepts `find_tools` as another name for it. A search ranks every tool the
+channel offers, from installed plugins and from installed or hosted MCP servers,
+by how well its app, name and description match the query, and returns at most
+eight matches. When nothing matches, the result lists the apps that can be
+searched.
 
-The names of earlier tools come from the thread's stored conversation, so they
-disappear with it. A tool must still be offered in the current run and pass its
-full checks.
+A match becomes callable on the model's next turn, not in the same response.
+A run keeps its 32 most recent matches, also across an approval pause. A new
+message starts without them, so the model searches again for a tool it used
+earlier in the thread. Every call still passes the live checks for the channel's
+grants, its **Writes** setting and approvals. A tool name the model guesses or
+reads in a note never runs.
+
+A search shows only its best matches. A tool missing from one result does not
+mean that the channel lacks access to it. To see what a channel can use, check
+the connection under **Connections**.
 
 ## Native MCP channel writes
 
