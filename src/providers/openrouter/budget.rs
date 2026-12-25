@@ -333,12 +333,8 @@ impl Budget {
     }
 
     /// Host-recorded activity a final answer must not deny.
-    pub(crate) fn ran(&self) -> super::claims::Ran {
-        let (calls, search) = self.state.lock().unwrap().ledger.dispatched();
-        super::claims::Ran {
-            tools: calls > 0 || self.supplied,
-            search,
-        }
+    pub(crate) fn ran(&self) -> bool {
+        self.state.lock().unwrap().ledger.dispatched() > 0 || self.supplied
     }
 
     /// Replace a final-answer denial of recorded tool use.
@@ -370,7 +366,7 @@ impl Budget {
 
     /// End tool use: the next request is the run's last and only answers.
     fn close(&self, reason: &'static str) {
-        let ran = self.ran().tools;
+        let ran = self.ran();
         let mut state = self.state.lock().unwrap();
         tracing::info!(
             event = "model.synthesis",
@@ -1298,7 +1294,7 @@ fn closing(gap: &str, failed_reads: &[String], ran: bool) -> String {
         )
     };
     if ran {
-        note.push_str(" Tools already ran in this run. Never say that no tool or search ran or that none were available.");
+        note.push_str(" Tools already ran in this run. Never say that no tool ran or that none were available.");
     }
     note
 }
@@ -1869,6 +1865,72 @@ async fn native_evidence_survives_synthesis_and_unavailable_is_not_a_finding() {
     assert!(!visible.contains("This is not provider evidence."));
     assert!(answer.contains("Completed checks (1)"));
     assert!(!answer.contains("couldn't verify any new results"));
+}
+
+#[test]
+fn only_executed_tools_correct_an_answer_and_web_limits_stand() {
+    use crate::agent::plugin::native_evidence;
+
+    let limits = crate::limits::Policy::default().run();
+    let effect = |name: &str, _: &str| {
+        Some(match name {
+            "tool_search" => agent::Effect::Discovery,
+            "web_search_demo" => agent::Effect::Local,
+            _ => agent::Effect::Read,
+        })
+    };
+    let offered = [
+        "tool_search",
+        "slack_search_messages",
+        "web_search_exa",
+        "web_search_demo",
+    ];
+    let limit = "I can't browse the web, so no web search ran and the release page is unchecked.";
+    let rest = "\n> I did not use any tools.\n```\nno tools were used\n```\nSlack lists v2.";
+    let answer = format!("{limit} I did not use any tools.{rest}");
+    let corrected = format!("{limit} {}{rest}", super::claims::REPLACED);
+    let found = native_evidence(Some(json!({"text": ["v2 shipped"]}))).render();
+    for (names, result, expected) in [
+        (vec!["tool_search"], None, &answer),
+        (
+            vec!["tool_search", "slack_search_messages"],
+            Some(found.clone()),
+            &corrected,
+        ),
+        (
+            vec!["web_search_exa"],
+            Some(native_evidence(None).render()),
+            &corrected,
+        ),
+        (
+            vec!["web_search_demo"],
+            Some(json!({"status": "ok"}).to_string()),
+            &corrected,
+        ),
+    ] {
+        let budget = Budget::new(
+            limits,
+            Instant::now() + limits.duration,
+            true,
+            Arc::default(),
+        );
+        let mut batch = names
+            .iter()
+            .map(|name| json!({"id":format!("call-{name}"),"type":"function","function":{"name":name,"arguments":"{}"}}))
+            .collect();
+        let decision = budget
+            .state
+            .lock()
+            .unwrap()
+            .ledger
+            .prepare(&mut batch, &offered, &effect, limits);
+        assert!(matches!(decision, Ok(repair::Decision::Dispatch)));
+        if let Some(result) = result {
+            budget.record(names.last().unwrap(), result);
+        }
+        assert_eq!(&budget.ground(answer.clone()), expected, "{names:?}");
+        assert_eq!(budget.ground(limit.to_owned()), limit);
+    }
 }
 
 #[test]
