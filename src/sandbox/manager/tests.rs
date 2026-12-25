@@ -137,7 +137,7 @@ fn fixture(mode: &str) -> Option<Fixture> {
         },
         runtime: base.0.clone(),
         limits,
-        capacity: Capacity::for_vms(2, &limits),
+        capacity: Capacity::for_vms(3, &limits),
         boot_timeout: Duration::from_secs(20),
         kvm: "/dev/null".into(),
         extra_read_exec: vec![
@@ -178,14 +178,26 @@ async fn boots_answers_and_tears_down_two_isolated_guests() {
     let Some(fixture) = fixture("ok") else { return };
     let manager = manager(&fixture);
     let a = manager
-        .boot(manager.reserve().unwrap(), job())
+        .boot(manager.reserve().unwrap(), "guest-a", job())
         .await
         .unwrap();
     let b = manager
-        .boot(manager.reserve().unwrap(), JobId::new("job-2").unwrap())
+        .boot(
+            manager.reserve().unwrap(),
+            "guest-b",
+            JobId::new("job-2").unwrap(),
+        )
         .await
         .unwrap();
-    assert_ne!(a.id(), b.id());
+    assert_eq!((a.id(), b.id()), ("guest-a", "guest-b"));
+    assert_eq!(manager.held().unwrap(), ["guest-a", "guest-b"]);
+    // Two guests may not share an id.
+    assert!(
+        manager
+            .boot(manager.reserve().unwrap(), "guest-a", job())
+            .await
+            .is_err()
+    );
     assert!(a.client().ping().await.is_ok());
     assert!(b.client().ping().await.is_ok());
     assert_eq!(manager.usage().vms, 2);
@@ -254,7 +266,7 @@ async fn a_failed_qemu_releases_everything_and_reports_why() {
     };
     let manager = manager(&fixture);
     let error = manager
-        .boot(manager.reserve().unwrap(), job())
+        .boot(manager.reserve().unwrap(), "guest-x", job())
         .await
         .unwrap_err();
     let text = format!("{error:#}");
@@ -277,7 +289,7 @@ async fn a_hung_guest_is_stopped_at_the_boot_deadline() {
     let manager = manager(&fixture);
     let begun = Instant::now();
     let error = manager
-        .boot(manager.reserve().unwrap(), job())
+        .boot(manager.reserve().unwrap(), "guest-x", job())
         .await
         .unwrap_err();
     assert!(
@@ -289,6 +301,34 @@ async fn a_hung_guest_is_stopped_at_the_boot_deadline() {
     assert_eq!(manager.usage(), Usage::default());
     assert!(empty(&fixture.base.0));
     assert!(empty(&fixture.cgroups.0));
+}
+
+#[tokio::test]
+async fn leftovers_from_an_earlier_hoot_are_listed_and_reaped() {
+    let Some(fixture) = fixture("ok") else { return };
+    let manager = manager(&fixture);
+    // What a Hoot that died mid-run leaves: a runtime directory with a disk
+    // and sockets, and a cgroup.
+    let runtime = Runtime::create(&fixture.base.0, "left-1", 1 << 20).unwrap();
+    fs::write(runtime.dir().join("qmp.sock"), b"").unwrap();
+    std::mem::forget(runtime);
+    let group = Tree::fake(&fixture.cgroups.0)
+        .create(
+            "left-2",
+            GroupLimits {
+                vcpus: 1,
+                memory_mib: 64,
+            },
+        )
+        .unwrap();
+    std::mem::forget(group);
+    assert_eq!(manager.held().unwrap(), ["left-1", "left-2"]);
+    for id in manager.held().unwrap() {
+        manager.reap(&id).unwrap();
+    }
+    assert!(manager.held().unwrap().is_empty());
+    assert!(empty(&fixture.base.0) && empty(&fixture.cgroups.0));
+    assert!(manager.reap("../etc").is_err());
 }
 
 #[test]

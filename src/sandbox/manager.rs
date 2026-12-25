@@ -299,11 +299,19 @@ impl Manager {
         })
     }
 
-    /// Starts a guest for `job` with a reservation and waits for its
-    /// daemon's handshake. On any failure the guest is stopped, and its
-    /// runtime directory, cgroup and reservation are released.
-    pub async fn boot(self: &Arc<Self>, reservation: Reservation, job: JobId) -> Result<Guest> {
-        let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
+    /// Starts guest `id` for `job` with a reservation and waits for its
+    /// daemon's handshake. `id` names the guest's runtime directory and
+    /// cgroup, so [`Manager::held`] and [`Manager::reap`] can find them after
+    /// a restart; it is lowercase letters, digits and dashes, at most 64. On
+    /// any failure the guest is stopped, and its runtime directory, cgroup and
+    /// reservation are released.
+    pub async fn boot(
+        self: &Arc<Self>,
+        reservation: Reservation,
+        id: &str,
+        job: JobId,
+    ) -> Result<Guest> {
+        let id = id.to_owned();
         let config = &self.config;
         let runtime = Runtime::create(&config.runtime, &id, config.limits.workspace_bytes)?;
         let group = match &self.cgroups {
@@ -360,6 +368,51 @@ impl Manager {
                 }
             }
         }
+    }
+}
+
+impl Manager {
+    /// The ids of every guest this host still holds a runtime directory or a
+    /// cgroup for. After a restart, those are guests no process owns.
+    pub fn held(&self) -> Result<Vec<String>> {
+        let mut ids = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(&self.config.runtime)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && let Some(name) = entry.file_name().to_str()
+            {
+                ids.insert(name.to_owned());
+            }
+        }
+        if let Some(tree) = &self.cgroups {
+            ids.extend(tree.held()?);
+        }
+        Ok(ids.into_iter().collect())
+    }
+
+    /// Kills whatever runs in guest `id`'s cgroup and deletes its cgroup and
+    /// runtime directory. For guests left by an earlier Hoot: a [`Guest`]
+    /// this process still holds stops with [`Guest::stop`]. `Ok` means
+    /// nothing of the guest remains, also when nothing was there.
+    pub fn reap(&self, id: &str) -> Result<()> {
+        ensure!(
+            (1..=64).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+            "invalid guest id"
+        );
+        if let Some(tree) = &self.cgroups {
+            tree.reap(id)?;
+        }
+        let dir = self.config.runtime.join(id);
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("cannot remove the guest's runtime"),
+        }
+        ensure!(!dir.exists(), "{} still exists", dir.display());
+        Ok(())
     }
 }
 

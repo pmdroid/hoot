@@ -47,6 +47,10 @@ fn write(path: &Path, value: &str) -> Result<()> {
         .with_context(|| format!("cannot write {value:?} to {}", path.display()))
 }
 
+fn valid_id(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 fn own_group(root: &Path, membership: &Path) -> Result<PathBuf> {
     let text = fs::read_to_string(membership)
         .with_context(|| format!("cannot read {}", membership.display()))?;
@@ -110,13 +114,48 @@ impl Tree {
         }
     }
 
+    /// The ids of every guest group that still exists, such as groups left
+    /// by a Hoot that stopped without tearing its guests down.
+    pub fn held(&self) -> Result<Vec<String>> {
+        let mut ids = vec![];
+        for entry in fs::read_dir(&self.sandbox)
+            .with_context(|| format!("cannot list {}", self.sandbox.display()))?
+        {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            if let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix("vm-"))
+            {
+                ids.push(id.to_owned());
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Kills everything in the guest's group, if it exists, and removes it.
+    pub fn reap(&self, id: &str) -> Result<()> {
+        ensure!(valid_id(id), "invalid guest id");
+        let dir = self.sandbox.join(format!("vm-{id}"));
+        if !dir.exists() {
+            return Ok(());
+        }
+        Group {
+            dir,
+            procs: None,
+            #[cfg(test)]
+            fake: self.fake,
+        }
+        .remove()
+    }
+
     /// Creates the guest's group with its limits. The group is removed when
     /// the returned value is dropped or [`Group::remove`] is called.
     pub fn create(&self, id: &str, limits: GroupLimits) -> Result<Group> {
-        ensure!(
-            !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-            "invalid guest id"
-        );
+        ensure!(valid_id(id), "invalid guest id");
         let dir = self.sandbox.join(format!("vm-{id}"));
         fs::create_dir(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
         let mut group = Group {
