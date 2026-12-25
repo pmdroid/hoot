@@ -195,7 +195,13 @@ async fn scenario(host: &Host, guest: &Guest) -> Measured {
 
     // The workspace is empty: no previous disk, no repository metadata.
     let listing = session
-        .exec(&gate, op("ls"), &exec("ls -A"), BUDGET, never())
+        .exec(
+            &gate,
+            op("ls"),
+            &exec("ls -A -I lost+found"),
+            BUDGET,
+            never(),
+        )
         .await;
     assert_eq!(exited(&listing), 0);
     assert_eq!(listing.stdout.text.trim(), "", "the workspace is not empty");
@@ -427,7 +433,7 @@ async fn four_guests_run_side_by_side_without_seeing_each_other() {
             // In the fake, other guests' workspaces are siblings two levels
             // up; in a VM, nothing outside /workspace holds one.
             let command = exec(&format!(
-                "echo {i} > mine && ls && for f in ../../*/workspace/mine; do \
+                "echo {i} > mine && ls -I lost+found && for f in ../../*/workspace/mine; do \
                  [ -e \"$f\" ] && ! [ \"$f\" -ef mine ] && cat \"$f\"; done 2> /dev/null; true"
             ));
             session
