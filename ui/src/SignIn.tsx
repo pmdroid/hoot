@@ -1,4 +1,3 @@
-import { Projects, projectDescription } from "./Projects";
 import { useState, type MouseEvent } from "react";
 import { Memory, description } from "./Memory";
 import { Brand, Guide, Heading, Mark, Notice, Person } from "./shared";
@@ -64,8 +63,7 @@ export function SignIn({
     event.preventDefault();
     navigate(event.currentTarget.getAttribute("href")!);
   }
-  const projects = new URLSearchParams(location.search).has("projects");
-  if (signed && !failedLogin && (projects || new URLSearchParams(location.search).has("memory"))) {
+  if (signed && !failedLogin && new URLSearchParams(location.search).has("memory")) {
     return (
       <>
         <header className="member-memory">
@@ -80,12 +78,12 @@ export function SignIn({
         </header>
         <main>
           <div className="banner">
-            <Heading>{projects ? "Projects" : "Memory"}</Heading>
-            <p>{projects ? projectDescription : description}</p>
+            <Heading>Memory</Heading>
+            <p>{description}</p>
           </div>
           <div className="content stack">
             {notice}
-            {projects ? <Projects request={request} /> : <Memory request={request} />}
+            <Memory request={request} />
           </div>
         </main>
       </>
@@ -144,9 +142,6 @@ export function SignIn({
             Claim ownership →
           </button>
           {memory}
-          <a href="/?projects" onClick={open}>
-            Projects
-          </a>
           {logout}
         </>
       );
@@ -166,9 +161,6 @@ export function SignIn({
           {notice}
           {login("Use another Slack account")}
           {memory}
-          <a href="/?projects" onClick={open}>
-            Projects
-          </a>
           {logout}
         </>
       );

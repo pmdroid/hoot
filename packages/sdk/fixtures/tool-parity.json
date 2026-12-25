@@ -7,7 +7,6 @@
     "memory_write",
     "memory_append",
     "memory_edit",
-    "thread_project",
     "schedule_thread",
     "memory_read",
     "update_plan",
@@ -16,6 +15,7 @@
     "file_write"
   ],
   "removed": [
+    "thread_project",
     "config_connections",
     "hoot_list_connections",
     "hoot_manage_connection",

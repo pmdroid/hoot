@@ -103,7 +103,7 @@ Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare trace
 | Installed plugins and hosted MCP | The tools each installed plugin declares, and the tools an admin reviewed for each [hosted MCP connection](docs/installation.md#connect-a-hosted-mcp-server) enabled in the channel |
 | Slack | `slack_read_channel`, `slack_read_thread`, `slack_search_messages`, `slack_set_response_mode` |
 | Memory | `memory_read`. When a person asks, `memory_write`, `memory_append` and `memory_edit` save a change at once |
-| Threads | `update_plan`, `thread_project`, `schedule_thread` |
+| Threads | `update_plan`, `schedule_thread` |
 | Tool discovery | `tool_search` for connected app tools |
 | Skills | `load_skill` for plugin guides, `load_imported_skill` for imported MCP skills |
 | Files and reactions | `file_write` posts text files such as CSV or Markdown with the answer, `slack_react` adds an emoji to a message in the thread |

@@ -94,24 +94,6 @@ pub(crate) fn specs() -> Vec<Spec> {
             },
         },
         Spec {
-            name: "queue_threads.project_data",
-            table: "queue_threads",
-            filter: "t.team_id=$1 AND t.generation=$2 AND t.project_data IS NOT NULL
-                     AND t.project_scope IS NOT NULL
-                     AND (t.project_until IS NULL OR t.project_until>clock_timestamp())",
-            columns: thread!("t.project_scope,t.project_version,t.project_data"),
-            reseal: |config, row| {
-                let version: Uuid = row.try_get("project_version")?;
-                bound(
-                    config,
-                    row,
-                    "project_data",
-                    "project_scope",
-                    ("project", version),
-                )
-            },
-        },
-        Spec {
             name: "thread_wakes",
             table: "thread_wakes",
             filter: "t.team_id=$1 AND t.generation=$2",

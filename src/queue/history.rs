@@ -19,7 +19,6 @@ macro_rules! authorized {
     };
 }
 
-pub(crate) mod project;
 pub(crate) mod rekey;
 #[derive(Clone, Serialize, FromRow, PartialEq)]
 struct Scope {
@@ -32,8 +31,8 @@ struct Scope {
 }
 
 impl Scope {
-    // Keep revision-bound turns out of unpinned reads (compaction and
-    // project citations). The third component is authenticated as AAD.
+    // Keep revision-bound turns out of unpinned reads (compaction).
+    // The third component is authenticated as AAD.
     fn restricted(&self, audience: &str) -> Result<Value> {
         let mut scope = self.access_scope.clone();
         scope
@@ -334,14 +333,10 @@ pub async fn prepare(app: &App) -> Result<()> {
     .bind(app.config.threads.days)
     .execute(&app.db)
     .await?;
-    sqlx::query("UPDATE queue_threads SET project_until=project_started+$2::int*interval '24 hours' WHERE team_id=$1 AND project_state IS NOT NULL AND $2>0 AND
-    (project_until IS NULL OR project_until>project_started+$2::int*interval '24 hours')")
-    .bind(&app.config.team_id).bind(app.config.threads.days).execute(&app.db).await?;
     purge(app).await
 }
 
 pub async fn purge(app: &App) -> Result<()> {
-    project::purge(app).await?;
     sqlx::query(authorized!("DELETE FROM thread_turns h WHERE h.team_id=$1 AND
         (h.expires_at<=clock_timestamp() OR NOT EXISTS (
           SELECT FROM thread_access a WHERE (a.team_id,a.generation,a.channel,a.scope_revision,a.access_scope)
@@ -418,7 +413,6 @@ pub struct Page {
     boundary: Option<DateTime<Utc>>,
     pub root: Option<Turn>,
     pub forgotten: bool,
-    pub project: Option<Value>,
     pub gap: bool,
     pub turns: Vec<(i64, Turn)>,
     pub checkpoint: Option<Checkpoint>,
@@ -556,16 +550,7 @@ pub async fn read(
         && rows
             .pop()
             .is_some_and(|r| checkpoint.as_ref().is_none_or(|c| c.through < r.seq));
-    let project = if prompt {
-        project::context(app, &mut tx, &state.scope, state.history_version).await?
-    } else {
-        None
-    };
-    let boundary = boundary
-        .into_iter()
-        .chain(project.as_ref().and_then(|(_, until)| *until))
-        .min();
-    if prompt && (project.is_some() || !rows.is_empty() || checkpoint.is_some() || root.is_some()) {
+    if prompt && (!rows.is_empty() || checkpoint.is_some() || root.is_some()) {
         sqlx::query(
             "UPDATE queue_runs r SET evidence_epoch=t.evidence_epoch,evidence_until=$3
             FROM queue_threads t WHERE t.history_version=$1 AND r.id=$2",
@@ -635,7 +620,6 @@ pub async fn read(
         cutoff: state.cutoff,
         boundary,
         forgotten,
-        project: project.map(|(v, _)| v),
         gap: gap || invalid,
         root,
         turns,
@@ -727,8 +711,7 @@ async fn erase(db: &mut PgConnection, s: &Scope, thread: Option<(&str, i64)>) ->
     let (root, revision) = thread.unzip();
     for stmt in ["UPDATE queue_threads SET forgotten_through=seq,history_version=gen_random_uuid(),
         checkpoint=NULL,checkpoint_seq=NULL,checkpoint_scope=NULL,checkpoint_format=NULL,checkpoint_until=NULL,
-        summary_run=NULL,project_version=gen_random_uuid(),project_data=NULL,project_state=NULL,
-        project_scope=NULL,project_until=NULL,project_started=NULL,active_until='-infinity'
+        summary_run=NULL,active_until='-infinity'
         WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision)",
         "UPDATE queue_runs SET exchange=NULL,debug_transcript=NULL WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision) AND (exchange IS NOT NULL OR debug_transcript IS NOT NULL)",
         "DELETE FROM mcp_context c USING queue_runs r WHERE c.run_id=r.id AND r.team_id=$1 AND r.generation=$2 AND r.channel=$3 AND r.root=coalesce($4,r.root) AND r.scope_revision=coalesce($5,r.scope_revision)",

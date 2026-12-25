@@ -650,7 +650,7 @@ The dashboard has one sidebar for Slack channels and workspace settings. Channel
 The workspace has Connections (`?connections`) and Settings (`?settings=<section>`) with
 General, Intelligence, Administrators, Security and Advanced sections.
 
-Old links keep working on refresh: `?activation`, `?apps`, `?admins`, `?memory`, `?projects`
+Old links keep working on refresh: `?activation`, `?apps`, `?admins`, `?memory`
 and the channel tabs `scheduled`, `triggers` and `artifacts` all resolve to their replacement
 view. The sidebar remembers recently visited channels per team and signed-in actor, and clears
 them on sign-out.
@@ -848,23 +848,15 @@ Set the same environment on every replica and restart them together. Omitted val
 | `HOOT_MEMBER_OPEN_RUNS` | `8` | Open requests one member may have across the workspace (1–1000). |
 | `HOOT_CHANNEL_OPEN_RUNS` | `24` | Open requests one channel may have across all its members (1–1000). |
 
-A mention, a reply in a project thread, a follow-up in a live thread, an ambient message that Hoot picks up in All or Smart mode and a retry button each count as one request for the member who sent it. A message over either limit is acknowledged to Slack and dropped. It is not queued for later. `slack.admission` reports `refused` with `actor_budget` or `channel_budget`.
+A mention, a follow-up in a live thread, an ambient message that Hoot picks up in All or Smart mode and a retry button each count as one request for the member who sent it. A message over either limit is acknowledged to Slack and dropped. It is not queued for later. `slack.admission` reports `refused` with `actor_budget` or `channel_budget`.
 
 These always get through and are never counted: Stop as text, Slack's native stop, a "stop reading" request, approval and download buttons, scheduled wake-ups, watches, edits of an earlier message and expiry notices. Because every member can still stop their own requests, a full budget never leaves someone unable to free it.
 
-When the refused message was addressed to Hoot (a mention, a project reply or a follow-up in a live thread), the sender gets one short note that only they can see, at most once per channel every ten minutes. Hoot sends it only after confirming with Slack that the sender is still an eligible member of the channel. If that cannot be confirmed, Hoot sends nothing. Unaddressed ambient messages are dropped silently. `slack.notice` reports the outcome.
+When the refused message was addressed to Hoot (a mention or a follow-up in a live thread), the sender gets one short note that only they can see, at most once per channel every ten minutes. Hoot sends it only after confirming with Slack that the sender is still an eligible member of the channel. If that cannot be confirmed, Hoot sends nothing. Unaddressed ambient messages are dropped silently. `slack.notice` reports the outcome.
 
 Workers share capacity instead of serving strictly oldest first. Answers that are ready to post go first. Among requests waiting to be read, a worker prefers the channel with the fewest requests in progress, then the channel served least recently, and applies the same two rules to the member. Order inside one thread is unchanged. A deep backlog in one channel therefore delays that channel and not the others. Capacity is not reserved: when every worker is busy, a new request still waits for one to finish.
 
 Workspace admins can read the current queue at `GET /api/workspace/queue` and under Settings, Advanced in the dashboard. It lists each open request with its channel, the member who asked, stage, state, kind, attempts and age, together with per-channel counts and how many messages were refused in the last hour. It never includes message text or answers.
-
-## Project threads
-
-Project threads need no extra Slack scopes. See [Slack setup](slack.md) for event coverage and examples.
-
-The shared goal, decisions and tasks occupy at most 8 KiB encrypted on the existing root. The project deadline is fixed at confirmation using `HOOT_THREAD_RETENTION_DAYS` (default 30 days, explicit zero indefinite). Edits, pause and resume never renew it. Configure the same retention policy on all replicas. Reducing the policy shortens existing deadlines on startup. Conversation turns still expire individually. Summaries and verified references follow the existing checkpoint rules. Ordinary queue and approval content remains subject to the 24-hour ceiling.
-
-Cleanup clears expired projects and those without an active matching channel and plugin scope. Forget removes the history, cancels scoped queue work and keeps a content-free root marker to prevent automatic Slack rereads, plus delivery identifiers for the confirmation. It does not erase Slack, separate Notes or external service records. Audit events `project.change` and `project.dashboard` record operation and opaque identifiers without project text.
 
 ## OAuth client registration
 

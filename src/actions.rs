@@ -94,9 +94,6 @@ pub(crate) async fn local(
                 .map_err(|_| Failure::App("Slack"))?
         }
         Schedule(s) => queue::wakes::preview(s),
-        Project(p) => queue::history::project::inspect(app, j, p)
-            .await
-            .map_err(|_| Failure::Revoked)?,
         Connections(_) => {
             // Each approved plugin connection and the operations granted here.
             let mut apps = serde_json::Map::new();
@@ -262,7 +259,7 @@ pub(crate) async fn stage_run(
             .as_str()
             .context("handoff summary")?
             .to_owned(),
-        Action::Schedule(_) | Action::Project(_) => target["summary"]
+        Action::Schedule(_) => target["summary"]
             .as_str()
             .context("proposal summary")?
             .to_owned(),
@@ -727,15 +724,6 @@ async fn apply_inner(
         return Ok(Outcome::Scheduled {
             at: queue::wakes::save(app, j, id, s).await?,
         });
-    }
-    if let Action::Project(p) = &a {
-        return Ok(
-            if queue::history::project::confirm(app, j, p, target).await? {
-                Outcome::Configured
-            } else {
-                Outcome::Changed
-            },
-        );
     }
     if let Action::Native(call) = &a {
         return Ok(native_apply(app, j, id, call, p, deadline).await);

@@ -101,56 +101,6 @@ args!(Schedule {
 fn schedule_delay(_: &mut rig_core::schemars::SchemaGenerator) -> rig_core::schemars::Schema {
     rig_core::schemars::json_schema!({"type":"integer","minimum":1,"maximum":2592000})
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[schemars(crate = "rig_core::schemars", inline)]
-pub enum Change {
-    Inspect,
-    Start,
-    Pause,
-    Resume,
-    End,
-    Forget,
-    Goal,
-    Decision,
-    Task,
-    CorrectDecision,
-    CorrectTask,
-    Complete,
-}
-args!(Project {
-    /// Operation on the current thread only.
-    change:Change,
-    /// New goal, decision or task, at most 400 UTF-8 bytes.
-    #[serde(default,skip_serializing_if="Option::is_none")]
-    #[schemars(with="String",length(min=1,max=400),extend("x-maxUtf8Bytes"=400))]
-    text:Option<String>,
-    /// One-based task or decision number.
-    #[serde(default,skip_serializing_if="Option::is_none")]
-    #[schemars(schema_with="item_number")]
-    number:Option<usize>
-});
-fn item_number(_: &mut rig_core::schemars::SchemaGenerator) -> rig_core::schemars::Schema {
-    rig_core::schemars::json_schema!({"type":"integer","minimum":1})
-}
-impl Project {
-    pub fn valid(&self) -> bool {
-        use Change::*;
-        let text = matches!(
-            self.change,
-            Start | Goal | Decision | Task | CorrectDecision | CorrectTask
-        );
-        let numbered = matches!(self.change, CorrectDecision | CorrectTask | Complete);
-        text == self.text.is_some()
-            && numbered == self.number.is_some()
-            && self.number != Some(0)
-            && self.text.as_ref().is_none_or(|t| {
-                t.len() <= 400
-                    && !t.contains(['<', '>', '\n', '\t'])
-                    && crate::providers::openrouter::history::valid_summary(t)
-            })
-    }
-}
 const MODES: [&str; 9] = [
     "smart",
     "mentions",
@@ -377,7 +327,6 @@ pub enum Action {
     SlackSearch(Search),
     SlackHistory(Empty),
     SlackThread(Empty),
-    Project(Project),
     Schedule(Schedule),
     Behavior(Mode),
     Connections(Empty),
@@ -390,8 +339,6 @@ pub enum Action {
     React(React),
     /// A text file posted with the answer.
     File(File),
-    /// A change the model drafted for this channel's MEMORY.md. Always a
-    /// proposal: only the requester's approval saves it.
     /// One picture from the workspace's image model. Never a proposal.
     Image(Picture),
     /// A manifest tool dispatched without a provider binding.
@@ -413,7 +360,6 @@ impl Action {
             Self::SlackSearch(_)
             | Self::SlackThread(_)
             | Self::SlackHistory(_)
-            | Self::Project(_)
             | Self::Schedule(_)
             | Self::Behavior(_)
             | Self::Connections(_)
@@ -438,7 +384,6 @@ impl Action {
         matches!(self, Self::Plugin(i) if i.writes)
             || matches!(self, Self::Native(_) | Self::Handoff(_))
             || matches!(self,Self::Manage(m) if m.operation=="disconnect")
-            || matches!(self, Self::Project(p) if p.change!=Change::Inspect)
             || matches!(self, Self::Schedule(_))
             || matches!(self, Self::Behavior(m) if m.mode != "inspect")
     }
@@ -465,7 +410,6 @@ impl Action {
             Self::File(_) => true,
             Self::Image(picture) => picture.valid(),
             Self::Schedule(s) => text(&s.prompt, 500) && s.at.as_ref().is_none_or(|v| text(v, 48)),
-            Self::Project(p) => p.valid(),
             Self::Behavior(m) => {
                 MODES.contains(&m.mode.as_str())
                     && m.instructions

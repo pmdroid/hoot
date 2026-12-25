@@ -1,6 +1,5 @@
 import { useBrowserTraversal } from "./navigation";
 import { useNavigate } from "react-router";
-import { Projects, projectDescription } from "./Projects";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Memory, description } from "./Memory";
 import { Activation } from "./Activation";
@@ -21,10 +20,10 @@ import type { AppPage, Dashboard as Actions, Page, Session, Settings } from "./t
 
 const appId = (page: Page) => (page.startsWith("app:") ? page.slice(4) : undefined);
 
-// Every workspace destination keeps a shareable address. Memory and Projects
-// maintain their own deeper query routes, so the shell leaves them alone.
+// Every workspace destination keeps a shareable address. Memory maintains its
+// own deeper query routes, so the shell leaves it alone.
 function address(route: ReturnType<typeof useNavigate>, page: Page) {
-  if (page === "memory" || page === "projects") return;
+  if (page === "memory") return;
   const next = workspaceUrl(page);
   if (next && location.pathname + location.search !== next) void route(next, { replace: true });
 }
@@ -105,7 +104,6 @@ export function Dashboard({
       ? ["Hoot is live", "Your team can ask @Hoot in Slack."]
       : ["Welcome, " + session.name.split(" ")[0], "Set up Hoot for " + session.team + "."],
     memory: ["Memory", description],
-    projects: ["Projects", projectDescription],
     plugins: ["Plugins", session.team + " · Installation and channel access"],
     apps: ["Connections", session.team + " · Shared workspace connections"],
     activation: [active ? "Team replies" : "Activate Hoot", session.team + " · Slack channels"],
@@ -124,14 +122,7 @@ export function Dashboard({
   const route = useNavigate();
   useEffect(() => address(route, page), [page, route]);
 
-  const current =
-    page === "memory"
-      ? "memory"
-      : page === "projects"
-        ? "projects"
-        : selected === "apps"
-          ? "connections"
-          : "settings";
+  const current = page === "memory" ? "memory" : selected === "apps" ? "connections" : "settings";
   const channels = [
     ...(settings.channels ?? []).map((channel) => ({ id: channel.id, name: channel.name })),
     ...rememberedChannels(session),
@@ -145,8 +136,7 @@ export function Dashboard({
     if (signal.aborted || writing.current) return;
     const url = workspaceUrl(next);
     if (url && location.pathname + location.search !== url) void route(url);
-    else if (next === "memory" || next === "projects")
-      void route(next === "memory" ? "/?memory" : "/?projects");
+    else if (next === "memory") void route("/?memory");
     controller.abort();
     setError(undefined);
     setView({ page: next, settings: updated, message: notice, key: view.key + 1 });
@@ -252,7 +242,7 @@ export function Dashboard({
                 <Heading>{heading}</Heading>
               </div>
               <p>{subtitle}</p>
-              {active && page !== "projects" && page !== "memory" && (
+              {active && page !== "memory" && (
                 <button className="button pause" onClick={() => setConfirmPause(true)}>
                   Pause Hoot
                 </button>
@@ -269,13 +259,7 @@ export function Dashboard({
             }
           >
             <Notice message={message} error={error} good />
-            {page === "memory" ? (
-              <Memory request={request} />
-            ) : page === "projects" ? (
-              <Projects request={request} />
-            ) : (
-              content(page)
-            )}
+            {page === "memory" ? <Memory request={request} /> : content(page)}
           </div>
         </main>
         {confirmPause && (
