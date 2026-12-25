@@ -953,13 +953,52 @@ fn plugin_identity<'a>(
     (name, icon)
 }
 
+#[derive(Deserialize)]
+struct ToolLookup {
+    connection: Option<String>,
+    tool: Option<String>,
+}
+
+async fn native_tool(
+    app: &App,
+    channel: &str,
+    admin: bool,
+    lookup: ToolLookup,
+) -> Result<Option<Value>, ApiError> {
+    let (connection, tool) = match (lookup.connection, lookup.tool) {
+        (None, None) => return Ok(None),
+        (Some(connection), Some(tool)) => (connection, tool),
+        _ => {
+            return Err(ApiError::bad(
+                "Choose a saved connection and one tool name.",
+            ));
+        }
+    };
+    if !admin {
+        return Err(forbidden());
+    }
+    let connection = Uuid::parse_str(&connection)
+        .ok()
+        .filter(|_| crate::broker::mcp::tool_name(&tool))
+        .ok_or_else(|| ApiError::bad("Choose a saved connection and one tool name."))?;
+    let mut preview = crate::settings::native_mcp_channel::preview(app, channel, connection, &tool)
+        .await
+        .public();
+    preview["connection"] = json!(connection);
+    preview["tool"] = json!(tool);
+    preview["kind"] = json!("configuration_preview");
+    Ok(Some(preview))
+}
+
 async fn access(
     State(app): State<App>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(lookup): Query<ToolLookup>,
 ) -> Result<Json<Value>, ApiError> {
     let (actor, admin) = member(&app, &headers, false).await?;
     let channel = authorized_row(&app, &actor, &id).await?;
+    let native_tool = native_tool(&app, &id, admin, lookup).await?;
     let grants: Vec<GrantRow> = sqlx::query_as(
         "SELECT plugin_id,connection_id,operation,resource,capabilities,
             connection_revision,approved,updated_at,origin
@@ -1205,7 +1244,7 @@ async fn access(
     });
     let repository_cache = repositories::state(&app, &id).await?;
     let image_generation = images::state(&app, &id).await?;
-    Ok(Json(json!({
+    let mut body = json!({
         "channel": id,
         "behavior_revision": channel.behavior_revision,
         "access_revision": channel.scope_revision,
@@ -1218,7 +1257,11 @@ async fn access(
         "unknown": false,
         "admin": admin,
         "checked_at": Utc::now(),
-    })))
+    });
+    if let Some(native_tool) = native_tool {
+        body["native_tool"] = native_tool;
+    }
+    Ok(Json(body))
 }
 
 // ---------------- Activity / Artifacts / Scheduled / Triggers ----------------

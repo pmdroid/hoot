@@ -3,7 +3,7 @@ use crate::tools::{RepoFile, RepoFindFiles, RepoSearch};
 use globset::{GlobBuilder, GlobMatcher};
 use regex::RegexBuilder;
 use serde_json::{Value, json};
-use std::ops::Bound::{Excluded, Unbounded};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 
 const MATCHES: usize = 12;
 const PATHS: usize = 20;
@@ -41,12 +41,17 @@ impl<'a> Files<'a> {
                     .map(|glob| glob.compile_matcher())
             })
             .transpose()?;
+        let prefix = prefix.map(|prefix| prefix.trim_end_matches('/'));
         Ok(Self { prefix, glob })
     }
 
     fn includes(&self, path: &str) -> bool {
-        self.prefix.is_none_or(|prefix| path.starts_with(prefix))
-            && self.glob.as_ref().is_none_or(|glob| glob.is_match(path))
+        self.prefix.is_none_or(|prefix| {
+            prefix.is_empty()
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        }) && self.glob.as_ref().is_none_or(|glob| glob.is_match(path))
     }
 }
 
@@ -58,9 +63,13 @@ impl Snapshot {
             Read::FindFiles(args) => self.find_files(args),
             Read::File(args) => Ok(self.read_file(args)),
         };
-        let mut result = result.unwrap_or_else(
-            |reason| json!({"status":"invalid_pattern","reason":reason,"operation_failed":true}),
-        );
+        let mut result = result.unwrap_or_else(|reason| match reason {
+            "malformed_cursor" | "stale_cursor" => json!({
+                "status":"invalid_cursor","reason":reason,"operation_failed":true,
+                "hint":"Use only a next_cursor from the latest grep result, or repeat grep without cursor to start from the first match."
+            }),
+            _ => json!({"status":"invalid_pattern","reason":reason,"operation_failed":true}),
+        });
         result["repository"] = json!(repo);
         result["commit"] = json!(self.commit);
         result
@@ -79,29 +88,84 @@ impl Snapshot {
             })
             .transpose()
             .map_err(|_| "invalid_regex")?;
+        let cursor = args
+            .cursor
+            .as_deref()
+            .map(|cursor| self.position(cursor))
+            .transpose()?;
+        let start = cursor.map_or(Unbounded, |(path, _)| Included(path));
         let query = &args.pattern;
         let expression = &expression;
-        let matches = self.files.iter()
+        let mut matches = self
+            .files
+            .range::<str, _>((start, Unbounded))
             .filter(|(path, _)| files.includes(path))
-            .flat_map(|(path, text)| text.lines().enumerate().filter_map(move |(index, line)| {
-                let found = match expression {
-                    Some(regex) => regex.find(line).map(|found| found.start()),
-                    None => line.find(query),
-                }?;
-                let mut start = found.saturating_sub(LINE_BYTES / 3);
-                if line.len() <= LINE_BYTES {
-                    start = 0;
-                }
-                while !line.is_char_boundary(start) {
-                    start -= 1;
-                }
-                Some(json!({"path":path,"line":index + 1,"text":clip(&line[start..], LINE_BYTES),"column":line[..found].chars().count() + 1}))
-            }))
+            .flat_map(|(path, text)| {
+                let skip = cursor
+                    .filter(|(after, _)| *after == path.as_str())
+                    .map_or(0, |(_, line)| line);
+                text.lines()
+                    .enumerate()
+                    .skip(skip)
+                    .filter_map(move |(index, line)| {
+                        let found = match expression {
+                            Some(regex) => regex.find(line).map(|found| found.start()),
+                            None => line.find(query),
+                        }?;
+                        let mut start = found.saturating_sub(LINE_BYTES / 3);
+                        if line.len() <= LINE_BYTES {
+                            start = 0;
+                        }
+                        while !line.is_char_boundary(start) {
+                            start -= 1;
+                        }
+                        let text = clip(&line[start..], LINE_BYTES);
+                        let clipped = start > 0 || start + text.len() < line.len();
+                        Some((
+                            path,
+                            index + 1,
+                            text,
+                            line[..found].chars().count() + 1,
+                            clipped,
+                        ))
+                    })
+            })
             .take(MATCHES + 1)
             .collect::<Vec<_>>();
-        Ok(
-            json!({"status":"ready","matches":&matches[..matches.len().min(MATCHES)],"more":matches.len()>MATCHES}),
-        )
+        let more = matches.len() > MATCHES;
+        matches.truncate(MATCHES);
+        let next = matches
+            .last()
+            .filter(|_| more)
+            .map(|(path, line, ..)| format!("{line}:{}:{path}", self.commit));
+        let matches = matches
+            .into_iter()
+            .map(|(path, line, text, column, clipped)| {
+                let mut found = json!({"path":path,"line":line,"text":text,"column":column});
+                if clipped {
+                    found["clipped"] = json!(true);
+                }
+                found
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({"status":"ready","matches":matches,"more":more,"next_cursor":next}))
+    }
+
+    fn position<'a>(&self, cursor: &'a str) -> Result<(&'a str, usize), &'static str> {
+        let (line, rest) = cursor.split_once(':').ok_or("malformed_cursor")?;
+        let line = line
+            .parse::<usize>()
+            .ok()
+            .filter(|&line| line > 0)
+            .ok_or("malformed_cursor")?;
+        let path = rest
+            .strip_prefix(self.commit.as_str())
+            .and_then(|rest| rest.strip_prefix(':'))
+            .ok_or("stale_cursor")?;
+        if !valid_path(path) {
+            return Err("malformed_cursor");
+        }
+        Ok((path, line))
     }
 
     fn find_files(&self, args: RepoFindFiles) -> Result<Value, &'static str> {

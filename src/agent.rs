@@ -626,6 +626,7 @@ where
                 failure: failure.clone(),
                 plan: None,
                 council,
+                reviewed: Arc::default(),
                 waits,
                 people: interactive,
                 images,
