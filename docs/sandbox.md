@@ -324,8 +324,21 @@ SHA-256 of every entry) and binds the job, disk, repository, connection and
 commit together. A follow-up instruction cannot change that target. The
 guest receives only a normalized tar of paths, modes and contents, so no
 token, provider URL or Hoot secret can reach it. A guest-written disk is
-never mounted on the host. Unpacking the tar in the guest and creating its
-Git baseline come with the workspace and supervision changes.
+never mounted on the host.
+
+To fill the workspace, the host gzips that tar and sends it to
+`hoot-guestd seed` in 20 KiB chunks, each an ordinary command that appends
+at the next offset of a staging file in the guest's `/tmp`. The last step
+checks the staged size and SHA-256 against what the host sent, unpacks into
+the empty workspace and commits everything, ignored files included, as one
+Git baseline tagged `hoot-base` with hooks and global configuration off. The
+helper accepts only regular files and relative links that stay in the tree,
+never writes below a link or a file, and empties the workspace again if any
+step fails. A workspace that was not empty is refused and left alone. The
+host checks each answer (the staged size, then the number of files and
+links) and refuses the seed otherwise; the VM is then stopped and its disk
+is never used again. The guest's Git is a convenience for the model:
+verification always compares against the host's manifest.
 
 ## Verifying repository changes (not enabled)
 

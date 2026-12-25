@@ -17,13 +17,14 @@
 //! Hoot secret. A follow-up instruction cannot change the binding's target or
 //! add another repository.
 //!
-//! Unpacking the tar in the guest and initializing the workspace's Git
-//! baseline there come with the workspace and supervision changes; nothing
-//! here is reachable from a Slack turn, and [`super::policy`] still denies
-//! repository sandboxes.
+//! [`guest::send`] streams that tar into a fresh VM's empty workspace, where
+//! `hoot-guestd seed` unpacks it and records a Git baseline commit. Nothing
+//! here is reachable from a Slack turn yet, and [`super::policy`] still
+//! denies repository sandboxes.
 use serde::Serialize;
 use uuid::Uuid;
 
+pub mod guest;
 pub mod tree;
 
 #[cfg(test)]
@@ -75,6 +76,8 @@ pub enum Refusal {
     /// A follow-up tried to change the bound repository, provider or
     /// revision.
     TargetLocked,
+    /// The guest did not stage, unpack or record the tree as expected.
+    GuestSeedFailed,
 }
 
 impl Refusal {
@@ -108,6 +111,7 @@ impl Refusal {
             Self::Unreadable => "archive_unreadable",
             Self::Empty => "repository_empty",
             Self::TargetLocked => "repository_target_locked",
+            Self::GuestSeedFailed => "guest_seed_failed",
         }
     }
 }

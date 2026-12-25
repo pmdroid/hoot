@@ -30,6 +30,7 @@ mod frame;
 pub mod fs;
 mod ids;
 mod message;
+pub mod seed;
 
 pub use frame::{
     FrameError, decode_frame, encode_frame, read_frame, read_frame_bytes, write_frame,
