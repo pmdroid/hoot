@@ -197,16 +197,22 @@ fn write_at(dir: &OwnedFd, name: &str, data: &[u8], mode: u32, replace: bool) ->
         file.sync_all()?;
         let cname = cstr(name)?;
         let flags = if replace { 0 } else { libc::RENAME_NOREPLACE };
+        // The raw system call, because the musl the static guest binary links
+        // against has no renameat2 wrapper.
         // SAFETY: valid descriptors and C strings.
-        check(unsafe {
-            libc::renameat2(
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
                 dir.as_raw_fd(),
                 ctemp.as_ptr(),
                 dir.as_raw_fd(),
                 cname.as_ptr(),
                 flags,
             )
-        })?;
+        };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
         Ok(())
     })();
     if written.is_err() {
