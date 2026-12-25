@@ -11,6 +11,7 @@ pub(super) struct Context {
     pub(super) failure: Arc<OnceLock<Failure>>,
     pub(super) plan: Option<Arc<dyn crate::plan::PlanSink>>,
     pub(super) council: Option<Arc<openrouter::Budget>>,
+    pub(super) reviewed: Arc<std::sync::atomic::AtomicBool>,
     /// This run's waiting allowance. `None` where `wait` is not offered.
     pub(super) waits: Option<Arc<wait::Waits>>,
     pub(super) images: Option<Arc<crate::images::Images>>,
@@ -42,6 +43,10 @@ impl Context {
                 .inspect_err(|&err| {
                     let _ = self.failure.set(err);
                 })?;
+            if serde_json::from_str::<Value>(&output).is_ok_and(|v| v["status"] == "reviewed") {
+                self.reviewed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             return Ok(ToolOutput::text(output));
         }
         if let Action::Plan(snapshot) = &action {
@@ -372,6 +377,12 @@ impl Context {
             return text(
                 "unavailable",
                 "Linear delegation to Paws is not available here. Nothing was sent.",
+            );
+        }
+        if !self.reviewed.load(std::sync::atomic::Ordering::Relaxed) {
+            return text(
+                "not_run",
+                "Delegation to Paws needs a council review of this plan in this question, and none returned feedback. Nothing was sent.",
             );
         }
         let target = match handoff::preview(app, job, &call).await {
