@@ -119,7 +119,7 @@ Hoot owns permissions, sessions and delivery. The worker loads confirmed turns f
 
 Each channel has one shared [`MEMORY.md`](docs/slack.md#channel-and-private-memory). Hoot includes it as quoted context in the system prompt. Open **Memory** to read, edit or clear the document and see recent changes. A private DM has its own separate document.
 
-[Automatic memory](docs/installation.md#automatic-channel-memory) is on by default. After a minute of quiet, Hoot uses the configured OpenRouter model to update shared facts, preferences and decisions from new messages. Workspace admins in the channel can turn automatic updates off in **Memory**.
+[Automatic memory](docs/installation.md#automatic-channel-memory) is on by default. After a minute of quiet, Hoot uses the configured OpenRouter model to update shared facts, preferences and decisions from new messages. Workspace admins in the channel can turn automatic updates off in **Memory**. The read-only `memory_search` tool finds older discussions by meaning and keywords and returns dated excerpts with Slack links.
 
 ### Operating limits and recovery
 

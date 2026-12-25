@@ -13,6 +13,8 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 
 Automatic memory is on by default. After a minute of quiet in a thread, Hoot can send the current channel document and new human messages to the configured chat model to extract durable facts, preferences and decisions. This background request uses the workspace key and counts toward channel costs.
 
+Hoot sends dated notes and `memory_search` queries to OpenRouter’s `openai/text-embedding-3-small` for semantic matching. These embedding requests count toward channel costs. Hoot encrypts each vector with its note. Keyword search works when an embedding request fails.
+
 **What leaves the workspace?** Hoot sends the question, up to 12 prior confirmed turns from that thread within its input budget, and any approved Sentry summaries, Datadog monitor names, states and telemetry summaries, or results from native MCP connections such as Linear to OpenRouter and the selected provider. Everyone who can read channel history can see the resulting replies. Keep secrets out of questions. Hoot requests `data_collection: deny`. If you require [zero data retention](https://openrouter.ai/docs/guides/privacy/provider-logging), enforce it in OpenRouter and review the safety retention setting.
 
 ## Select and verify a model

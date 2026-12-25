@@ -1176,6 +1176,7 @@ impl Offer {
             return None;
         }
         Some(match extra::parse(name, raw)? {
+            Action::MemorySearch(_) => Effect::Read,
             Action::Council(_) => Effect::BoundedLocal(crate::council::PER_RUN),
             // Hard per-run caps. Each call also counts against the local limit.
             Action::Wait(_) => Effect::BoundedLocal(wait::MAX_WAITS),

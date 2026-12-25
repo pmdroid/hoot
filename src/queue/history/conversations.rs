@@ -99,7 +99,9 @@ async fn extract(app: &App, job: &Job) -> Result<()> {
         .unwrap_or(text)
         .trim();
     let updates: crate::notes::automatic::Update = serde_json::from_str(text)?;
-    let prepared = updates.prepare(&doc, &speakers, &job.root);
+    let mut prepared = updates.prepare(&doc, &speakers, &job.root);
+    worker::authorized(app, job, &[Operation::History, Operation::ModelInput]).await?;
+    daily::index(app, job, &key, &mut prepared.history).await;
     worker::authorized(app, job, &[Operation::History, Operation::ModelInput]).await?;
     let mut tx = app.db.begin().await?;
     crate::notes::lock_workspace(app, &mut tx)

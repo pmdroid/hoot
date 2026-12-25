@@ -600,7 +600,10 @@ pub async fn read(
     };
     // Inherit revisions so a change before delivery also invalidates derivatives.
     let inherit = |pins: Vec<(Uuid, i64)>| {
-        if !pins.iter().all(|pin| Some(*pin) == visible) {
+        if !pins
+            .iter()
+            .all(|pin| pin.1 == daily::PIN || Some(*pin) == visible)
+        {
             return false;
         }
         let mut used = job.recalled.lock().unwrap();
@@ -611,7 +614,7 @@ pub async fn read(
         }
         true
     };
-    let decode = |row: Stored| -> Result<Option<Turn>> {
+    let decode = async |row: Stored| -> Result<Option<Turn>> {
         let scope = Scope {
             access_scope: row.access_scope,
             ..s.clone()
@@ -622,19 +625,26 @@ pub async fn read(
             return Ok(Some(turn.seen_by((!background).then_some(&job.actor))));
         }
         let (turn, pins): (Turn, Vec<(Uuid, i64)>) = serde_json::from_slice(&bytes)?;
-        if turn.actor != job.actor || pins.is_empty() || !inherit(pins) {
+        if turn.actor != job.actor
+            || pins.is_empty()
+            || daily::check(app, job, &pins).await.is_err()
+            || !inherit(pins)
+        {
             return Ok(None);
         }
         Ok(Some(turn.seen_by((!background).then_some(&job.actor))))
     };
-    let root = root.map(decode).transpose()?.flatten();
+    let root = match root {
+        Some(row) => decode(row).await?,
+        None => None,
+    };
     if !background {
         rows.reverse();
     }
     let mut turns = Vec::new();
     for row in rows {
         let seq = row.seq;
-        if let Some(turn) = decode(row)? {
+        if let Some(turn) = decode(row).await? {
             turns.push((seq, turn))
         } else {
             invalid = true;

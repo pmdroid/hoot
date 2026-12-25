@@ -1,5 +1,6 @@
 {
   "host": [
+    "memory_search",
     "slack_read_channel",
     "slack_read_thread",
     "slack_search_messages",

@@ -94,6 +94,7 @@ impl Update {
                         .any(|n| normalized(&n.text) == normalized(&line))
                 {
                     history.push(Note {
+                        vector: vec![],
                         root: root.into(),
                         text: line,
                     });
@@ -132,7 +133,11 @@ impl Update {
             };
             let text = lines.remove(index);
             size = size.saturating_sub(text.len() + 1);
-            history.push(Note { root: source, text });
+            history.push(Note {
+                vector: vec![],
+                root: source,
+                text,
+            });
             for (n, _) in &mut managed {
                 if *n > number {
                     *n -= 1;
