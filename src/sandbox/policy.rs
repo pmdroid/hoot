@@ -41,7 +41,7 @@ pub enum Mode {
 }
 
 impl Mode {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Scratch => "scratch",
             Self::Repository => "repository",
@@ -450,6 +450,32 @@ pub async fn check(app: &App, request: &Request<'_>) -> Decision {
         .unwrap_or_else(|_| Decision::deny("unavailable"))
 }
 
+/// [`check`] without the audit row, for a watchdog that rechecks a running
+/// operation every few seconds. Actions and delivery still use [`check`]. If
+/// the policy cannot be read, it denies with `unavailable`.
+pub async fn peek(app: &App, request: &Request<'_>) -> Decision {
+    if request.actor == app.config.bot_user_id {
+        return Decision::deny("audience");
+    }
+    match live(&app.db, request.run_id).await {
+        Ok(live) => decide(
+            &app.config.team_id,
+            app.config.generation,
+            &live.unwrap_or_default(),
+            request,
+        ),
+        Err(_) => Decision::deny("unavailable"),
+    }
+}
+
+/// Whether `run` ever opened a sandbox, so its delivery must be rechecked.
+pub async fn opened(db: &sqlx::PgPool, run: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sandbox_runs WHERE run_id=$1)")
+        .bind(run)
+        .fetch_one(db)
+        .await
+}
+
 /// Open a sandbox for a claimed run, offered under sandbox revision
 /// `offered`.
 pub async fn open(app: &App, job: &Job, mode: Mode, offered: i64) -> Decision {
@@ -464,6 +490,6 @@ pub async fn recheck(app: &App, job: &Job, action: Action) -> Decision {
 }
 
 #[cfg(test)]
-mod db_tests;
+pub(super) mod db_tests;
 #[cfg(test)]
 mod tests;
