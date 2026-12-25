@@ -236,3 +236,36 @@ QEMU and qemu-img versions, the private runtime base in
 `HOOT_SANDBOX_RUNTIME`, seccomp and Landlock, and delegated cgroup v2
 controllers. Each failing check names its reason. Sandbox tools stay off
 until none is unavailable, and the section never fails `hoot check`.
+
+## Repository seeding (not enabled)
+
+A repository sandbox starts from one named repository at one pinned commit,
+on a disk that was never used before. Nothing turns this on yet: the
+sandbox policy still refuses repository sandboxes, and scratch sandboxes
+never reach a repository provider.
+
+`src/sandbox/seed.rs` holds the one seed operation that interactive turns
+and background Implementer jobs will share. It resolves the channel's
+repository selection and connection, rechecks them before and after every
+provider call (grant, connection version, channel scope, repository policy
+revision and network rules, including archive redirects), pins the commit,
+and downloads the archive through the same guarded broker as the read-only
+cache, which stays as it is.
+
+The host reads the archive in memory and refuses it, with a fixed reason,
+when it is over 24 MiB compressed, 192 MiB of content, 25,000 entries or
+384-byte paths, or when it has duplicate paths, traversal, links that leave
+the tree or are walked through, hard links, devices, a `.git` directory,
+submodules, Git LFS pointers or `.gitattributes` export rules, because a
+faithful baseline cannot be built from such an archive. A truncated or
+changed download is refused, and a pax comment that names another commit is
+refused. Binaries, executable bits, links, tracked ignored files and files
+over 128 KiB are kept.
+
+The host keeps the trusted manifest (path, Git mode, size, link target and
+SHA-256 of every entry) and binds the job, disk, repository, connection and
+commit together. A follow-up instruction cannot change that target. The
+guest receives only a normalized tar of paths, modes and contents, so no
+token, provider URL or Hoot secret can reach it. A guest-written disk is
+never mounted on the host. Unpacking the tar in the guest and creating its
+Git baseline come with the workspace and supervision changes.
