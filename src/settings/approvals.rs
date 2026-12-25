@@ -46,7 +46,7 @@ pub(crate) enum Rule {
     Always,
 }
 
-fn runs(writes: Writes, rule: Rule) -> bool {
+pub(super) fn runs(writes: Writes, rule: Rule) -> bool {
     match (writes, rule) {
         (Writes::Off, _) | (_, Rule::Ask) => false,
         (_, Rule::Always) => true,
