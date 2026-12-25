@@ -83,6 +83,9 @@ pub struct App {
     pub(crate) tools: Arc<agent::Catalog>,
     /// Limits sign-in requests before they reach the database.
     pub(crate) sign_in: Arc<auth::SignIn>,
+    /// This worker's open sandboxes. Offered to runs only once a VM
+    /// supervisor is installed.
+    pub sandboxes: Arc<sandbox::tools::Sandboxes>,
 }
 
 impl App {
@@ -124,6 +127,7 @@ impl App {
             setup: Arc::new(settings::setup::Setup::bundled()?),
             tools,
             sign_in: Arc::default(),
+            sandboxes: Arc::default(),
         })
     }
 }

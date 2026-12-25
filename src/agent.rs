@@ -7,6 +7,7 @@ mod gap;
 #[rustfmt::skip]
 mod memory;
 pub(crate) mod pause;
+mod sandbox;
 pub(crate) use gap::Gap;
 pub(crate) use plugin::LOAD_IMPORTED_SKILL;
 pub(crate) mod plugin;
@@ -199,6 +200,7 @@ pub(crate) fn valid_arguments(name: &str, raw: &str) -> bool {
     // Migrated providers are checked by their declarations.
     raw.trim_start().starts_with('{')
         && (memory::valid(name, raw)
+            || sandbox::valid(name, raw)
             || plugin::stored_valid(name, raw)
             || extra::parse(name, raw).is_some())
 }
@@ -619,6 +621,9 @@ where
             } else {
                 None
             };
+            if let Some(offered) = sandbox::offered(&scope.0, &scope.1, interactive).await {
+                builder = sandbox::register(builder, scope.clone(), offered);
+            }
             let ctx = extra::Context {
                 scope,
                 repository_connections,

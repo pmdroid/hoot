@@ -1169,6 +1169,9 @@ impl Offer {
         if super::memory::valid(name, raw) {
             return Some(Effect::Local);
         }
+        if super::sandbox::valid(name, raw) {
+            return Some(Effect::BoundedLocal(super::sandbox::MAX_CALLS));
+        }
         if !extra::host_owned(name) || !raw.trim_start().starts_with('{') {
             return None;
         }

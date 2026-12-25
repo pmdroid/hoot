@@ -1398,7 +1398,10 @@ pub(crate) async fn run_with<F: Future<Output = ()>>(
                         delay_ms = first.then_some(job.delay_ms),
                         "run claimed"
                     );
-                    if let Err(e) = process(&app, &job).await {
+                    let processed = process(&app, &job).await;
+                    // However the attempt ended, its sandbox goes with it.
+                    app.sandboxes.finish(job.id).await;
+                    if let Err(e) = processed {
                         let c = telemetry::cause(&e);
                         tracing::warn!(
                             event = "run.interrupted",
