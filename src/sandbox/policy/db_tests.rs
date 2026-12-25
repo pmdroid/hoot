@@ -8,6 +8,9 @@ use crate::{
 use anyhow::Result;
 use std::sync::Arc;
 
+/// Action, operation, reason, mode and sandbox revision of an audit row.
+type AuditRow = (String, String, String, Option<String>, Option<i64>);
+
 /// An active workspace and channel C1 at scope 5, with Quick Checks,
 /// Mockups, image generation and repository reads of any repository all on.
 async fn setup(db: sqlx::PgPool) -> Result<(App, Arc<FakeProviders>)> {
@@ -205,7 +208,7 @@ async fn scratch_needs_its_own_admin_opt_in_and_no_provider(db: sqlx::PgPool) ->
 
     // Decisions name the mode, the operation and the revision, and never
     // the question, a command or a result.
-    let decisions: Vec<(String, String, String, Option<String>, Option<i64>)> = sqlx::query_as(
+    let decisions: Vec<AuditRow> = sqlx::query_as(
         "SELECT action,operation,reason,sandbox_mode,sandbox_revision FROM audit_log
          WHERE run_id=$1 ORDER BY id",
     )

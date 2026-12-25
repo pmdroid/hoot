@@ -43,6 +43,9 @@ fn request(action: Action) -> Request<'static> {
     }
 }
 
+/// One change to a request.
+type Mutate = fn(&mut Request<'static>);
+
 fn reason(live: &Live, request: &Request<'_>) -> &'static str {
     let d = decide("T1", 1, live, request);
     assert_eq!(d.allowed, d.reason == "scratch", "{d:?}");
@@ -101,7 +104,7 @@ fn sandbox_is_off_by_default_and_needs_its_own_setting() {
 
 #[test]
 fn every_field_of_the_request_must_match_the_live_run() {
-    let cases: [(&str, fn(&mut Request<'static>)); 8] = [
+    let cases: [(&str, Mutate); 8] = [
         ("stale_scope", |r| r.team_id = "T2"),
         ("stale_scope", |r| r.generation = 2),
         ("stale_scope", |r| r.scope_revision = 4),
