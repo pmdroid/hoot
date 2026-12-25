@@ -1,0 +1,718 @@
+//! `sandbox_start` and `sandbox_stop`, bound to the Hoot job that calls them.
+//!
+//! [`Sandboxes`] is this worker's table of open sandboxes. It holds at most
+//! one sandbox per claimed attempt, keyed by the run and the lease token the
+//! host claimed it under, never by anything the model says. Every tool that
+//! works in a sandbox (the file tools and the shell tools) reaches it through
+//! [`Sandboxes::sandbox`] with the host's own [`Key`], so a call cannot name
+//! another run's VM, an earlier attempt's VM or a VM by ID.
+//!
+//! - `sandbox_start` with no arguments starts an empty scratch workspace with
+//!   no repository, network or credential. A repeated start in the same
+//!   attempt returns the same workspace. A start that asks for another target
+//!   is refused, and a repository, pinned or not, is refused until it has its
+//!   own grant. Arguments that pick a VM, a disk or a host are refused.
+//! - Each start asks [`Policy::open`], and every later operation asks the
+//!   [`Gate`] again through [`super::ops::Session`], so a lost lease, a paused
+//!   channel or a sandbox turned off stops the next call.
+//! - `sandbox_stop` stops the VM and deletes its disk. It is idempotent.
+//!   [`Sandboxes::finish`] does the same for every sandbox of a run when its
+//!   attempt ends, however it ends: completed, cancelled, revoked or expired.
+//!   A stop that fails is tried again when the run finishes.
+//! - Nothing here runs a command on the host. The [`Lifecycle`] is the VM
+//!   supervisor's narrow side: start one VM on a fresh disk, and stop it.
+//!
+//! Until a supervisor installs a [`Lifecycle`] with [`Sandboxes::install`],
+//! the tools are not offered at all.
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use async_trait::async_trait;
+use hoot_sandbox_protocol::client::ClientError;
+use hoot_sandbox_protocol::{CommandSpec, GuestLimits, OperationId, PollResult};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::ops::{GUEST_WORKSPACE, Gate, Guest, GuestRun, Session};
+use super::policy::{self, Action, Decision, Mode};
+use super::shell::Processes;
+use crate::{App, Job};
+
+/// The tool that starts the workspace.
+pub const START: &str = "sandbox_start";
+/// The tool that stops it.
+pub const STOP: &str = "sandbox_stop";
+/// The shell commands run with.
+pub const SHELL: &str = "/bin/sh";
+/// A chat turn's start while an Implementer job holds the thread's VM.
+pub const IMPLEMENTER_HOLDS: &str = "implementer_holds_sandbox";
+/// A start while another VM of the thread, not an Implementer job's, is not
+/// yet proven stopped.
+pub const THREAD_BUSY: &str = "thread_sandbox_busy";
+/// Calls of each tool one run may make. A start after the first only reports
+/// the open workspace, so a few are enough.
+pub const MAX_CALLS: usize = 4;
+
+/// One claimed attempt of a run. A reclaimed run gets a new token and so a
+/// new workspace: an earlier attempt's sandbox is never reached again.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Key {
+    pub run: Uuid,
+    pub token: Uuid,
+}
+
+impl Key {
+    pub fn of(job: &Job) -> Self {
+        Self {
+            run: job.id,
+            token: job.token,
+        }
+    }
+}
+
+/// What a sandbox works on. Only scratch can be started for now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Target {
+    /// An empty, writable workspace on a disk made for one attempt.
+    Scratch,
+    /// A repository. Refused until repository sandboxes have their own grant.
+    Repository,
+}
+
+impl Target {
+    fn mode(self) -> Mode {
+        match self {
+            Self::Scratch => Mode::Scratch,
+            Self::Repository => Mode::Repository,
+        }
+    }
+}
+
+/// What the supervisor is asked to start.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Start {
+    pub run: Uuid,
+    pub token: Uuid,
+    pub channel: String,
+    pub thread: String,
+    pub target: Target,
+    /// A new ID for the workspace disk. The supervisor makes a new, empty disk
+    /// under it and refuses an ID that already exists.
+    pub disk: Uuid,
+}
+
+/// A started VM.
+pub struct Started {
+    /// The supervisor's ID for the VM. Never shown to the model.
+    pub vm: String,
+    /// The guest daemon, connected.
+    pub guest: Arc<dyn Guest>,
+    /// The runtimes the booted image's manifest lists, name to version.
+    pub runtimes: BTreeMap<String, String>,
+}
+
+/// The VM supervisor, as far as starting and stopping a workspace needs it.
+/// `Sandboxes` in PR 377's workspace module and the manager of PR 382 are
+/// meant to implement this.
+#[async_trait]
+pub trait Lifecycle: Send + Sync {
+    /// Boot a VM for `start` on a new, empty disk with no repository, host
+    /// share, credential or network card, and connect to its daemon. `owner`
+    /// is the claimed job the start is for, when the policy has one.
+    async fn start(&self, start: &Start, owner: Option<Owner<'_>>) -> anyhow::Result<Started>;
+    /// Stop the VM and every process in it, and delete its disk and runtime
+    /// files. `Ok` means the guest is gone.
+    async fn stop(&self, vm: &str) -> anyhow::Result<()>;
+}
+
+/// The claimed job a start is for, for a supervisor that binds the VM to the
+/// job's lease.
+#[derive(Clone, Copy)]
+pub enum Owner<'a> {
+    /// A chat run, with the sandbox revision it was offered the sandbox
+    /// under.
+    Run { job: &'a Job, offered: i64 },
+    /// A background Implementer job, under the revisions it was admitted
+    /// with.
+    Implementer(&'a super::lease::JobLease),
+}
+
+impl Owner<'_> {
+    /// The run or job ID and the lease token the start must carry.
+    pub fn key(&self) -> Key {
+        match self {
+            Self::Run { job, .. } => Key::of(job),
+            Self::Implementer(lease) => Key {
+                run: lease.job,
+                token: lease.token,
+            },
+        }
+    }
+}
+
+/// A start the supervisor refused before anything booted, with a fixed
+/// reason the tool result names. Any other start error is a failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Refusal(pub &'static str);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "sandbox start refused: {}", self.0)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// The host's decisions for one claimed job.
+#[async_trait]
+pub trait Policy: Gate {
+    /// May the job open a sandbox on `mode`? Audited.
+    async fn open(&self, mode: Mode) -> Decision;
+    /// The claimed job, when this policy decides for one.
+    fn owner(&self) -> Option<Owner<'_>> {
+        None
+    }
+}
+
+/// The production policy: [`policy::open`] and [`policy::recheck`] for a
+/// claimed run, offered the sandbox under sandbox revision `offered`.
+pub struct JobPolicy<'a> {
+    pub app: &'a App,
+    pub job: &'a Job,
+    pub offered: i64,
+}
+
+#[async_trait]
+impl Gate for JobPolicy<'_> {
+    async fn allow(&self, action: Action) -> Decision {
+        policy::recheck(self.app, self.job, action).await
+    }
+}
+
+#[async_trait]
+impl Policy for JobPolicy<'_> {
+    async fn open(&self, mode: Mode) -> Decision {
+        policy::open(self.app, self.job, mode, self.offered).await
+    }
+
+    fn owner(&self) -> Option<Owner<'_>> {
+        Some(Owner::Run {
+            job: self.job,
+            offered: self.offered,
+        })
+    }
+}
+
+/// A shared guest handle, so one connection backs the session.
+pub struct Shared(pub Arc<dyn Guest>);
+
+#[async_trait]
+impl Guest for Shared {
+    fn limits(&self) -> GuestLimits {
+        self.0.limits()
+    }
+
+    async fn start(
+        &self,
+        op: OperationId,
+        rerun_of: Option<OperationId>,
+        command: CommandSpec,
+    ) -> Result<Box<dyn GuestRun>, ClientError> {
+        self.0.start(op, rerun_of, command).await
+    }
+
+    async fn cancel(&self, op: OperationId) -> Result<bool, ClientError> {
+        self.0.cancel(op).await
+    }
+
+    async fn start_detached(
+        &self,
+        op: OperationId,
+        rerun_of: Option<OperationId>,
+        command: CommandSpec,
+    ) -> Result<bool, ClientError> {
+        self.0.start_detached(op, rerun_of, command).await
+    }
+
+    async fn poll(
+        &self,
+        op: OperationId,
+        stdout_offset: u64,
+        stderr_offset: u64,
+        max_bytes: u32,
+    ) -> Result<PollResult, ClientError> {
+        self.0
+            .poll(op, stdout_offset, stderr_offset, max_bytes)
+            .await
+    }
+}
+
+/// An open sandbox.
+///
+/// The file tools work through `session`. The shell tools also keep their
+/// commands in `processes`, which [`Sandboxes::stop`] and
+/// [`Sandboxes::finish`] close before the VM stops.
+pub struct Open {
+    pub target: Target,
+    /// Operations in the guest, one at a time, each checked by the gate.
+    pub session: Session<Shared>,
+    /// Commands `shell` started, with their process IDs.
+    pub processes: Processes,
+    /// Runtimes in the image, as its manifest lists them.
+    pub runtimes: BTreeMap<String, String>,
+    vm: String,
+    disk: Uuid,
+}
+
+impl Open {
+    /// The workspace disk's ID. Every start gets a new one.
+    pub fn disk(&self) -> Uuid {
+        self.disk
+    }
+}
+
+/// Why a tool could not reach the attempt's sandbox. Fixed words.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unavailable {
+    /// `sandbox_start` was not called in this attempt.
+    NotStarted,
+    /// `sandbox_stop` already stopped it.
+    Stopped,
+}
+
+impl Unavailable {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::NotStarted => "not_started",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    /// A tool result for the model.
+    pub fn to_json(self) -> Value {
+        json!({"status": "refused", "reason": self.reason(), "hint": hint(self.reason())})
+    }
+}
+
+/// What a `sandbox_start` call came to.
+pub enum StartOutcome {
+    Started {
+        open: Arc<Open>,
+        already: bool,
+    },
+    /// Refused by its arguments, its state or policy, with a fixed reason.
+    Refused(&'static str),
+    /// Allowed, but no VM could be started. Nothing was kept.
+    Failed,
+}
+
+impl StartOutcome {
+    /// The tool result. It names the mode, the working directory, the shell
+    /// and the runtimes, and never a VM ID, a disk, a host path or an error.
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::Started { open, already } => json!({
+                "status": "started",
+                "already_started": already,
+                "workspace": {"mode": match open.target {
+                    Target::Scratch => "scratch",
+                    Target::Repository => "repository",
+                }},
+                "cwd": GUEST_WORKSPACE,
+                "shell": SHELL,
+                "utilities": open.runtimes,
+                "offline": true,
+            }),
+            Self::Refused(reason) => {
+                json!({"status": "refused", "reason": reason, "hint": hint(reason)})
+            }
+            Self::Failed => json!({
+                "status": "failed",
+                "reason": "start_failed",
+                "hint": hint("start_failed"),
+            }),
+        }
+    }
+}
+
+/// What a `sandbox_stop` call came to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StopOutcome {
+    Stopped,
+    AlreadyStopped,
+    NotStarted,
+    /// The supervisor could not confirm the VM is gone. No tool can use it,
+    /// and the stop is tried again when the run finishes.
+    Failed,
+}
+
+impl StopOutcome {
+    pub fn to_json(self) -> Value {
+        match self {
+            Self::Stopped => json!({"status": "stopped"}),
+            Self::AlreadyStopped => json!({"status": "already_stopped"}),
+            Self::NotStarted => json!({"status": "not_started"}),
+            Self::Failed => json!({"status": "stop_failed", "hint": hint("stop_failed")}),
+        }
+    }
+}
+
+/// A short instruction for each fixed reason.
+fn hint(reason: &str) -> &'static str {
+    match reason {
+        "repository_unavailable" | "malformed_repository" | "repository_metadata" => {
+            "Repository sandboxes are not available. Call sandbox_start with no arguments for an empty scratch workspace."
+        }
+        "vm_selection" => {
+            "The host picks the sandbox for this request. Call sandbox_start with no arguments."
+        }
+        "unknown_argument" | "invalid_arguments" => "Call sandbox_start with no arguments.",
+        "target_change" => {
+            "This request already has a scratch workspace. Keep using it; a request has one workspace."
+        }
+        "not_started" => "Call sandbox_start first.",
+        "stopped" => {
+            "The workspace for this request was stopped and its files were deleted. It cannot be started again in this request."
+        }
+        "start_failed" => {
+            "The sandbox could not start. Say so and continue without it; do not claim anything ran."
+        }
+        "stop_failed" => {
+            "The workspace can no longer be used. Hoot stops it again when this request ends."
+        }
+        "unavailable" => "Sandboxes are not available on this host. Continue without one.",
+        IMPLEMENTER_HOLDS => {
+            "A background Implementer job in this thread is using the thread's sandbox, and a thread has one sandbox at a time. Continue without a sandbox. The job's status, steer and stop tools still work."
+        }
+        THREAD_BUSY => {
+            "Another sandbox in this thread is still running, and a thread has one sandbox at a time. Continue without one."
+        }
+        "sandbox_off" => "The sandbox is turned off for this channel. Continue without it.",
+        _ => "The sandbox is not available for this request. Continue without it.",
+    }
+}
+
+/// Fields that pick a VM, a disk or a host. The host picks the sandbox.
+const VM_FIELDS: &[&str] = &[
+    "disk",
+    "host",
+    "id",
+    "instance",
+    "machine",
+    "sandbox",
+    "sandbox_id",
+    "vm",
+    "vm_id",
+    "vm_name",
+    "workspace",
+    "workspace_id",
+];
+
+/// Fields that describe a repository. Without `repository` they are
+/// refused, never ignored.
+const REPOSITORY_FIELDS: &[&str] = &[
+    "branch",
+    "clone_url",
+    "commit",
+    "owner",
+    "path",
+    "pin",
+    "provider",
+    "ref",
+    "repo",
+    "revision",
+    "sha",
+    "subdirectory",
+    "tag",
+    "token",
+    "url",
+];
+
+/// Reads `sandbox_start` arguments. No arguments, or `{}`, is scratch.
+pub fn parse(args: &Value) -> Result<Target, &'static str> {
+    let fields = match args {
+        Value::Null => return Ok(Target::Scratch),
+        Value::Object(fields) => fields,
+        _ => return Err("invalid_arguments"),
+    };
+    if fields.keys().any(|key| VM_FIELDS.contains(&key.as_str())) {
+        return Err("vm_selection");
+    }
+    if let Some(repository) = fields.get("repository") {
+        return match repository.as_str() {
+            Some(name) if well_formed(name) => Ok(Target::Repository),
+            _ => Err("malformed_repository"),
+        };
+    }
+    if fields
+        .keys()
+        .any(|key| REPOSITORY_FIELDS.contains(&key.as_str()))
+    {
+        return Err("repository_metadata");
+    }
+    if !fields.is_empty() {
+        return Err("unknown_argument");
+    }
+    Ok(Target::Scratch)
+}
+
+/// `owner/name`, each part 1 to 100 of `A-Z a-z 0-9 - _ .`, and neither `.`
+/// nor `..`.
+fn well_formed(name: &str) -> bool {
+    let mut parts = name.split('/');
+    let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    [owner, repo].iter().all(|part| {
+        (1..=100).contains(&part.len())
+            && *part != "."
+            && *part != ".."
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    })
+}
+
+#[derive(Default)]
+enum State {
+    #[default]
+    Empty,
+    Open(Arc<Open>),
+    /// Stopped. `pending` holds a VM whose stop failed, to try again.
+    Closed {
+        pending: Option<String>,
+    },
+}
+
+type Slot = Arc<tokio::sync::Mutex<State>>;
+
+/// The thread a job belongs to, as the supervisor is told.
+#[derive(Clone, Copy)]
+pub struct Thread<'a> {
+    pub channel: &'a str,
+    pub root: &'a str,
+}
+
+/// This worker's open sandboxes, one per claimed attempt.
+#[derive(Default)]
+pub struct Sandboxes {
+    backend: OnceLock<Arc<dyn Lifecycle>>,
+    runs: Mutex<HashMap<Key, Slot>>,
+}
+
+impl Sandboxes {
+    /// A table with a supervisor already installed.
+    pub fn with(backend: Arc<dyn Lifecycle>) -> Self {
+        let sandboxes = Self::default();
+        let _ = sandboxes.backend.set(backend);
+        sandboxes
+    }
+
+    /// Install the supervisor once this host passed every readiness check
+    /// ([`super::readiness::check`]). Returns false if one is installed.
+    pub fn install(&self, backend: Arc<dyn Lifecycle>) -> bool {
+        self.backend.set(backend).is_ok()
+    }
+
+    /// Whether this host can start sandboxes at all.
+    pub fn available(&self) -> bool {
+        self.backend.get().is_some()
+    }
+
+    fn slot(&self, key: Key) -> Slot {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_default()
+            .clone()
+    }
+
+    fn existing(&self, key: Key) -> Option<Slot> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+    }
+
+    /// Handle `sandbox_start` for the attempt `key` of a job in `thread`.
+    pub async fn start(
+        &self,
+        policy: &dyn Policy,
+        key: Key,
+        thread: Thread<'_>,
+        args: &Value,
+    ) -> StartOutcome {
+        let requested = match parse(args) {
+            Ok(target) => target,
+            Err(reason @ ("malformed_repository" | "repository_metadata")) => {
+                // Audited as a repository request. A denial for the lease,
+                // a pause or the audience says so; otherwise the argument's
+                // own reason does.
+                let decision = policy.open(Mode::Repository).await;
+                return StartOutcome::Refused(match decision.reason {
+                    "repository_unavailable" => reason,
+                    other => other,
+                });
+            }
+            Err(reason) => return StartOutcome::Refused(reason),
+        };
+        let slot = self.slot(key);
+        let mut state = slot.lock().await;
+        match &*state {
+            State::Closed { .. } => return StartOutcome::Refused("stopped"),
+            State::Open(open) if open.target != requested => {
+                return StartOutcome::Refused("target_change");
+            }
+            State::Open(_) | State::Empty => {}
+        }
+        let decision = policy.open(requested.mode()).await;
+        if !decision.allowed {
+            return StartOutcome::Refused(decision.reason);
+        }
+        if let State::Open(open) = &*state {
+            return StartOutcome::Started {
+                open: open.clone(),
+                already: true,
+            };
+        }
+        // Policy denies a repository today. Never start one regardless.
+        if requested != Target::Scratch {
+            return StartOutcome::Refused("repository_unavailable");
+        }
+        let Some(backend) = self.backend.get() else {
+            return StartOutcome::Refused("unavailable");
+        };
+        let start = Start {
+            run: key.run,
+            token: key.token,
+            channel: thread.channel.to_owned(),
+            thread: thread.root.to_owned(),
+            target: requested,
+            disk: Uuid::new_v4(),
+        };
+        match backend.start(&start, policy.owner()).await {
+            Ok(started) => {
+                let open = Arc::new(Open {
+                    target: requested,
+                    session: Session::new(Shared(started.guest)),
+                    processes: Processes::new(),
+                    runtimes: started.runtimes,
+                    vm: started.vm,
+                    disk: start.disk,
+                });
+                *state = State::Open(open.clone());
+                StartOutcome::Started {
+                    open,
+                    already: false,
+                }
+            }
+            Err(error) => match error.downcast_ref::<Refusal>() {
+                Some(Refusal(reason)) => StartOutcome::Refused(reason),
+                None => {
+                    tracing::warn!(run = %key.run, error = %error, "sandbox start failed");
+                    StartOutcome::Failed
+                }
+            },
+        }
+    }
+
+    /// The attempt's open sandbox, for the tools that work in it. The tools
+    /// still ask the gate for every operation.
+    pub async fn sandbox(&self, key: Key) -> Result<Arc<Open>, Unavailable> {
+        let Some(slot) = self.existing(key) else {
+            return Err(Unavailable::NotStarted);
+        };
+        match &*slot.lock().await {
+            State::Open(open) => Ok(open.clone()),
+            State::Empty => Err(Unavailable::NotStarted),
+            State::Closed { .. } => Err(Unavailable::Stopped),
+        }
+    }
+
+    /// Handle `sandbox_stop`: stop the attempt's VM and delete its disk.
+    pub async fn stop(&self, key: Key) -> StopOutcome {
+        let Some(slot) = self.existing(key) else {
+            return StopOutcome::NotStarted;
+        };
+        let mut state = slot.lock().await;
+        let open = match std::mem::replace(&mut *state, State::Closed { pending: None }) {
+            State::Open(open) => open,
+            State::Empty => {
+                *state = State::Empty;
+                return StopOutcome::NotStarted;
+            }
+            State::Closed { pending: None } => return StopOutcome::AlreadyStopped,
+            State::Closed { pending: Some(vm) } => {
+                return match self.halt(&vm).await {
+                    true => StopOutcome::AlreadyStopped,
+                    false => {
+                        *state = State::Closed { pending: Some(vm) };
+                        StopOutcome::Failed
+                    }
+                };
+            }
+        };
+        open.processes.close_all(&open.session).await;
+        if self.halt(&open.vm).await {
+            StopOutcome::Stopped
+        } else {
+            *state = State::Closed {
+                pending: Some(open.vm.clone()),
+            };
+            StopOutcome::Failed
+        }
+    }
+
+    /// Stop and forget every sandbox of `run`, when an attempt of it ends:
+    /// completed, cancelled, revoked or expired. Returns how many VMs it
+    /// could not stop.
+    pub async fn finish(&self, run: Uuid) -> usize {
+        let slots: Vec<(Key, Slot)> = {
+            let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<Key> = runs.keys().filter(|k| k.run == run).copied().collect();
+            keys.into_iter()
+                .filter_map(|k| runs.remove(&k).map(|slot| (k, slot)))
+                .collect()
+        };
+        let mut failed = 0;
+        for (key, slot) in slots {
+            // Waits for a start in progress, so a VM it boots is stopped too.
+            let mut state = slot.lock().await;
+            let vm = match std::mem::replace(&mut *state, State::Closed { pending: None }) {
+                State::Open(open) => {
+                    open.processes.close_all(&open.session).await;
+                    Some(open.vm.clone())
+                }
+                State::Closed { pending } => pending,
+                State::Empty => None,
+            };
+            if let Some(vm) = vm
+                && !self.halt(&vm).await
+            {
+                tracing::warn!(run = %key.run, "sandbox stop failed when the run ended");
+                failed += 1;
+            }
+        }
+        failed
+    }
+
+    async fn halt(&self, vm: &str) -> bool {
+        let Some(backend) = self.backend.get() else {
+            return false;
+        };
+        match backend.stop(vm).await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(error = %error, "sandbox stop failed");
+                false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod db_tests;
+#[cfg(test)]
+mod tests;

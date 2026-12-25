@@ -489,6 +489,8 @@ pub struct FakeProviders {
     /// the read the scripted model makes when nothing else is queued.
     pub reads: Mutex<Vec<String>>,
     pub prompts: Mutex<Vec<Value>>,
+    /// When each chat request reached the fake, before any `chat_gate`.
+    pub arrived_at: Mutex<Vec<std::time::Instant>>,
     pub fail_issues: AtomicBool,
     pub issue_detail_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub fail_unexpected: AtomicBool,
@@ -772,6 +774,10 @@ impl Providers for FakeProviders {
                 || !self.choices.lock().unwrap().is_empty(),
             "unexpected outbound model request"
         );
+        self.arrived_at
+            .lock()
+            .unwrap()
+            .push(std::time::Instant::now());
         let gate = self.chat_gate.lock().unwrap().clone();
         if let Some(gate) = gate {
             gate.notified().await;

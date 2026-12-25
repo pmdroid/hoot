@@ -88,9 +88,27 @@ fn unsettled() {
     );
 }
 
+/// The channel a paid request is counted for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Channel<'a> {
+    pub team_id: &'a str,
+    pub generation: i64,
+    pub channel: &'a str,
+}
+
+impl<'a> Channel<'a> {
+    fn of(job: &'a Job) -> Self {
+        Self {
+            team_id: &job.team_id,
+            generation: job.generation,
+            channel: &job.channel,
+        }
+    }
+}
+
 /// Count a request before it is sent. It is unpriced until [`settle`] runs, so
 /// a request that is cut off or never answered stays visible.
-async fn start(app: &App, job: &Job) -> Result<NaiveDate> {
+async fn start(app: &App, job: Channel<'_>) -> Result<NaiveDate> {
     Ok(sqlx::query_scalar(
         "INSERT INTO channel_costs(team_id,generation,channel,day,requests,unpriced)
          VALUES ($1,$2,$3,(now() AT TIME ZONE 'UTC')::date,1,1)
@@ -98,9 +116,9 @@ async fn start(app: &App, job: &Job) -> Result<NaiveDate> {
          DO UPDATE SET requests=channel_costs.requests+1,unpriced=channel_costs.unpriced+1
          RETURNING day",
     )
-    .bind(&job.team_id)
+    .bind(job.team_id)
     .bind(job.generation)
-    .bind(&job.channel)
+    .bind(job.channel)
     .fetch_one(&app.db)
     .await?)
 }
@@ -140,16 +158,16 @@ fn bill(request: &Value, reply: &Value) -> Bill {
     }
 }
 
-async fn settle(app: &App, job: &Job, day: NaiveDate, bill: Bill) {
+async fn settle(app: &App, job: Channel<'_>, day: NaiveDate, bill: Bill) {
     let number = |n: u64| i64::try_from(n).unwrap_or(i64::MAX / 1_000_000);
     let saved = sqlx::query(
         "UPDATE channel_costs SET input_tokens=input_tokens+$5,output_tokens=output_tokens+$6,
             micros=micros+$7,unpriced=unpriced-$8
          WHERE team_id=$1 AND generation=$2 AND channel=$3 AND day=$4",
     )
-    .bind(&job.team_id)
+    .bind(job.team_id)
     .bind(job.generation)
-    .bind(&job.channel)
+    .bind(job.channel)
     .bind(day)
     .bind(number(bill.input))
     .bind(number(bill.output))
@@ -164,16 +182,33 @@ async fn settle(app: &App, job: &Job, day: NaiveDate, bill: Bill) {
 
 /// One paid model request for this job's channel.
 pub(crate) async fn chat(app: &App, job: &Job, key: &str, request: &Value) -> Result<Value> {
+    chat_for(app, Channel::of(job), key, request).await
+}
+
+/// One paid model request for `job`'s channel that no chat run makes, such
+/// as a background Implementer job's. Counted like a chat turn's request.
+pub(crate) async fn chat_for(
+    app: &App,
+    job: Channel<'_>,
+    key: &str,
+    request: &Value,
+) -> Result<Value> {
     metered(app, job, request, app.providers.chat(key, request)).await
 }
 
 pub(crate) async fn embed(app: &App, job: &Job, key: &str, request: &Value) -> Result<Value> {
-    metered(app, job, request, app.providers.embed(key, request)).await
+    metered(
+        app,
+        Channel::of(job),
+        request,
+        app.providers.embed(key, request),
+    )
+    .await
 }
 
 async fn metered(
     app: &App,
-    job: &Job,
+    job: Channel<'_>,
     request: &Value,
     send: impl Future<Output = Result<Value>>,
 ) -> Result<Value> {
@@ -196,6 +231,7 @@ async fn metered(
 
 /// The price of a generated image, counted with the channel's model costs.
 pub(crate) async fn image(app: &App, job: &Job, micros: Option<u64>) {
+    let job = Channel::of(job);
     let Ok(day) = start(app, job).await else {
         return unsettled();
     };
