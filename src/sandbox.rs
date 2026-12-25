@@ -3,14 +3,20 @@
 //! This is the foundation of the offline scratch sandbox. It builds the fixed
 //! QEMU launch for one guest, refuses to start without KVM, and stops and
 //! removes a guest's private files. Nothing here is reachable from a Slack
-//! turn yet: the guest daemon, supervision and the tools come in later
-//! changes.
+//! turn yet: leases and the Slack tools come in later changes.
 //!
+//! - [`files`] reads, lists, searches and edits workspace files, for `read`,
+//!   `glob`, `workspace_grep`, `edit`, `write` and `patch`.
+//! - [`manager`] reserves host capacity and boots, confines, limits and
+//!   stops each guest's QEMU, with [`cgroup`] and [`confine`].
 //! - [`ops`] runs commands and applies file edits in an open sandbox, for
 //!   `sandbox_exec` and `sandbox_edit`.
 //! - [`policy`] decides who may open and use a sandbox and deliver its result.
 //! - [`qemu`] owns the launch arguments, the KVM preflight and teardown.
 //! - [`qmp`] is the host's small, fixed QEMU Machine Protocol client.
+//! - [`seed`] loads an approved repository at a pinned revision into a
+//!   fresh workspace, keeping credentials and the trusted manifest on the
+//!   host.
 //! - [`shell`] runs foreground and background commands for `shell`,
 //!   `shell_output` and `shell_stop`, and keeps each sandbox's processes.
 //! - [`readiness`] reports whether this host and its guest image can run
@@ -18,11 +24,16 @@
 //!   ready.
 //!
 //! See docs/sandbox.md for the KVM smoke test and the supported deployment.
+pub mod cgroup;
+pub mod confine;
+pub mod files;
+pub mod manager;
 pub mod ops;
 pub mod policy;
 pub mod qemu;
 pub mod qmp;
 pub mod readiness;
+pub mod seed;
 pub mod shell;
 
 #[cfg(test)]

@@ -416,6 +416,14 @@ pub struct Session<G> {
     pub(super) history: Mutex<History>,
 }
 
+/// One operation's place in a session's order, for operations defined
+/// outside this module. Later operations wait until it is dropped.
+pub(super) struct Turn<'a> {
+    _history: tokio::sync::MutexGuard<'a, History>,
+    /// The earlier operation with the same arguments, if any.
+    pub(super) rerun_of: Option<OperationId>,
+}
+
 /// Keeps the start and the end of a stream in bounded memory.
 #[derive(Default)]
 pub(super) struct Keep {
@@ -548,6 +556,27 @@ impl<G: Guest> Session<G> {
         history.sent.insert(op.clone(), digest);
         history.latest.insert(digest, op.clone());
         Ok(rerun_of)
+    }
+
+    /// Waits for this operation's turn, asks the gate and records the
+    /// operation as sent, the way [`Self::exec`] and [`Self::edit`] do.
+    pub(super) async fn turn(
+        &self,
+        gate: &dyn Gate,
+        action: Action,
+        op: &OperationId,
+        command: &CommandSpec,
+    ) -> Result<Turn<'_>, String> {
+        let mut history = self.history.lock().await;
+        let decision = gate.allow(action).await;
+        if !decision.allowed {
+            return Err(format!("not allowed: {}", decision.reason));
+        }
+        let rerun_of = Self::plan(&mut history, op, command)?;
+        Ok(Turn {
+            _history: history,
+            rerun_of,
+        })
     }
 
     /// Runs `args.command` in the workspace. `budget` is what the run has

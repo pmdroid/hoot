@@ -13,6 +13,7 @@
 
 pub mod device;
 pub mod edit;
+pub mod fs;
 mod operation;
 
 use std::collections::{HashMap, VecDeque};
