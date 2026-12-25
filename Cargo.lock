@@ -1170,6 +1170,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "hoot-guestd"
+version = "0.1.0"
+dependencies = [
+ "hoot-sandbox-protocol",
+ "libc",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "hoot-sandbox-protocol"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

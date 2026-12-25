@@ -6,6 +6,13 @@ description = "A Slack agent for shared team investigations"
 repository = "https://github.com/pmdroid/hoot"
 publish = false
 
+# The sandbox guest daemon and its protocol are separate crates, so the guest
+# image builds only them. default-members keeps cargo test and Clippy at the
+# repository root covering every crate.
+[workspace]
+members = [".", "crates/hoot-sandbox-protocol", "crates/hoot-guestd"]
+default-members = [".", "crates/hoot-sandbox-protocol", "crates/hoot-guestd"]
+
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
