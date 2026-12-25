@@ -39,6 +39,7 @@ pub mod paws_webhooks;
 pub mod policy;
 pub mod providers;
 pub mod queue;
+pub mod sandbox;
 pub mod settings;
 pub mod slack;
 pub mod telemetry;
