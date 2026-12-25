@@ -858,3 +858,195 @@ async fn a_command_that_ends_after_teardown_is_never_reported() {
     assert!(!open.processes.has_unreported(&open.session).await);
     assert!(open.processes.poll_finished(&open.session).await.is_empty());
 }
+
+// The former Quick Checks cases (`check_run` before PAS-4563), as scratch
+// commands through `shell`. Data goes into a file first and the script reads
+// it, so the data is never part of the script. These run against the real
+// guest daemon in process; the VM's missing network card, which keeps a
+// scratch run offline, is covered by the qualification suite on a KVM host.
+
+/// Runs `command` in the foreground with a timeout in seconds.
+async fn check(open: &Open, gate: &dyn Gate, command: &str, timeout: u64) -> Value {
+    open.processes
+        .shell(
+            &open.session,
+            gate,
+            "run-1",
+            OperationId::new(format!("check-{}", Uuid::new_v4().simple())).unwrap(),
+            &crate::sandbox::shell::ShellArgs {
+                command: command.into(),
+                workdir: None,
+                background: None,
+                timeout: Some(timeout),
+            },
+            Duration::from_secs(60),
+            std::future::pending(),
+        )
+        .await
+        .to_json()
+}
+
+fn stdout(report: &Value) -> &str {
+    report["stdout"]["text"].as_str().unwrap_or_default().trim()
+}
+
+fn has(tool: &str) -> bool {
+    std::process::Command::new("sh")
+        .args(["-c", &format!("command -v {tool}")])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// Writes `data` to `name` in the workspace with a quoted here-document, so
+/// nothing in it is expanded or run.
+async fn put(open: &Open, gate: &dyn Gate, name: &str, data: &str) {
+    let report = check(
+        open,
+        gate,
+        &format!("cat > {name} <<'HOOT_DATA'\n{data}\nHOOT_DATA"),
+        10,
+    )
+    .await;
+    assert_eq!(report["state"], "completed", "{report}");
+}
+
+#[tokio::test]
+async fn scratch_checks_compute_from_inline_data_in_python_and_javascript() {
+    if !has("python3") || !has("node") {
+        return;
+    }
+    let (_supervisor, sandboxes) = table();
+    let policy = rules();
+    let key = key();
+    let (open, _) = opened(sandboxes.start(&policy, key, THREAD, &json!({})).await);
+    // The workspace starts empty, with no repository in it.
+    assert_eq!(stdout(&check(&open, &policy, "ls -A", 10).await), "");
+
+    // Arithmetic.
+    let sum = check(
+        &open,
+        &policy,
+        "python3 -B -c 'print(round(1.5 + 2.25 * 4, 2))'",
+        10,
+    )
+    .await;
+    assert_eq!(
+        (sum["state"].clone(), stdout(&sum)),
+        (json!("completed"), "10.5")
+    );
+    let product = check(&open, &policy, "node -e 'console.log(21 * 2)'", 10).await;
+    assert_eq!(stdout(&product), "42", "{product}");
+
+    // JSON filtering, with a structured result compared as data.
+    put(
+        &open,
+        &policy,
+        "orders.json",
+        r#"[{"id":1,"status":"paid","total":12.5},{"id":2,"status":"open","total":7},{"id":3,"status":"paid","total":30}]"#,
+    )
+    .await;
+    let python = check(
+        &open,
+        &policy,
+        "python3 -B -c 'import json; o = json.load(open(\"orders.json\")); p = [x for x in o if x[\"status\"] == \"paid\"]; print(json.dumps({\"ids\": [x[\"id\"] for x in p], \"total\": sum(x[\"total\"] for x in p)}))'",
+        10,
+    )
+    .await;
+    let got: Value = serde_json::from_str(stdout(&python)).expect("JSON from Python");
+    assert_eq!(got, json!({"ids": [1, 3], "total": 42.5}));
+    let node = check(
+        &open,
+        &policy,
+        "node -e 'const o = require(\"./orders.json\"); console.log(JSON.stringify(o.filter(x => x.status === \"open\").map(x => x.id)))'",
+        10,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(stdout(&node)).unwrap(),
+        json!([2])
+    );
+
+    // A CSV summary.
+    put(
+        &open,
+        &policy,
+        "sales.csv",
+        "region,units,price\nnorth,3,2.50\nsouth,5,1.25\nnorth,2,2.50",
+    )
+    .await;
+    let summary = check(
+        &open,
+        &policy,
+        "python3 -B -c 'import csv, collections; t = collections.Counter(); [t.update({r[\"region\"]: int(r[\"units\"]) * float(r[\"price\"])}) for r in csv.DictReader(open(\"sales.csv\"))]; print(\" \".join(f\"{k}={t[k]}\" for k in sorted(t)))'",
+        10,
+    )
+    .await;
+    assert_eq!(stdout(&summary), "north=12.5 south=6.25", "{summary}");
+    sandboxes.stop(key).await;
+}
+
+#[tokio::test]
+async fn scratch_checks_report_bad_input_timeouts_large_output_and_cancellation() {
+    if !has("python3") {
+        return;
+    }
+    let (_supervisor, sandboxes) = table();
+    let policy = rules();
+    let key = key();
+    let (open, _) = opened(sandboxes.start(&policy, key, THREAD, &json!({})).await);
+
+    // Invalid input fails with the interpreter's own error, as data.
+    put(&open, &policy, "broken.json", "{\"total\": ").await;
+    let bad = check(
+        &open,
+        &policy,
+        "python3 -B -c 'import json; json.load(open(\"broken.json\"))'",
+        10,
+    )
+    .await;
+    assert_eq!(bad["state"], "failed", "{bad}");
+    assert_eq!(bad["exit_code"], 1, "{bad}");
+    assert!(
+        bad["stderr"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("JSONDecodeError")
+    );
+    assert_eq!(bad["untrusted"], true);
+
+    // An endless loop stops at its timeout.
+    let started = std::time::Instant::now();
+    let endless = check(&open, &policy, "python3 -B -c 'while True: pass'", 1).await;
+    assert_eq!(endless["state"], "timed_out", "{endless}");
+    assert!(started.elapsed() < Duration::from_secs(15));
+
+    // Large output is bounded and says what it left out.
+    let large = check(&open, &policy, "python3 -B -c 'print(\"x\" * 500000)'", 10).await;
+    assert_eq!(large["state"], "completed", "{large}");
+    assert!(large["stdout"]["omitted"].as_u64().unwrap() > 0, "{large}");
+    assert!(large["stdout"]["text"].as_str().unwrap().len() < 64 * 1024);
+
+    // A long check is cancelled and its process is gone.
+    let id = background(
+        &open,
+        &policy,
+        "run-1",
+        "python3 -B -c 'import time; time.sleep(30)'",
+    )
+    .await;
+    let stop = open
+        .processes
+        .stop(
+            &open.session,
+            &policy,
+            "run-1",
+            &crate::sandbox::shell::ShellStopArgs { process_id: id },
+        )
+        .await
+        .to_json();
+    assert_eq!(stop["state"], "cancelled", "{stop}");
+
+    // The sandbox keeps serving after all of that.
+    assert_eq!(stdout(&check(&open, &policy, "echo ok", 10).await), "ok");
+    sandboxes.stop(key).await;
+}
