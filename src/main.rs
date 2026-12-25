@@ -356,6 +356,10 @@ async fn run(command: &str) -> Result<()> {
             );
         }
     }
+    let mut app = app;
+    // Reaps what an earlier process left before any sandbox opens. A host
+    // that is not ready for sandboxes runs without them.
+    app.sandbox = hoot::sandbox::lease::prepare(&app).await;
     serve(app, tls, role == "all").await
 }
 
