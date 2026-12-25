@@ -52,6 +52,9 @@ Paws requests the native toolchain from [vm.packages](.agents/paws.yaml) on `mai
 DATABASE_URL=postgresql://localhost/hoot_test make test-db
 ```
 
+For opt-in, real-model product evaluations, see [Agent evaluations](docs/agent-evals.md). The normal CI suite never needs an OpenRouter key.
+Run a named group with `HOOT_EVAL_SUITE=repository make eval-agent` or all 11 groups with `make eval-agent-all` (check the free request quota first).
+
 `make check-archives` rebuilds the committed plugin archives ([Cursor](extensions/cursor/plugin.hoot), [Paws](extensions/paws/paws.hoot) and the two queue archives in `src/registry/`) from their sources and fails when the bytes differ. It needs the pinned Bun. [tests/archives.sh](tests/archives.sh) lists each archive and how it is built.
 
 To test the production React bundle, install Playwright Chromium once or supply an existing Chromium executable. The tests intercept all browser requests and use synthetic workspace data.
@@ -104,14 +107,14 @@ Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare trace
 | Slack | `slack_read_channel`, `slack_read_thread`, `slack_search_messages`, `slack_set_response_mode` |
 | Memory | `memory_read`. When a person asks, `memory_write`, `memory_append` and `memory_edit` save a change at once |
 | Threads | `update_plan`, `schedule_thread` |
-| Tool discovery | `tool_search` for connected app tools |
+| Tool discovery | `tool_search` for connected app tools, also accepted as `find_tools`. Matches become callable on the next turn |
 | Skills | `load_skill` for plugin guides, `load_imported_skill` for imported MCP skills |
 | Files and reactions | `file_write` posts text files such as CSV or Markdown with the answer, `slack_react` adds an emoji to a message in the thread |
 | Visuals | `image_generate` where a Hoot admin picked an image model and turned image generation on for the channel |
 | Building | `wait` |
 | Feedback | `ask_council` asks the [council](docs/openrouter.md#council) for feedback on a draft plan or research |
 
-Hoot no longer renders mockups or diagrams as images; it describes them in text, and mockups posted before keep **Download HTML** until they expire. Hoot previews one action per investigation in a private Slack message visible only to the requester. The requester uses the action or **Cancel** button in the Slack preview within ten minutes. Hoot consumes each proposal once and rechecks access before applying it. If a write times out, verify the result before making a new request. Proposals and follow-up state share the PostgreSQL queue's 24-hour retention. See [Slack setup](docs/slack.md) for response modes, channel search, connection management, diagrams and generated images.
+Hoot no longer renders mockups or diagrams as images; it describes them in text, and mockups posted before keep **Download HTML** until they expire. Hoot previews one action per investigation in a private Slack message visible only to the requester. The requester uses the action or **Cancel** button in the Slack preview within ten minutes. Hoot consumes each proposal once and rechecks access before applying it. If a write times out, verify the result before making a new request. Proposals and follow-up state share the PostgreSQL queue's 24-hour retention. See [Slack setup](docs/slack.md) for response modes, channel search, tool discovery, diagrams and generated images.
 
 Hoot owns permissions, sessions and delivery. The worker loads confirmed turns from PostgreSQL for the current Slack thread and rechecks the caller, audience and job scope before each model request, provider read and Slack reply. Hoot supplies the approved scope and service credentials. Revoking access stops the run and suppresses delivery. Each thread continues as one Rig conversation. What Hoot read from connected apps is stored encrypted with the answer and expires with it. Other tool results are discarded when the question ends.
 

@@ -24,9 +24,9 @@ use zeroize::Zeroizing;
 
 use super::{
     Body, Bundle,
-    approvals::Rule,
+    approvals::{self, Rule, Writes},
     native_mcp::credential_purpose,
-    native_mcp_tools::{self as tools, Access, Snapshot},
+    native_mcp_tools::{self as tools, Access, Entry, Snapshot},
     parse,
 };
 use crate::{
@@ -522,6 +522,126 @@ pub(crate) async fn offer(app: &App, job: &Job) -> Result<Vec<Offered>> {
     Ok(offered)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Preview {
+    Read,
+    WriteApproval,
+    WriteAllowed,
+    Blocked(&'static str),
+    Unknown,
+}
+
+impl Preview {
+    pub(crate) fn public(self) -> Value {
+        let (status, reason) = match self {
+            Self::Read => ("read", None),
+            Self::WriteApproval => ("write_approval", None),
+            Self::WriteAllowed => ("write_allowed", None),
+            Self::Blocked(reason) => ("blocked", Some(reason)),
+            Self::Unknown => ("unknown", None),
+        };
+        json!({"status":status,"reason":reason})
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct Shared {
+    #[sqlx(flatten)]
+    live: Live,
+    writes: String,
+}
+
+pub(crate) async fn preview(app: &App, channel: &str, connection: Uuid, name: &str) -> Preview {
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        check_preview(app, channel, connection, name),
+    )
+    .await
+    {
+        Ok(Ok(preview)) => preview,
+        _ => Preview::Unknown,
+    }
+}
+
+async fn check_preview(app: &App, channel: &str, connection: Uuid, name: &str) -> Result<Preview> {
+    let shared: Option<Shared> = sqlx::query_as(
+        "SELECT g.id AS grant_id,a.id AS approval_id,a.connection_id,a.revision,a.endpoint,
+                a.credential_instance,a.fingerprint,a.read_count,a.key_id,a.snapshot,
+                c.display_name,c.auth,NULL::text AS credential_key_id,
+                NULL::bytea AS credential_nonce,NULL::bytea AS credential_ciphertext,cs.writes
+         FROM native_mcp_channel_reads g
+         JOIN native_mcp_catalog_current_approvals a ON a.id=g.approval_id
+            AND (a.team_id,a.generation)=(g.team_id,g.generation)
+         JOIN native_mcp_connections c ON (c.team_id,c.generation,c.id,c.revision,c.endpoint)
+            =(a.team_id,a.generation,a.connection_id,a.revision,a.endpoint)
+         JOIN channel_settings cs ON (cs.team_id,cs.generation,cs.channel,cs.scope_revision)
+            =(g.team_id,g.generation,g.channel,g.scope_revision) AND cs.active
+         JOIN workspace w ON (w.team_id,w.generation)=(g.team_id,g.generation) AND w.active
+         WHERE g.team_id=$1 AND g.generation=$2 AND g.channel=$3 AND a.connection_id=$4
+           AND a.oauth_actor IS NULL AND c.auth->>'kind' IN ('headers','none')
+         ORDER BY g.id LIMIT 1",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(channel)
+    .bind(connection)
+    .fetch_optional(&app.db)
+    .await?;
+    let Some(shared) = shared else {
+        return Ok(Preview::Blocked("not_shared"));
+    };
+    let origin = url::Url::parse(&shared.live.endpoint)?
+        .origin()
+        .ascii_serialization();
+    if !channels::network_allowed(
+        app,
+        &app.config.team_id,
+        app.config.generation,
+        channel,
+        &origin,
+    )
+    .await?
+    {
+        return Ok(Preview::Blocked("network"));
+    }
+    let sealed = shared.live.snapshot(app)?;
+    Ok(decide(&sealed, name, shared.writes.parse()?))
+}
+
+fn decide(sealed: &Snapshot, name: &str, writes: Writes) -> Preview {
+    let Some(entry) = sealed.entry(name) else {
+        return Preview::Blocked("tool_not_listed");
+    };
+    let access = sealed.configured_access(entry);
+    if access == Access::Off {
+        return Preview::Blocked("tool_off");
+    }
+    if !crate::agent::plugin::native_tool_usable(&entry.tool.input_schema) {
+        return Preview::Blocked("invalid_schema");
+    }
+    if access == Access::Read {
+        return Preview::Read;
+    }
+    if writes == Writes::Off {
+        return Preview::Blocked("writes_off");
+    }
+    if approvals::runs(writes, rule(sealed, entry)) {
+        Preview::WriteAllowed
+    } else {
+        Preview::WriteApproval
+    }
+}
+
+fn rule(sealed: &Snapshot, entry: &Entry) -> Rule {
+    if sealed.configured_access(entry) == Access::Always {
+        Rule::Always
+    } else if entry.destructive() {
+        Rule::Ask
+    } else {
+        Rule::Channel
+    }
+}
+
 struct LiveGuard {
     run: Arc<(App, Job)>,
     scope: Scope,
@@ -857,16 +977,9 @@ pub(crate) async fn preview_write(
         .await
         .map_err(|_| WriteRefusal::Unavailable)??;
     let entry = &checked.sealed.tools[checked.index];
-    let rule = if checked.sealed.configured_access(entry) == Access::Always {
-        Rule::Always
-    } else if entry.destructive() {
-        Rule::Ask
-    } else {
-        Rule::Channel
-    };
     Ok(Previewed {
         target: checked.target,
-        rule,
+        rule: rule(&checked.sealed, entry),
     })
 }
 
@@ -1086,5 +1199,62 @@ mod tests {
         let mut unknown = old;
         unknown["policies"] = json!({});
         assert!(serde_json::from_value::<Snapshot>(unknown).is_err());
+    }
+
+    fn catalog(settings: Value) -> Snapshot {
+        let schema = json!({"type":"object","properties":{"title":{"type":"string"}},
+            "required":["title"],"additionalProperties":false});
+        let tool = |name: &str, annotations: Value, input_schema: &Value| {
+            json!({"tool":{"name":name,"description":"","input_schema":input_schema,
+                "untrusted_annotations":annotations},"access":"write"})
+        };
+        serde_json::from_value(json!({
+            "connection":Uuid::nil(),"revision":1,"endpoint":"https://mcp.linear.example/mcp",
+            "credential_instance":"v1:test","fingerprint":"0".repeat(64),
+            "tools":[
+                tool("CreateIssue", json!({}), &schema),
+                tool("SearchIssues", json!({"readOnlyHint":true}), &schema),
+                tool("DeleteIssue", json!({"destructiveHint":true}), &schema),
+                tool("ArchiveIssue", json!({}), &json!({"type":"string"})),
+            ],
+            "settings":settings,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn previews_follow_the_offered_access_of_one_tool() {
+        use Preview::*;
+        let plain = catalog(json!({}));
+        for (writes, create, delete) in [
+            (Writes::Off, Blocked("writes_off"), Blocked("writes_off")),
+            (Writes::Ask, WriteApproval, WriteApproval),
+            (Writes::Allow, WriteAllowed, WriteApproval),
+        ] {
+            assert_eq!(decide(&plain, "CreateIssue", writes), create, "{writes:?}");
+            assert_eq!(decide(&plain, "DeleteIssue", writes), delete, "{writes:?}");
+            assert_eq!(decide(&plain, "SearchIssues", writes), Read);
+            assert_eq!(
+                decide(&plain, "ArchiveIssue", writes),
+                Blocked("invalid_schema")
+            );
+            assert_eq!(
+                decide(&plain, "createissue", writes),
+                Blocked("tool_not_listed")
+            );
+        }
+        let set =
+            catalog(json!({"CreateIssue":"off","DeleteIssue":"always","SearchIssues":"write"}));
+        assert_eq!(
+            decide(&set, "CreateIssue", Writes::Allow),
+            Blocked("tool_off")
+        );
+        assert_eq!(decide(&set, "DeleteIssue", Writes::Ask), WriteAllowed);
+        assert_eq!(
+            decide(&set, "DeleteIssue", Writes::Off),
+            Blocked("writes_off")
+        );
+        assert_eq!(decide(&set, "SearchIssues", Writes::Ask), WriteApproval);
+        assert_eq!(Unknown.public(), json!({"status":"unknown","reason":null}));
     }
 }

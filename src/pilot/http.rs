@@ -21,6 +21,10 @@ pub(super) fn writes(log: &Requests) -> usize {
 }
 
 fn catalog() -> Result<Arc<agent::Catalog>> {
+    catalog_with_guide(None)
+}
+
+pub(super) fn catalog_with_guide(guide: Option<&str>) -> Result<Arc<agent::Catalog>> {
     let mut manifest: Value = serde_json::from_str(include_str!(concat!(
         env!("OUT_DIR"),
         "/tool-fixtures.json"
@@ -29,8 +33,19 @@ fn catalog() -> Result<Arc<agent::Catalog>> {
         .as_array_mut()
         .unwrap()
         .retain(|p| p["id"] == PLUGIN);
-    let tools =
-        agent::Catalog::with_registry(&manifest.to_string(), Arc::new(registry(FIXTURE_APPROVAL)))?;
+    let text = manifest.to_string();
+    let mut tools = agent::Catalog::with_registry(&text, Arc::new(registry(FIXTURE_APPROVAL)))?;
+    if let Some(body) = guide {
+        use sha2::{Digest, Sha256};
+        let bundle = agent::plugin::skills::fixture_bundle(
+            &manifest["providers"][0],
+            "http_fixture_items",
+            body,
+        );
+        let skills = json!({"version":1,"tools_sha256":format!("{:x}", Sha256::digest(&text)),
+            "plugins":[bundle]});
+        tools = tools.with_skills(&text, &skills.to_string())?;
+    }
     Ok(Arc::new(tools))
 }
 

@@ -447,7 +447,7 @@ const EXTRA_TOOL: &str = "fixture_list_notebooks";
 
 /// The synthetic notes server of the write tests: one read (`LOOKUP`) and
 /// one write (`NOTE`), behind the shared `KEY`.
-async fn serve_notes(
+pub(super) async fn serve_notes(
     p: &mut Pilot,
     writes: Arc<Mutex<Vec<Value>>>,
     mode: Arc<std::sync::atomic::AtomicU8>,
@@ -545,7 +545,7 @@ async fn serve_notes(
 
 /// Save and share the notes connection with C1. The administrator pins the
 /// team every write may target.
-async fn share_notes(p: &Pilot) -> Result<(Uuid, Uuid, Value)> {
+pub(super) async fn share_notes(p: &Pilot) -> Result<(Uuid, Uuid, Value)> {
     let base = "/api/apps/mcp-connections";
     let saved = p.post(base, json!({
         "display_name":"Fixture Notes", "endpoint":ENDPOINT, "auth":{"kind":"headers","names":["x-api-key"]},
@@ -1434,6 +1434,189 @@ async fn hosted_mcp_tool_lists_follow_the_server_by_themselves(db: PgPool) -> Re
     let policy: Value = channel_grant(&p, &tools, None).await?.1["list"]["policy"].clone();
     assert!(policy["tools"][NOTE].is_object(), "the policy is kept");
     assert!(writes.lock().unwrap().is_empty());
+    task.abort();
+    Ok(())
+}
+
+async fn read_access(p: &Pilot, headers: &HeaderMap, route: &str) -> Result<(StatusCode, Value)> {
+    let mut req = Request::builder().uri(route).body(Body::empty())?;
+    req.headers_mut().extend(headers.clone());
+    let response = web::router(p.app.clone()).oneshot(req).await?;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 256 * 1024).await?;
+    Ok((status, serde_json::from_slice(&bytes)?))
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn hosted_mcp_access_preview_matches_what_a_run_does(db: PgPool) -> Result<()> {
+    use std::sync::atomic::AtomicU8;
+    let mut p = Pilot::new(db.clone()).await?;
+    let writes = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let mode = Arc::new(AtomicU8::new(NORMAL));
+    let task = serve_notes(&mut p, writes.clone(), mode.clone()).await?;
+    let (connection, list, grant) = share_notes(&p).await?;
+    let base = "/api/apps/mcp-connections";
+    let tools = format!("{base}/{connection}/tools");
+    let route = |tool: &str| format!("/api/channels/C1/access?connection={connection}&tool={tool}");
+    let preview = |tool: &'static str| {
+        let (p, route) = (&p, route(tool));
+        async move {
+            let (status, body) = read_access(p, &p.headers, &route).await?;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(!body.to_string().contains(KEY));
+            let found = &body["native_tool"];
+            assert_eq!(found["connection"], json!(connection));
+            assert_eq!(found["tool"], tool);
+            anyhow::Ok(match found["reason"].as_str() {
+                Some(reason) => format!("{}:{reason}", found["status"].as_str().unwrap()),
+                None => found["status"].as_str().unwrap().to_owned(),
+            })
+        }
+    };
+    let set = |setting: &'static str| {
+        let (p, tools) = (&p, tools.clone());
+        async move {
+            p.post(
+                &tools,
+                json!({"id":list,"tool":{"name":NOTE,"setting":setting}}),
+            )
+            .await
+        }
+    };
+    let args = json!({"title":"Synthetic note","team":"ENG"});
+    let ask_write = |n: u32| {
+        let (p, args) = (&p, args.clone());
+        async move {
+            {
+                let mut choices = p.providers.choices.lock().unwrap();
+                choices.clear();
+                choices.extend([batch(&[(NOTE, args)]), smart_reply("Done.")]);
+            }
+            p.ask(n, "U1", &format!("{NOTE_TEXT} titled Synthetic note"))
+                .await
+        }
+    };
+    let proposal = |id: Uuid| {
+        let db = db.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<Value>>("SELECT proposal FROM queue_runs WHERE id=$1")
+                .bind(id)
+                .fetch_one(&db)
+                .await
+        }
+    };
+
+    p.writes("off").await?;
+    assert_eq!(preview(NOTE).await?, "blocked:writes_off");
+    assert_eq!(preview(LOOKUP).await?, "read");
+    let off = ask_write(1).await?;
+    assert!(proposal(off).await?.is_none());
+    assert!(writes.lock().unwrap().is_empty());
+
+    p.writes("ask").await?;
+    assert_eq!(preview(NOTE).await?, "write_approval");
+    let asked = ask_write(2).await?;
+    assert!(proposal(asked).await?.is_some());
+    assert!(writes.lock().unwrap().is_empty(), "a preview runs nothing");
+
+    p.writes("allow").await?;
+    assert_eq!(preview(NOTE).await?, "write_allowed");
+    let allowed = ask_write(3).await?;
+    assert!(proposal(allowed).await?.is_none());
+    assert_eq!(writes.lock().unwrap().len(), 1);
+
+    mode.store(DESTRUCTIVE, Ordering::SeqCst);
+    p.post(
+        &format!("{base}/{connection}/discover"),
+        json!({"revision":1}),
+    )
+    .await?;
+    assert_eq!(preview(NOTE).await?, "write_approval");
+    let destructive = ask_write(4).await?;
+    assert!(proposal(destructive).await?.is_some());
+    assert_eq!(writes.lock().unwrap().len(), 1);
+    set("always").await?;
+    assert_eq!(preview(NOTE).await?, "write_allowed");
+    set("off").await?;
+    assert_eq!(preview(NOTE).await?, "blocked:tool_off");
+    assert_eq!(preview("fixture_missing").await?, "blocked:tool_not_listed");
+
+    sqlx::query("UPDATE channel_settings SET network_block_all=true WHERE channel='C1'")
+        .execute(&db)
+        .await?;
+    assert_eq!(preview(LOOKUP).await?, "blocked:network");
+    sqlx::query("UPDATE channel_settings SET network_block_all=false WHERE channel='C1'")
+        .execute(&db)
+        .await?;
+
+    let u2 = auth::test_headers(&p.app, "U2").await;
+    let (status, _) = read_access(&p, &u2, &route(LOOKUP)).await?;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "only an admin sees a preview"
+    );
+    let (status, member) = read_access(&p, &u2, "/api/channels/C1/access").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(member.get("native_tool").is_none());
+    for bad in [
+        "/api/channels/C1/access?connection=not-a-connection&tool=x".to_owned(),
+        format!("/api/channels/C1/access?connection={connection}"),
+        format!("/api/channels/C1/access?connection={connection}&tool=a%20b"),
+    ] {
+        let (status, _) = read_access(&p, &p.headers, &bad).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let other = Uuid::new_v4();
+    let (_, unknown) = read_access(
+        &p,
+        &p.headers,
+        &format!("/api/channels/C1/access?connection={other}&tool={LOOKUP}"),
+    )
+    .await?;
+    assert_eq!(unknown["native_tool"]["status"], "blocked");
+    assert_eq!(unknown["native_tool"]["reason"], "not_shared");
+    *p.slack.channel_members.lock().unwrap() = Some(Vec::new());
+    let (status, _) = read_access(&p, &p.headers, &route(LOOKUP)).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "membership is verified");
+    *p.slack.channel_members.lock().unwrap() = None;
+
+    set("write").await?;
+    p.writes("ask").await?;
+    assert_eq!(preview(NOTE).await?, "write_approval");
+    let waiting = ask_write(5).await?;
+    assert!(proposal(waiting).await?.is_some());
+    let (_, current) = channel_grant(&p, "/api/channels/C1/native-mcp", None).await?;
+    p.post(
+        "/api/channels/C1/native-mcp",
+        json!({"expected_scope_revision":current["scope_revision"],
+               "expected_grant":grant["grant"]["id"],"approval":null}),
+    )
+    .await?;
+    assert_eq!(preview(NOTE).await?, "blocked:not_shared");
+    p.ask(6, "U1", &format!("confirm {waiting}")).await?;
+    assert_eq!(
+        writes.lock().unwrap().len(),
+        1,
+        "a revoked grant runs nothing"
+    );
+
+    let (_, current) = channel_grant(&p, "/api/channels/C1/native-mcp", None).await?;
+    p.post(
+        "/api/channels/C1/native-mcp",
+        json!({"expected_scope_revision":current["scope_revision"],
+               "expected_grant":null,"approval":list}),
+    )
+    .await?;
+    assert_eq!(preview(LOOKUP).await?, "read");
+    sqlx::query(
+        "UPDATE native_mcp_catalog_approvals SET snapshot=decode(repeat('00',64),'hex') WHERE id=$1",
+    )
+    .bind(list)
+    .execute(&db)
+    .await?;
+    assert_eq!(preview(LOOKUP).await?, "unknown");
     task.abort();
     Ok(())
 }

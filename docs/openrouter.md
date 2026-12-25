@@ -124,12 +124,18 @@ A timeout, incomplete response, missing usage or insufficient budget leaves the 
 
 ## Council
 
-Before Hoot answers with a plan, a recommendation, a root cause or research
-from several sources, it can ask the council for feedback on its draft. Three
-reviewers read the draft at the same time: one looks for mistakes and gaps, one
-compares the claims with the evidence quoted in the draft, and one looks for a
-simpler or better way. Hoot then improves its answer. The model decides when to
-ask, up to three times per question.
+When someone asks for a review, a second opinion or the council, Hoot asks the
+council for feedback on its draft. Other plans, recommendations and research
+get a direct answer without a review. Three reviewers read the draft at the
+same time: one looks for mistakes and gaps, one compares the claims with the
+evidence quoted in the draft, and one looks for a simpler or better way. Hoot
+then improves its answer. A question can have up to three reviews. Before Hoot
+delegates work to Paws, a review is required, and without one Hoot does not
+delegate.
+
+If the council settings cannot be read for a moment, Hoot skips the review,
+says that nobody reviewed the draft and still answers. If an admin turns the
+council off or changes its model during a question, Hoot stops that question.
 
 The council is on and uses the chat model. For a second opinion from another
 model, choose one in **Settings → Intelligence → Council**, where it can also be

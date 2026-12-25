@@ -146,6 +146,7 @@ fn archive_reads_text_and_never_follows_entries() {
             regex: false,
             glob: None,
             path_prefix: Some("src/".into()),
+            cursor: None,
         }),
     );
     assert_eq!(result["matches"][0]["path"], "src/example.rs");
@@ -174,6 +175,7 @@ fn grep_supports_regex_globs_and_literal_queries() {
         regex: true,
         path_prefix: Some("app/".into()),
         glob: Some("*.rs".into()),
+        cursor: None,
     };
     let result = snapshot.query("owner/repo", Read::Search(args.clone()));
     assert_eq!(result["matches"].as_array().unwrap().len(), 1);
@@ -187,6 +189,196 @@ fn grep_supports_regex_globs_and_literal_queries() {
     args.pattern = "add|remove".into();
     let result = snapshot.query("owner/repo", Read::Search(args));
     assert_eq!(result["matches"][0]["path"], "app/api/notes.rs");
+}
+
+fn search(pattern: &str) -> RepoSearch {
+    RepoSearch {
+        repository: "owner/repo".into(),
+        provider: None,
+        pattern: pattern.into(),
+        regex: false,
+        path_prefix: None,
+        glob: None,
+        cursor: None,
+    }
+}
+
+fn hits(result: &Value) -> Vec<(String, u64)> {
+    result["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| {
+            (
+                hit["path"].as_str().unwrap().into(),
+                hit["line"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn grep_pages_continue_without_gaps_or_repeats() {
+    let lines =
+        |count: usize| -> String { (0..count).map(|n| format!("hit {n}\nmiss\n")).collect() };
+    let snapshot = Snapshot {
+        commit: "c".repeat(40),
+        files: BTreeMap::from([
+            ("a.rs".into(), lines(5)),
+            ("b/long.rs".into(), lines(13)),
+            ("b/z.rs".into(), lines(4)),
+            ("c.rs".into(), lines(5)),
+        ]),
+    };
+    let mut args = search("hit");
+    let mut seen = Vec::new();
+    let mut sizes = Vec::new();
+    loop {
+        let page = snapshot.query("owner/repo", Read::Search(args.clone()));
+        sizes.push(hits(&page).len());
+        seen.extend(hits(&page));
+        assert_eq!(page["more"], !page["next_cursor"].is_null());
+        match page["next_cursor"].as_str() {
+            Some(cursor) => args.cursor = Some(cursor.into()),
+            None => break,
+        }
+    }
+    assert_eq!(sizes, [12, 12, 3]);
+    let mut expected: Vec<(String, u64)> = Vec::new();
+    for (path, count) in [("a.rs", 5), ("b/long.rs", 13), ("b/z.rs", 4), ("c.rs", 5)] {
+        expected.extend((0..count).map(|n| (path.to_owned(), 2 * n + 1)));
+    }
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn grep_cursors_reject_other_commits_and_malformed_values() {
+    let snapshot = Snapshot {
+        commit: "d".repeat(40),
+        files: BTreeMap::from([("src/a.rs".into(), "hit\n".repeat(14))]),
+    };
+    let mut args = search("hit");
+    let first = snapshot.query("owner/repo", Read::Search(args.clone()));
+    let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+    assert_eq!(cursor, format!("12:{}:src/a.rs", "d".repeat(40)));
+    let newer = Snapshot {
+        commit: "e".repeat(40),
+        files: snapshot.files.clone(),
+    };
+    args.cursor = Some(cursor);
+    let stale = newer.query("owner/repo", Read::Search(args.clone()));
+    assert_eq!(stale["status"], "invalid_cursor");
+    assert_eq!(stale["reason"], "stale_cursor");
+    assert!(stale["hint"].as_str().unwrap().contains("without cursor"));
+    assert!(stale.get("matches").is_none());
+    let commit = "d".repeat(40);
+    for cursor in [
+        "src/a.rs".to_owned(),
+        "0:dd:src/a.rs".to_owned(),
+        format!("x:{commit}:src/a.rs"),
+        format!("3:{commit}:../a.rs"),
+    ] {
+        args.cursor = Some(cursor.clone());
+        let invalid = snapshot.query("owner/repo", Read::Search(args.clone()));
+        assert_eq!(invalid["reason"], "malformed_cursor", "{cursor}");
+        assert_eq!(invalid["operation_failed"], true);
+    }
+}
+
+#[test]
+fn grep_prefixes_stop_at_directory_boundaries() {
+    let long = format!("{}needle{}", "x".repeat(300), "y".repeat(300));
+    let snapshot = Snapshot {
+        commit: "f".repeat(40),
+        files: BTreeMap::from([
+            ("README.md".into(), "needle\n".into()),
+            ("src/app.rs".into(), "needle\n".into()),
+            (
+                "src/app/main.rs".into(),
+                format!("let café = \"needle\";\n{long}\n"),
+            ),
+            ("src/app/view.ts".into(), "needle\n".into()),
+            ("src/apple/main.rs".into(), "needle\n".into()),
+        ]),
+    };
+    let mut args = search("needle");
+    let paths = |args: &RepoSearch| {
+        let result = snapshot.query("owner/repo", Read::Search(args.clone()));
+        let mut paths = hits(&result)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>();
+        paths.dedup();
+        paths
+    };
+    assert_eq!(paths(&args).len(), 5);
+    for prefix in ["src/app", "src/app/"] {
+        args.path_prefix = Some(prefix.into());
+        assert_eq!(paths(&args), ["src/app/main.rs", "src/app/view.ts"]);
+    }
+    args.path_prefix = Some("src/app.rs".into());
+    assert_eq!(paths(&args), ["src/app.rs"]);
+    args.path_prefix = Some("src".into());
+    args.glob = Some("*.rs".into());
+    assert_eq!(
+        paths(&args),
+        ["src/app.rs", "src/app/main.rs", "src/apple/main.rs"]
+    );
+
+    args.path_prefix = Some("src/app".into());
+    args.glob = None;
+    let result = snapshot.query("owner/repo", Read::Search(args));
+    assert_eq!(result["matches"][0]["column"], 13);
+    assert!(result["matches"][0].get("clipped").is_none());
+    let clipped = &result["matches"][1];
+    assert_eq!(clipped["line"], 2);
+    assert_eq!(clipped["column"], 301);
+    assert_eq!(clipped["clipped"], true);
+    assert!(clipped["text"].as_str().unwrap().contains("needle"));
+    assert!(clipped["text"].as_str().unwrap().len() <= 240);
+}
+
+#[tokio::test]
+async fn grep_pages_load_cold_snapshots_and_stop_after_revocation() {
+    let repo = "owner/private";
+    let cache = Entry::default();
+    let until = tokio::time::Instant::now() + Duration::from_secs(2);
+    let commit = "a".repeat(40);
+    let first = cache
+        .query(
+            repo,
+            Read::Search(search("hit")),
+            until,
+            async || Ok(commit.clone()),
+            async |commit| {
+                Ok(Snapshot {
+                    commit,
+                    files: BTreeMap::from([("src/a.rs".into(), "hit\n".repeat(20))]),
+                })
+            },
+            async || Ok(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first["refreshed"], true);
+    assert_eq!(first["matches"].as_array().unwrap().len(), 12);
+    let mut next = search("hit");
+    next.cursor = first["next_cursor"].as_str().map(str::to_owned);
+    let denied = cache
+        .query(
+            repo,
+            Read::Search(next),
+            until,
+            async || Ok(commit.clone()),
+            async |_| panic!("download attempted for a cached commit"),
+            async || Err(Unavailable::Repository),
+        )
+        .await
+        .unwrap_err()
+        .result();
+    assert_eq!(denied["status"], "unavailable");
+    assert!(denied.get("matches").is_none());
+    assert!(cache.snapshot.lock().await.is_none());
 }
 
 #[test]

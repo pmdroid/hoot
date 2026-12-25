@@ -1,0 +1,94 @@
+name: Agent evaluations
+# Real model inference is separate from deterministic PR checks. Never pass
+# a secret to unreviewed fork code or use pull_request_target.
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Exact OpenRouter :free tool-capable model (optional)
+        type: string
+        required: false
+      suite:
+        description: Product behavior suite (all runs every scenario sequentially)
+        type: choice
+        default: all
+        options:
+          - all
+          - memory
+          - memory_tools
+          - conversation
+          - work
+          - artifacts
+          - approvals
+          - mcp
+          - repository
+          - handoff
+          - plugin
+          - recovery
+  schedule:
+    - cron: "15 10 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hoot-agent-evals
+  cancel-in-progress: false
+
+jobs:
+  product:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    # Store the dedicated key in this protected environment. Restrict it to
+    # main and individually reviewed branches in the repository settings.
+    environment: hoot-agent-evals
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
+      CARGO_PROFILE_TEST_DEBUG: 0
+      HOOT_EVAL_MODEL: ${{ inputs.model || vars.HOOT_EVAL_MODEL || 'z-ai/glm-5.3:free' }}
+      HOOT_EVAL_REPORT_DIR: ${{ runner.temp }}/hoot-agent-evals
+      HOOT_EVAL_SUITE: ${{ inputs.suite || vars.HOOT_EVAL_NIGHTLY_SUITE || 'all' }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.14
+      - name: Install locked dependencies
+        run: |
+          npm ci --prefix packages/sdk --ignore-scripts
+          npm ci --prefix ui --ignore-scripts
+      - name: Agent-driven product scenarios (free models only)
+        env:
+          HOOT_EVAL_OPENROUTER_KEY: ${{ secrets.HOOT_EVAL_OPENROUTER_KEY }}
+        run: |
+          mkdir -p "$HOOT_EVAL_REPORT_DIR"
+          if [ "$HOOT_EVAL_SUITE" = all ]; then
+            make eval-agent-all
+          elif [ "$HOOT_EVAL_SUITE" = rotate ]; then
+            suites=(memory memory_tools conversation work artifacts approvals mcp repository handoff plugin recovery)
+            days=$(( $(date -u +%s) / 86400 ))
+            export HOOT_EVAL_SUITE="${suites[$((days % ${#suites[@]}))]}"
+            HOOT_EVAL_REPORT="$HOOT_EVAL_REPORT_DIR/$HOOT_EVAL_SUITE.json" make eval-agent
+          else
+            HOOT_EVAL_REPORT="$HOOT_EVAL_REPORT_DIR/selected.json" make eval-agent
+          fi
+      - name: Retain evaluation results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92c48b6f43607fa02 # v4.6.2
+        with:
+          name: hoot-agent-eval
+          path: ${{ runner.temp }}/hoot-agent-evals/*.json
+          if-no-files-found: warn

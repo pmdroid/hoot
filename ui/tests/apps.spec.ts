@@ -1821,6 +1821,142 @@ test("an admin can mark a tool without a server mark as a read", async ({ page, 
   await expect(catalog.getByText("Your read marks")).not.toBeVisible();
 });
 
+const mcpAccount = (n: number, display_name: string, endpoint: string, kind = "headers") => ({
+  id: "2f6a0c1e-0000-4000-8000-00000000000" + n,
+  revision: 1,
+  display_name,
+  endpoint,
+  auth: kind === "headers" ? { kind, names: ["Authorization"] } : { kind },
+  status: "verified",
+});
+const acme = mcpAccount(1, "Acme bot", "https://api.githubcopilot.com/mcp/");
+const maya = mcpAccount(
+  2,
+  "Maya's GitHub",
+  "https://API.githubcopilot.com/mcp/readonly",
+  "oauth_app",
+);
+const customGitHub = mcpAccount(3, "GitHub", "https://mcp.example.com/github");
+const lookalike = mcpAccount(4, "GitHub Copilot", "https://api.githubcopilot.com.example.net/mcp/");
+const githubCode = (): PluginEntry => ({
+  ...sample,
+  id: "github_code",
+  display_name: "GitHub Code",
+  sections: [],
+  sources: [],
+});
+async function serveMcp(page: Page, connections: object[]) {
+  await page.route("**/api/apps/mcp-connections", (route) =>
+    route.fulfill({ json: { connections } }),
+  );
+  await page.route(/\/api\/apps\/mcp-connections\/[^/]+\/tools$/, (route) =>
+    route.fulfill({ json: { list: null } }),
+  );
+}
+const githubGroup = (page: Page) => page.getByRole("region", { name: "GitHub Code and MCP" });
+const discover = (account: { id: string }) => ({
+  path: "apps/mcp-connections/" + account.id + "/discover",
+  body: { revision: 1 },
+  response: { tools: [] },
+});
+
+test("GitHub Code alone and a GitHub MCP account alone each form the GitHub entry", async ({
+  page,
+  api,
+}) => {
+  api.apps.plugins = [state(sample), state(githubCode())];
+  await page.goto("/?connections");
+  const group = githubGroup(page);
+  await expect(group.getByRole("group")).toHaveCount(1);
+  await expect(group.getByRole("group", { name: "GitHub Code" })).toContainText(
+    "Repository scope per channel",
+  );
+  api.apps.plugins = [state(sample)];
+  await serveMcp(page, [acme]);
+  await page.reload();
+  await expect(group.getByRole("group")).toHaveCount(1);
+  await expect(group.getByRole("group", { name: "Acme bot" })).toContainText(
+    "MCP operations · api.githubcopilot.com",
+  );
+});
+
+test("GitHub Code and GitHub MCP accounts share one entry while lookalikes stay separate", async ({
+  page,
+  api,
+}) => {
+  api.apps.plugins = [state(sample), state(githubCode())];
+  await serveMcp(page, [acme, customGitHub, maya, lookalike]);
+  await page.goto("/?connections");
+  const group = githubGroup(page);
+  await expect(group.getByRole("group")).toHaveCount(3);
+  await expect(group.getByRole("group", { name: "GitHub Code" })).toContainText(
+    "Sign-in · Not set up",
+  );
+  await expect(group.getByRole("group", { name: "Acme bot" })).toContainText(
+    "Sign-in · Access token",
+  );
+  await expect(group.getByRole("group", { name: "Maya's GitHub" })).toContainText(
+    "One person’s sign-in",
+  );
+  await expect(group).not.toContainText("example");
+  await expect(page.getByRole("region", { name: "GitHub", exact: true })).toContainText(
+    "mcp.example.com",
+  );
+  await expect(page.getByRole("region", { name: "GitHub Copilot" })).toBeVisible();
+
+  const search = page.getByLabel("Search connections");
+  await search.fill("Acme bot");
+  await expect(group.getByRole("group")).toHaveCount(3);
+  await expect(page.getByRole("region", { name: "Sample Agent" })).toHaveCount(0);
+  await search.fill("mcp operations");
+  await expect(group).toBeVisible();
+  await expect(page.getByRole("region", { name: "GitHub Copilot" })).toHaveCount(0);
+  await search.fill("source access");
+  await expect(group).toBeVisible();
+  await search.fill("");
+
+  const mayaRow = group.getByRole("group", { name: "Maya's GitHub" });
+  const manage = mayaRow.getByRole("button", { name: "Manage" });
+  api.expect(discover(maya));
+  await manage.focus();
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(new RegExp("connection=mcp(%3A|:)" + maya.id));
+  await expect(page.getByRole("heading", { level: 1, name: "Maya's GitHub" })).toBeVisible();
+  await page.getByRole("button", { name: "← Connections" }).click();
+  await expect(manage).toBeFocused();
+
+  api.expect(discover(acme));
+  await page.goto("/?connections&connection=mcp%3A" + acme.id);
+  await expect(page.getByRole("heading", { level: 1, name: "Acme bot" })).toBeVisible();
+  await page.goto("/?connections&connection=plugin%3Agithub_code");
+  await expect(page).toHaveURL(/\?app=github_code$/);
+});
+
+test("disconnecting one GitHub MCP account keeps the other account and GitHub Code", async ({
+  page,
+  api,
+}) => {
+  api.apps.plugins = [state(sample), state(githubCode())];
+  await serveMcp(page, [acme, maya]);
+  await page.goto("/?connections");
+  const group = githubGroup(page);
+  api.expect(discover(maya));
+  await group.getByRole("group", { name: "Maya's GitHub" }).getByRole("button").click();
+  await button(page, "Disconnect").click();
+  api.expect({
+    path: "apps/mcp-connections/" + maya.id + "/disconnect",
+    body: { revision: 1 },
+    response: { disconnected: true },
+  });
+  await button(page, "Confirm disconnect").click();
+  await expect(page.getByText("Connection disconnected.")).toBeVisible();
+  await expect(group.getByRole("group")).toHaveCount(2);
+  await expect(group.getByRole("group", { name: "Acme bot" })).toContainText(
+    "Access set per channel",
+  );
+  await expect(group.getByRole("group", { name: "GitHub Code" })).toContainText("Source access");
+});
+
 test("GitHub Code opens one page with connection methods and channel repository selection", async ({
   page,
   api,
@@ -1866,8 +2002,10 @@ test("GitHub Code opens one page with connection methods and channel repository 
     C123: { name: "engineering", repositories: null, revision: 1 },
     C456: { name: "docs", repositories: [], revision: 1 },
   };
+  await serveMcp(page, [acme]);
   await page.goto("/?connections");
   await expect(card(page, "GitHub Code")).toHaveCount(1);
+  await expect(card(page, "GitHub Code")).toContainText("Acme bot");
   await expect(page.getByRole("heading", { name: /GitHub Code ·/ })).toHaveCount(0);
   await card(page, "GitHub Code").getByRole("button", { name: "Connect" }).click();
   await expect(page).toHaveURL(/\?app=github_code$/);
