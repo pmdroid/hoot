@@ -576,3 +576,88 @@ async fn keyword_search_survives_offline_embeddings_and_respects_channel_scope(
     assert!(crate::recall::recheck(&p.app, &read).await.is_err());
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn daily_browser_respects_membership_deletion_and_retention(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    confirm(&p, 2).await?;
+    learn(&p,json!({"changes":[{"source":1,"historical":true,"text":"Rope toys for Bruno."},{"source":1,"text":"Canary approved.","historical":true}]})).await?;
+    let path = "/api/channels/C1/memory-history";
+    let request = |headers: HeaderMap, method: &str, path: &str, body: Value| {
+        let mut req = Request::builder()
+            .uri(path)
+            .method(method)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        req.headers_mut().extend(headers);
+        web::router(p.app.clone()).oneshot(req)
+    };
+    let member = auth::test_headers(&p.app, "U2").await;
+    let result = request(member.clone(), "POST", path, json!({"query":"BRUNO"})).await?;
+    assert_eq!(result.status(), StatusCode::OK);
+    let page: Value = serde_json::from_slice(&to_bytes(result.into_body(), 65536).await?)?;
+    assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(page["days"], 365);
+    assert!(
+        page["entries"][0]["thread"]
+            .as_str()
+            .unwrap()
+            .contains("archives/C1")
+    );
+    assert!(!page.to_string().contains("vector"));
+    let remove = json!({"action":"delete","id":page["entries"][0]["id"]});
+    assert_eq!(
+        request(member.clone(), "PUT", path, remove.clone())
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(
+            member,
+            "PUT",
+            "/api/channels/C1/memory-document",
+            json!({"markdown":"","revision":0})
+        )
+        .await?
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(p.headers.clone(), "PUT", path, remove.clone())
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        request(p.headers.clone(), "PUT", path, remove)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    sqlx::query("UPDATE memory_history SET created_at=now()-interval '31 days'")
+        .execute(&p.app.db)
+        .await?;
+    let retention = json!({"action":"retention","previous":365,"days":30});
+    assert_eq!(
+        request(p.headers.clone(), "PUT", path, retention.clone())
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        request(p.headers.clone(), "PUT", path, retention)
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM memory_history")
+            .fetch_one(&p.app.db)
+            .await?,
+        0
+    );
+    Ok(())
+}

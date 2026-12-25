@@ -823,7 +823,7 @@ Automatic updates start enabled for active channels. Each confirmed reply to a n
 
 Hoot adds durable facts, preferences and decisions with the speaker’s Slack ID. It can correct its own entries. Editing a line in the dashboard protects it from automatic replacement. The notes remain until edited or cleared, independently of thread retention. Hoot includes the channel document as quoted data in the system prompt, subject to the model’s context budget.
 
-The core document targets 12 KiB. When it grows past that, Hoot moves the oldest automatically maintained lines into encrypted daily history. Manually edited lines stay in the document. The same background model request can record useful discussion details directly in history. History defaults to 365 days, independent of thread retention. Clearing the channel document also erases its daily history.
+The core document targets 12 KiB. When it grows past that, Hoot moves the oldest automatically maintained lines into encrypted daily history. Manually edited lines stay in the document. The same background model request can record useful discussion details directly in history. History defaults to 365 days, independent of thread retention. In **Memory → Browse history**, admins can delete notes or change retention to 1–3,650 days. Saving a shorter period removes older entries immediately. Clearing the channel document also erases its daily history.
 
 Workspace admins who belong to the channel can turn **Automatic memory** off in **Memory**. Turning it off cancels pending updates and keeps the document. Turning it on starts with new exchanges. Look for `conversation.extract` warnings if updates stop.
 
