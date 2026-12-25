@@ -103,6 +103,17 @@ impl Providers for Client {
     async fn chat(&self, key: &str, request: &Value) -> Result<Value> {
         self.completion(key, request).await
     }
+    async fn embed(&self, key: &str, body: &Value) -> Result<Value> {
+        self.request(
+            "openrouter.embeddings",
+            self.http
+                .post("https://openrouter.ai/api/v1/embeddings")
+                .json(body),
+            key,
+            1024 * 1024,
+        )
+        .await
+    }
     async fn image_models(&self, key: &str) -> Result<Vec<crate::ImageModel>> {
         self.image_catalog(key).await
     }
@@ -155,8 +166,14 @@ impl Client {
         let req = request.bearer_auth(key);
         // A chat round and an image request are sent once. Rig retries chat,
         // and a paid image request is never repeated.
-        let direct = matches!(operation, "openrouter.chat" | openrouter::images::OPERATION);
-        let result = if operation == "openrouter.chat" {
+        let direct = matches!(
+            operation,
+            "openrouter.chat" | "openrouter.embeddings" | openrouter::images::OPERATION
+        );
+        let result = if operation == "openrouter.embeddings" {
+            let timeout = std::time::Duration::from_secs(2);
+            receive(req.timeout(timeout).send(), max_bytes, timeout).await
+        } else if operation == "openrouter.chat" {
             let timeout = openrouter::chat_attempt_timeout(self.limits.chat_timeout);
             receive(req.timeout(timeout).send(), max_bytes, timeout).await
         } else if direct {

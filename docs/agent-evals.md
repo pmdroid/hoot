@@ -87,8 +87,7 @@ or set the nightly variable to `rotate` for a lower daily quota.
 
 | Group | Agent-driven behaviors and independent assertions |
 | --- | --- |
-| memory | Remember, restart, recall, correction, channel isolation, multi-speaker thread and forget; persisted document and model inputs |
-| memory_tools | Read, replace, append and surgical edit the actual Markdown document without losing unrelated content |
+| memory | Automatic updates, restart, recall, correction, channel isolation, multi-speaker thread and dashboard clearing |
 | conversation | Expand the thread, search recent posts, read channel history, react, deliver exact CSV, deny member setting changes, approve admin participation change |
 | work | Offer no retired quick check, publish a plan, collect independent council feedback, wait then re-read |
 | artifacts | Answer a mockup request without page tools or raw HTML, choose image tool; synthetic image boundary, real persistence and delivery |

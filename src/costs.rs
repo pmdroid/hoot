@@ -193,8 +193,27 @@ pub(crate) async fn chat_for(
     key: &str,
     request: &Value,
 ) -> Result<Value> {
+    metered(app, job, request, app.providers.chat(key, request)).await
+}
+
+pub(crate) async fn embed(app: &App, job: &Job, key: &str, request: &Value) -> Result<Value> {
+    metered(
+        app,
+        Channel::of(job),
+        request,
+        app.providers.embed(key, request),
+    )
+    .await
+}
+
+async fn metered(
+    app: &App,
+    job: Channel<'_>,
+    request: &Value,
+    send: impl Future<Output = Result<Value>>,
+) -> Result<Value> {
     let day = start(app, job).await?;
-    let reply = app.providers.chat(key, request).await;
+    let reply = send.await;
     match &reply {
         Ok(data) => settle(app, job, day, bill(request, data)).await,
         // The provider may still bill a request that only timed out here.

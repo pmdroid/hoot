@@ -60,6 +60,7 @@ ever passed, and no part of it comes from a guest, a model or a user.
 | Part | Setting | Why |
 | --- | --- | --- |
 | Machine | `-machine microvm,accel=kvm,pit=off,pic=off,isa-serial=off,rtc=on`, `-cpu host` | Minimal virtio-mmio machine. KVM only. |
+| Firmware | `-bios qboot.rom` | QEMU's microVM firmware. With SeaBIOS, which some distributions load by default, a 2 GiB guest's initrd overwrites the ACPI tables and the kernel hangs. |
 | Boot | `-kernel` with `console=hvc0 root=/dev/vda ro rootfstype=ext4 panic=-1` | Direct kernel boot. A guest panic ends QEMU (`-no-reboot`). |
 | Root | `virtio-blk-device` on a raw image opened `readonly=on` | The trusted root cannot change. |
 | Workspace | a second `virtio-blk-device` on a sparse raw file in the runtime directory | Empty for every guest and deleted at teardown. |
@@ -703,6 +704,7 @@ been run on a KVM host (see "What is left" below).
     -p StateDirectory=hoot-sandbox -p StateDirectoryMode=0700 \
     -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes \
     --setenv=HOOT_SANDBOX_QUALIFY=1 \
+    --setenv=RUST_MIN_STACK=8388608 \
     --setenv=HOOT_SANDBOX_IMAGE=/var/lib/hoot/images/2026.12.0/manifest.json \
     --setenv=HOOT_SANDBOX_IMAGE_SHA256=PUBLISHED_MANIFEST_DIGEST \
     --setenv=HOOT_SANDBOX_RUNTIME=/var/lib/hoot-sandbox \
@@ -713,6 +715,9 @@ been run on a KVM host (see "What is left" below).
 
   docker rm -f hoot-kvm-pg
   ```
+
+  `cargo test` sets `RUST_MIN_STACK` from `.cargo/config.toml`; a binary run
+  directly does not get it, and the test overflows its stack.
 
   The unit reaches PostgreSQL over the host's loopback, so do not add
   `PrivateNetwork=yes` or an `IPAddressDeny=` to it. `HOOT_SANDBOX_RUNTIME`

@@ -795,63 +795,6 @@ async fn a_rejected_batch_runs_no_tool_and_a_valid_call_rechecks_live_scope() {
     assert_eq!(result.err(), Some(Failure::Revoked));
 }
 
-#[tokio::test]
-async fn repeated_memory_schema_errors_still_answer_the_question() {
-    let live = workspace();
-    let tools = bundled();
-    let mut host = scope(tools.clone(), &live);
-    let question = "Remember that Redis is our cache, and explain what a cache does.";
-    Arc::get_mut(&mut host).unwrap().1.text = question.into();
-    let offer = prepared(&tools, &live, &[]).await;
-    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let seen = requests.clone();
-    let input = Input {
-        limits: crate::limits::Policy::default().run(),
-        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(90),
-        model: "google/flash",
-        tools: true,
-        question,
-        history: None,
-        explicit: None,
-    };
-    let answer = crate::agent::execute(
-        input,
-        Some(host),
-        Some((live, offer)),
-        move |request| {
-            let mut seen = seen.lock().unwrap();
-            let sequence = seen.len();
-            seen.push(request);
-            let reply = if sequence < 3 {
-                let mut reply = batch(&[("memory_write", json!({"markdown":"PLANTED-ARG"}))]);
-                reply["choices"][0]["message"]["tool_calls"][0]["id"] =
-                    json!(format!("bad-{sequence}"));
-                reply
-            } else {
-                reply(json!({"role":"assistant","content":"A cache keeps frequently used data available."}), "stop")
-            };
-            async move { Ok(reply) }
-        },
-        |_| async { Err(Failure::Model) },
-    )
-    .await
-    .unwrap();
-    assert!(answer.text.contains("A cache keeps"));
-    assert!(answer.text.contains("couldn't save that memory change"));
-    assert!(!answer.notes.memory_saved);
-    assert_eq!(answer.notes.gap, Some(crate::agent::Gap::Memory));
-    let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 4);
-    assert!(requests[1].to_string().contains("memory_revision"));
-    assert!(requests[1].to_string().contains("exact integer"));
-    assert!(crate::providers::openrouter::tools_off(&requests[3]));
-    assert!(
-        !requests
-            .iter()
-            .any(|r| r.to_string().contains("PLANTED-ARG"))
-    );
-}
-
 mod parity;
 
 /// The production catalog as compiled into the binary.
@@ -887,17 +830,15 @@ async fn corrected_sdk_enum_still_requires_live_access() {
 }
 
 #[test]
-fn memory_reads_use_the_local_budget() {
-    let offer = Offer::default();
-    assert!(matches!(
-        offer.validate("memory_read", "{}"),
-        Some(Effect::Local)
-    ));
-    assert!(
-        offer
-            .validate("memory_read", r#"{"channel":"C1"}"#)
-            .is_none()
-    );
+fn retired_memory_tools_never_validate() {
+    for name in [
+        "memory_read",
+        "memory_append",
+        "memory_edit",
+        "memory_write",
+    ] {
+        assert!(Offer::default().validate(name, "{}").is_none());
+    }
 }
 
 #[test]

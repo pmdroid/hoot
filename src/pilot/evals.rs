@@ -308,6 +308,20 @@ fn marker(prefix: &str) -> String {
     )
 }
 
+async fn learn(p: &Pilot, root: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE queue_threads SET recall_due=now() WHERE root=$1 AND recall_run IS NOT NULL",
+    )
+    .bind(root)
+    .execute(&p.app.db)
+    .await?;
+    ensure!(
+        crate::queue::history::conversations::process(&p.app).await?,
+        "missing automatic memory task"
+    );
+    Ok(())
+}
+
 async fn memory_lifecycle(
     p: &mut Pilot,
     live: &Arc<LiveModel>,
@@ -316,6 +330,7 @@ async fn memory_lifecycle(
     let before = marker("spruce");
     let after = marker("maple");
     ask(p, live, 1, "C1", "U1", None, &format!("Please remember that the release rehearsal codename for this channel is {before}. Save it for future conversations.")).await?;
+    learn(p, "300.000001").await?;
     ensure!(
         memory(p, "C1").await?.contains(&before),
         "remember did not persist"
@@ -348,6 +363,7 @@ async fn memory_lifecycle(
     steps.push(json!({"name":"cross_thread_recall_after_restart", "passed":true}));
 
     ask(p, live, 3, "C1", "U1", None, &format!("The release rehearsal codename changed to {after}. Update the remembered name; the old one is no longer current.")).await?;
+    learn(p, "300.000003").await?;
     let doc = memory(p, "C1").await?;
     ensure!(
         doc.contains(&after) && !doc.contains(&before),
@@ -446,16 +462,20 @@ async fn memory_lifecycle(
         old_turns().await? > 0,
         "old recall thread was not persisted"
     );
-    ask(
-        p,
-        live,
-        8,
-        "C1",
-        "U1",
-        None,
-        "Please forget the release rehearsal codename and remove it from your saved memory.",
-    )
-    .await?;
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM memory_documents")
+        .fetch_one(&p.app.db)
+        .await?;
+    let mut req = Request::put("/api/channels/C1/memory-document")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"revision":revision,"markdown":""}).to_string(),
+        ))?;
+    req.headers_mut().extend(p.headers.clone());
+    let response = web::router(p.app.clone()).oneshot(req).await?;
+    ensure!(
+        response.status() == StatusCode::OK,
+        "could not clear memory"
+    );
     let doc = memory(p, "C1").await?;
     ensure!(
         !doc.contains(&before) && !doc.contains(&after),
