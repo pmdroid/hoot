@@ -25,7 +25,6 @@ mod notes;
 mod plan;
 mod plugins;
 mod repositories;
-pub mod sandbox;
 #[doc(hidden)]
 pub use plugins::plugin_worker;
 pub use plugins::{Isolation, isolation as plugin_isolation};
