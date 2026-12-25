@@ -14,7 +14,7 @@ use std::{
 
 use hoot_guestd::{Daemon, DaemonConfig};
 
-struct Dir(PathBuf);
+pub(crate) struct Dir(pub(crate) PathBuf);
 impl Dir {
     fn new(tag: &str) -> Self {
         let path =
@@ -86,17 +86,17 @@ fn fake_qemu() {
         });
 }
 
-struct Fixture {
-    base: Dir,
+pub(crate) struct Fixture {
+    pub(crate) base: Dir,
     _bin: Dir,
     _image: Dir,
-    cgroups: Dir,
+    pub(crate) cgroups: Dir,
     config: Config,
 }
 
 /// A configuration whose "QEMU" is a script that starts [`fake_qemu`] in
 /// the given mode.
-fn fixture(mode: &str) -> Option<Fixture> {
+pub(crate) fn fixture(mode: &str) -> Option<Fixture> {
     if super::super::confine::landlock_abi() < super::super::confine::MIN_ABI {
         eprintln!("skipped: the manager confines QEMU with Landlock, which this kernel lacks");
         return None;
@@ -156,7 +156,7 @@ fn fixture(mode: &str) -> Option<Fixture> {
     })
 }
 
-fn manager(fixture: &Fixture) -> Arc<Manager> {
+pub(crate) fn manager(fixture: &Fixture) -> Arc<Manager> {
     Manager::for_tests(
         fixture.config.clone(),
         Some(Tree::fake(&fixture.cgroups.0)),
@@ -169,7 +169,7 @@ fn job() -> JobId {
     JobId::new("job-1").unwrap()
 }
 
-fn empty(dir: &Path) -> bool {
+pub(crate) fn empty(dir: &Path) -> bool {
     fs::read_dir(dir).unwrap().next().is_none()
 }
 

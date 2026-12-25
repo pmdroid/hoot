@@ -40,8 +40,8 @@ impl Supervisor for Fake {
         Ok(spec.vm)
     }
 
-    async fn stop(&self, vm: &Uuid) -> anyhow::Result<()> {
-        self.reap(*vm).await
+    async fn stop(&self, vm: Uuid) -> anyhow::Result<()> {
+        self.reap(vm).await
     }
 
     async fn held(&self) -> anyhow::Result<Vec<Uuid>> {
@@ -720,5 +720,71 @@ async fn delivery_is_rechecked_from_its_own_lease_after_teardown(db: sqlx::PgPoo
     assert!(sent[0].3.contains("The answer is 42."), "{sent:?}");
     assert_eq!(stage(&app, read.id).await?, "sent");
     assert!(queue::claim(&app).await?.is_none());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn qemu_guests_follow_the_lease_and_a_restart_reaps_them(db: sqlx::PgPool) -> Result<()> {
+    use crate::sandbox::manager::tests::{empty, fixture, manager};
+    let Some(fixture) = fixture("ok") else {
+        return Ok(());
+    };
+    let app = setup(db).await?;
+    toggle(&app, true).await?;
+    let (qemu, done) = Qemu::start(&app, manager(&fixture)).await?;
+    assert_eq!(done, Reconciled::default());
+    let open_qemu = |job: Job| {
+        let (app, qemu) = (app.clone(), qemu.clone());
+        async move {
+            let binding = Binding::new(&job, qemu.host(), Mode::Scratch, None).unwrap();
+            Session::open(&app, qemu, binding, revision(&app).await.unwrap(), TIMING).await
+        }
+    };
+
+    // A guest answers inside its lease and is gone after close.
+    let job = claim(&app, "900.000001").await?;
+    let mut session = open_qemu(job).await.unwrap();
+    let vm = session.id();
+    assert!(fixture.base.0.join(vm.simple().to_string()).is_dir());
+    let pong = session
+        .operate(Uuid::new_v4(), Kind::Poll, |guest| {
+            Box::pin(async move {
+                guest.client().ping().await?;
+                Ok(serde_json::json!({"ready": true}))
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(pong, Outcome::Done(serde_json::json!({"ready": true})));
+    assert!(session.close().await);
+    assert_eq!(vm_state(&app, vm).await?, "stopped");
+    assert!(empty(&fixture.base.0));
+    assert!(empty(&fixture.cgroups.0));
+
+    // The worker dies holding a guest. The next start reaps it and frees the
+    // thread.
+    let job = claim(&app, "901.000001").await?;
+    let session = std::mem::ManuallyDrop::new(open_qemu(job.clone()).await.unwrap());
+    let vm = session.id();
+    assert!(!empty(&fixture.base.0));
+    let (qemu, done) = Qemu::start(&app, manager(&fixture)).await?;
+    assert_eq!(
+        done,
+        Reconciled {
+            reaped: 1,
+            failed: 0
+        }
+    );
+    assert_eq!(vm_state(&app, vm).await?, "stopped");
+    assert!(empty(&fixture.base.0));
+    assert!(empty(&fixture.cgroups.0));
+    let binding = Binding::new(&job, qemu.host(), Mode::Scratch, None).unwrap();
+    let again = Session::open(&app, qemu, binding, revision(&app).await?, TIMING)
+        .await
+        .unwrap();
+    assert!(again.close().await);
+    // The test's fake cgroups cannot kill, so end the fake QEMU here.
+    drop(std::mem::ManuallyDrop::into_inner(session));
     Ok(())
 }

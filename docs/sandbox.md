@@ -255,10 +255,12 @@ the sandbox policy still allows it (`src/sandbox/lease.rs`).
   while the run still owns the VM; late output from an owner that lost the run
   is dropped. Repeating an operation ID returns the sealed result, or reports
   the operation interrupted, and never runs it again.
-- **Restarts.** `lease::reconcile` reaps every VM, reservation, socket and
-  disk its host still holds and marks their unfinished operations
-  interrupted. The worker runs it at start once the VM supervisor is wired
-  in. VMs are recorded under `HOOT_INSTANCE`, or the host name, so
+- **Restarts.** Each guest's runtime directory and cgroup are named after
+  its VM row. When `hoot serve` starts on a host that `hoot check` reports
+  ready, it builds the VM manager and, before any VM opens, reaps every guest
+  the host still holds: it kills what runs in the guest's cgroup, removes the
+  cgroup and runtime directory, frees the thread and marks unfinished
+  operations interrupted. A host that is not ready runs without sandboxes. VMs are recorded under `HOOT_INSTANCE`, or the host name, so
   give each Hoot process on one machine its own `HOOT_INSTANCE`.
 - **Delivery.** The delivery worker rechecks the sandbox from its own lease
   against the revisions recorded when the sandbox opened. If access was

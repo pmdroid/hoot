@@ -99,3 +99,11 @@ fn only_a_sealed_result_of_the_same_run_is_returned_again() {
         Recorded::Foreign
     ));
 }
+
+#[tokio::test]
+async fn a_host_without_sandbox_settings_starts_without_sandboxes() {
+    if std::env::var_os("HOOT_SANDBOX_RUNTIME").is_some() {
+        return;
+    }
+    assert!(prepare(&fixtures::offline_app()).await.is_none());
+}
