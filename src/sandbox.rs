@@ -21,6 +21,8 @@
 //!   `shell_output` and `shell_stop`, and keeps each sandbox's processes.
 //! - [`tools`] binds `sandbox_start` and `sandbox_stop` to the job that
 //!   calls them, and holds each attempt's open sandbox.
+//! - [`verify`] computes a repository sandbox's changes on the host, checks
+//!   the patch against an independent baseline and seals it for delivery.
 //! - [`readiness`] reports whether this host and its guest image can run
 //!   sandboxes, for `hoot check`. Sandbox tools are offered only when it is
 //!   ready.
@@ -38,6 +40,7 @@ pub mod readiness;
 pub mod seed;
 pub mod shell;
 pub mod tools;
+pub mod verify;
 
 #[cfg(test)]
 mod qualify;
