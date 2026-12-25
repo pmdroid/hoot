@@ -26,6 +26,7 @@ mod plans;
 mod privileges;
 mod queue_budgets;
 mod rekey;
+mod sandbox_settings;
 mod scenario;
 struct Pilot {
     app: App,

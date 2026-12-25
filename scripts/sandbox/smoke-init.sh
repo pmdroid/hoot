@@ -8,7 +8,8 @@
 export PATH=/tmp/bin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
-mount -t devtmpfs devtmpfs /dev
+# The kernel may already have mounted devtmpfs.
+grep -q " /dev " /proc/mounts || mount -t devtmpfs devtmpfs /dev
 
 say() { echo "HOOT-SMOKE $*" > /dev/hvc0; }
 
@@ -44,10 +45,13 @@ port=""
 for p in /sys/class/virtio-ports/*; do
 	[ "$(cat "$p/name" 2> /dev/null)" = org.hoot.guestd.0 ] && port="/dev/$(basename "$p")"
 done
-while read -r command < "$port"; do
-	if [ "$command" = shutdown ]; then
+# Reading the port returns end-of-file until the host connects, so keep
+# trying. Init must never exit: the kernel would panic and QEMU would quit.
+while :; do
+	if read -r command < "$port" && [ "$command" = shutdown ]; then
 		say "shutting down"
 		sync
 		poweroff -f
 	fi
+	sleep 1
 done

@@ -6,6 +6,8 @@
 //! turn yet: the guest daemon, supervision and the tools come in later
 //! changes.
 //!
+//! - [`ops`] runs commands and applies file edits in an open sandbox, for
+//!   `sandbox_exec` and `sandbox_edit`.
 //! - [`policy`] decides who may open and use a sandbox and deliver its result.
 //! - [`lease`] ties each VM to its run's lease, its authorization and its
 //!   thread, records operations before they run and reaps what a restart left.
@@ -17,6 +19,7 @@
 //!
 //! See docs/sandbox.md for the KVM smoke test and the supported deployment.
 pub mod lease;
+pub mod ops;
 pub mod policy;
 pub mod qemu;
 pub mod qmp;

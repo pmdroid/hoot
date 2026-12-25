@@ -29,7 +29,10 @@ smoke)
 	;;
 daemon)
 	if [ -x /usr/libexec/hoot/hoot-guestd ]; then
-		/usr/libexec/hoot/hoot-guestd
+		# The daemon stays root to hold the control port and runs each
+		# command as the workload account with no_new_privs and no groups.
+		/usr/libexec/hoot/hoot-guestd --run-as 1000:1000 \
+			--workspace /workspace --home /home/sandbox
 	else
 		/usr/libexec/hoot/guestd-fixture
 	fi
