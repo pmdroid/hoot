@@ -50,7 +50,9 @@ args!(RepoSearch {
     #[schemars(length(min = 1, max = 384))]
     path_prefix: Option<String>,
     #[schemars(length(min = 1, max = 160))]
-    glob: Option<String>
+    glob: Option<String>,
+    #[schemars(length(min = 1, max = 640))]
+    cursor: Option<String>
 });
 args!(RepoFindFiles {
     #[schemars(length(min = 3, max = 140))]
@@ -441,6 +443,11 @@ impl Action {
                         s.path_prefix.as_deref(),
                         s.glob.as_deref(),
                     )
+                    && s.cursor.as_deref().is_none_or(|cursor| {
+                        !cursor.is_empty()
+                            && cursor.len() <= 640
+                            && !cursor.chars().any(char::is_control)
+                    })
             }
             Self::RepoFindFiles(f) => {
                 crate::repositories::valid_target(&f.repository, f.provider.as_deref())
