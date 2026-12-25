@@ -29,12 +29,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use hoot_sandbox_protocol::client::ClientError;
-use hoot_sandbox_protocol::{CommandSpec, GuestLimits, OperationId};
+use hoot_sandbox_protocol::{CommandSpec, GuestLimits, OperationId, PollResult};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::ops::{GUEST_WORKSPACE, Gate, Guest, GuestRun, Session};
 use super::policy::{self, Action, Decision, Mode};
+use super::shell::Processes;
 use crate::{App, Job};
 
 /// The tool that starts the workspace.
@@ -168,17 +169,40 @@ impl Guest for Shared {
     async fn cancel(&self, op: OperationId) -> Result<bool, ClientError> {
         self.0.cancel(op).await
     }
+
+    async fn start_detached(
+        &self,
+        op: OperationId,
+        rerun_of: Option<OperationId>,
+        command: CommandSpec,
+    ) -> Result<bool, ClientError> {
+        self.0.start_detached(op, rerun_of, command).await
+    }
+
+    async fn poll(
+        &self,
+        op: OperationId,
+        stdout_offset: u64,
+        stderr_offset: u64,
+        max_bytes: u32,
+    ) -> Result<PollResult, ClientError> {
+        self.0
+            .poll(op, stdout_offset, stderr_offset, max_bytes)
+            .await
+    }
 }
 
 /// An open sandbox.
 ///
-/// The file tools work through `session`. The shell tools' process table
-/// (PAS-4578) belongs here too, next to `session`, and is closed first in
-/// [`Sandboxes::stop`] and [`Sandboxes::finish`].
+/// The file tools work through `session`. The shell tools also keep their
+/// commands in `processes`, which [`Sandboxes::stop`] and
+/// [`Sandboxes::finish`] close before the VM stops.
 pub struct Open {
     pub target: Target,
     /// Operations in the guest, one at a time, each checked by the gate.
     pub session: Session<Shared>,
+    /// Commands `shell` started, with their process IDs.
+    pub processes: Processes,
     /// Runtimes in the image, as its manifest lists them.
     pub runtimes: BTreeMap<String, String>,
     vm: String,
@@ -511,6 +535,7 @@ impl Sandboxes {
                 let open = Arc::new(Open {
                     target: requested,
                     session: Session::new(Shared(started.guest)),
+                    processes: Processes::new(),
                     runtimes: started.runtimes,
                     vm: started.vm,
                     disk: start.disk,
@@ -564,6 +589,7 @@ impl Sandboxes {
                 };
             }
         };
+        open.processes.close_all(&open.session).await;
         if self.halt(&open.vm).await {
             StopOutcome::Stopped
         } else {
@@ -590,7 +616,10 @@ impl Sandboxes {
             // Waits for a start in progress, so a VM it boots is stopped too.
             let mut state = slot.lock().await;
             let vm = match std::mem::replace(&mut *state, State::Closed { pending: None }) {
-                State::Open(open) => Some(open.vm.clone()),
+                State::Open(open) => {
+                    open.processes.close_all(&open.session).await;
+                    Some(open.vm.clone())
+                }
                 State::Closed { pending } => pending,
                 State::Empty => None,
             };
