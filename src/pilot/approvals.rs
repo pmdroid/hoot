@@ -1075,6 +1075,56 @@ async fn handoff_linear(
     Ok((issue_state, writes, task))
 }
 
+fn council_review(p: &Pilot, reviewer: Value) {
+    let mut choices = p.providers.choices.lock().unwrap();
+    choices.push_back(batch(&[(
+        "ask_council",
+        json!({"goal":"Delegate the synthetic issue.","draft":"File one synthetic issue."}),
+    )]));
+    choices.extend([reviewer.clone(), reviewer.clone(), reviewer]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_failed_council_review_never_stages_a_paws_delegation(db: PgPool) -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let mut p = Pilot::new(db.clone()).await?;
+    let (binding, workspace, project) =
+        crate::paws_webhooks::paired_origin_fixture_for_linear(&p.app).await;
+    crate::settings::personal_oauth::handoff::fixture(&mut p.app, binding, workspace, project)
+        .await?;
+    let (_, writes, task) = handoff_linear(&mut p).await?;
+    council_review(&p, batch(&[("slack_read_thread", json!({}))]));
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[(
+            "linear_delegate_to_paws",
+            json!({"title":"Synthetic Linear handoff","description":"Test only"}),
+        )]),
+        smart_reply("The review failed, so I did not delegate."),
+    ]);
+    let id = p
+        .ask(1, "U2", "File and delegate the synthetic issue to Paws")
+        .await?;
+    let proposal: Option<Value> = sqlx::query_scalar("SELECT proposal FROM queue_runs WHERE id=$1")
+        .bind(id)
+        .fetch_one(&db)
+        .await?;
+    assert!(proposal.is_none_or(|card| card["action"]["Handoff"].is_null()));
+    let last = p
+        .providers
+        .prompts
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(last.contains("needs a council review"));
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    task.abort();
+    Ok(())
+}
+
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn staged_linear_handoff_uses_personal_actor_and_records_verified_origin(
@@ -1092,6 +1142,7 @@ async fn staged_linear_handoff_uses_personal_actor_and_records_verified_origin(
     let (issue_state, writes, task) = handoff_linear(&mut p).await?;
     let human = Uuid::from_u128(105);
     let org = Uuid::from_u128(101);
+    council_review(&p, smart_reply("Looks fine."));
     p.providers.choices.lock().unwrap().push_back(batch(&[(
         "linear_delegate_to_paws",
         json!({"title":"Synthetic Linear handoff","description":"Test only"}),
@@ -1233,6 +1284,7 @@ async fn linear_handoff_asks_even_where_the_channel_allows_all_writes(db: PgPool
         .await?;
     // The fake endpoint replaces every provider origin, so start it last.
     let (_, writes, task) = handoff_linear(&mut p).await?;
+    council_review(&p, smart_reply("Looks fine."));
     p.providers.choices.lock().unwrap().push_back(batch(&[(
         "linear_delegate_to_paws",
         json!({"title":"Synthetic Linear handoff","description":"Test only"}),
