@@ -24,6 +24,9 @@
 //! The queue, the lease and Slack delivery around the same kind of turn are
 //! checked against PostgreSQL in
 //! `lease::db_tests::a_scratch_turn_runs_from_queue_to_delivery_in_a_guest`.
+//! A background Implementer job on the same host is qualified in
+//! `pilot::implementer::kvm`, which chooses its host with [`on_kvm`] and
+//! [`kvm_manager`].
 use std::{
     env,
     path::Path,
@@ -95,8 +98,17 @@ impl Host {
     }
 }
 
-/// The KVM host's manager, from the same environment Hoot reads.
-fn kvm_manager() -> Arc<Manager> {
+/// Whether this run qualifies a real KVM host (`HOOT_SANDBOX_QUALIFY=1`)
+/// rather than the fake QEMU. The Implementer's KVM run
+/// (`pilot::implementer::kvm`) chooses its host the same way.
+pub(crate) fn on_kvm() -> bool {
+    env::var("HOOT_SANDBOX_QUALIFY").as_deref() == Ok("1")
+}
+
+/// The KVM host's manager, from the same environment Hoot reads: the pinned
+/// image from `HOOT_SANDBOX_IMAGE`, the runtime base and the service's own
+/// delegated cgroup tree.
+pub(crate) fn kvm_manager() -> Arc<Manager> {
     let get = |name: &str| env::var_os(name);
     let settings = readiness::Settings::from_env(get);
     let report = readiness::check(&settings);
@@ -116,7 +128,7 @@ fn kvm_manager() -> Arc<Manager> {
 }
 
 fn host() -> Option<(Host, Arc<Manager>)> {
-    if env::var("HOOT_SANDBOX_QUALIFY").as_deref() == Ok("1") {
+    if on_kvm() {
         return Some((Host::Kvm, kvm_manager()));
     }
     let mut fixture = testing::fixture("ok")?;

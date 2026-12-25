@@ -52,7 +52,7 @@ pub mod verify;
 pub mod workspace;
 
 #[cfg(test)]
-mod qualify;
+pub(crate) mod qualify;
 #[cfg(test)]
 mod smoke;
 #[cfg(test)]
