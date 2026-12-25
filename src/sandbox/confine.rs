@@ -374,9 +374,14 @@ mod tests {
         paths.read_exec.push("/bin".into());
         let confinement = Confinement::prepare(&paths).unwrap();
         let raw = confinement.raw();
+        // Two single-digit targets (dash reads no more) that are neither the
+        // ruleset nor the file, or the child would overwrite them.
+        let mut free = (3..=9).rev().filter(|fd| ![raw, raw_file].contains(fd));
+        let (first, second) = (free.next().unwrap(), free.next().unwrap());
+        let script = format!("cat <&{first} || echo closed; cat <&{second} || echo closed");
         let mut command = Command::new("/bin/sh");
         command
-            .args(["-c", "cat <&7 || echo closed; cat <&8 || echo closed"])
+            .args(["-c", &script])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .current_dir(&own.0)
@@ -386,12 +391,12 @@ mod tests {
         // without close-on-exec. The confinement must close both.
         unsafe {
             command.pre_exec(move || {
-                if libc::dup2(raw_file, 7) < 0 {
+                if libc::dup2(raw_file, first) < 0 {
                     return Err(io::Error::last_os_error());
                 }
                 let path = b"/etc/hostname\0";
                 let opened = libc::open(path.as_ptr().cast(), libc::O_RDONLY);
-                if opened >= 0 && libc::dup2(opened, 8) < 0 {
+                if opened >= 0 && libc::dup2(opened, second) < 0 {
                     return Err(io::Error::last_os_error());
                 }
                 Confinement::apply(raw)
