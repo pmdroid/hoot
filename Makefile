@@ -1,5 +1,5 @@
 .PHONY: bootstrap ts-tools format format-check-ts format-check lint lint-ts test check test-db test-ui \
-	require-database bun-version check-archives test-kvm
+	require-database bun-version check-archives test-kvm test-sandbox-qualify
 
 # TypeScript and JavaScript sources checked by Oxfmt and Oxlint. New plugins
 # under plugins/ are covered without changes here. Ignore files and
@@ -85,6 +85,14 @@ test-kvm:
 	@test -n "$$HOOT_SANDBOX_GUEST" || \
 		(echo "Set HOOT_SANDBOX_GUEST to the directory scripts/sandbox/build-smoke-guest.sh wrote." >&2; exit 1)
 	HOOT_SANDBOX_SMOKE=1 cargo test --locked --all-features --lib sandbox::smoke -- --exact --nocapture sandbox::smoke::microvm_boots_offline_and_tears_down
+
+# The scratch workflow on a real KVM host with the real guest image
+# (docs/sandbox.md, Qualifying a host). Reads the same HOOT_SANDBOX_*
+# variables as Hoot. Run it as the service account.
+test-sandbox-qualify:
+	@test -n "$$HOOT_SANDBOX_IMAGE" || \
+		(echo "Set HOOT_SANDBOX_IMAGE, HOOT_SANDBOX_IMAGE_SHA256 and HOOT_SANDBOX_RUNTIME as for Hoot itself." >&2; exit 1)
+	HOOT_SANDBOX_QUALIFY=1 cargo test --locked --all-features -p hoot --lib sandbox::qualify -- --nocapture --test-threads=1
 
 test-ui:
 	npm --prefix ui test

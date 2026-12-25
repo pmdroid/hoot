@@ -27,4 +27,8 @@ pub mod qmp;
 pub mod readiness;
 
 #[cfg(test)]
+mod qualify;
+#[cfg(test)]
 mod smoke;
+#[cfg(test)]
+pub(crate) mod testing;
