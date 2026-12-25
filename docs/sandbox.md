@@ -376,3 +376,48 @@ authorization live, verifies the patch again from the sealed data and a
 fresh download, since the editing VM is gone by then, and discards the
 result without showing anything if access was revoked. A scratch sandbox
 has no repository and never reaches a provider for any of this.
+
+## Background Implementer jobs (not enabled)
+
+A background Implementer job is a coding run that works on its own while the
+thread goes on. Nothing starts one yet: Slack controls, the run loop and the
+workspace's Implementer model setting come later. `src/implementer/jobs.rs`
+holds the durable rules they will use, kept in PostgreSQL
+(`implementer_jobs` and `implementer_directions`).
+
+- **Admission.** A thread has at most one queued or running job. A second
+  start in a busy thread gets that job's status instead of a new job. A
+  start is tied to the Slack turn that asked for it, so a replayed event,
+  even after the job finished, returns the job it started and never a second
+  one. Each installation runs a set number of jobs at once, queued or
+  running (four by default); a start beyond that is refused with
+  `queue_full`. Admission is one transaction under a per-installation lock,
+  and a unique index keeps two active jobs out of one thread even if that
+  lock were bypassed.
+- **What a job keeps.** Its own id, the requester, channel and thread root,
+  the progress message once it is posted, the pinned model id, an absolute
+  deadline and its tool-call and spend limits. These are stored once at
+  admission. A retry keeps the deadline, the limits and what was already
+  used, and a replayed start cannot change them.
+- **Status** reads the stored state (queued, working, blocked, then
+  succeeded, failed, stopped, expired or interrupted) and touches no VM.
+- **Steering** is text only, at most 4,000 bytes and never empty. Directions
+  are kept in order and deduplicated by Slack event id. The worker takes all
+  pending directions, each exactly once, before its next model turn. When a
+  job ends, directions that arrived in time keep a successful job with time
+  and budget left going; otherwise they are marked too late and returned, so
+  the requester can be told. A direction cannot change the model, the
+  target, permissions or approval: there is no field for them.
+- **Stop** ends a queued or running job at once. It clears the lease, so a
+  worker in any process loses it on its next renewal, and signals a worker
+  in the same process right away. Pending directions become too late.
+- **Binding.** Status, steer and stop name one exact job and must come from
+  its requester in its own thread. Anything else is refused with a fixed
+  reason (`unknown_job`, `wrong_thread`, `not_requester`). A control on a
+  job that already finished is refused with `job_finished` and cannot reach
+  a later job in the same thread or any chat turn. Controls do not go
+  through admission, so they work while the queue is full.
+- **Restart.** On startup, jobs whose lease ran out while they worked are
+  marked interrupted (or expired, past their deadline). They never run
+  again, so no write or post repeats. Queued jobs stay queued; a queued job
+  past its deadline expires instead of starting.

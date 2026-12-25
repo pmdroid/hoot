@@ -17,6 +17,7 @@ pub(crate) mod diag;
 mod egress;
 mod files;
 mod images;
+mod implementer;
 pub mod init;
 pub mod keyring;
 mod limits;
