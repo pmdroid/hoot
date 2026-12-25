@@ -483,24 +483,6 @@ async fn investigate_with_context(
     match result {
         Ok(answer) => {
             let notes = answer.notes;
-            if notes.render_failed {
-                // A channel without the Mockups permission is not a failure
-                // of the renderer, and the log says which of the two it was.
-                let (gap, reason) = if notes.mockups_off {
-                    (Gap::Mockups, crate::visuals::MOCKUPS_OFF)
-                } else {
-                    (Gap::Renderer, crate::visuals::RENDER_FAILED)
-                };
-                return Ok(explain(
-                    job,
-                    gap,
-                    Some(crate::visuals::fallback(
-                        notes.page.as_ref().map_or("", |s| s.page.html.as_str()),
-                        &answer.text,
-                        reason,
-                    )),
-                ));
-            }
             if let Some(question) = notes.clarification {
                 let _ = crate::plan::waiting(app, job).await;
                 return Ok(explain(job, Gap::Context, Some(question)));
@@ -515,16 +497,10 @@ async fn investigate_with_context(
                     .await
                     .map(Read::notice);
             }
-            // A page mock is not delivered unless the host actually rendered it.
-            // This also covers exhausted or tool-disabled model recovery.
-            if mock_requested
-                && (notes.page.is_some() || crate::artifacts::has_markup(&answer.text))
-            {
-                return Ok(Read::incomplete(crate::visuals::MOCK_NOT_RENDERED.into()));
-            }
-            // Generated markup never reaches Slack, even if the model pasted it.
-            if notes.page.is_some() && crate::artifacts::has_markup(&answer.text) {
-                return Ok(Read::notice(crate::visuals::NO_MARKUP.into()));
+            // Hoot no longer renders mockups. Markup the model pasted for a
+            // requested mockup never reaches Slack; the person is offered text.
+            if mock_requested && crate::artifacts::has_markup(&answer.text) {
+                return Ok(Read::notice(crate::visuals::MOCKUPS_RETIRED.into()));
             }
             let Ok(mut text) = response(
                 &app.tools.registry,
@@ -576,11 +552,6 @@ async fn investigate_with_context(
                 },
             })
         }
-        Err(Failure::Stopped(Gap::Size)) if mock_requested => Ok(explain(
-            job,
-            Gap::Size,
-            Some(crate::visuals::MOCK_NOT_RENDERED.into()),
-        )),
         // The model provider failed before any tool ran. The queue may run
         // the attempt again; the same notice follows if it does not.
         Err(Failure::Stopped(Gap::ProviderTimeout)) if recovery::repeatable(job) => {
@@ -615,11 +586,6 @@ async fn investigate_with_context(
         ),
         Err(Failure::Read(_)) => failed("provider_failed", NO_DATA.into()),
         Err(Failure::Temporary(_)) => Ok(explain(job, Gap::Upstream, None)),
-        Err(Failure::Model) if mock_requested => Ok(explain(
-            job,
-            Gap::Unknown,
-            Some(crate::visuals::MOCK_NOT_RENDERED.into()),
-        )),
         Err(Failure::Model) => Ok(explain(job, Gap::Unknown, None)),
         Err(Failure::Unavailable) => failed("provider_failed", NO_DATA.into()),
         Err(Failure::Revoked) => anyhow::bail!("job authorization lost"),

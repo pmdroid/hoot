@@ -719,7 +719,7 @@ async fn host_and_sdk_runs_offer_each_name_once() {
     let names = offered(&requests[0]);
     let unique: BTreeSet<_> = names.iter().map(String::as_str).collect();
     assert_eq!(unique.len(), names.len(), "duplicate tool names");
-    for name in [remote::SEARCH, "slack_read_channel", "artifact_create_html"] {
+    for name in [remote::SEARCH, "slack_read_channel", "update_plan"] {
         assert!(unique.contains(name), "{name}");
     }
     assert!(!unique.iter().any(|name| name.starts_with("signals_")));
@@ -901,27 +901,16 @@ fn memory_reads_use_the_local_budget() {
 }
 
 #[test]
-fn quick_checks_and_waits_have_hard_per_run_caps_and_strict_arguments() {
+fn waits_have_a_hard_per_run_cap_and_the_retired_quick_check_never_validates() {
     let offer = Offer::default();
-    let check = json!({"script":"return input.a + 1","input":"{\"a\":1}"}).to_string();
-    assert!(offer.validate("check_run", &check) == Some(Effect::BoundedLocal(3)));
-    assert!(
-        offer.validate("check_run", r#"{"script":"return 1"}"#) == Some(Effect::BoundedLocal(3))
-    );
-    let long = json!({"script":"x".repeat(crate::plugins::CHECK_SCRIPT + 1)}).to_string();
-    let big = json!({"script":"return 1","input":json!({"a":"x".repeat(crate::plugins::CHECK_INPUT)}).to_string()})
-        .to_string();
-    for bad in [
-        r#"{}"#,
-        r#"{"script":" "}"#,
-        r#"{"script":"return 1","input":{"a":1}}"#,
-        r#"{"script":"return 1","input":"[1]"}"#,
-        r#"{"script":"return 1","input":"text"}"#,
-        r#"{"script":"return 1","language":"python"}"#,
-        long.as_str(),
-        big.as_str(),
+    // Quick checks are retired: a saved or hallucinated call has no effect
+    // class, so the run refuses it before any dispatch.
+    for raw in [
+        json!({"script":"return input.a + 1","input":"{\"a\":1}"}).to_string(),
+        r#"{"script":"return 1"}"#.to_owned(),
+        r#"{}"#.to_owned(),
     ] {
-        assert!(offer.validate("check_run", bad).is_none(), "{bad:.60}");
+        assert!(offer.validate("check_run", &raw).is_none(), "{raw}");
     }
     assert!(offer.validate("wait", r#"{"seconds":60}"#) == Some(Effect::BoundedLocal(5)));
     for bad in [
@@ -935,15 +924,6 @@ fn quick_checks_and_waits_have_hard_per_run_caps_and_strict_arguments() {
     ] {
         assert!(offer.validate("wait", bad).is_none(), "{bad}");
     }
-    // The advertised schema accepts and rejects the same shapes.
-    let mut schema = rig_core::schemars::schema_for!(crate::tools::Check).to_value();
-    for key in ["$schema", "title"] {
-        schema.as_object_mut().unwrap().remove(key);
-    }
-    let schema = schema::Object::compile(&schema).unwrap();
-    assert!(schema.check(&serde_json::from_str(&check).unwrap()));
-    assert!(!schema.check(&json!({"script":"return 1","input":{"a":1}})));
-    assert!(!schema.check(&json!({"script":"return 1","language":"python"})));
 }
 
 /// One offline run for `job`, returning the tools the model was offered.
@@ -984,8 +964,7 @@ async fn offered_to(
 }
 
 #[tokio::test]
-async fn the_quick_check_needs_the_channel_permission_and_timed_runs_get_neither_tool() {
-    // The permission cannot be read here, which must read as off.
+async fn no_run_is_offered_a_quick_check_and_timed_runs_get_no_wait() {
     let (names, result) = offered_to(|_| (), vec![text()]).await;
     assert!(result.is_ok());
     assert!(names.iter().any(|n| n == "wait"));
@@ -1032,30 +1011,33 @@ async fn the_image_tool_takes_a_prompt_alone_and_needs_a_picked_model() {
 }
 
 #[tokio::test]
-async fn opening_a_stored_mockup_is_offered_to_people_only_and_once_per_run() {
-    let (names, result) = offered_to(|_| (), vec![text()]).await;
-    assert!(result.is_ok());
-    assert!(names.iter().any(|n| n == "artifact_revise"));
-    let (names, _) = offered_to(|job| job.scheduled = true, vec![text()]).await;
-    assert!(!names.iter().any(|n| n.starts_with("artifact_")));
-    let (names, _) = offered_to(
+async fn no_run_is_offered_a_retired_page_tool_and_none_validates() {
+    for job in [
+        (|_: &mut Job| ()) as fn(&mut Job),
+        |job| job.scheduled = true,
         |job| job.watch_parent = Some(uuid::Uuid::new_v4()),
-        vec![text()],
-    )
-    .await;
-    assert!(!names.iter().any(|n| n.starts_with("artifact_")));
-
+    ] {
+        let (names, result) = offered_to(job, vec![text()]).await;
+        assert!(result.is_ok());
+        assert!(!names.iter().any(|n| n.starts_with("artifact_")));
+    }
     let offer = Offer::default();
-    assert!(offer.validate("artifact_revise", "{}") == Some(Effect::BoundedLocal(1)));
+    for name in [
+        "artifact_create_html",
+        "artifact_render_png",
+        "artifact_revise",
+    ] {
+        assert!(offer.validate(name, "{}").is_none(), "{name}");
+    }
     assert!(
         offer
-            .validate("artifact_revise", r#"{"version":1}"#)
+            .validate("artifact_create_html", r#"{"html":"<p>ok</p>"}"#)
             .is_none()
     );
 }
 
 #[tokio::test]
-async fn a_wait_rechecks_live_scope_before_its_timer_and_an_unoffered_check_never_runs() {
+async fn a_wait_rechecks_live_scope_before_its_timer_and_a_retired_check_never_runs() {
     let started = std::time::Instant::now();
     let (_, result) = offered_to(
         |_| (),

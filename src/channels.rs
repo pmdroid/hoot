@@ -2,9 +2,7 @@
 //! effective access read model and read-only channel tabs.
 mod costs;
 pub(crate) mod images;
-pub(crate) mod mockups;
 mod queue;
-pub(crate) mod quick_checks;
 pub(crate) mod repositories;
 use crate::{ApiError, App, Job, audit, auth};
 use axum::{
@@ -55,8 +53,6 @@ pub(crate) fn routes() -> Router<App> {
             "/api/channels/{id}/github-cache",
             get(repositories::get).post(repositories::save),
         )
-        .route("/api/channels/{id}/quick-checks", post(quick_checks::save))
-        .route("/api/channels/{id}/mockups", post(mockups::save))
         .route("/api/channels/{id}/image-generation", post(images::save))
         .route("/api/channels/{id}/activity", get(activity))
         .route(
@@ -1208,16 +1204,12 @@ async fn access(
         a["responsible_plugin"] == b["responsible_plugin"] && a["template"] == b["template"]
     });
     let repository_cache = repositories::state(&app, &id).await?;
-    let quick_checks = quick_checks::state(&app, &id).await?;
-    let mockups = mockups::state(&app, &id).await?;
     let image_generation = images::state(&app, &id).await?;
     Ok(Json(json!({
         "channel": id,
         "behavior_revision": channel.behavior_revision,
         "access_revision": channel.scope_revision,
         "github_cache": repository_cache,
-        "quick_checks": quick_checks,
-        "mockups": mockups,
         "image_generation": image_generation,
         "entries": entries,
         "destinations": request_destinations,

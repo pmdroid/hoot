@@ -209,8 +209,7 @@ Plugin worker isolation: seccomp, landlock (ABI 4), exec_lock; not available on 
 `hoot serve` logs the outcome once at startup as the `plugin.isolation`
 event and names any missing layer. Check it on every replica, under the
 service account and container profile that production uses. Namespaces
-need the same host settings as the
-[mockup renderer](https://github.com/pmdroid/hoot/blob/main/docs/slack.md#mockups-and-diagrams):
+need host settings of their own:
 Docker's default seccomp profile refuses them, and so does a systemd unit
 that sets `RestrictNamespaces`. Where AppArmor restricts unprivileged user
 namespaces, as Ubuntu 24.04 does by default, the child can get its user

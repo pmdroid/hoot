@@ -76,8 +76,6 @@ pub struct App {
     pub providers: Arc<dyn Providers>,
     pub policy: Arc<dyn AccessPolicy>,
     pub candidates: Arc<settings::Candidates>,
-    /// Renders requested visuals. Replaceable in tests.
-    pub(crate) renderer: Arc<dyn artifacts::Renderer>,
     /// Reviewed Apps setup entries and the option reader.
     pub setup: Arc<settings::setup::Setup>,
     /// The reviewed tool manifest compiled into this binary.
@@ -122,21 +120,11 @@ impl App {
             broker_endpoint: None,
             policy: Arc::new(TeamPolicy),
             candidates: Arc::default(),
-            renderer: Arc::new(artifacts::Chromium::default()),
             setup: Arc::new(settings::setup::Setup::bundled()?),
             tools,
             sign_in: Arc::default(),
         })
     }
-}
-
-/// Test the mockup renderer's sandbox in the background when Hoot starts. A
-/// host that fails keeps answering in Slack and gives mockups as text.
-pub fn check_renderer(app: &App) {
-    let renderer = app.renderer.clone();
-    tokio::spawn(async move {
-        let _ = renderer.check().await;
-    });
 }
 
 /// Log in the background which kernel layers isolate plugin workers on this

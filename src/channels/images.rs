@@ -230,12 +230,6 @@ async fn image_generation_follows_the_channel_permission_and_every_decision_is_a
         store(&pool, "T1", 1, "C1", "U2", off()).await?,
         Some((false, 2))
     );
-    // Mockups have their own switch and revision.
-    let other: (bool, i64) =
-        sqlx::query_as("SELECT mockups,mockups_revision FROM channel_settings WHERE channel='C1'")
-            .fetch_one(&pool)
-            .await?;
-    assert_eq!(other, (false, 0));
 
     let changes: Vec<(String, String, Vec<String>)> = sqlx::query_as(
         "SELECT channel,actor,changed_fields FROM channel_behavior_audit ORDER BY id",

@@ -235,7 +235,7 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
     for inventory in matrix.providers.values() {
         assert!(inventory.keys().all(|name| seen.contains(name)));
     }
-    assert_eq!(matrix.renamed.len(), 3);
+    assert_eq!(matrix.renamed.len(), 1);
     for name in matrix.renamed.values() {
         if name == "slack_set_response_mode" {
             assert!(!seen.contains(name), "admin-only tool: {name}");
@@ -262,17 +262,18 @@ fn missing_declarations_cannot_fall_back_to_host_parsers() {
 #[test]
 fn host_boundaries_match_the_published_units() {
     let offer = bundled().offer(&workspace());
-    for (name, field, exact) in [
-        ("slack_search_messages", "query", "é".repeat(50)),
-        (
-            "artifact_create_html",
-            "html",
-            format!("<p>{}a</p>", "é".repeat(8188)),
-        ),
-    ] {
-        assert!(offer.valid(name, &json!({(field):exact}).to_string()));
-        assert!(!offer.valid(name, &json!({(field):format!("{exact}a")}).to_string()));
-    }
+    let (name, field, exact) = ("slack_search_messages", "query", "é".repeat(50));
+    assert!(offer.valid(name, &json!({(field):exact}).to_string()));
+    assert!(!offer.valid(name, &json!({(field):format!("{exact}a")}).to_string()));
     assert!(!offer.valid("slack_set_response_mode", r#"{"mode":"history"}"#));
-    assert!(!offer.valid("artifact_create_html", r#"{"html":"<script></script>"}"#));
+    // Retired host tools have no boundary left to pass.
+    for (name, raw) in [
+        ("artifact_create_html", r#"{"html":"<p>ok</p>"}"#),
+        ("artifact_render_png", "{}"),
+        ("artifact_revise", "{}"),
+        ("check_run", r#"{"script":"return 1"}"#),
+    ] {
+        assert!(!offer.valid(name, raw), "{name}");
+        assert!(crate::agent::reserved(name), "{name}");
+    }
 }

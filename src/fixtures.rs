@@ -44,16 +44,14 @@ pub async fn app_with_providers(db: PgPool, providers: Arc<FakeProviders>) -> Ap
     app.slack = Arc::new(FakeSlack::default());
     mock_reads(&mut app, providers.clone()).await;
     app.providers = providers;
-    app.renderer = Arc::new(FakeRenderer::default());
     initialize(&app).await.unwrap();
     app
 }
 
 pub async fn activate_channel(app: &App) {
-    // The fixture channel is one where an admin turned mockups on.
-    sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources,mockups)
-        SELECT team_id,generation,channel,channel,active,scope_revision,reply_mode,pending_sources,true FROM workspace
-        ON CONFLICT(team_id,generation,channel) DO UPDATE SET active=excluded.active,scope_revision=excluded.scope_revision,reply_mode=excluded.reply_mode,mockups=true")
+    sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources)
+        SELECT team_id,generation,channel,channel,active,scope_revision,reply_mode,pending_sources FROM workspace
+        ON CONFLICT(team_id,generation,channel) DO UPDATE SET active=excluded.active,scope_revision=excluded.scope_revision,reply_mode=excluded.reply_mode")
         .execute(&app.db).await.unwrap();
 }
 #[derive(Default)]
@@ -458,35 +456,6 @@ impl Slack for FakeSlack {
             .iter()
             .position(|s| s.0 == j.part_id.unwrap_or(j.id))
             .map(|i| format!("200.{:06}", i + 1)))
-    }
-}
-
-/// Counts renders and returns a small valid PNG unless told to fail.
-#[derive(Default)]
-pub struct FakeRenderer {
-    pub calls: AtomicUsize,
-    pub fail: AtomicBool,
-    /// Page width and height the next renders report, as a browser would.
-    pub measures: Mutex<Option<(u32, u32)>>,
-}
-#[async_trait]
-impl crate::artifacts::Renderer for FakeRenderer {
-    async fn render(&self, page: &crate::artifacts::Page) -> Result<crate::artifacts::Shot> {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        ensure!(!self.fail.load(Ordering::Relaxed), "renderer crashed");
-        crate::artifacts::document(page)?;
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        png.extend_from_slice(&(page.html.len() as u32).to_be_bytes());
-        let facts = self
-            .measures
-            .lock()
-            .unwrap()
-            .map(|(page_width, page_height)| crate::artifacts::Facts {
-                preset: page.preset,
-                page_width,
-                page_height,
-            });
-        Ok(crate::artifacts::Shot { png, facts })
     }
 }
 

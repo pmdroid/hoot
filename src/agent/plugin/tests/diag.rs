@@ -204,29 +204,14 @@ async fn a_truncated_reply_is_its_finish_reason_not_a_call_limit() {
 }
 
 #[tokio::test]
-async fn html_refusals_separate_unsupported_tags_from_oversize() {
-    for (html, cause) in [
-        ("<img>PLANTED-ARG".to_owned(), "cause=unsupported_tag"),
-        (
-            format!("<div>PLANTED-ARG{}</div>", "x".repeat(16384)),
-            "cause=oversize",
-        ),
-    ] {
-        let call = batch(&[("artifact_create_html", json!({ "html": html }))]);
-        let (log, _, _) = ask(vec![Ok(call), Ok(text())]).await;
-        has(
-            &log.lines("model.call")[0],
-            &[
-                "reason=invalid_arguments",
-                cause,
-                "tool=artifact_create_html",
-            ],
-        );
-        has(
-            &one(&log, "agent.run"),
-            &["invalid_calls=1", "tool_calls=0"],
-        );
-    }
+async fn a_retired_page_tool_call_is_refused_before_dispatch() {
+    let call = batch(&[(
+        "artifact_create_html",
+        json!({ "html": "<p>PLANTED-ARG</p>" }),
+    )]);
+    let (log, _, _) = ask(vec![Ok(call), Ok(text())]).await;
+    has(&log.lines("model.call")[0], &["reason=unknown_tool"]);
+    has(&one(&log, "agent.run"), &["tool_calls=0"]);
 }
 
 #[tokio::test]

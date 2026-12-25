@@ -5,8 +5,6 @@ pub(crate) enum Gap {
     Arguments,
     Memory,
     Repeated,
-    Renderer,
-    Mockups,
     Deadline,
     ProviderTimeout,
     Requests,
@@ -15,7 +13,6 @@ pub(crate) enum Gap {
     Size,
     Incomplete,
     Unfinished,
-    VisualUnfinished,
     Denied,
     Operation,
     Empty,
@@ -40,7 +37,6 @@ impl Gap {
             "truncated_reply" | "incomplete_reply" | "missing_reply" | "invalid_text"
             | "filtered_reply" | "missing_usage" | "invalid_cost" => Self::Incomplete,
             "answer_unfinished" => Self::Unfinished,
-            "visual_unfinished" => Self::VisualUnfinished,
             "provider_failed" => Self::Operation,
             "access_denied" => Self::Denied,
             "model_temporary" => Self::Upstream,
@@ -63,8 +59,6 @@ impl Gap {
                 "repeated_call",
                 "I stopped a duplicate request. Which check do you still need?",
             ),
-            Self::Renderer => ("renderer_failed", crate::visuals::RENDER_FAILED),
-            Self::Mockups => ("mockups_off", crate::visuals::MOCKUPS_OFF),
             Self::Deadline => ("deadline", "I ran out of time. Try a shorter time window."),
             Self::ProviderTimeout => (
                 "provider_timeout",
@@ -90,10 +84,6 @@ impl Gap {
             Self::Unfinished => (
                 "answer_unfinished",
                 "The answer was too long to finish. Try a smaller request.",
-            ),
-            Self::VisualUnfinished => (
-                "visual_unfinished",
-                "The mockup was too large to finish. Try one section at a time.",
             ),
             Self::Denied => (
                 "access_denied",

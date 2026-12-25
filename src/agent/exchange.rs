@@ -25,6 +25,7 @@ const FILE: usize = 12 * 1024;
 pub(super) fn kept(name: &str) -> bool {
     name == crate::files::TOOL
         || !(extra::host_owned(name)
+            || extra::retired(name)
             || memory::owned(name)
             || name == super::LOAD_SKILL
             || name == plugin::LOAD_IMPORTED_SKILL
