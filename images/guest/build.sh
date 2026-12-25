@@ -47,6 +47,15 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT INT TERM
 root=$work/root
 
+# The rootfs/ overlay as root owns it in the image. sync-in extracts the
+# overlay's top directories over /, /etc and /usr, with their owner and
+# mode, so a checkout owned by the building user must not reach the image.
+cp -R "$here/rootfs" "$work/rootfs"
+chown -R 0:0 "$work/rootfs"
+find "$work/rootfs" -type d -exec chmod 0755 {} +
+find "$work/rootfs" -type f -perm -u+x -exec chmod 0755 {} +
+find "$work/rootfs" -type f ! -perm -u+x -exec chmod 0644 {} +
+
 # Playwright from its lockfile, with no browser download. It drives the
 # image's own Chromium.
 mkdir "$work/playwright"
@@ -70,8 +79,8 @@ mmdebstrap \
 	--dpkgopt='path-include=/usr/share/doc/*/copyright' \
 	--dpkgopt='path-exclude=/usr/share/man/*' \
 	--dpkgopt='path-exclude=/usr/share/info/*' \
-	--customize-hook="sync-in '$here/rootfs' /" \
-	--customize-hook="mkdir -p \"\$1/opt/hoot\"" \
+	--customize-hook="sync-in '$work/rootfs' /" \
+	--customize-hook="mkdir -p \"\$1/opt/hoot/playwright\"" \
 	--customize-hook="sync-in '$work/playwright' /opt/hoot/playwright" \
 	--customize-hook="echo '$image_id' > \"\$1/usr/lib/hoot/image-id\"" \
 	--customize-hook="'$here/customize.sh' \"\$1\" '$SANDBOX_UID' '$guestd'" \
