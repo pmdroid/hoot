@@ -593,7 +593,8 @@ async fn investigate_with_context(
 }
 
 /// Written by Hoot under an answer, never by the model.
-pub(crate) const MEMORY_SAVED: &str = "\n\n✅ Saved in this channel’s MEMORY.md";
+pub(crate) const MEMORY_SAVED: &str =
+    "\n\n✅ Saved in this channel’s shared MEMORY.md, which everyone who uses Hoot here can read";
 pub(crate) const MEMORY_FORGOT: &str = "\n\n✅ Updated this channel’s MEMORY.md and cleared what I remember of the threads in this channel";
 
 // The reserved receipt is rendered from actual host activity, not model prose.
