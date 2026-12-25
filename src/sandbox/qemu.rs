@@ -245,6 +245,10 @@ pub struct Launch {
     pub limits: Limits,
     /// Extra `hoot.` kernel parameters for the guest, such as `hoot.mode=x`.
     pub guest_params: Vec<(String, String)>,
+    /// A verified runtime disk from [`super::toolset`], attached read-only.
+    /// It lives in the host cache, outside the runtime directory, and the
+    /// guest cannot write it.
+    pub runtimes: Option<PathBuf>,
 }
 
 impl Launch {
@@ -363,6 +367,25 @@ impl Launch {
             "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny".into(),
         ];
         let mut args = args;
+        if let Some(runtimes) = &self.runtimes {
+            let at = args
+                .iter()
+                .position(|a| a == "virtio-blk-device,drive=workspace")
+                .expect("workspace device")
+                + 1;
+            args.splice(
+                at..at,
+                [
+                    "-drive".to_owned(),
+                    format!(
+                        "id=runtimes,file={},format=raw,if=none,readonly=on",
+                        option_path(runtimes)?
+                    ),
+                    "-device".to_owned(),
+                    "virtio-blk-device,drive=runtimes".to_owned(),
+                ],
+            );
+        }
         if let Some(initrd) = &self.image.initrd {
             let at = args
                 .iter()
@@ -579,7 +602,47 @@ mod tests {
             },
             limits: Limits::default(),
             guest_params: vec![],
+            runtimes: None,
         }
+    }
+
+    #[test]
+    fn a_runtime_disk_is_attached_read_only_after_the_workspace() {
+        let mut launch = launch();
+        let dir = base();
+        let runtime = Runtime::create(&dir.0, "vm-disk", 1 << 20).unwrap();
+        let plain: Vec<String> = launch
+            .args(Accel::Kvm, &runtime)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.into_string().unwrap())
+            .collect();
+        assert!(!plain.iter().any(|a| a.contains("drive=runtimes")));
+
+        launch.runtimes = Some("/var/lib/hoot/sandbox-cache/blobs/sha256/ab".into());
+        let args: Vec<String> = launch
+            .args(Accel::Kvm, &runtime)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.into_string().unwrap())
+            .collect();
+        let at = args
+            .iter()
+            .position(|a| a == "virtio-blk-device,drive=workspace")
+            .unwrap();
+        assert_eq!(
+            args[at + 1..at + 5],
+            [
+                "-drive",
+                "id=runtimes,file=/var/lib/hoot/sandbox-cache/blobs/sha256/ab,format=raw,if=none,readonly=on",
+                "-device",
+                "virtio-blk-device,drive=runtimes",
+            ]
+        );
+        launch.runtimes = Some("/srv/a,readonly=off/x".into());
+        assert!(launch.args(Accel::Kvm, &runtime).is_err());
+        launch.runtimes = Some("relative.ext4".into());
+        assert!(launch.args(Accel::Kvm, &runtime).is_err());
     }
 
     fn base() -> tempfile_dir::Dir {

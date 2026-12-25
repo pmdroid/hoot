@@ -96,6 +96,7 @@ mmdebstrap \
 	--dpkgopt='path-exclude=/usr/share/info/*' \
 	--customize-hook="sync-in '$work/rootfs' /" \
 	--customize-hook="mkdir -p \"\$1/opt/hoot/playwright\"" \
+	--customize-hook="mkdir -p \"\$1/opt/hoot/runtimes\"" \
 	--customize-hook="sync-in '$work/playwright' /opt/hoot/playwright" \
 	--customize-hook="install -D -m 0755 '$mise_bin' \"\$1/usr/local/bin/mise\"" \
 	--customize-hook="echo '$image_id' > \"\$1/usr/lib/hoot/image-id\"" \

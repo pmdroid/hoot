@@ -73,6 +73,7 @@ fn setup() -> Option<Setup> {
                 workspace_bytes: WORKSPACE_BYTES,
             },
             guest_params: vec![],
+            runtimes: None,
         },
         base,
         // Software emulation boots several times slower.

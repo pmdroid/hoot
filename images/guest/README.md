@@ -22,9 +22,10 @@ by digest and never written to. Each VM gets its own empty workspace disk.
   downloads a browser. Browser behavior is qualified in the visual milestone,
   not here.
 - **Guest init** (`rootfs/usr/lib/hoot/init`): mounts fresh tmpfs for `/tmp`,
-  `/run` and the workload home, mounts the workspace disk, brings up loopback
-  only, names the virtio-serial ports and makes them root-only, then hands
-  PID 1 to `tini`.
+  `/run` and the workload home, mounts the workspace disk and, when the host
+  attaches one, the read-only `hoot-runtimes` disk at `/opt/hoot/runtimes`,
+  brings up loopback only, names the virtio-serial ports and makes them
+  root-only, then hands PID 1 to `tini`.
 - **Guest daemon:** `hoot-guestd` (PAS-4541) at `/usr/libexec/hoot/hoot-guestd`
   when the build is given one. Until then, a development fixture that
   announces the image on the `org.hoot.guestd.0` port and echoes lines.
