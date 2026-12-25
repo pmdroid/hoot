@@ -45,6 +45,7 @@ type Saved = {
   status: "saved" | "needs_authorization" | "authorized" | "verified";
   discovery?: "tools" | "empty" | "failed";
   icon?: McpStarter["icon"];
+  auth: string;
   /** Only a sign-in that is not one person's can be shared with channels. */
   shareable: boolean;
 };
@@ -102,6 +103,7 @@ function savedConnection(value: unknown): Saved {
         ? row.discovery
         : undefined,
     icon: trustedIcon(row.icon),
+    auth: (value as { auth?: { kind?: string } }).auth?.kind ?? "",
     shareable: ["headers", "none"].includes(
       (value as { auth?: { kind?: string } }).auth?.kind ?? "",
     ),
