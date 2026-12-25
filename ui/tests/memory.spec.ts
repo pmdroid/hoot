@@ -18,6 +18,7 @@ type Document = {
   markdown: string;
   revision: number;
   can_edit: boolean;
+  automatic?: boolean;
 };
 type Change = {
   revision: number;
@@ -380,4 +381,25 @@ test("Markdown renders inertly without loading embedded or linked destinations",
   await expect(document).toContainText("Safe text");
   await expect(document.locator("img, iframe, a, script")).toHaveCount(0);
   await expect(document.getByRole("button", { name: "Edit" })).toHaveCount(0);
+});
+
+test("automatic notes share the editable document and survive turning off learning", async ({
+  page,
+  api,
+}) => {
+  api.note.automatic = true;
+  api.note.markdown += "\n\n- U7 — The team uses a green label.";
+  api.changes[0].source = "automatic";
+  await page.route("**/api/channels/C1/automatic-memory", (route) => {
+    const req = route.request();
+    expect(req.headers()["x-csrf-token"]).toBe("test");
+    expect(req.method()).toBe("PUT");
+    api.note.automatic = req.postDataJSON().enabled;
+    return route.fulfill({ json: { enabled: api.note.automatic } });
+  });
+  await page.goto("/?memory");
+  await expect(page.getByText("Saved automatically by Hoot")).toBeVisible();
+  await page.getByRole("button", { name: "Turn off automatic memory" }).click();
+  await expect(page.getByText("Automatic memory is off.")).toBeVisible();
+  await expect(documentOf(page)).toContainText("The team uses a green label.");
 });

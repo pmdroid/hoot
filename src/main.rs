@@ -146,6 +146,7 @@ async fn serve(app: App, tls: Option<RustlsConfig>, schedule: bool) -> Result<()
     workers.spawn(hoot::paws_webhooks::run(app.clone(), drain.subscribe()).in_current_span());
     let mut summarizing = app.clone();
     summarizing.providers = std::sync::Arc::new(hoot::providers::new(app.http.clone()));
+    workers.spawn(worker::run_recall(summarizing.clone(), drain.subscribe()).in_current_span());
     workers.spawn(worker::run_summaries(summarizing, drain.subscribe()).in_current_span());
     for _ in 0..WORKERS {
         workers.spawn(worker::run(app.clone(), drain.subscribe()).in_current_span());

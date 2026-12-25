@@ -97,7 +97,7 @@ async fn plain_memory_dashboard_lists_empty_documents_without_leaking_channels(
     assert_eq!(status, StatusCode::OK, "{empty}");
     assert_eq!(
         empty,
-        json!({"channel":"C1","channel_name":"Engineering","markdown":"","revision":0,"can_edit":true})
+        json!({"channel":"C1","channel_name":"Engineering","markdown":"","revision":0,"can_edit":true,"automatic":true})
     );
     let (status, _) = request(
         &app,

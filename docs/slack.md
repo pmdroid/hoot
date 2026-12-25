@@ -80,7 +80,11 @@ Use a test app with the same region, proxy, database, worker count, model, chann
 
 ### Channel and private memory
 
-Hoot keeps three kinds of memory. A thread remembers its own conversation, and ordinary replies stay there without any save. Open **Memory** in the dashboard to read or edit the channel’s shared `MEMORY.md`. Hoot includes it as quoted context in the system prompt. Clearing the whole document also clears Hoot’s stored history of the channel’s threads.
+Hoot keeps three kinds of memory. A thread remembers its own conversation, and ordinary replies stay there without any save. Each thread has its own conversation. Everyone in the same channel shares one `MEMORY.md`. Hoot includes it as quoted notes in the system prompt for new questions. Notes cannot approve actions or grant permissions. Keep secrets and private details out of shared channels.
+
+With **Automatic memory** on, tell Hoot “We chose the green label for the spring release.” After Hoot replies, give it a minute of quiet to start updating the document. Even one exchange can be enough. Open **Memory** to check the entry, then ask in a new thread in the same channel “Which label did we choose for the spring release?”
+
+Use the dashboard to edit or delete notes immediately. **Recent changes** shows who saved each revision. Hoot can update its own entries when people correct earlier details. Manual edits are protected. Clearing the entire document also clears Hoot’s stored thread history for that channel. Slack messages remain in Slack.
 
 To enable private DM memory, enable the Messages tab and user messages in **App Home**, add `im:history`, subscribe to the bot event `message.im`, and reinstall the app. Try `show MEMORY.md`, `append to MEMORY.md: …`, or `replace MEMORY.md: …` in a one-to-one DM with Hoot. The document belongs to that verified user and exact DM. It is not shown in channel memory or the shared dashboard.
 
