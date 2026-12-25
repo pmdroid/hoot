@@ -84,6 +84,10 @@ Hoot keeps three kinds of memory. A thread remembers its own conversation, and o
 
 With **Automatic memory** on, tell Hoot “We chose the green label for the spring release.” After Hoot replies, give it a minute of quiet to start updating the document. Even one exchange can be enough. Open **Memory** to check the entry, then ask in a new thread in the same channel “Which label did we choose for the spring release?”
 
+Hoot can use `memory_search` to recall earlier discussions in this channel. It searches by keyword and meaning and returns up to five dated notes with links to their Slack threads. Current corrections in `MEMORY.md` take priority.
+
+Open **Memory → Browse history** to search the text of daily notes. Admins in the channel can delete individual notes and set retention from 1 to 3,650 days. The default is 365 days. Reducing retention immediately deletes older notes. Only an admin can clear the entire document when daily notes exist.
+
 Use the dashboard to edit or delete notes immediately. **Recent changes** shows who saved each revision. Hoot can update its own entries when people correct earlier details. Manual edits are protected. Clearing the entire document also clears Hoot’s stored thread history for that channel. Slack messages remain in Slack.
 
 To enable private DM memory, enable the Messages tab and user messages in **App Home**, add `im:history`, subscribe to the bot event `message.im`, and reinstall the app. Try `show MEMORY.md`, `append to MEMORY.md: …`, or `replace MEMORY.md: …` in a one-to-one DM with Hoot. The document belongs to that verified user and exact DM. It is not shown in channel memory or the shared dashboard.

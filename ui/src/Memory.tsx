@@ -2,6 +2,7 @@ import { useLocation, useNavigate } from "react-router";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError } from "./api";
 import { SelectRow } from "./controls";
+import { MemoryHistory } from "./MemoryHistory";
 import { Markdown } from "./Markdown";
 import type { Channel, Request } from "./types";
 
@@ -279,6 +280,12 @@ export function Memory({
             </div>
           )}
           {toggleError && <p role="alert">{toggleError}</p>}
+          <MemoryHistory
+            key={selected + ":" + doc.revision}
+            request={request}
+            channel={selected}
+            admin={!!admin}
+          />
           <Changes request={request} channel={selected} revision={doc.revision} />
         </>
       ) : (
@@ -439,7 +446,8 @@ function Document({
           )}
           {!draft.markdown.trim() && doc.markdown.trim() && (
             <p>
-              Saving an empty document also clears what Hoot remembers of this channel’s threads.
+              Clearing this document also erases daily notes and stored thread history for everyone
+              in the channel. Only an admin can clear saved daily notes.
             </p>
           )}
           <div className="actions">
