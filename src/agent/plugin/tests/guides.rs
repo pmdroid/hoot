@@ -361,6 +361,67 @@ async fn hidden_or_guessed_operations_never_execute() {
     }
 }
 
+const DISCOVERY_GUIDES: [(&str, &str); 4] = [
+    ("README.md", include_str!("../../../../README.md")),
+    (
+        "docs/installation.md",
+        include_str!("../../../../docs/installation.md"),
+    ),
+    ("docs/slack.md", include_str!("../../../../docs/slack.md")),
+    (
+        "tools.md",
+        include_str!("../../../providers/openrouter/prompts/tools.md"),
+    ),
+];
+
+fn names(text: &str, name: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(name)
+        .any(|(at, _)| !text[..at].ends_with(word) && !text[at + name.len()..].starts_with(word))
+}
+
+#[test]
+fn discovery_guides_name_live_tools_and_no_retired_ones() {
+    let parity: Value = serde_json::from_str(include_str!(
+        "../../../../packages/sdk/fixtures/tool-parity.json"
+    ))
+    .unwrap();
+    let mut retired = parity["removed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|name| name.contains("connection"))
+        .collect::<Vec<_>>();
+    assert!(retired.contains(&"hoot_manage_connection"));
+    let accepted = ["find_tools"];
+    for alias in accepted.into_iter().chain(["hoot_find_mcp_tools"]) {
+        assert_eq!(
+            crate::agent::tool_alias(alias),
+            Some(TOOL_SEARCH),
+            "{alias}"
+        );
+    }
+    retired.push("hoot_find_mcp_tools");
+    for (path, text) in DISCOVERY_GUIDES {
+        assert!(names(text, TOOL_SEARCH), "{path} must name {TOOL_SEARCH}");
+        for name in &retired {
+            assert!(!names(text, name), "{path} recommends retired {name}");
+        }
+    }
+    for (path, text) in &DISCOVERY_GUIDES[1..3] {
+        for alias in accepted {
+            assert!(names(text, alias), "{path} must name the alias {alias}");
+        }
+        assert!(text.contains("**Connections**"), "{path}");
+    }
+    assert!(names(
+        "use `hoot_manage_connection`",
+        "hoot_manage_connection"
+    ));
+    assert!(!names("hoot_manage_connections", "hoot_manage_connection"));
+}
+
 #[tokio::test]
 async fn an_allow_list_cannot_activate_an_undiscovered_operation() {
     use rig_agent::agent::RequestPatch;
