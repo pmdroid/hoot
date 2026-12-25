@@ -617,6 +617,7 @@ mod tests {
         assert!(line.contains("-machine microvm,accel=kvm,pit=off,pic=off,isa-serial=off"));
         assert!(!line.contains("tcg"));
         assert!(line.contains("-cpu host"));
+        assert!(line.contains("-bios qboot.rom"));
         assert!(line.contains("-nic none"));
         assert!(line.contains("-nodefaults"));
         assert!(line.contains("-no-user-config"));
