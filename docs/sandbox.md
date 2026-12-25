@@ -249,6 +249,63 @@ QEMU and qemu-img versions, the private runtime base in
 controllers. Each failing check names its reason. Sandbox tools stay off
 until none is unavailable, and the section never fails `hoot check`.
 
+## Qualifying a host
+
+Before any channel gets the sandbox, qualify the host it runs on, as the
+service account and with the service's own permissions.
+
+1. **Host checks.** `hoot check` shows `Sandbox: ready`, with every check
+   ready: the pinned image, `/dev/kvm`, QEMU and qemu-img, the private
+   runtime base, seccomp with Landlock ABI 4 or newer, and the `cpu`,
+   `memory` and `pids` controllers delegated to the service.
+2. **Smoke test.** `make test-kvm` passes, including its last boot under the
+   QEMU confinement.
+3. **Scratch workflow.** `make test-sandbox-qualify` passes. It boots the real
+   image under KVM and runs the scratch scenario in `src/sandbox/qualify.rs`:
+   - an empty workspace,
+   - inline CSV data totalled by Python and checked by Node.js,
+   - a failing test, an edit, and the identical command passing under a new
+     operation ID,
+   - the first operation ID replaying its own failing result,
+   - the result file read back,
+   - outside traffic failing,
+   - a running command cancelled,
+   - teardown with no runtime directory or cgroup left.
+
+   Then it runs `HOOT_SANDBOX_QUALIFY_VMS` guests side by side (default 4),
+   checks that none sees another's files and that one more is refused, and
+   tears them all down. Its report gives boot latency, cancellation time and
+   orphan counts. Set `HOOT_SANDBOX_QUALIFY_VMS` to the `HOOT_SANDBOX_MAX_VMS`
+   you plan to use.
+4. **Sizing.** Hoot runs 16 workers per process, and each sandbox job holds
+   one guest. Set `HOOT_SANDBOX_MAX_VMS` from what the host can spare: each
+   guest takes its memory plus 256 MiB for QEMU, its workspace disk and
+   512 MiB of runtime files. Jobs beyond that count are refused, not queued,
+   until a guest stops.
+5. **Opt-in.** A Hoot admin turns the sandbox on per channel under Channels,
+   Tools & access. Every change is audited with its sandbox revision; turning
+   it off stops open guests and suppresses pending results.
+6. **Audit.** Sandbox decisions are audited as `Sandbox.Open`,
+   `Sandbox.Exec`, `Sandbox.Edit`, `Sandbox.Poll` and `Sandbox.Deliver`, with
+   the mode and revision, and never the command, source, output or
+   credentials.
+7. **Rollback.** Turn the sandbox off for every channel, or unset
+   `HOOT_SANDBOX_IMAGE` and restart Hoot. Either way no guest is admitted and
+   `hoot check` says why. Stopping the service kills every guest, because each
+   QEMU is in the service's cgroup tree, and removes the private runtime
+   directory. Ordinary reads and text answers keep working without KVM.
+
+Keep each step's output with the host's qualification record. Steps 1 to 3
+must pass on every host before a channel there is turned on.
+
+The suite also runs in every `cargo test`, against the fake QEMU from the
+manager's tests. There the commands run on the test host inside the same
+Landlock confinement a QEMU gets, and a shell command stands in for the edit,
+because the fake has no guest image. The queue, the lease and Slack delivery
+join this suite with the lease binding (PAS-4543) and the scratch workspace
+(PAS-4559).
+
+
 ## Repository seeding (not enabled)
 
 A repository sandbox starts from one named repository at one pinned commit,
@@ -281,3 +338,53 @@ guest receives only a normalized tar of paths, modes and contents, so no
 token, provider URL or Hoot secret can reach it. A guest-written disk is
 never mounted on the host. Unpacking the tar in the guest and creating its
 Git baseline come with the workspace and supervision changes.
+
+## Verifying repository changes (not enabled)
+
+`src/sandbox/verify.rs` holds the host side of checking what a repository
+sandbox changed and keeping the result until it is delivered. Nothing turns
+it on yet: the sandbox policy still refuses repository sandboxes, collecting
+the final workspace from the guest is a later change, and nothing here is
+reachable from Slack.
+
+The host treats the guest's final workspace listing as untrusted and
+compares it with the trusted manifest from the seed itself, so the model
+never needs to ask for a diff. It finds added, modified, removed and renamed
+paths (a rename is a removed and an added path with the same non-empty
+content), executable-bit changes, files turned into links and back, link
+target changes and binary content. Untracked paths below a top-level
+`target/`, `node_modules/`, `dist/`, `build/` or `.pytest_cache/`
+directory, or below a `__pycache__/` directory anywhere, are generated
+output and left out. A path the manifest tracks is never left out, so an
+edit to a tracked ignored file such as `build/keep.log` counts. Content the
+host cannot represent, such as an invalid path, a `.git` path, a link that
+leaves the tree, a path below a link or file, a device or socket, or a file
+over 16 MiB, is listed as unsupported and makes the result unverifiable.
+
+The patch is a JSON format the host defines, not a diff from the guest. It
+names the base commit and manifest digest from the seed binding and has one
+operation per path with the full new content (base64 for binary files), the
+new mode, and the old mode and SHA-256 as preconditions. Like files posted
+with an answer, it may change at most 5 paths with at most 200,000 bytes of
+new content in all. A larger patch is refused whole with `patch_too_large`.
+
+Verification downloads the pinned commit a second time through the same
+provider checks and reads it as the seed does. That tree must match the
+trusted manifest exactly, and the patch's base must be the binding's; a
+base the guest claims counts for nothing. The host applies the patch to
+that clean tree in memory, refuses it if any precondition fails, and
+requires the result to equal the intended final tree. It records the
+result's manifest digest and the SHA-256 of the patch.
+
+The sealed result stays on the host. It holds the job, requester, team,
+channel and thread, base commit, changed paths, patch and its digest, and
+the commands the host saw run. Each command is bound to the tree it ran on,
+so a check that passed before a later edit is reported as
+`unverified_on_final_tree`. Failed and skipped checks and missing offline
+dependencies are reported apart from patch verification. Delivery refuses
+a result that has expired, has a newer result for the same job or thread,
+or is asked for by another person or in another thread. It rechecks
+authorization live, verifies the patch again from the sealed data and a
+fresh download, since the editing VM is gone by then, and discards the
+result without showing anything if access was revoked. A scratch sandbox
+has no repository and never reaches a provider for any of this.

@@ -157,7 +157,7 @@ pub fn valid_path(path: &str) -> bool {
 
 /// Resolves a relative link target against the link's directory without
 /// leaving the tree. `None` for an absolute target or one that climbs out.
-fn resolve_link(path: &str, target: &str) -> Option<String> {
+pub(crate) fn resolve_link(path: &str, target: &str) -> Option<String> {
     if target.is_empty()
         || target.len() > PATH_BYTES
         || target.starts_with('/')
