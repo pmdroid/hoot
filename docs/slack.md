@@ -302,6 +302,7 @@ For admins this means that removal is not instant for work already under way. If
 - Only a request that had already passed the check is affected. Hoot asks Slack again when it picks the request up for delivery, and for every later request from that person.
 - The window is at most 30 seconds and is not shared between requests or people.
 - It covers Slack membership only. Pausing the channel or Hoot, revoking or changing a source approval, changing a connection and disconnecting a source all take effect on the next read.
+- Sandbox permission checks are not cached. Each sandbox action and each delivery of a sandbox result reads the channel's current sandbox setting, so pausing the channel or Hoot, turning the sandbox off, or turning it off and on again applies to the next check, even after the sandbox's VM has stopped. Only the Slack membership answer above can be up to 30 seconds old.
 
 To stop a request in progress without waiting for the window, choose **Pause this channel** before you remove the person. The request's next read is then refused.
 
