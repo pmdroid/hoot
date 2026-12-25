@@ -162,19 +162,64 @@ sudo systemd-run --pty --uid=hoot --gid=hoot -p SupplementaryGroups=kvm \
   /path/to/hoot-test-binary --exact --nocapture sandbox::smoke::microvm_boots_offline_and_tears_down
 ```
 
-Build the test binary with `cargo test --locked --all-features --lib --no-run`
+Build the test binary with `cargo test --locked --all-features -p hoot --lib --no-run`
 and set `HOOT_SANDBOX_SMOKE=1` with another `--setenv`. In the report, the
 cgroup line should list `cpu memory io pids`, the account should be `hoot`'s
 uid and the runtime base should be `/run/hoot-sandbox`.
 
-### Credentials
+### Credentials and isolation
 
 QEMU starts with an empty environment, closed standard streams and only its
 own runtime files, so it inherits none of Hoot's credentials, which reach
-Hoot through its environment or `LoadCredential=`. It still runs as the same
-account as Hoot. Separate execution identities or equivalent confinement,
-per-guest cgroups and storage quotas are the next step (PAS-4542), and the
-sandbox stays off until they exist.
+Hoot through its environment or `LoadCredential=`. Every QEMU runs as the
+service account, so Landlock keeps it apart from Hoot and from other guests,
+as the next section describes.
+
+## Supervision and limits
+
+`src/sandbox/manager.rs` runs each guest. Before it spawns anything it
+reserves the guest's share of the host, and it refuses with a reason when the
+host is full:
+
+| Variable | Default | What it sets |
+| --- | --- | --- |
+| `HOOT_SANDBOX_VCPUS` | 2 | vCPUs per guest. |
+| `HOOT_SANDBOX_MEMORY_MIB` | 2048 | Guest memory. QEMU gets 256 MiB on top. |
+| `HOOT_SANDBOX_WORKSPACE_GIB` | 8 | The empty workspace disk each guest gets. |
+| `HOOT_SANDBOX_MAX_VMS` | 2 | Guests at once on this host. |
+| `HOOT_SANDBOX_MEMORY_BUDGET_MIB` | enough for `MAX_VMS` guests | The total memory all guests and their QEMUs may hold. |
+| `HOOT_SANDBOX_STORAGE_BUDGET_GIB` | enough for `MAX_VMS` guests | The total disk all workspaces and runtime files may hold, 512 MiB of runtime files per guest included. |
+
+A reservation also needs that much free space on the runtime file system.
+The guest image is shared and read-only, so it takes no per-guest space.
+Size these from what the host can spare after Hoot, PostgreSQL and the
+operating system.
+
+Each guest's QEMU then:
+
+- **joins its own cgroup** before it executes. Hoot moves itself into a
+  `hoot` leaf of its delegated service cgroup and makes a `sandbox` sibling
+  with one `vm-<id>` group per guest. A group caps CPU at the guest's vCPUs,
+  memory at guest memory plus QEMU's 256 MiB with no swap, and tasks at 256.
+  A missing `cpu`, `memory` or `pids` controller stops the launch.
+- **is confined with Landlock** (ABI 4 or newer). It may read and execute the
+  system directories, read its own guest image, use `/dev/kvm` and a few
+  pseudo-devices, and write only inside its own runtime directory. It cannot
+  read Hoot's configuration or credentials, another guest's disk or sockets,
+  or anything under `/etc` beyond the dynamic loader's cache. It can make no
+  TCP connection and reach no abstract unix socket, and it cannot signal a
+  process outside itself. A kernel without Landlock ABI 4 cannot run
+  sandboxes, and `hoot check` says so.
+- **inherits no descriptors** beyond its standard streams, gets
+  `no_new_privs`, dumps no core and keeps QEMU's own seccomp filter.
+- **has 30 seconds** from its start to the guest daemon's handshake. A guest
+  that does not answer is stopped. A QEMU that exits early is reported with
+  its own error output.
+- **is stopped with QMP `quit`**, then killed after 5 seconds. A disposable
+  guest keeps nothing, so it gets no graceful shutdown.
+
+Stopping a guest, or any failed boot, deletes only that guest's runtime
+directory and cgroup and releases its reservation.
 
 ## Guest image and host readiness
 
