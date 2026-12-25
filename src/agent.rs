@@ -4,7 +4,9 @@ mod apps;
 pub(crate) mod exchange;
 pub(crate) mod extra;
 mod gap;
+pub(crate) mod implementer;
 pub(crate) mod pause;
+mod sandbox;
 pub(crate) use gap::Gap;
 pub(crate) use plugin::LOAD_IMPORTED_SKILL;
 pub(crate) mod plugin;
@@ -192,7 +194,10 @@ pub(crate) fn valid_arguments(name: &str, raw: &str) -> bool {
     // Serde also accepts positional arrays for structs, but tools require objects.
     // Migrated providers are checked by their declarations.
     raw.trim_start().starts_with('{')
-        && (plugin::stored_valid(name, raw) || extra::parse(name, raw).is_some())
+        && (sandbox::valid(name, raw)
+            || implementer::valid(name, raw)
+            || plugin::stored_valid(name, raw)
+            || extra::parse(name, raw).is_some())
 }
 
 /// A fixed sub-class for arguments the host refused, for logs and
@@ -542,6 +547,7 @@ where
         None => None,
     };
     let owner = scope.clone();
+    let sandboxed = scope.clone();
     let acted = scope
         .as_ref()
         .map(|scope| scope.1.acted.clone())
@@ -585,6 +591,12 @@ where
             } else {
                 None
             };
+            if let Some(offered) = sandbox::offered(&scope.0, &scope.1, interactive).await {
+                builder = sandbox::register(builder, scope.clone(), offered, budget.cutoff());
+            }
+            if let Some(offered) = implementer::offered(&scope.0, &scope.1, interactive).await {
+                builder = implementer::register(builder, scope.clone(), offered);
+            }
             let ctx = extra::Context {
                 scope,
                 repository_connections,
@@ -656,6 +668,7 @@ where
         budget: budget.clone(),
         acted,
     })
+    .add_hook(sandbox::Completions(sandboxed))
     .max_turns(if tools { input.limits.attempts } else { 1 })
     .tool_concurrency(1)
     .max_invalid_tool_call_retries(0)

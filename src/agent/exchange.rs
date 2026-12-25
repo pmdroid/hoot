@@ -26,6 +26,8 @@ pub(super) fn kept(name: &str) -> bool {
     name == crate::files::TOOL
         || !(extra::host_owned(name)
             || extra::retired(name)
+            || super::sandbox::owned(name)
+            || super::implementer::owned(name)
             || name == super::LOAD_SKILL
             || name == plugin::LOAD_IMPORTED_SKILL
             || name == plugin::TOOL_SEARCH

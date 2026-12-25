@@ -52,10 +52,11 @@ fn reason(live: &Live, request: &Request<'_>) -> &'static str {
     d.reason
 }
 
-const ACTIONS: [Action; 5] = [
+const ACTIONS: [Action; 6] = [
     Action::Open,
     Action::Exec,
     Action::Edit,
+    Action::Read,
     Action::Poll,
     Action::Deliver,
 ];
@@ -71,7 +72,13 @@ fn scratch_is_allowed_on_every_action_with_a_live_lease_and_policy() {
         ..live()
     };
     assert_eq!(reason(&send, &request(Action::Deliver)), "scratch");
-    for action in [Action::Open, Action::Exec, Action::Edit, Action::Poll] {
+    for action in [
+        Action::Open,
+        Action::Exec,
+        Action::Edit,
+        Action::Read,
+        Action::Poll,
+    ] {
         assert_eq!(reason(&send, &request(action)), "lease", "{action:?}");
     }
 }
@@ -230,7 +237,13 @@ fn actions_and_delivery_need_a_recorded_open() {
         ..live()
     };
     assert_eq!(reason(&unopened, &request(Action::Open)), "scratch");
-    for action in [Action::Exec, Action::Edit, Action::Poll, Action::Deliver] {
+    for action in [
+        Action::Exec,
+        Action::Edit,
+        Action::Read,
+        Action::Poll,
+        Action::Deliver,
+    ] {
         assert_eq!(reason(&unopened, &request(action)), "not_open");
     }
 }
@@ -273,4 +286,36 @@ async fn unavailable_policy_storage_denies() {
         open(&app, &bot, Mode::Scratch, 1).await,
         Decision::deny("audience")
     );
+}
+
+#[test]
+fn an_implementer_job_opens_only_under_the_revision_it_was_admitted_with() {
+    let open = request(Action::Open);
+    let allowed = decide_for(Lessee::Implementer, "T1", 1, &live(), &open);
+    assert!(allowed.allowed, "{allowed:?}");
+    // The job was admitted under revision 2; the live sandbox and the offer
+    // say 3. A chat run would record 3; the job's own row still says 2.
+    let admitted_earlier = Live {
+        opened_sandbox: Some(2),
+        ..live()
+    };
+    assert_eq!(
+        decide_for(Lessee::Implementer, "T1", 1, &admitted_earlier, &open).reason,
+        "stale_sandbox"
+    );
+    assert_eq!(
+        decide_for(Lessee::Run, "T1", 1, &admitted_earlier, &open).reason,
+        "scratch"
+    );
+    // A repository stays denied for both.
+    let repository = Request {
+        mode: Mode::Repository,
+        ..request(Action::Open)
+    };
+    for lessee in [Lessee::Run, Lessee::Implementer] {
+        assert_eq!(
+            decide_for(lessee, "T1", 1, &live(), &repository).reason,
+            "repository_unavailable"
+        );
+    }
 }
