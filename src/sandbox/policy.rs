@@ -58,6 +58,8 @@ pub enum Action {
     Exec,
     /// Write a file in the run's sandbox.
     Edit,
+    /// Read, list or search files in the run's sandbox.
+    Read,
     /// Read the output of a command that yielded.
     Poll,
     /// Post the run's sandbox result, reply, files and visuals together.
@@ -70,6 +72,7 @@ impl Action {
             Self::Open => "Sandbox.Open",
             Self::Exec => "Sandbox.Exec",
             Self::Edit => "Sandbox.Edit",
+            Self::Read => "Sandbox.Read",
             Self::Poll => "Sandbox.Poll",
             Self::Deliver => "Sandbox.Deliver",
         }

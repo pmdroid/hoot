@@ -6,6 +6,8 @@
 //! turn yet: the guest daemon, supervision and the tools come in later
 //! changes.
 //!
+//! - [`files`] reads, lists, searches and edits workspace files, for `read`,
+//!   `glob`, `workspace_grep`, `edit`, `write` and `patch`.
 //! - [`ops`] runs commands and applies file edits in an open sandbox, for
 //!   `sandbox_exec` and `sandbox_edit`.
 //! - [`policy`] decides who may open and use a sandbox and deliver its result.
@@ -16,6 +18,7 @@
 //!   ready.
 //!
 //! See docs/sandbox.md for the KVM smoke test and the supported deployment.
+pub mod files;
 pub mod ops;
 pub mod policy;
 pub mod qemu;
