@@ -15,7 +15,7 @@ pub(super) struct Ledger {
     #[serde(default)]
     refreshable: HashSet<String>,
     #[serde(default)]
-    web_search: bool,
+    discovery: usize,
     effects: HashSet<Effect>,
     unclassified_local_effect: bool,
     repairs: usize,
@@ -34,9 +34,9 @@ pub(super) enum Decision {
 }
 
 impl Ledger {
-    /// Dispatched calls, and whether a dispatched read is named a search.
-    pub(super) fn dispatched(&self) -> (usize, bool) {
-        (self.provider_reads + self.local_calls, self.web_search)
+    /// Dispatched calls that ran an operation. Discovery only lists tools.
+    pub(super) fn dispatched(&self) -> usize {
+        (self.provider_reads + self.local_calls).saturating_sub(self.discovery)
     }
 
     pub(super) fn after_wait(&mut self) {
@@ -81,6 +81,7 @@ impl Ledger {
         let mut bounded = self.bounded.clone();
         let mut provider_reads = self.provider_reads;
         let mut local_calls = self.local_calls;
+        let mut discovery = self.discovery;
         let mut unclassified_local_effect = self.unclassified_local_effect;
         let mut reads = HashSet::new();
         let mut refreshable = HashSet::new();
@@ -185,6 +186,7 @@ impl Ledger {
                 provider_reads += 1;
             } else {
                 local_calls += 1;
+                discovery += usize::from(effect == Effect::Discovery);
             }
             fresh.push(call.clone());
         }
@@ -219,11 +221,8 @@ impl Ledger {
         self.bounded = bounded;
         self.provider_reads = provider_reads;
         self.local_calls = local_calls;
+        self.discovery = discovery;
         self.unclassified_local_effect = unclassified_local_effect;
-        self.web_search |= refreshable.iter().any(|name| {
-            let name = name.to_ascii_lowercase();
-            name.contains("web_search") || name.contains("search_web") || name.contains("websearch")
-        });
         self.refreshable.extend(refreshable);
         self.reads.extend(reads);
         self.effects.extend(effects);
@@ -285,7 +284,7 @@ mod tests {
         assert!(answers[0].contains("batch_skipped"));
         assert!(answers[1].contains("invalid_arguments"));
         assert!(ledger.refusal("a").is_none());
-        assert_eq!(ledger.dispatched().0, 0);
+        assert_eq!(ledger.dispatched(), 0);
     }
 
     #[test]
@@ -366,7 +365,7 @@ mod tests {
                 assert_eq!(batch[0]["function"]["name"], offered[0]);
             }
         }
-        assert_eq!(ledger.dispatched(), (3, false));
+        assert_eq!(ledger.dispatched(), 3);
     }
 
     #[test]
@@ -398,5 +397,43 @@ mod tests {
             (ledger.calls, ledger.local_calls, ledger.provider_reads),
             (6, 2, 0)
         );
+    }
+
+    #[test]
+    fn discovery_is_accounted_but_is_not_an_operation() {
+        let mut ledger = Ledger::default();
+        let check = |name: &str, _: &str| {
+            Some(match name {
+                "tool_search" => Effect::Discovery,
+                "web_search_demo" => Effect::Local,
+                _ => Effect::Read,
+            })
+        };
+        let offered = ["tool_search", "web_search_exa", "web_search_demo"];
+        let limits = crate::limits::Policy::default().run();
+        let call = |id: &str, name: &str| json!({"id":id,"type":"function","function":{"name":name,"arguments":"{}"}});
+        let mut batch = vec![call("a", "tool_search"), call("b", "tool_search")];
+        assert!(matches!(
+            ledger.prepare(&mut batch, &offered, &check, limits),
+            Ok(Decision::Dispatch)
+        ));
+        assert_eq!(
+            (ledger.calls, ledger.local_calls, ledger.dispatched()),
+            (2, 2, 0)
+        );
+        for (id, name) in [("c", "web_search_exa"), ("d", "web_search_demo")] {
+            let mut batch = vec![call(id, name)];
+            assert!(matches!(
+                ledger.prepare(&mut batch, &offered, &check, limits),
+                Ok(Decision::Dispatch)
+            ));
+        }
+        assert_eq!((ledger.provider_reads, ledger.local_calls), (1, 3));
+        assert_eq!(ledger.dispatched(), 2);
+        let mut stored = serde_json::to_value(&ledger).unwrap();
+        stored["web_search"] = json!(true);
+        stored.as_object_mut().unwrap().remove("discovery");
+        let restored: Ledger = serde_json::from_value(stored).unwrap();
+        assert_eq!(restored.dispatched(), 4);
     }
 }

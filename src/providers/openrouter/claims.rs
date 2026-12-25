@@ -1,14 +1,6 @@
 //! A final answer must not deny tool use the host ledger recorded.
-//! Matching is narrow: only general claims that no tool or search ran.
-
-/// What the host knows ran in this run, never model text.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Ran {
-    /// Dispatched calls or host-supplied evidence.
-    pub(crate) tools: bool,
-    /// A dispatched read whose registered name is a search.
-    pub(crate) search: bool,
-}
+//! Matching is narrow: only general claims that no tool ran. The host cannot
+//! tell which tool reached the web, so a sentence about web access stands.
 
 pub(crate) const REPLACED: &str = "I used tools for this request.";
 pub(crate) const EMPTY: &str = "I used tools but couldn't summarize the results.";
@@ -17,16 +9,15 @@ type Pattern = &'static [&'static [&'static str]];
 
 const BE: &[&str] = &["is", "are", "was", "were", ""];
 const VERBS: &[&str] = &["have", "use", "call", "run", "access"];
-const QUALIFIER: &[&str] = &["web", "internet", "online", "live", ""];
-const SEARCH: &[&str] = &["search", "searches", "lookup", "lookups"];
-const DONE: &[&str] = &[
-    "run",
-    "ran",
-    "performed",
-    "done",
-    "executed",
-    "conducted",
-    "made",
+const WEB: &[&str] = &[
+    "web",
+    "internet",
+    "online",
+    "browse",
+    "browsing",
+    "search",
+    "searches",
+    "searching",
 ];
 
 // "" marks an optional slot.
@@ -71,60 +62,6 @@ const TOOLS: &[Pattern] = &[
     &[&["without"], &["any", ""], &["tool"], &["access", "calls"]],
 ];
 
-const SEARCHES: &[Pattern] = &[
-    &[
-        &["no"],
-        QUALIFIER,
-        SEARCH,
-        &["was", "were", "has", "have", "had", ""],
-        &["been", ""],
-        DONE,
-    ],
-    &[
-        &["did", "have", "has", "had"],
-        &["not"],
-        &[
-            "run",
-            "perform",
-            "performed",
-            "do",
-            "done",
-            "conduct",
-            "conducted",
-            "execute",
-            "executed",
-            "make",
-            "made",
-        ],
-        &["a", "any", ""],
-        QUALIFIER,
-        SEARCH,
-    ],
-    &[
-        &["never"],
-        &["ran", "performed", "did", "conducted", "executed", "made"],
-        &["a", "any", ""],
-        QUALIFIER,
-        SEARCH,
-    ],
-    &[
-        &["not"],
-        &["have"],
-        &["access", ""],
-        &["to", ""],
-        &["a", "any", ""],
-        QUALIFIER,
-        &["search"],
-    ],
-    &[
-        &["can"],
-        &["not"],
-        &["browse", "search"],
-        &["the"],
-        &["web", "internet"],
-    ],
-];
-
 fn words(sentence: &str) -> Vec<String> {
     let lower = sentence
         .to_lowercase()
@@ -154,12 +91,10 @@ fn at(words: &[String], slots: &[&[&str]]) -> bool {
         || (slot.contains(&"") && at(words, rest))
 }
 
-fn claims(sentence: &str, ran: Ran) -> bool {
+fn claims(sentence: &str) -> bool {
     let words = words(sentence);
-    let any = |patterns: &[Pattern]| {
-        (0..words.len()).any(|i| patterns.iter().any(|p| at(&words[i..], p)))
-    };
-    (ran.tools && any(TOOLS)) || (ran.search && any(SEARCHES))
+    !words.iter().any(|word| WEB.contains(&word.as_str()))
+        && (0..words.len()).any(|i| TOOLS.iter().any(|p| at(&words[i..], p)))
 }
 
 // A sentence ends at terminal punctuation and keeps its trailing space.
@@ -189,8 +124,8 @@ fn sentences(line: &str) -> Vec<&str> {
 
 /// Replace a denial of recorded tool use with a host-owned sentence.
 /// Quotes and code blocks are left as written. None when nothing matched.
-pub(crate) fn correct(text: &str, ran: Ran) -> Option<String> {
-    if !ran.tools && !ran.search {
+pub(crate) fn correct(text: &str, ran: bool) -> Option<String> {
+    if !ran {
         return None;
     }
     let mut fenced = false;
@@ -208,7 +143,7 @@ pub(crate) fn correct(text: &str, ran: Ran) -> Option<String> {
         let mut kept = String::new();
         let mut dropped = false;
         for sentence in sentences(line) {
-            if claims(sentence, ran) {
+            if claims(sentence) {
                 dropped = true;
                 if !replaced {
                     replaced = true;
@@ -240,33 +175,18 @@ pub(crate) fn correct(text: &str, ran: Ran) -> Option<String> {
 mod tests {
     use super::*;
 
-    const ALL: Ran = Ran {
-        tools: true,
-        search: true,
-    };
-
     #[test]
     fn denials_after_recorded_calls_are_replaced() {
-        for (claim, ran) in [
-            ("No tools are available this turn.", ALL),
-            ("I don’t have access to any tools.", ALL),
-            ("I did not use any tools.", ALL),
-            ("No tool calls were made.", ALL),
-            (
-                "This is based on general knowledge without using tools.",
-                ALL,
-            ),
-            ("No search was run.", ALL),
-            ("No web search has been performed.", ALL),
-            ("I didn't run a web search.", ALL),
-            ("I haven't performed any searches.", ALL),
-            ("I don't have a search tool.", ALL),
-            ("I can't browse the web.", ALL),
-            ("I cannot search the internet!", ALL),
+        for claim in [
+            "No tools are available this turn.",
+            "I don’t have access to any tools.",
+            "I did not use any tools.",
+            "No tool calls were made.",
+            "This is based on general knowledge without using tools.",
         ] {
             let text = format!("Exa lists two releases. {claim} Version 2 is newest.");
             assert_eq!(
-                correct(&text, ran).as_deref(),
+                correct(&text, true).as_deref(),
                 Some("Exa lists two releases. I used tools for this request. Version 2 is newest."),
                 "{claim}"
             );
@@ -275,13 +195,13 @@ mod tests {
 
     #[test]
     fn only_the_first_denial_becomes_the_host_sentence() {
-        let text = "No search ran.\nResult: v2.\nI do not have any tools.";
+        let text = "No tool calls were made.\nResult: v2.\nI do not have any tools.";
         assert_eq!(
-            correct(text, ALL).as_deref(),
+            correct(text, true).as_deref(),
             Some("I used tools for this request.\nResult: v2.")
         );
         assert_eq!(
-            correct("No tools are available, so I can't answer.", ALL).as_deref(),
+            correct("No tools are available, so I can't answer.", true).as_deref(),
             Some(EMPTY)
         );
     }
@@ -293,38 +213,31 @@ mod tests {
             "No search results matched that filter.",
             "I couldn't run the search because the provider was unavailable.",
             "I was unable to perform a web search: the read failed.",
+            "No search was run.",
+            "I didn't run a web search.",
+            "I don't have a search tool.",
+            "I can't browse the web.",
+            "No tools are available for web search.",
+            "I don't have access to any tools that reach the internet.",
             "I don't have a Jira tool in this channel.",
             "The Jira tools were not available.",
             "No tool calls remain in the budget.",
             "Ask an admin to enable the tool.",
             "Search found 3 hits. Not available: pricing.",
             "> No tools are available this turn.",
-            "```\nno search was run\n```",
+            "```\nno tools were used\n```",
         ] {
-            assert_eq!(correct(text, ALL), None, "{text}");
+            assert_eq!(correct(text, true), None, "{text}");
         }
     }
 
     #[test]
-    fn claims_need_matching_host_activity() {
-        let text = "No search was run. No tools are available.";
-        assert_eq!(correct(text, Ran::default()), None);
-        let local = Ran {
-            tools: true,
-            search: false,
-        };
-        // A plan update ran, but no search: only the tool denial is wrong.
+    fn claims_need_recorded_host_activity() {
+        let text = "No tools are available. Version 2 is newest.";
+        assert_eq!(correct(text, false), None);
         assert_eq!(
-            correct(text, local).as_deref(),
-            Some("No search was run. I used tools for this request.")
-        );
-        let search = Ran {
-            tools: false,
-            search: true,
-        };
-        assert_eq!(
-            correct(text, search).as_deref(),
-            Some("I used tools for this request. No tools are available.")
+            correct(text, true).as_deref(),
+            Some("I used tools for this request. Version 2 is newest.")
         );
     }
 }
