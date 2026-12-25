@@ -884,7 +884,7 @@ async fn an_imported_guide_cannot_save_channel_memory() {
         history: None,
         explicit: None,
     };
-    let answer = crate::agent::execute(
+    let result = crate::agent::execute(
         input,
         Some(host),
         Some((live, Arc::new(offer))),
@@ -907,9 +907,8 @@ async fn an_imported_guide_cannot_save_channel_memory() {
         },
         |_| async { Err(Failure::Model) },
     )
-    .await
-    .unwrap();
-    assert!(!answer.notes.memory_saved);
+    .await;
+    assert_eq!(result.err(), Some(Failure::Revoked));
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     assert!(requests[1].to_string().contains("untrusted_source"));
