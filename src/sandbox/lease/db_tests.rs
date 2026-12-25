@@ -726,7 +726,7 @@ async fn delivery_is_rechecked_from_its_own_lease_after_teardown(db: sqlx::PgPoo
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn qemu_guests_follow_the_lease_and_a_restart_reaps_them(db: sqlx::PgPool) -> Result<()> {
-    use crate::sandbox::manager::tests::{empty, fixture, manager};
+    use crate::sandbox::testing::{empty, fixture, manager};
     let Some(fixture) = fixture("ok") else {
         return Ok(());
     };
