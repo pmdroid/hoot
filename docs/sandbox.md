@@ -119,7 +119,10 @@ It is never evidence of KVM behavior, isolation or timing.
 | Host | Accelerator | Result |
 | --- | --- | --- |
 | CI-style cloud container, Linux 6.18, QEMU 8.2.2, unprivileged account | TCG plumbing check only | Boot to readiness in about 5 s, QEMU peak memory about 275 MiB for a 512 MiB guest. All guest checks and all three teardowns passed, with nothing left behind. |
-| Linux x86-64 KVM host | KVM | **Not run yet.** Run the procedure above and record the report here before choosing production flags. |
+| Linux x86-64 KVM host, Ubuntu kernel 7.0.0-38, QEMU 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.4), qboot sha256 `ec530cd7…9260960`, guest kernel 7.0.0-48 | KVM | Passed on 2026-12-25 with the `systemd-run` permissions below, as the operator's own account (uid 1000), not a dedicated `hoot` account. Boot to readiness in 820 ms, QEMU peak memory 208 MiB for a 512 MiB guest. All guest checks passed. Graceful shutdown 1.0 s, QMP quit 2.0 s, frozen QEMU killed after 6.0 s, nothing left behind. Delegated controllers: `cpuset cpu io memory hugetlb pids rdma misc dmem`. |
+
+Rerun the check as the dedicated `hoot` account on each production host
+before enabling sandboxes there.
 
 ## Supported deployment
 

@@ -24,7 +24,7 @@ use std::{
 };
 
 use super::{
-    qemu::{self, Accel, Image, Launch, Limits, Runtime, Stop},
+    qemu::{self, Accel, Image, Launch, Limits, Runtime, Stop, Vm},
     qmp::Qmp,
 };
 
@@ -79,10 +79,11 @@ fn setup() -> Option<Setup> {
 
 /// Polls the console log until the guest reports readiness, and returns its
 /// report lines keyed by their first word.
-async fn wait_ready(console: &Path, within: Duration) -> BTreeMap<String, String> {
+async fn wait_ready(vm: &mut Vm, within: Duration) -> BTreeMap<String, String> {
+    let console = vm.runtime().console();
     let deadline = Instant::now() + within;
     loop {
-        let text = fs::read_to_string(console).unwrap_or_default();
+        let text = fs::read_to_string(&console).unwrap_or_default();
         let report: BTreeMap<_, _> = text
             .lines()
             .filter_map(|line| line.strip_prefix("HOOT-SMOKE "))
@@ -94,6 +95,11 @@ async fn wait_ready(console: &Path, within: Duration) -> BTreeMap<String, String
         if report.contains_key("ready") {
             return report;
         }
+        assert!(
+            !vm.has_exited().unwrap(),
+            "QEMU exited before the guest was ready; QEMU said: {}\nconsole:\n{text}",
+            qemu::qemu_errors(vm.runtime())
+        );
         assert!(
             Instant::now() < deadline,
             "guest not ready within {within:?}; console:\n{text}"
@@ -185,10 +191,18 @@ async fn microvm_boots_offline_and_tears_down() {
     let console = runtime.console();
     let guestd = runtime.guestd();
     let qmp_path = runtime.qmp();
-    let vm = setup.launch.spawn(setup.accel, runtime).unwrap();
-    let guest = wait_ready(&console, setup.ready_within).await;
+    let mut vm = setup.launch.spawn(setup.accel, runtime).unwrap();
+    let guest = wait_ready(&mut vm, setup.ready_within).await;
     let ready = vm.started().elapsed();
     let peak = vm.peak_memory_kib();
+    // A guest whose init exits makes QEMU quit and remove its sockets.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !vm.has_exited().unwrap(),
+        "QEMU exited before the host connected; QEMU said: {}\nconsole:\n{}",
+        qemu::qemu_errors(vm.runtime()),
+        fs::read_to_string(&console).unwrap_or_default()
+    );
     report.push(format!("guest kernel: {}", guest["kernel"]));
     report.push(format!("time to guest readiness: {ready:?}"));
     report.push(format!(
@@ -232,9 +246,8 @@ async fn microvm_boots_offline_and_tears_down() {
     let mut launch = setup.launch.clone();
     launch.guest_params = vec![("smoke".into(), "hang".into())];
     let runtime = Runtime::create(&setup.base, "smoke-hang", WORKSPACE_BYTES).unwrap();
-    let console = runtime.console();
-    let vm = launch.spawn(setup.accel, runtime).unwrap();
-    wait_ready(&console, setup.ready_within).await;
+    let mut vm = launch.spawn(setup.accel, runtime).unwrap();
+    wait_ready(&mut vm, setup.ready_within).await;
     let begun = Instant::now();
     assert_eq!(vm.stop(Duration::from_secs(2)).await.unwrap(), Stop::Quit);
     report.push(format!("forced timeout (QMP quit): {:?}", begun.elapsed()));
@@ -245,9 +258,8 @@ async fn microvm_boots_offline_and_tears_down() {
 
     // 3. A QEMU that cannot answer QMP is killed.
     let runtime = Runtime::create(&setup.base, "smoke-frozen", WORKSPACE_BYTES).unwrap();
-    let console = runtime.console();
-    let vm = launch.spawn(setup.accel, runtime).unwrap();
-    wait_ready(&console, setup.ready_within).await;
+    let mut vm = launch.spawn(setup.accel, runtime).unwrap();
+    wait_ready(&mut vm, setup.ready_within).await;
     let pid = vm.pid() as libc::pid_t;
     // The process exists until stop() reaps it.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);

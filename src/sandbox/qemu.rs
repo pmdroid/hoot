@@ -440,6 +440,11 @@ impl Vm {
         Ok(stop)
     }
 
+    /// Whether QEMU has already exited, without waiting.
+    pub fn has_exited(&mut self) -> Result<bool> {
+        Ok(self.child.try_wait()?.is_some())
+    }
+
     async fn exited_within(&mut self, limit: Duration) -> Result<bool> {
         match tokio::time::timeout(limit, self.child.wait()).await {
             Ok(status) => {
