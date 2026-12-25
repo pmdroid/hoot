@@ -153,4 +153,18 @@ SELECT hoot_native_mcp_delivery_read(
     '00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000002'
 );
 
+-- The sandbox policy reads a run with its channel, workspace and recorded
+-- sandbox under a share lock, records an open idempotently and audits it.
+SELECT r.id FROM queue_runs r
+    LEFT JOIN workspace w ON (w.team_id,w.generation)=(r.team_id,r.generation)
+    LEFT JOIN channel_settings c ON (c.team_id,c.generation,c.channel)=(r.team_id,r.generation,r.channel)
+    LEFT JOIN sandbox_runs s ON s.run_id=r.id
+    WHERE false FOR SHARE OF r;
+INSERT INTO sandbox_runs(run_id,team_id,generation,channel,root,actor,mode,scope_revision,sandbox_revision)
+    SELECT NULL::uuid,'',0::bigint,'','','','scratch',0::bigint,0::bigint WHERE false
+    ON CONFLICT (run_id) DO UPDATE SET run_id=excluded.run_id;
+UPDATE channel_settings SET sandbox=sandbox, sandbox_revision=sandbox_revision WHERE false;
+INSERT INTO audit_log(team_id,actor,action,operation,reason,sandbox_mode,sandbox_revision)
+    VALUES ('DCR_RUNTIME_TEST','U1','access.deny','Sandbox.Open','sandbox_off','scratch',0);
+
 ROLLBACK;
