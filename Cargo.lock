@@ -1175,8 +1175,10 @@ dependencies = [
 name = "hoot-guestd"
 version = "0.1.0"
 dependencies = [
+ "globset",
  "hoot-sandbox-protocol",
  "libc",
+ "regex",
  "serde_json",
  "tokio",
  "uuid",
