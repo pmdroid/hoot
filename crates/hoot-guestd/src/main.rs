@@ -12,7 +12,8 @@ use std::time::Duration;
 use hoot_guestd::{Daemon, DaemonConfig, SessionEnd, device};
 use hoot_sandbox_protocol::PORT_NAME;
 
-const USAGE: &str = "usage: hoot-guestd --run-as UID:GID [--device PATH] [--workspace DIR]
+const USAGE: &str =
+    "usage: hoot-guestd --run-as UID:GID [--device PATH] [--workspace DIR] [--home DIR]
                    [--max-output-bytes N] [--max-timeout-secs N] [--max-concurrent N]
                    [--allow-root-workloads] [--insecure-device-permissions]";
 
@@ -36,6 +37,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
         match arg.as_str() {
             "--device" => options.device = PathBuf::from(value("--device")?),
             "--workspace" => options.config.workspace = PathBuf::from(value("--workspace")?),
+            "--home" => options.config.home = Some(PathBuf::from(value("--home")?)),
             "--run-as" => {
                 let text = value("--run-as")?;
                 let (uid, gid) = text.split_once(':').ok_or("--run-as takes UID:GID")?;
@@ -157,8 +159,14 @@ mod tests {
             "4096",
             "--max-concurrent",
             "1",
+            "--home",
+            "/home/sandbox",
         ]))
         .unwrap();
+        assert_eq!(
+            options.config.home.as_deref(),
+            Some(std::path::Path::new("/home/sandbox"))
+        );
         assert_eq!(options.config.limits.max_timeout_ms, 5000);
         assert_eq!(options.config.limits.max_output_limit, 4096);
         assert_eq!(options.config.limits.max_concurrent, 1);

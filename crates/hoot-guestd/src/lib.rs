@@ -36,6 +36,8 @@ use operation::Operation;
 pub struct DaemonConfig {
     /// The default working directory, and the base for relative ones.
     pub workspace: PathBuf,
+    /// `HOME` for commands. Defaults to the workspace.
+    pub home: Option<PathBuf>,
     /// The uid and gid commands run as. `None` runs them as the daemon's own
     /// user, which only tests should do.
     pub run_as: Option<(u32, u32)>,
@@ -54,6 +56,7 @@ impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             workspace: PathBuf::from("/workspace"),
+            home: None,
             run_as: None,
             limits: GuestLimits {
                 max_output_limit: 1 << 20,

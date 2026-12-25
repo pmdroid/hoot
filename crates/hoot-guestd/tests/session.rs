@@ -35,6 +35,7 @@ fn uuid_like() -> String {
 fn config(workspace: PathBuf) -> DaemonConfig {
     DaemonConfig {
         workspace,
+        home: None,
         run_as: None,
         limits: GuestLimits {
             max_output_limit: 1 << 20,

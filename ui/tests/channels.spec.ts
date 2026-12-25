@@ -1573,6 +1573,127 @@ test("a member sees the image generation state without a switch", async ({ page 
   await expect(images.getByRole("checkbox")).toHaveCount(0);
 });
 
+test("an admin turns the sandbox on for one channel", async ({ page }) => {
+  let state = {
+    enabled: false,
+    revision: 0,
+    mode: "scratch",
+    repository: false,
+    host: "ready",
+    available: true,
+  };
+  const saves: unknown[] = [];
+  await page.route("**/api/channels/C123/access", (route) =>
+    route.fulfill({
+      json: {
+        entries: [],
+        admin: true,
+        github_cache: { repositories: null, revision: 3 },
+        image_generation: { enabled: true, revision: 4, available: true },
+        sandbox: state,
+      },
+    }),
+  );
+  await page.route("**/api/channels/C123/sandbox", (route) => {
+    const body = route.request().postDataJSON() as { revision: number; enabled: boolean };
+    saves.push(body);
+    if (body.revision !== state.revision)
+      return route.fulfill({
+        status: 409,
+        json: { error: "The sandbox setting changed. Reload and try again." },
+      });
+    state = { ...state, enabled: body.enabled, revision: state.revision + 1 };
+    return route.fulfill({ json: state });
+  });
+  await page.goto("/?channel=C123&tab=access&test-mode=admin");
+  const sandbox = page.getByRole("region", { name: "Sandbox", exact: true });
+  // Image generation and repository access being on does not turn it on.
+  await expect(sandbox.getByText("Off", { exact: true })).toBeVisible();
+  await expect(sandbox.getByText("empty workspace and no repository")).toBeVisible();
+  await expect(sandbox.getByText("general shell access")).toBeVisible();
+  await expect(sandbox.getByText("no KVM")).toHaveCount(0);
+  const allow = sandbox.getByRole("checkbox", { name: "Allow the sandbox in this channel" });
+  await expect(allow).not.toBeChecked();
+  await expect(sandbox.getByRole("button", { name: "Save sandbox" })).toBeDisabled();
+  await allow.check();
+  await sandbox.getByRole("button", { name: "Save sandbox" }).click();
+  await expect(page.getByText("The sandbox is on for this channel.")).toBeVisible();
+  expect(saves).toEqual([{ revision: 0, enabled: true }]);
+  await expect(sandbox.getByText("On", { exact: true })).toBeVisible();
+  await expect(allow).toBeChecked();
+
+  // A change made elsewhere is reported and nothing is overwritten.
+  state = { ...state, revision: 9 };
+  await allow.uncheck();
+  await sandbox.getByRole("button", { name: "Save sandbox" }).click();
+  await expect(sandbox.getByRole("alert")).toContainText("The sandbox setting changed.");
+  expect(state.enabled).toBe(true);
+});
+
+test("a member sees the sandbox state without a switch and is refused a save", async ({ page }) => {
+  const saves: unknown[] = [];
+  await page.route("**/api/channels/C123/access", (route) =>
+    route.fulfill({
+      json: {
+        entries: [],
+        admin: false,
+        sandbox: {
+          enabled: false,
+          revision: 2,
+          mode: "scratch",
+          repository: false,
+          host: "missing",
+          available: false,
+        },
+      },
+    }),
+  );
+  await page.route("**/api/channels/C123/sandbox", (route) => {
+    saves.push(route.request().postDataJSON());
+    return route.fulfill({
+      status: 403,
+      json: { error: "Only a Hoot admin can manage the sandbox." },
+    });
+  });
+  await page.goto("/?channel=C123&tab=access");
+  const sandbox = page.getByRole("region", { name: "Sandbox", exact: true });
+  await expect(sandbox.getByText("Unavailable", { exact: true })).toBeVisible();
+  await expect(sandbox.getByText("This Hoot server has no KVM")).toBeVisible();
+  await expect(sandbox.getByText("Ordinary replies and reads still work.")).toBeVisible();
+  await expect(sandbox.getByText("Only a Hoot admin can change this.")).toBeVisible();
+  await expect(sandbox.getByRole("checkbox")).toHaveCount(0);
+  await expect(sandbox.getByRole("button", { name: "Save sandbox" })).toHaveCount(0);
+  expect(saves).toEqual([]);
+});
+
+test("an admin learns why a server with an unusable KVM device cannot start sandboxes", async ({
+  page,
+}) => {
+  await page.route("**/api/channels/C123/access", (route) =>
+    route.fulfill({
+      json: {
+        entries: [],
+        admin: true,
+        sandbox: {
+          enabled: true,
+          revision: 5,
+          mode: "scratch",
+          repository: false,
+          host: "unusable",
+          available: false,
+        },
+      },
+    }),
+  );
+  await page.goto("/?channel=C123&tab=access&test-mode=admin");
+  const sandbox = page.getByRole("region", { name: "Sandbox", exact: true });
+  await expect(sandbox.getByText("Unavailable", { exact: true })).toBeVisible();
+  await expect(sandbox.getByText("Hoot cannot use it")).toBeVisible();
+  await expect(
+    sandbox.getByRole("checkbox", { name: "Allow the sandbox in this channel" }),
+  ).toBeChecked();
+});
+
 test("an admin sees what a channel costs and gives it its own budget", async ({ page }) => {
   const row = {
     channel: "C123",

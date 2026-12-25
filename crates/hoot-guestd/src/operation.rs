@@ -269,7 +269,7 @@ async fn run(op: Arc<Operation>, command: CommandSpec, config: DaemonConfig) {
         })
         .env_clear()
         .env("PATH", DEFAULT_PATH)
-        .env("HOME", &config.workspace)
+        .env("HOME", config.home.as_ref().unwrap_or(&config.workspace))
         .env("LANG", "C.UTF-8")
         .envs(command.env.iter().map(|var| (&var.name, &var.value)))
         .stdin(Stdio::null())
