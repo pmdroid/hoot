@@ -172,3 +172,32 @@ QEMU and qemu-img versions, the private runtime base in
 `HOOT_SANDBOX_RUNTIME`, seccomp and Landlock, and delegated cgroup v2
 controllers. Each failing check names its reason. Sandbox tools stay off
 until none is unavailable, and the section never fails `hoot check`.
+
+## Who owns a VM
+
+A VM lives only while the run that started it holds the same read token and
+the sandbox policy still allows it (`src/sandbox/lease.rs`).
+
+- **One writer per thread.** `sandbox_vms` allows one VM per Slack thread
+  that is not yet proven stopped. A second worker on the same thread waits
+  until the supervisor has proven the old guest gone. A stop that cannot be
+  proven keeps the thread held until the next restart reaps it.
+- **Stops.** Slack Stop, a lost or handed-over lease, a paused channel or
+  Hoot, the sandbox turned off or turned off and on again, the run's deadline
+  and an unreadable database stop the VM. A running command is rechecked
+  every two seconds.
+- **Operations.** Every command, edit and poll is recorded in
+  `sandbox_operations` before it reaches the guest. Its result is sealed only
+  while the run still owns the VM; late output from an owner that lost the run
+  is dropped. Repeating an operation ID returns the sealed result, or reports
+  the operation interrupted, and never runs it again.
+- **Restarts.** `lease::reconcile` reaps every VM, reservation, socket and
+  disk its host still holds and marks their unfinished operations
+  interrupted. The worker runs it at start once the VM supervisor is wired
+  in. VMs are recorded under `HOOT_INSTANCE`, or the host name, so
+  give each Hoot process on one machine its own `HOOT_INSTANCE`.
+- **Delivery.** The delivery worker rechecks the sandbox from its own lease
+  against the revisions recorded when the sandbox opened. If access was
+  revoked in between, the reply, files and visuals are all withheld.
+
+Persistent disks and moving a thread to another host are not handled yet.
