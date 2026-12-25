@@ -85,6 +85,7 @@ fn main() {
         "ui/package.json",
         "ui/package-lock.json",
         "ui/tsconfig.json",
+        "src/settings/mcp-starters.json",
     ] {
         println!("cargo:rerun-if-changed={path}");
     }
