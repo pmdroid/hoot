@@ -13,6 +13,7 @@ fn start() -> Start<'static> {
         model: "anthropic/claude-sonnet",
         task: "Fix the flaky test",
         limits: Limits::default(),
+        grant: None,
     }
 }
 

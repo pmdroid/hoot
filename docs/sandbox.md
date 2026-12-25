@@ -477,10 +477,10 @@ has no repository and never reaches a provider for any of this.
 ## Background Implementer jobs (not enabled)
 
 A background Implementer job is a coding run that works on its own while the
-thread goes on. Nothing starts one yet: Slack controls, the run loop and the
-workspace's Implementer model setting come later. `src/implementer/jobs.rs`
-holds the durable rules they will use, kept in PostgreSQL
-(`implementer_jobs` and `implementer_directions`).
+thread goes on. `src/implementer/jobs.rs` holds its durable rules, kept in
+PostgreSQL (`implementer_jobs` and `implementer_directions`). The chat tools,
+the Slack controls and the run loop that use them are described in the next
+section; none of them runs for real yet.
 
 - **Admission.** A thread has at most one queued or running job. A second
   start in a busy thread gets that job's status instead of a new job. A
@@ -519,7 +519,86 @@ holds the durable rules they will use, kept in PostgreSQL
   again, so no write or post repeats. Queued jobs stay queued; a queued job
   past its deadline expires instead of starting.
 
-## Who owns a VM
+## Background Implementer (not enabled for real runs yet)
+
+The chat tools, the Slack controls and the run loop are built and tested
+against a scripted model and a stand-in VM supervisor that runs the real
+guest daemon. No host runs a job for real yet: each process has an
+Implementer runner that is off, and while it is off the loop claims nothing
+and the chat tools are not offered. It stays off until the VM supervisor can
+bind a VM to an Implementer job's lease, which today it does only for a chat
+run (see "What is left" below).
+
+- **Chat tools.** `implementation_start`, `implementation_status`,
+  `implementation_steer` and `implementation_stop` are offered in an
+  ordinary chat turn exactly where the sandbox tools are: in a turn a person
+  started, on a host with a VM supervisor, in a channel whose sandbox
+  permission is on, and only once the runner is on.
+- **Starting.** A start takes only a task. The job works in an empty scratch
+  workspace; a repository, a branch, a target or a VM in the arguments is
+  refused with the same reasons `sandbox_start` gives, because repository
+  mode stays denied. The Implementer model is pinned at admission (the
+  chosen model, or the chat model) and stored with the job, never with a
+  key, together with the channel's scope and sandbox revisions the turn was
+  offered the tools under. The tool answers as soon as the job is queued, so
+  the chat turn ends with a short acknowledgement. A second start from the
+  same message, or in a thread whose job is still running, returns that
+  job's status.
+- **Progress message and Stop.** When a job is queued, Hoot posts one
+  progress message in the thread with a Stop button bound to that job. A
+  click is honoured only on that exact message, in that thread, from the
+  person who started the job. It stops the job directly, never through the
+  chat queue, so it works while the queue is full and while a chat turn runs
+  in the same thread. Anyone else, or a click on a job that already ended,
+  is told so privately and nothing changes. The message is updated as the
+  job starts and ends, and loses its button once the job ends.
+- **The run.** A worker claims one queued job at a time under the job's own
+  lease, renewed every ten seconds, and its absolute deadline. It starts the
+  job's own scratch VM and runs a Rig agent with three tools only:
+  `sandbox_exec` (a shell command, in the foreground or the background),
+  `sandbox_poll` (more output of a command still running) and
+  `sandbox_edit` (add, change or delete files). They are the same shell and
+  edit code the chat sandbox tools use. The agent has no chat memory, MCP,
+  connectors, nested agents, Slack or GitHub writes, and any other tool name
+  is refused when the model asks for it. Every sandbox operation asks the
+  policy again, against the job's lease and the revisions stored with it.
+- **Before every model turn** the worker checks the stop signal, rechecks
+  the pinned model against the live catalog (a model that left the catalog,
+  lost tool calls or got more expensive stops the job), checks the deadline
+  and the job's tool-call and spend limits, and then takes the requester's
+  directions in order. Directions join the agent's instructions; they cannot
+  change its tools, the workspace or the model. Each tool call is counted
+  before it runs and each model reply's cost is added to the job.
+- **Ending.** When the model answers, the job closes, unless directions
+  arrived meanwhile: then it goes on with them. Directions that arrive when
+  the job can no longer apply them are reported as too late. A stop, from
+  the button, the chat tool or another process, cancels the running command
+  and ends the run before the next model turn. However the run ends, the VM
+  is stopped and its disk deleted before anything is posted.
+- **The result.** Hoot posts a short plain-text summary in the thread: how
+  the job ended, each command with the exit status the guest reported, the
+  files the edits touched, the model's own closing words (marked as not
+  verified) and any directions that came too late. Before posting, after the
+  VM is gone, it checks again that the channel and Hoot are not paused, the
+  scope is unchanged and the sandbox is still on at the same revision. If
+  not, nothing is posted. A stopped job posts no summary.
+- **Restart.** Each process closes jobs whose lease ran out at startup, as
+  described above, and then runs queued jobs once its runner is on.
+
+### What is left
+
+- Binding a real VM to an Implementer job's lease. The QEMU supervisor
+  (`src/sandbox/live.rs` and `src/sandbox/lease.rs`) checks a chat run's
+  lease in `queue_runs`; it needs the same checks against `implementer_jobs`.
+  The one-writer-per-thread rule in `sandbox_vms` also means a job's VM and
+  a chat turn's sandbox cannot run in one thread at the same time; that needs
+  a decision before the runner is turned on.
+- Turning the runner on at startup on a host that passed the readiness
+  checks, then an end-to-end run on a real KVM host: a job that boots its
+  VM, runs a command, is stopped mid-command, and is torn down, with the
+  timings written here.
+- Counting the job's model spend in the channel's daily costs, as chat turns
+  are counted. Today it counts against the job's own spend limit only.
 
 A VM lives only while the run that started it holds the same read token and
 the sandbox policy still allows it (`src/sandbox/lease.rs`).

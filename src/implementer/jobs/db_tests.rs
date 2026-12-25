@@ -19,6 +19,7 @@ fn start(origin: &'static str) -> Start<'static> {
             spend_micros: 1_000,
             run_time: Duration::from_secs(600),
         },
+        grant: None,
     }
 }
 

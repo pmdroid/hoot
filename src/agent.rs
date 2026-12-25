@@ -4,6 +4,7 @@ mod apps;
 pub(crate) mod exchange;
 pub(crate) mod extra;
 mod gap;
+pub(crate) mod implementer;
 #[rustfmt::skip]
 mod memory;
 pub(crate) mod pause;
@@ -201,6 +202,7 @@ pub(crate) fn valid_arguments(name: &str, raw: &str) -> bool {
     raw.trim_start().starts_with('{')
         && (memory::valid(name, raw)
             || sandbox::valid(name, raw)
+            || implementer::valid(name, raw)
             || plugin::stored_valid(name, raw)
             || extra::parse(name, raw).is_some())
 }
@@ -624,6 +626,9 @@ where
             };
             if let Some(offered) = sandbox::offered(&scope.0, &scope.1, interactive).await {
                 builder = sandbox::register(builder, scope.clone(), offered, budget.cutoff());
+            }
+            if let Some(offered) = implementer::offered(&scope.0, &scope.1, interactive).await {
+                builder = implementer::register(builder, scope.clone(), offered);
             }
             let ctx = extra::Context {
                 scope,

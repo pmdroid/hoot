@@ -28,6 +28,7 @@ pub(super) fn kept(name: &str) -> bool {
             || extra::retired(name)
             || memory::owned(name)
             || super::sandbox::owned(name)
+            || super::implementer::owned(name)
             || name == super::LOAD_SKILL
             || name == plugin::LOAD_IMPORTED_SKILL
             || name == plugin::TOOL_SEARCH
