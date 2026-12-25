@@ -33,7 +33,10 @@ pub(super) async fn run(
     steps: &mut Vec<Value>,
 ) -> Result<()> {
     match suite {
-        "memory" => memory_lifecycle(&mut p, live, steps).await,
+        "memory" => {
+            memory_lifecycle(&mut p, live, steps).await?;
+            archived_discussion(&p, live, steps).await
+        }
         "conversation" => conversation(&p, live, steps).await,
         "work" => work(&p, live, steps).await,
         "artifacts" => artifacts(&p, live, steps).await,
@@ -45,6 +48,41 @@ pub(super) async fn run(
         "recovery" => recovery(&p, live, steps).await,
         _ => bail!("unknown eval suite"),
     }
+}
+
+async fn archived_discussion(p: &Pilot, live: &LiveModel, steps: &mut Vec<Value>) -> Result<()> {
+    let code = marker("oak");
+    let mut source = fixtures::job("200.000010");
+    source.scope_revision =
+        sqlx::query_scalar("SELECT scope_revision FROM channel_settings WHERE channel='C1'")
+            .fetch_one(&p.app.db)
+            .await?;
+    let note = crate::queue::history::daily::Note {
+        text: format!("The old rehearsal ticket was {code}."),
+        root: source.root.clone(),
+        vector: Vec::new(),
+    };
+    {
+        let mut db = p.app.db.acquire().await?;
+        note.save(&p.app, &source, &mut db).await?;
+    }
+    let start = trace_len(live);
+    let answer = ask(
+        p,
+        live,
+        10,
+        "C1",
+        "U2",
+        None,
+        "Search this channel's daily history for the old rehearsal ticket. What was the code?",
+    )
+    .await?;
+    ensure!(
+        called(live, start, "memory_search") && answer.contains(&code),
+        "archived ticket was not retrieved"
+    );
+    pass(steps, "archived_discussion");
+    Ok(())
 }
 
 fn pass(steps: &mut Vec<Value>, name: &str) {
@@ -868,6 +906,7 @@ const TOOL_COVERAGE: &[(&str, &str)] = &[
     ("schedule_thread", "approvals"),
     ("slack_react", "conversation"),
     ("file_write", "conversation"),
+    ("memory_search", "memory"),
     ("slack_search_messages", "conversation"),
     ("slack_read_thread", "conversation"),
     ("slack_read_channel", "conversation"),
