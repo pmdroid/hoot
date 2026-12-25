@@ -308,10 +308,15 @@ async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
 }
 
 fn stop_click(job: uuid::Uuid, actor: &str, message: &str) -> Value {
+    stop_click_in(job, actor, message, ROOT)
+}
+
+/// A press of Stop on `message` in the thread `root`, as Slack sends it.
+fn stop_click_in(job: uuid::Uuid, actor: &str, message: &str, root: &str) -> Value {
     json!({
         "type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":actor},
-        "container":{"type":"message","channel_id":"C1","message_ts":message,"thread_ts":ROOT},
-        "message":{"user":"UHOOT","ts":message,"thread_ts":ROOT},
+        "container":{"type":"message","channel_id":"C1","message_ts":message,"thread_ts":root},
+        "message":{"user":"UHOOT","ts":message,"thread_ts":root},
         "actions":[{"type":"button","action_id":controls::STOP_ACTION,
             "block_id":format!("implementer:{job}:actions"),"value":job.to_string()}]
     })
@@ -889,4 +894,5 @@ async fn the_tools_are_offered_only_with_the_runner_sandbox_and_permission(
     Ok(())
 }
 
+mod kvm;
 mod vms;

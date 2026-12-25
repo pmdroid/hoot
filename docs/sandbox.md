@@ -531,8 +531,10 @@ both stay off and nothing else changes. Jobs whose lease ran out are closed
 at startup either way.
 
 The run loop is tested against a scripted model with this host's real QEMU
-supervisor code driving a fake QEMU that serves the real guest daemon. It has
-not yet run end to end on a real KVM host (see "What is left" below).
+supervisor code driving a fake QEMU that serves the real guest daemon. The
+same scenario that `make test-db` runs against the fake QEMU runs against
+real KVM and the real image with `make test-implementer-kvm`; it has not yet
+been run on a KVM host (see "What is left" below).
 
 - **Chat tools.** `implementation_start`, `implementation_status`,
   `implementation_steer` and `implementation_stop` are offered in an
@@ -624,9 +626,78 @@ not yet run end to end on a real KVM host (see "What is left" below).
 
 ### What is left
 
-- An end-to-end run on a real KVM host: a job that boots its VM, runs a
-  command, is stopped mid-command and is torn down, with the timings written
-  here.
+- **An end-to-end run on a real KVM host**, with its report written here.
+  The scenario is `pilot::implementer::kvm::implementer_runs_steers_and_stops_in_a_guest`
+  (`src/pilot/implementer/kvm.rs`). It goes through the real chat turn,
+  admission, runner, lease-bound VM, Stop button and delivery, with a
+  scripted model and synthetic Slack:
+  1. A chat turn starts a job; it is queued, acknowledged and gets a progress
+     message with Stop.
+  2. The runner boots the job's VM. The model writes `revenue.py` and its
+     unit test, the test fails, a `sandbox_edit` fixes the code, and the
+     identical command passes.
+  3. A direction sent while the model works is applied once, before the next
+     model turn.
+  4. The summary is posted once, with both runs of the test and their real
+     exit statuses (1, then 0).
+  5. A second job, in another thread, runs `sleep 600`. The requester presses
+     Stop mid-command; the command is cancelled, the VM torn down and nothing
+     posted.
+  6. No runtime directory, cgroup or unstopped VM row is left, and both
+     threads are free.
+
+  Without `HOOT_SANDBOX_QUALIFY=1` it runs against the fake QEMU in
+  `make test-db`, with a `sed` command in place of the edit. With it, it uses
+  the real image and the service's delegated cgroups, as `make
+  test-sandbox-qualify` does, and fails at once with every readiness check
+  when the host is not ready.
+
+  On the KVM host, with the same permissions as the qualification (see
+  "Supported deployment"):
+
+  ```sh
+  # A disposable PostgreSQL on loopback. The test creates and drops its own
+  # database there; never point it at a production server.
+  docker run -d --name hoot-kvm-pg -e POSTGRES_HOST_AUTH_METHOD=trust \
+    -p 127.0.0.1:55432:5432 postgres:16
+
+  # Rebuild the test binary and copy it where the service account can run it.
+  BIN=$(cargo test --locked --all-features -p hoot --lib --no-run --message-format=json \
+    | jq -r 'select(.profile.test == true and .target.name == "hoot") | .executable')
+  sudo install -m 0755 "$BIN" /usr/local/libexec/hoot-smoke
+
+  sudo systemd-run --pty --uid=hoot --gid=hoot -p SupplementaryGroups=kvm \
+    -p DevicePolicy=closed -p DeviceAllow='/dev/kvm rw' -p Delegate='cpu memory io pids' \
+    -p StateDirectory=hoot-sandbox -p StateDirectoryMode=0700 \
+    -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes \
+    --setenv=HOOT_SANDBOX_QUALIFY=1 \
+    --setenv=HOOT_SANDBOX_IMAGE=/var/lib/hoot/images/2026.12.0/manifest.json \
+    --setenv=HOOT_SANDBOX_IMAGE_SHA256=PUBLISHED_MANIFEST_DIGEST \
+    --setenv=HOOT_SANDBOX_RUNTIME=/var/lib/hoot-sandbox \
+    --setenv=HOOT_SANDBOX_MAX_VMS=4 \
+    --setenv=DATABASE_URL=postgres://postgres@127.0.0.1:55432/postgres \
+    /usr/local/libexec/hoot-smoke --ignored --nocapture --test-threads=1 \
+    --exact pilot::implementer::kvm::implementer_runs_steers_and_stops_in_a_guest
+
+  docker rm -f hoot-kvm-pg
+  ```
+
+  The unit reaches PostgreSQL over the host's loopback, so do not add
+  `PrivateNetwork=yes` or an `IPAddressDeny=` to it. `HOOT_SANDBOX_RUNTIME`
+  must be the unit's own directory, not a running Hoot's: the test reaps
+  whatever it finds there at start. Without `jq`, the `--no-run` build prints
+  the binary's path on its `Executable unittests src/lib.rs` line.
+
+  A pass ends with `test result: ok. 1 passed` and, above it, one line:
+
+  ```text
+  implementer qualification (KVM): boot … (runner start to VM ready) and … (queued to VM ready), first command …, stop press to VM gone …, teardown … (last model turn to VM stopped), orphans: runtime directories and cgroups 0, unstopped VM rows 0
+  ```
+
+  Record that line here with the host, its kernel and QEMU versions and the
+  account it ran as, as for the smoke test's "Results so far". The fake QEMU
+  run prints the same line with `(fake QEMU)`; its timings say nothing about
+  KVM.
 
 ### Who owns a VM
 
