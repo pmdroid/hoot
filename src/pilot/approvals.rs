@@ -1100,7 +1100,7 @@ async fn a_failed_council_review_never_stages_a_paws_delegation(db: PgPool) -> R
         crate::paws_webhooks::paired_origin_fixture_for_linear(&p.app).await;
     crate::settings::personal_oauth::handoff::fixture(&mut p.app, binding, workspace, project)
         .await?;
-    let (_, writes, task) = handoff_linear(&mut p).await?;
+    let (_, writes, task) = handoff_linear(&mut p, true).await?;
     council_review(&p, batch(&[("slack_read_thread", json!({}))]));
     p.providers.choices.lock().unwrap().extend([
         batch(&[(
