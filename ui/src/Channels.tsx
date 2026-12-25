@@ -8,6 +8,7 @@ import { NetworkDomain } from "./NetworkDomain";
 import { Memory } from "./Memory";
 import { NativeMcpChannelAccess } from "./NativeMcpChannelAccess";
 import { ImageGeneration, type ImageGenerationState } from "./ImageGeneration";
+import { Sandbox, type SandboxState } from "./Sandbox";
 import { GitHubCache, type GitHubCacheState } from "./GitHubCache";
 import { Heading, PluginMark } from "./shared";
 import { Shell, rememberChannel, rememberedChannels, type ShellChannel } from "./Shell";
@@ -1487,6 +1488,7 @@ function AccessTab({
     policy?: NetworkPolicyData;
     github_cache?: GitHubCacheState;
     image_generation?: ImageGenerationState;
+    sandbox?: SandboxState;
     admin?: boolean;
     unknown?: boolean;
   }>(csrf, path, null, onDenied);
@@ -1495,6 +1497,7 @@ function AccessTab({
   const [grantNotice, setGrantNotice] = useState<string>();
   const [networkNotice, setNetworkNotice] = useState<string>();
   const [imagesNotice, setImagesNotice] = useState<string>();
+  const [sandboxNotice, setSandboxNotice] = useState<string>();
   const admin = !!data?.admin;
   useEffect(() => {
     if (!admin) return;
@@ -1590,6 +1593,21 @@ function AccessTab({
         />
       )}
       {imagesNotice && <p role="status">{imagesNotice}</p>}
+      {data?.sandbox && !data.unknown && (
+        <Sandbox
+          key={`sandbox:${channel}:${data.sandbox.revision}`}
+          csrf={csrf}
+          channel={channel}
+          state={data.sandbox}
+          admin={admin}
+          onChanged={(notice) => {
+            setSandboxNotice(notice);
+            retry();
+          }}
+          onEditing={() => setSandboxNotice(undefined)}
+        />
+      )}
+      {sandboxNotice && <p role="status">{sandboxNotice}</p>}
       <AppAccess entries={entries}>
         {admin && settings?.plugins?.some((plugin) => plugin.connection != null) && (
           <div className="stack channel-app-manage">
