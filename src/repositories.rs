@@ -546,5 +546,11 @@ fn read_archive(data: &[u8]) -> io::Result<BTreeMap<String, String>> {
 mod query;
 pub(crate) use query::valid_filter;
 
+// Opened by sandbox_open once repository workspaces ship.
+#[allow(dead_code)]
+mod seed;
+#[allow(unused_imports)]
+pub(crate) use seed::Live as SeedProvider;
+
 #[cfg(test)]
 mod tests;
