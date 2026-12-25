@@ -360,6 +360,8 @@ async fn run(command: &str) -> Result<()> {
     // Reaps what an earlier process left before any sandbox opens. A host
     // that is not ready for sandboxes runs without them.
     app.sandbox = hoot::sandbox::lease::prepare(&app).await;
+    // The sandbox tools are offered only once this host can start VMs.
+    hoot::sandbox::live::install(&app).await;
     serve(app, tls, role == "all").await
 }
 

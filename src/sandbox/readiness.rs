@@ -194,6 +194,15 @@ pub fn check(settings: &Settings) -> Report {
     }
 }
 
+/// The runtimes the verified image's manifest lists, name to version, or
+/// none when the image cannot be verified. Blocking, like [`check`].
+pub fn runtimes(settings: &Settings) -> BTreeMap<String, String> {
+    image(settings)
+        .1
+        .map(|(manifest, _)| manifest.runtimes)
+        .unwrap_or_default()
+}
+
 /// The verified image as QEMU boots it, or the reason it cannot be used.
 /// Every artifact digest is checked against the pinned manifest first.
 pub fn verified_image(settings: &Settings) -> Result<super::qemu::Image, String> {

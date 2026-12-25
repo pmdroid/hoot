@@ -38,7 +38,7 @@ pub(super) struct Supervisor {
 
 #[async_trait]
 impl Lifecycle for Supervisor {
-    async fn start(&self, start: &Start) -> anyhow::Result<Started> {
+    async fn start(&self, start: &Start, _: Option<Owner<'_>>) -> anyhow::Result<Started> {
         // Long enough for concurrent starts to overlap.
         tokio::time::sleep(Duration::from_millis(30)).await;
         self.starts.lock().unwrap().push(start.clone());

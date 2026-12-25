@@ -447,6 +447,7 @@ mod tests {
         async fn start(
             &self,
             _: &crate::sandbox::tools::Start,
+            _: Option<crate::sandbox::tools::Owner<'_>>,
         ) -> anyhow::Result<crate::sandbox::tools::Started> {
             anyhow::bail!("not used")
         }
