@@ -346,14 +346,14 @@ PostgreSQL tests, against the fake QEMU only.
 
 ## Calculations and data checks
 
-The sandbox replaces the retired Quick Checks (`check_run`). When
+The sandbox replaces the retired Quick Checks tool. When
 `sandbox_start` is offered, the tool guidance tells the model to save the
 data in a file with `write` and read it from a short Python or JavaScript
 script with `shell`, and to say a calculation was not executed when there is
 no sandbox. Scratch is the only mode, so a thread that worked on a repository
 before still gets an empty workspace, and nothing is fetched.
 
-The old `check_run` cases run in every `cargo test` as scratch commands
+The old Quick Checks cases run in every `cargo test` as scratch commands
 (`scratch_checks_*` in `src/sandbox/tools/tests.rs`): arithmetic in Python and
 Node.js, JSON filtering and a CSV summary compared as structured values,
 invalid input, an endless loop stopped at its timeout, large output that is
@@ -373,7 +373,7 @@ calculations in a busy channel:
   latency; a turn's trace shows the time of each `shell` call. Measure p50
   and p95 of both, for one turn at a time and for `HOOT_SANDBOX_MAX_VMS`
   turns at once, and the turns per minute the host sustains.
-- **Comparison.** `check_run` is already gone, so compare against latency
+- **Comparison.** Quick Checks is already gone, so compare against latency
   recorded for Quick Checks before PAS-4563, where it exists.
 - **Rollback.** As in step 7 above: turn the sandbox off for the channel or
   the host. The model then answers without running code and says so.
