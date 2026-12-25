@@ -1,0 +1,614 @@
+//! `sandbox_start` and `sandbox_stop` against a stand-in supervisor that
+//! serves the real guest daemon in process, one daemon and one empty
+//! directory per VM.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use hoot_guestd::{Daemon, DaemonConfig};
+use hoot_sandbox_protocol::JobId;
+use hoot_sandbox_protocol::client::{ClientConfig, GuestClient};
+
+use super::super::ops::{ExecArgs, ExecState};
+use super::*;
+
+fn dir() -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "hoot-sandbox-tools-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Boots a real daemon for each start and records what it was asked.
+#[derive(Default)]
+pub(super) struct Supervisor {
+    starts: Mutex<Vec<Start>>,
+    stops: Mutex<Vec<String>>,
+    running: Mutex<HashMap<String, PathBuf>>,
+    fail_start: std::sync::atomic::AtomicBool,
+    /// Stops that fail before one succeeds.
+    fail_stops: Mutex<usize>,
+}
+
+#[async_trait]
+impl Lifecycle for Supervisor {
+    async fn start(&self, start: &Start) -> anyhow::Result<Started> {
+        // Long enough for concurrent starts to overlap.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        self.starts.lock().unwrap().push(start.clone());
+        if self.fail_start.load(Ordering::SeqCst) {
+            anyhow::bail!("no capacity at /var/lib/hoot/secret");
+        }
+        let workspace = dir();
+        let daemon = Daemon::new(DaemonConfig {
+            workspace: workspace.clone(),
+            home: None,
+            run_as: None,
+            limits: GuestLimits {
+                max_output_limit: 1 << 20,
+                max_timeout_ms: 30_000,
+                max_concurrent: 4,
+            },
+            max_retained_ops: 32,
+            max_remembered_ops: 64,
+            kill_grace: Duration::from_millis(300),
+        });
+        let (host, end) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move { daemon.serve(end).await });
+        let client =
+            GuestClient::connect(host, JobId::new("job-1")?, ClientConfig::default()).await?;
+        let vm = format!("vm-{}", start.disk);
+        self.running.lock().unwrap().insert(vm.clone(), workspace);
+        Ok(Started {
+            vm,
+            guest: Arc::new(client),
+            runtimes: BTreeMap::from([
+                ("python".to_owned(), "3.13.5-1".to_owned()),
+                ("node".to_owned(), "20.19.2+dfsg-1".to_owned()),
+            ]),
+        })
+    }
+
+    async fn stop(&self, vm: &str) -> anyhow::Result<()> {
+        self.stops.lock().unwrap().push(vm.to_owned());
+        {
+            let mut fail = self.fail_stops.lock().unwrap();
+            if *fail > 0 {
+                *fail -= 1;
+                anyhow::bail!("stop timed out");
+            }
+        }
+        if let Some(dir) = self.running.lock().unwrap().remove(vm) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
+}
+
+impl Supervisor {
+    pub(super) fn starts(&self) -> usize {
+        self.starts.lock().unwrap().len()
+    }
+    pub(super) fn stops(&self) -> usize {
+        self.stops.lock().unwrap().len()
+    }
+}
+
+fn decision(allowed: bool, reason: &'static str) -> Decision {
+    Decision { allowed, reason }
+}
+
+/// Answers like the real policy and records what it was asked.
+struct Rules {
+    open: Mutex<Decision>,
+    allow: Mutex<Decision>,
+    opened: Mutex<Vec<Mode>>,
+    checked: AtomicUsize,
+}
+
+fn rules() -> Rules {
+    Rules {
+        open: Mutex::new(decision(true, "scratch")),
+        allow: Mutex::new(decision(true, "scratch")),
+        opened: Mutex::default(),
+        checked: AtomicUsize::new(0),
+    }
+}
+
+#[async_trait]
+impl Gate for Rules {
+    async fn allow(&self, _action: Action) -> Decision {
+        self.checked.fetch_add(1, Ordering::SeqCst);
+        *self.allow.lock().unwrap()
+    }
+}
+
+#[async_trait]
+impl Policy for Rules {
+    async fn open(&self, mode: Mode) -> Decision {
+        self.opened.lock().unwrap().push(mode);
+        if mode == Mode::Repository {
+            // The real policy denies every repository today.
+            let open = *self.open.lock().unwrap();
+            return if open.allowed {
+                decision(false, "repository_unavailable")
+            } else {
+                open
+            };
+        }
+        *self.open.lock().unwrap()
+    }
+}
+
+fn key() -> Key {
+    Key {
+        run: Uuid::new_v4(),
+        token: Uuid::new_v4(),
+    }
+}
+
+const THREAD: Thread<'static> = Thread {
+    channel: "C1",
+    root: "1700000000.000100",
+};
+
+fn table() -> (Arc<Supervisor>, Sandboxes) {
+    let supervisor = Arc::new(Supervisor::default());
+    let sandboxes = Sandboxes::with(supervisor.clone());
+    (supervisor, sandboxes)
+}
+
+fn opened(outcome: StartOutcome) -> (Arc<Open>, bool) {
+    match outcome {
+        StartOutcome::Started { open, already } => (open, already),
+        other => panic!("not started: {}", other.to_json()),
+    }
+}
+
+fn refused(outcome: StartOutcome) -> &'static str {
+    match outcome {
+        StartOutcome::Refused(reason) => reason,
+        other => panic!("not refused: {}", other.to_json()),
+    }
+}
+
+async fn run(
+    open: &Open,
+    gate: &dyn Gate,
+    op: &str,
+    command: &str,
+) -> super::super::ops::ExecReport {
+    open.session
+        .exec(
+            gate,
+            OperationId::new(op).unwrap(),
+            &ExecArgs {
+                command: command.into(),
+                cwd: None,
+                timeout_secs: None,
+            },
+            Duration::from_secs(60),
+            std::future::pending(),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn a_start_with_no_arguments_opens_an_empty_offline_scratch_workspace() {
+    let (supervisor, sandboxes) = table();
+    let policy = rules();
+    let key = key();
+    let outcome = sandboxes.start(&policy, key, THREAD, &json!({})).await;
+    let json = outcome.to_json();
+    assert_eq!(json["status"], "started");
+    assert_eq!(json["already_started"], false);
+    assert_eq!(json["workspace"]["mode"], "scratch");
+    assert_eq!(json["cwd"], "/workspace");
+    assert_eq!(json["shell"], "/bin/sh");
+    assert_eq!(json["offline"], true);
+    assert_eq!(json["utilities"]["python"], "3.13.5-1");
+    // No VM ID, disk or host path reaches the model.
+    let text = json.to_string();
+    assert!(!text.contains("vm-") && !text.contains("/tmp"), "{text}");
+
+    let starts = supervisor.starts.lock().unwrap().clone();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].run, key.run);
+    assert_eq!(starts[0].token, key.token);
+    assert_eq!(starts[0].target, Target::Scratch);
+    assert_eq!(starts[0].channel, "C1");
+    assert_eq!(*policy.opened.lock().unwrap(), vec![Mode::Scratch]);
+
+    // The workspace is empty and commands run in the guest.
+    let (open, _) = opened(outcome);
+    let report = run(&open, &policy, "op-1", "ls -A | wc -l").await;
+    assert_eq!(report.state, ExecState::Exited { code: 0 });
+    assert_eq!(report.stdout.text.trim(), "0");
+}
+
+#[tokio::test]
+async fn a_null_argument_is_scratch_too() {
+    assert_eq!(parse(&Value::Null), Ok(Target::Scratch));
+    assert_eq!(parse(&json!({})), Ok(Target::Scratch));
+}
+
+#[tokio::test]
+async fn a_repeated_start_returns_the_same_workspace() {
+    let (supervisor, sandboxes) = table();
+    let policy = rules();
+    let key = key();
+    let (first, already) = opened(sandboxes.start(&policy, key, THREAD, &json!({})).await);
+    assert!(!already);
+    let wrote = run(&first, &policy, "op-1", "echo kept > note.txt").await;
+    assert_eq!(wrote.state, ExecState::Exited { code: 0 });
+
+    let (second, already) = opened(sandboxes.start(&policy, key, THREAD, &Value::Null).await);
+    assert!(already);
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(second.disk(), first.disk());
+    let read = run(&second, &policy, "op-2", "cat note.txt").await;
+    assert_eq!(read.stdout.text, "kept\n");
+    assert_eq!(supervisor.starts(), 1);
+    // Each start is still authorized.
+    assert_eq!(policy.opened.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_start_for_another_target_is_refused() {
+    let (supervisor, sandboxes) = table();
+    let policy = rules();
+    let key = key();
+    opened(sandboxes.start(&policy, key, THREAD, &json!({})).await);
+    let outcome = sandboxes
+        .start(&policy, key, THREAD, &json!({"repository": "acme/api"}))
+        .await;
+    assert_eq!(refused(outcome), "target_change");
+    assert_eq!(supervisor.starts(), 1);
+    // The open workspace is untouched.
+    assert!(sandboxes.sandbox(key).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_repository_is_refused_and_audited_as_a_repository_request() {
+    let (supervisor, sandboxes) = table();
+    for (args, reason) in [
+        (json!({"repository": "acme/api"}), "repository_unavailable"),
+        (
+            json!({"repository": "acme/api", "revision": "4f2a9c1"}),
+            "repository_unavailable",
+        ),
+        (json!({"repository": "../../etc"}), "malformed_repository"),
+        (json!({"repository": 7}), "malformed_repository"),
+        (json!({"ref": "main"}), "repository_metadata"),
+        (
+            json!({"commit": "4f2a9c1", "path": "src"}),
+            "repository_metadata",
+        ),
+    ] {
+        let policy = rules();
+        let outcome = sandboxes.start(&policy, key(), THREAD, &args).await;
+        assert_eq!(refused(outcome), reason, "{args}");
+        assert_eq!(
+            *policy.opened.lock().unwrap(),
+            vec![Mode::Repository],
+            "{args}"
+        );
+    }
+    assert_eq!(supervisor.starts(), 0);
+}
+
+#[tokio::test]
+async fn a_repository_refusal_reports_a_lost_lease_first() {
+    let (_, sandboxes) = table();
+    let policy = rules();
+    *policy.open.lock().unwrap() = decision(false, "lease");
+    let outcome = sandboxes
+        .start(&policy, key(), THREAD, &json!({"ref": "main"}))
+        .await;
+    assert_eq!(refused(outcome), "lease");
+}
+
+#[tokio::test]
+async fn the_caller_cannot_pick_a_vm_disk_or_host() {
+    let (supervisor, sandboxes) = table();
+    for args in [
+        json!({"vm": "vm-1"}),
+        json!({"vm_id": "1"}),
+        json!({"disk": "d"}),
+        json!({"host": "worker-2"}),
+        json!({"sandbox_id": "s"}),
+        json!({"workspace": "/workspace"}),
+        json!({"vm": "vm-1", "repository": "acme/api"}),
+    ] {
+        let policy = rules();
+        let outcome = sandboxes.start(&policy, key(), THREAD, &args).await;
+        assert_eq!(refused(outcome), "vm_selection", "{args}");
+        assert!(policy.opened.lock().unwrap().is_empty());
+    }
+    assert_eq!(supervisor.starts(), 0);
+}
+
+#[tokio::test]
+async fn unknown_and_malformed_arguments_are_refused() {
+    let (supervisor, sandboxes) = table();
+    let policy = rules();
+    for (args, reason) in [
+        (json!({"network": true}), "unknown_argument"),
+        (json!({"mode": "scratch"}), "unknown_argument"),
+        (json!([]), "invalid_arguments"),
+        (json!("scratch"), "invalid_arguments"),
+    ] {
+        let outcome = sandboxes.start(&policy, key(), THREAD, &args).await;
+        assert_eq!(refused(outcome), reason, "{args}");
+    }
+    assert_eq!(supervisor.starts(), 0);
+}
+
+#[tokio::test]
+async fn a_denied_policy_starts_nothing() {
+    let (supervisor, sandboxes) = table();
+    for reason in [
+        "sandbox_off",
+        "paused",
+        "lease",
+        "stale_sandbox",
+        "audience",
+    ] {
+        let policy = rules();
+        *policy.open.lock().unwrap() = decision(false, reason);
+        let key = key();
+        let outcome = sandboxes.start(&policy, key, THREAD, &json!({})).await;
+        assert_eq!(refused(outcome), reason);
+        assert_eq!(
+            sandboxes.sandbox(key).await.err(),
+            Some(Unavailable::NotStarted)
+        );
+    }
+    assert_eq!(supervisor.starts(), 0);
+}
+
+#[tokio::test]
+async fn a_repeated_start_after_the_policy_changed_is_refused() {
+    let (supervisor, sandboxes) = table();
+    let policy = rules();
+    let key = key();
+    opened(sandboxes.start(&policy, key, THREAD, &json!({})).await);
+    *policy.open.lock().unwrap() = decision(false, "sandbox_off");
+    let outcome = sandboxes.start(&policy, key, THREAD, &json!({})).await;
+    assert_eq!(refused(outcome), "sandbox_off");
+    assert_eq!(supervisor.starts(), 1);
+}
+
+#[tokio::test]
+async fn tools_are_refused_before_start_and_after_stop() {
+    let (supervisor, sandboxes) = table();
+    let policy = rules();
+    let key = key();
+    assert_eq!(
+        sandboxes.sandbox(key).await.err(),
+        Some(Unavailable::NotStarted)
+    );
+    assert_eq!(Unavailable::NotStarted.to_json()["reason"], "not_started");
+    opened(sandboxes.start(&policy, key, THREAD, &json!({})).await);
+    assert!(sandboxes.sandbox(key).await.is_ok());
+    assert_eq!(sandboxes.stop(key).await, StopOutcome::Stopped);
+    assert_eq!(
+        sandboxes.sandbox(key).await.err(),
+        Some(Unavailable::Stopped)
+    );
+    // A stopped workspace is not started again in the same attempt.
+    let outcome = sandboxes.start(&policy, key, THREAD, &json!({})).await;
+    assert_eq!(refused(outcome), "stopped");
+    assert_eq!(supervisor.starts(), 1);
+    assert_eq!(supervisor.stops(), 1);
+}
+
+#[tokio::test]
+async fn a_lost_lease_stops_the_next_operation_and_an_old_attempt_reaches_nothing() {
+    let (_, sandboxes) = table();
+    let policy = rules();
+    let key = key();
+    let (open, _) = opened(sandboxes.start(&policy, key, THREAD, &json!({})).await);
+    // Every operation asks the gate again.
+    *policy.allow.lock().unwrap() = decision(false, "lease");
+    let report = run(&open, &policy, "op-1", "touch should-not-exist").await;
+    assert!(
+        matches!(&report.state, ExecState::Refused { reason } if reason.contains("lease")),
+        "{:?}",
+        report.state
+    );
+    // The same run under another lease token is another attempt.
+    let reclaimed = Key {
+        run: key.run,
+        token: Uuid::new_v4(),
+    };
+    assert_eq!(
+        sandboxes.sandbox(reclaimed).await.err(),
+        Some(Unavailable::NotStarted)
+    );
+    assert_eq!(sandboxes.stop(reclaimed).await, StopOutcome::NotStarted);
+    assert!(sandboxes.sandbox(key).await.is_ok());
+}
+
+#[tokio::test]
+async fn concurrent_starts_in_one_attempt_boot_one_vm() {
+    let (supervisor, sandboxes) = table();
+    let policy = rules();
+    let key = key();
+    let empty = json!({});
+    let starts = (0..8).map(|_| sandboxes.start(&policy, key, THREAD, &empty));
+    let outcomes = futures_util::future::join_all(starts).await;
+    let opens: Vec<(Arc<Open>, bool)> = outcomes.into_iter().map(opened).collect();
+    assert_eq!(supervisor.starts(), 1);
+    assert_eq!(opens.iter().filter(|(_, already)| !already).count(), 1);
+    assert!(opens.iter().all(|(open, _)| Arc::ptr_eq(open, &opens[0].0)));
+}
+
+#[tokio::test]
+async fn two_threads_get_separate_empty_workspaces() {
+    let (supervisor, sandboxes) = table();
+    let policy = rules();
+    let (a, b) = (key(), key());
+    let other = Thread {
+        channel: "C1",
+        root: "1700000000.000200",
+    };
+    let empty = json!({});
+    let (first, second) = tokio::join!(
+        sandboxes.start(&policy, a, THREAD, &empty),
+        sandboxes.start(&policy, b, other, &empty),
+    );
+    let ((first, _), (second, _)) = (opened(first), opened(second));
+    assert_ne!(first.disk(), second.disk());
+    assert_eq!(supervisor.starts(), 2);
+    let wrote = run(&first, &policy, "op-1", "echo a > only-in-a").await;
+    assert_eq!(wrote.state, ExecState::Exited { code: 0 });
+    let looked = run(&second, &policy, "op-1", "ls -A").await;
+    assert_eq!(looked.stdout.text, "");
+    // Stopping one leaves the other running.
+    assert_eq!(sandboxes.stop(a).await, StopOutcome::Stopped);
+    assert!(sandboxes.sandbox(b).await.is_ok());
+}
+
+#[tokio::test]
+async fn stop_is_idempotent() {
+    let (supervisor, sandboxes) = table();
+    let policy = rules();
+    let key = key();
+    assert_eq!(sandboxes.stop(key).await, StopOutcome::NotStarted);
+    opened(sandboxes.start(&policy, key, THREAD, &json!({})).await);
+    assert_eq!(sandboxes.stop(key).await, StopOutcome::Stopped);
+    assert_eq!(sandboxes.stop(key).await, StopOutcome::AlreadyStopped);
+    assert_eq!(sandboxes.stop(key).await, StopOutcome::AlreadyStopped);
+    assert_eq!(supervisor.stops(), 1);
+    assert_eq!(
+        StopOutcome::AlreadyStopped.to_json()["status"],
+        "already_stopped"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_stop_is_retried_and_the_workspace_stays_closed() {
+    let (supervisor, sandboxes) = table();
+    let policy = rules();
+    let key = key();
+    opened(sandboxes.start(&policy, key, THREAD, &json!({})).await);
+    *supervisor.fail_stops.lock().unwrap() = 2;
+    assert_eq!(sandboxes.stop(key).await, StopOutcome::Failed);
+    assert_eq!(
+        sandboxes.sandbox(key).await.err(),
+        Some(Unavailable::Stopped)
+    );
+    assert_eq!(sandboxes.stop(key).await, StopOutcome::Failed);
+    // The run ends: the stop is tried a third time and succeeds.
+    assert_eq!(sandboxes.finish(key.run).await, 0);
+    assert_eq!(supervisor.stops(), 3);
+    assert!(supervisor.running.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_end_of_a_run_stops_every_attempt_and_forgets_it() {
+    let (supervisor, sandboxes) = table();
+    let policy = rules();
+    let first = key();
+    let retry = Key {
+        run: first.run,
+        token: Uuid::new_v4(),
+    };
+    let unrelated = key();
+    opened(sandboxes.start(&policy, first, THREAD, &json!({})).await);
+    opened(sandboxes.start(&policy, retry, THREAD, &json!({})).await);
+    opened(
+        sandboxes
+            .start(&policy, unrelated, THREAD, &json!({}))
+            .await,
+    );
+    // Cancelled, revoked or expired: the worker finishes the run either way.
+    assert_eq!(sandboxes.finish(first.run).await, 0);
+    assert_eq!(supervisor.stops(), 2);
+    for key in [first, retry] {
+        assert_eq!(
+            sandboxes.sandbox(key).await.err(),
+            Some(Unavailable::NotStarted)
+        );
+    }
+    assert!(sandboxes.sandbox(unrelated).await.is_ok());
+    // Finishing again is harmless.
+    assert_eq!(sandboxes.finish(first.run).await, 0);
+    assert_eq!(supervisor.stops(), 2);
+}
+
+#[tokio::test]
+async fn the_end_of_a_run_waits_for_a_start_in_progress() {
+    let (supervisor, sandboxes) = table();
+    let policy = rules();
+    let key = key();
+    let empty = json!({});
+    let (started, failed) = tokio::join!(sandboxes.start(&policy, key, THREAD, &empty), async {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        sandboxes.finish(key.run).await
+    },);
+    opened(started);
+    assert_eq!(failed, 0);
+    assert_eq!(supervisor.starts(), 1);
+    assert_eq!(supervisor.stops(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_start_keeps_nothing_and_says_nothing_about_the_host() {
+    let (supervisor, sandboxes) = table();
+    let policy = rules();
+    let key = key();
+    supervisor.fail_start.store(true, Ordering::SeqCst);
+    let outcome = sandboxes.start(&policy, key, THREAD, &json!({})).await;
+    let json = outcome.to_json();
+    assert_eq!(json["status"], "failed");
+    assert_eq!(json["reason"], "start_failed");
+    assert!(!json.to_string().contains("/var/lib"), "{json}");
+    assert_eq!(
+        sandboxes.sandbox(key).await.err(),
+        Some(Unavailable::NotStarted)
+    );
+    // A later start may try again.
+    supervisor.fail_start.store(false, Ordering::SeqCst);
+    opened(sandboxes.start(&policy, key, THREAD, &json!({})).await);
+}
+
+#[tokio::test]
+async fn without_a_supervisor_nothing_starts() {
+    let sandboxes = Sandboxes::default();
+    assert!(!sandboxes.available());
+    let policy = rules();
+    let outcome = sandboxes.start(&policy, key(), THREAD, &json!({})).await;
+    assert_eq!(refused(outcome), "unavailable");
+    assert!(sandboxes.install(Arc::new(Supervisor::default())));
+    assert!(!sandboxes.install(Arc::new(Supervisor::default())));
+    assert!(sandboxes.available());
+}
+
+#[test]
+fn every_refusal_has_a_hint() {
+    for reason in [
+        "repository_unavailable",
+        "malformed_repository",
+        "repository_metadata",
+        "vm_selection",
+        "unknown_argument",
+        "invalid_arguments",
+        "target_change",
+        "not_started",
+        "stopped",
+        "start_failed",
+        "stop_failed",
+        "unavailable",
+        "sandbox_off",
+    ] {
+        assert_ne!(hint(reason), hint("some_other_reason"), "{reason}");
+    }
+}

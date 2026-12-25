@@ -22,6 +22,29 @@ whatever is saved, and ordinary replies and reads keep working. Sandboxes
 only ever get an empty scratch workspace for now; a request for a repository
 is refused.
 
+## Starting and stopping a workspace
+
+The model gets two tools for the sandbox itself, `sandbox_start` and
+`sandbox_stop`. They are offered only in a run a person started (not in
+scheduled, watch or resumed runs), only while the channel's switch is on,
+and only on a worker that has a VM supervisor installed. Until a supervisor
+is installed, Hoot offers neither tool.
+
+- `sandbox_start` takes no arguments and starts an empty, offline scratch
+  workspace at `/workspace` on a new disk. Its result names the shell
+  (`/bin/sh`) and the runtimes the guest image's manifest lists. A second
+  start in the same request returns the same workspace. A repository, pinned
+  or not, is refused and audited as a repository request; so are arguments
+  that describe one. Arguments that pick a VM, disk or host are refused: the
+  host binds the workspace to the run and lease token it claimed.
+- Every start and every later operation checks the lease, the channel and
+  the sandbox revision again, so turning the switch off, pausing the channel
+  or losing the lease stops the next call.
+- `sandbox_stop` stops the VM and deletes its disk, and can be called more
+  than once. A stopped workspace is not started again in the same request.
+  When a request ends, however it ends, Hoot stops its workspace. A stop the
+  supervisor could not confirm is tried again then.
+
 ## What the launch looks like
 
 `src/sandbox/qemu.rs` builds the whole QEMU argument list. Nothing else is
