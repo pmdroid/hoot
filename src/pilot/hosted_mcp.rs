@@ -287,7 +287,7 @@ async fn hosted_mcp_lists_sorts_and_calls_only_reads_of_a_shared_connection(
         assert!(
             requests[prompt_before_search..]
                 .iter()
-                .all(|request| { !request["tools"].to_string().contains("memory_") })
+                .all(|request| { !request["tools"].to_string().contains("memory_write") })
         );
         assert!(conversation.contains("policy_denied"));
         assert!(conversation.contains("untrusted_source"));

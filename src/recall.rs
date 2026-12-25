@@ -55,7 +55,9 @@ pub(crate) async fn current_pin(app: &App, job: &Job) -> Option<(Uuid, i64)> {
 }
 
 pub(crate) async fn recheck(app: &App, job: &Job) -> anyhow::Result<()> {
-    let pins = job.recalled.lock().unwrap().clone();
+    let mut pins = job.recalled.lock().unwrap().clone();
+    crate::queue::history::daily::check(app, job, &pins).await?;
+    pins.retain(|(_, version)| *version != crate::queue::history::daily::PIN);
     if !pins.is_empty() {
         let current = current_pin(app, job).await;
         anyhow::ensure!(

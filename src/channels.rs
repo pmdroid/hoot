@@ -1297,7 +1297,7 @@ fn decode_cursor(channel: &str, cursor: Option<&str>) -> Result<usize, ApiError>
 fn encode_cursor(channel: &str, offset: usize) -> String {
     URL_SAFE_NO_PAD.encode(json!({"channel": channel, "offset": offset}).to_string())
 }
-fn slack_link(channel: &str, root: &str) -> Option<String> {
+pub(crate) fn slack_link(channel: &str, root: &str) -> Option<String> {
     crate::slack::timestamp(root).then(|| {
         format!(
             "https://slack.com/archives/{}/p{}",

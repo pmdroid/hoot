@@ -435,7 +435,9 @@ async fn shared_markdown_learns_once_and_protects_manual_edits(db: PgPool) -> Re
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn shared_markdown_is_quoted_system_context_without_memory_tools(db: PgPool) -> Result<()> {
+async fn shared_markdown_is_quoted_system_context_with_only_history_search(
+    db: PgPool,
+) -> Result<()> {
     let p = Pilot::new(db).await?;
     super::recall::seed(&p, "Biscuit likes carrots.").await?;
     p.providers
@@ -461,7 +463,13 @@ async fn shared_markdown_is_quoted_system_context_without_memory_tools(db: PgPoo
             .count(),
         1
     );
-    assert!(!request["tools"].to_string().contains("memory_"));
+    let tools = request["tools"].as_array().unwrap();
+    let memory: Vec<_> = tools
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .filter(|n| n.starts_with("memory_"))
+        .collect();
+    assert_eq!(memory, ["memory_search"]);
     Ok(())
 }
 
@@ -503,5 +511,68 @@ async fn daily_notes_survive_thread_expiry_and_protect_manual_text(db: PgPool) -
             .await?,
         0
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn daily_history_search_uses_the_channel_and_rechecks_before_delivery(
+    db: PgPool,
+) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    confirm(&p, 2).await?;
+    learn(
+        &p,
+        json!({"changes":[{"source":1,"historical":true,"text":"Bruno prefers rope toys."}]}),
+    )
+    .await?;
+    let read = super::recall::another_thread(&p, 22).await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("memory_search", json!({"query":"dog gifts"}))]),
+        smart_reply("Bruno likes rope toys."),
+    ]);
+    worker::process(&p.app, &read).await?;
+    {
+        let prompts = p.providers.prompts.lock().unwrap();
+        let wire = prompts.last().unwrap()["messages"].to_string();
+        assert!(wire.contains("Bruno prefers rope toys."));
+        assert!(wire.contains("slack.com/archives/C1/"));
+    }
+    sqlx::query("DELETE FROM memory_history")
+        .execute(&p.app.db)
+        .await?;
+    p.step(Stage::Send).await?;
+    assert!(p.slack.sent.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn keyword_search_survives_offline_embeddings_and_respects_channel_scope(
+    db: PgPool,
+) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.providers.deny_embeddings.store(true, Ordering::Relaxed);
+    confirm(&p, 2).await?;
+    learn(
+        &p,
+        json!({"changes":[{"source":1,"historical":true,"text":"Canary rollout in Oslo."}]}),
+    )
+    .await?;
+    let read = super::recall::another_thread(&p, 23).await?;
+    let result = history::daily::search(&p.app, &read, "Oslo").await?;
+    assert_eq!(result["semantic"], false);
+    assert_eq!(result["matches"].as_array().unwrap().len(), 1);
+    let mut other = 0;
+    history::daily::visit(&p.app, "C3", read.scope_revision, None, |_, _| {
+        other += 1;
+        true
+    })
+    .await?;
+    assert_eq!(other, 0);
+    sqlx::query("UPDATE memory_history SET created_at=now()-interval '366 days'")
+        .execute(&p.app.db)
+        .await?;
+    assert!(crate::recall::recheck(&p.app, &read).await.is_err());
     Ok(())
 }

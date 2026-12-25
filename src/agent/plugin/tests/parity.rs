@@ -58,7 +58,12 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
         let wire = request.to_string();
         let mut actual = offered(request);
         actual.sort();
-        assert!(!actual.iter().any(|name| name.starts_with("memory_")));
+        assert!(
+            actual
+                .iter()
+                .filter(|name| name.starts_with("memory_"))
+                .all(|name| name == "memory_search")
+        );
         // The synthetic connector scope has no verified dashboard administrator.
         let settings = ["slack_set_response_mode"];
         assert!(settings.iter().all(|name| matrix.host.contains(*name)));
