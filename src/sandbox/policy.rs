@@ -67,7 +67,7 @@ pub enum Action {
 }
 
 impl Action {
-    fn operation(self) -> &'static str {
+    pub(crate) fn operation(self) -> &'static str {
         match self {
             Self::Open => "Sandbox.Open",
             Self::Exec => "Sandbox.Exec",

@@ -21,6 +21,7 @@ mod evals;
 mod expression;
 mod hosted_mcp;
 mod idle;
+mod implementer;
 mod mcp_reads;
 mod plans;
 mod privileges;

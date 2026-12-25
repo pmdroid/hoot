@@ -18,6 +18,7 @@ mod egress;
 mod files;
 mod images;
 mod implementer;
+pub use implementer::run::serve as implementer_worker;
 pub mod init;
 pub mod keyring;
 mod limits;
@@ -90,6 +91,9 @@ pub struct App {
     /// The sandbox host, when this host is ready for sandboxes. Set once at
     /// startup, after leftovers from an earlier process were reaped.
     pub sandbox: Option<Arc<sandbox::lease::Qemu>>,
+    /// This process's background Implementer runner. It claims no job and
+    /// its chat tools are not offered until it is enabled.
+    pub(crate) implementer: Arc<implementer::run::Host>,
 }
 
 impl App {
@@ -133,6 +137,7 @@ impl App {
             sign_in: Arc::default(),
             sandboxes: Arc::default(),
             sandbox: None,
+            implementer: Arc::default(),
         })
     }
 }

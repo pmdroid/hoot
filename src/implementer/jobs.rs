@@ -29,7 +29,7 @@
 //! write or post repeats. Queued jobs stay queued.
 #![allow(
     dead_code,
-    reason = "Slack controls and the Rig run loop call these once the Implementer ships"
+    reason = "retry, the blocked activity and some status fields wait for approvals and repository jobs"
 )]
 
 use std::{
@@ -42,6 +42,7 @@ use chrono::{DateTime, Utc};
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use super::model::Pinned;
 use crate::App;
 
 /// The longest direction the requester can send, in bytes.
@@ -235,6 +236,16 @@ impl Default for Limits {
     }
 }
 
+/// What a job runs under, fixed at admission: the pinned model and the
+/// channel's scope and sandbox revisions the chat turn was offered the
+/// Implementer under. A job without one is never dispatched.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Grant<'a> {
+    pub pin: &'a Pinned,
+    pub scope_revision: i64,
+    pub sandbox_revision: i64,
+}
+
 /// A request to start a job, from the turn `origin` in the thread `root`.
 #[derive(Clone, Debug)]
 pub(crate) struct Start<'a> {
@@ -247,6 +258,8 @@ pub(crate) struct Start<'a> {
     pub model: &'a str,
     pub task: &'a str,
     pub limits: Limits,
+    /// `None` only in tests of admission alone.
+    pub grant: Option<Grant<'a>>,
 }
 
 /// A status, steer or stop request for one job.
@@ -409,7 +422,31 @@ pub(crate) struct Lease {
     pub task: String,
     pub deadline: DateTime<Utc>,
     pub attempts: i32,
+    /// The model pinned at admission. `None` for a job admitted without one,
+    /// which the run loop never dispatches.
+    pub pin: Option<Pinned>,
+    pub scope_revision: Option<i64>,
+    pub sandbox_revision: Option<i64>,
+    /// The Slack message that shows the job's progress, if posted.
+    pub progress_ts: Option<String>,
     stopped: watch::Receiver<bool>,
+}
+
+/// A claimed row, before its stop signal is attached.
+#[derive(sqlx::FromRow)]
+struct Claimed {
+    id: Uuid,
+    channel: String,
+    root: String,
+    actor: String,
+    model: String,
+    task: String,
+    deadline: DateTime<Utc>,
+    attempts: i32,
+    model_pin: Option<serde_json::Value>,
+    scope_revision: Option<i64>,
+    sandbox_revision: Option<i64>,
+    progress_ts: Option<String>,
 }
 
 impl Lease {
@@ -471,7 +508,10 @@ pub(crate) fn validate(start: &Start<'_>, bot: &str) -> Result<(), Refusal> {
         || limits.tool_calls <= 0
         || limits.spend_micros <= 0
         || limits.run_time.is_zero()
-        || limits.run_time > MAX_RUN_TIME;
+        || limits.run_time > MAX_RUN_TIME
+        || start
+            .grant
+            .is_some_and(|grant| grant.pin.model != start.model);
     if bad {
         Err(Refusal::InvalidRequest)
     } else {
@@ -709,9 +749,10 @@ pub(crate) async fn implementation_start(
             let run_time = start.limits.run_time.as_secs_f64();
             sqlx::query(
                 "INSERT INTO implementer_jobs(id,team_id,generation,channel,root,actor,origin,
-                    model,task,deadline,max_tool_calls,max_spend_micros)
+                    model,task,deadline,max_tool_calls,max_spend_micros,model_pin,
+                    scope_revision,sandbox_revision)
                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,
-                    clock_timestamp() + make_interval(secs => $10),$11,$12)",
+                    clock_timestamp() + make_interval(secs => $10),$11,$12,$13,$14,$15)",
             )
             .bind(id)
             .bind(team)
@@ -725,6 +766,9 @@ pub(crate) async fn implementation_start(
             .bind(run_time)
             .bind(start.limits.tool_calls)
             .bind(start.limits.spend_micros)
+            .bind(start.grant.map(|grant| sqlx::types::Json(grant.pin)))
+            .bind(start.grant.map(|grant| grant.scope_revision))
+            .bind(start.grant.map(|grant| grant.sandbox_revision))
             .execute(&mut *tx)
             .await?;
             let status = status_by_id(&mut *tx, app, id, "").await?;
@@ -863,19 +907,7 @@ pub(crate) async fn claim(app: &App) -> Result<Option<Lease>, Error> {
         too_late(&mut tx, id).await?;
     }
     let token = Uuid::new_v4();
-    let claimed = sqlx::query_as::<
-        _,
-        (
-            Uuid,
-            String,
-            String,
-            String,
-            String,
-            String,
-            DateTime<Utc>,
-            i32,
-        ),
-    >(
+    let claimed: Option<Claimed> = sqlx::query_as(
         "WITH next AS (
             SELECT id FROM implementer_jobs
             WHERE team_id=$1 AND generation=$2 AND state='queued' AND deadline>clock_timestamp()
@@ -886,7 +918,8 @@ pub(crate) async fn claim(app: &App) -> Result<Option<Lease>, Error> {
             lease_until=least(clock_timestamp() + interval '30 seconds', j.deadline),
             attempts=j.attempts+1, note='', updated_at=clock_timestamp()
          FROM next WHERE j.id=next.id
-         RETURNING j.id, j.channel, j.root, j.actor, j.model, j.task, j.deadline, j.attempts",
+         RETURNING j.id, j.channel, j.root, j.actor, j.model, j.task, j.deadline, j.attempts,
+            j.model_pin, j.scope_revision, j.sandbox_revision, j.progress_ts",
     )
     .bind(team)
     .bind(generation)
@@ -894,20 +927,23 @@ pub(crate) async fn claim(app: &App) -> Result<Option<Lease>, Error> {
     .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(claimed.map(
-        |(id, channel, root, actor, model, task, deadline, attempts)| Lease {
-            id,
-            token,
-            channel,
-            root,
-            actor,
-            model,
-            task,
-            deadline,
-            attempts,
-            stopped: subscribe(id, token),
-        },
-    ))
+    Ok(claimed.map(|c| Lease {
+        id: c.id,
+        token,
+        channel: c.channel,
+        root: c.root,
+        actor: c.actor,
+        model: c.model,
+        task: c.task,
+        deadline: c.deadline,
+        attempts: c.attempts,
+        // A pin that no longer reads is no pin: the job is never dispatched.
+        pin: c.model_pin.and_then(|pin| serde_json::from_value(pin).ok()),
+        scope_revision: c.scope_revision,
+        sandbox_revision: c.sandbox_revision,
+        progress_ts: c.progress_ts,
+        stopped: subscribe(c.id, token),
+    }))
 }
 
 /// Extend the lease, never past the deadline. False once the lease, the
@@ -1012,6 +1048,45 @@ pub(crate) async fn spend(app: &App, lease: &Lease, micros: i64) -> Result<Usage
     .await?;
     tx.commit().await?;
     Ok(used)
+}
+
+/// What the job has used so far, without adding anything.
+pub(crate) async fn used(app: &App, lease: &Lease) -> Result<Usage, Error> {
+    let mut tx = app.db.begin().await?;
+    let held = held(&mut tx, app, lease).await?;
+    held.check(lease.token, true)?;
+    if !held.in_time {
+        return Err(Refusal::DeadlinePassed.into());
+    }
+    tx.commit().await?;
+    Ok(Usage {
+        tool_calls: held.tool_calls,
+        max_tool_calls: held.max_tool_calls,
+        spend_micros: held.spend_micros,
+        max_spend_micros: held.max_spend_micros,
+    })
+}
+
+/// The newest job of a thread, final or not, so a control in the thread can
+/// name it without its id. Reads PostgreSQL only.
+pub(crate) async fn latest(app: &App, channel: &str, root: &str) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT id FROM implementer_jobs
+         WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(channel)
+    .bind(root)
+    .fetch_optional(&app.db)
+    .await
+}
+
+/// A job's stored status by id alone, for the host's own bookkeeping, such
+/// as updating its progress message. Never for a control.
+pub(crate) async fn stored(app: &App, id: Uuid) -> sqlx::Result<Option<Status>> {
+    status_by_id(&app.db, app, id, "").await
 }
 
 /// Take every pending direction, in order, before the next model turn. Each
