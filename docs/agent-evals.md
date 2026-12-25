@@ -18,9 +18,8 @@ environment variable `HOOT_EVAL_MODEL` to an exact tool-capable `:free`
 model ID (the workflow defaults to `z-ai/glm-5.3:free`, subject to availability).
 The **Agent evaluations** workflow runs nightly and can be dispatched manually
 for a reviewed candidate once the workflow exists on the default branch.
-Before that first merge, run the local command below from the reviewed draft
-checkout with a dedicated key and disposable PostgreSQL. GitHub does not
-allow manual dispatch of a workflow absent from the default branch.
+Use the local command below to test a reviewed checkout with a dedicated key
+and disposable PostgreSQL.
 The workflow is intentionally not required for generic PR CI: fork code
 must not see the key. A missing secret, unavailable model, quota exhaustion
 or failed scenario is not a green evaluation.
@@ -42,7 +41,7 @@ fallback models/routes, requires zero listed token prices, and enforces
 zero prompt, completion and request price ceilings. Hoot's existing privacy
 settings are retained. Each response must report zero cost. Keep a separate
 provider-side spending restriction as defense in depth. The dedicated key
-never goes into fixture configuration, prompts or reports. Each suite caps requests at 36 per invocation and globally spaces request starts four seconds apart, including council reviewers. The 11-suite full run can use up to 396 requests; check the key’s actual daily free quota first. Set the protected environment variable `HOOT_EVAL_NIGHTLY_SUITE=rotate` to run one suite per day under a smaller quota. The
+never goes into fixture configuration, prompts or reports. Each suite caps requests at 36 per invocation and globally spaces request starts four seconds apart, including council reviewers. The 10-suite full run can use up to 360 requests; check the key’s actual daily free quota first. Nightly runs rotate one suite per day by default; set the protected environment variable `HOOT_EVAL_NIGHTLY_SUITE=all` only when the dedicated key has sufficient quota. The
 free tier's quota and provider availability may change; see
 [OpenRouter limits](https://openrouter.ai/docs/api_reference/limits).
 Do not retry an entire failed suite repeatedly or substitute a paid model.
@@ -54,7 +53,7 @@ markers so a pre-scripted answer cannot pass. Natural-language messages ask
 the agent to:
 
 1. Remember a channel's release rehearsal codename. The verifier reads the
-   actual decrypted test document independently.
+   actual decrypted test document independently after background learning runs.
 2. Recall it in a new thread for a second teammate after recreating the app
    using the same PostgreSQL database.
 3. Correct it. The document and new-thread answer must use the new value and
@@ -63,7 +62,7 @@ the agent to:
    model input or answer; the other channel's document remains empty.
 5. Answer a follow-up from a second teammate in the same thread without
    writing the transient detail into memory.
-6. Forget the codename; the stored Markdown and new-thread recall no longer
+6. Clear memory through the dashboard API, then ask again; the stored Markdown and new-thread recall no longer
    contain it. Independently check that the earlier persisted Hoot thread's
    stored recall is erased; Slack history itself is not deleted.
 
@@ -82,12 +81,12 @@ Run one group with `HOOT_EVAL_SUITE=repository make eval-agent` or run all
 groups sequentially with `make eval-agent-all`. The latter writes one JSON
 report per group in `HOOT_EVAL_REPORT_DIR` (default `/tmp/hoot-agent-evals`).
 All groups run on fresh, independent databases and do not stop after the
-first failed group. Actions runs all by default; choose one group manually
-or set the nightly variable to `rotate` for a lower daily quota.
+first failed group. Actions defaults to `memory` for manual runs and rotates one group per night.
+Choose `all` explicitly or configure the nightly variable to `all` only after checking quota.
 
 | Group | Agent-driven behaviors and independent assertions |
 | --- | --- |
-| memory | Automatic updates, restart, recall, correction, channel isolation, multi-speaker thread and dashboard clearing |
+| memory | Automatic updates, restart, recall, correction, channel isolation, multi-speaker thread, dashboard clearing and retrieval of a seeded archived note |
 | conversation | Expand the thread, search recent posts, read channel history, react, deliver exact CSV, deny member setting changes, approve admin participation change |
 | work | Offer no retired quick check, publish a plan, collect independent council feedback, wait then re-read |
 | artifacts | Answer a mockup request without page tools or raw HTML, choose image tool; synthetic image boundary, real persistence and delivery |
@@ -98,7 +97,7 @@ or set the nightly variable to `rotate` for a lower daily quota.
 | plugin | SDK bundled guide, approved imported reference load, generic private picker, wrong requester selection, same-run resume then separate write approval, redacted failed read |
 | recovery | Duplicate Slack admission, uncertain delivery reconciliation, native Stop fences the old worker lease |
 
-All 24 ordinary internal agent tools are assigned to groups in the
+All 21 ordinary internal agent tools are assigned to groups in the
 source-checked inventory. Reports list which assigned tools the model
 actually requested. A missing assigned tool fails the group; being offered or requested alone is not a pass.
 Each scenario checks observable effects independently. The dedicated

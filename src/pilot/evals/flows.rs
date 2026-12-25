@@ -956,3 +956,32 @@ fn built_in_tool_inventory_matches_eval_assignments() {
             .all(|(_, suite)| SUITES.contains(suite))
     );
 }
+
+// The hosted menus and all-suite entry point must agree with the Rust dispatcher.
+// This is a regular offline test; it never reads the inference key.
+#[test]
+fn eval_suite_selectors_match_registry() {
+    let workflow = include_str!("../../../.github/workflows/agent-evals.yml");
+    let options = workflow.split_once("options:\n").unwrap().1;
+    let choices: Vec<_> = options
+        .lines()
+        .map(str::trim)
+        .map_while(|line| line.strip_prefix("- "))
+        .collect();
+    let expected: Vec<_> = std::iter::once("all")
+        .chain(SUITES.iter().copied())
+        .collect();
+    assert_eq!(choices, expected, "workflow dispatch choices");
+    let rotation = workflow.split_once("suites=(").unwrap().1;
+    let rotating: Vec<_> = rotation
+        .split_once(')')
+        .unwrap()
+        .0
+        .split_whitespace()
+        .collect();
+    assert_eq!(rotating, SUITES, "nightly rotation");
+    let makefile = include_str!("../../../Makefile");
+    let all = makefile.split_once("for suite in ").unwrap().1;
+    let batch: Vec<_> = all.split_once(';').unwrap().0.split_whitespace().collect();
+    assert_eq!(batch, SUITES, "make eval-agent-all");
+}
