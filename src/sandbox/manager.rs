@@ -348,10 +348,10 @@ impl Manager {
         match handshake(&mut vm, job, config.boot_timeout).await {
             Ok(client) => Ok(Guest {
                 id,
-                vm: Some(vm),
+                boot_time: vm.started().elapsed(),
+                vm: Mutex::new(Some(vm)),
                 client,
-                group,
-                booted: Instant::now(),
+                group: Mutex::new(group),
                 _reservation: reservation,
             }),
             Err(error) => {
@@ -471,13 +471,15 @@ impl Drop for Reservation {
 
 /// A running guest whose daemon answered. Dropping it kills QEMU and removes
 /// its files; [`Guest::stop`] does the same within a bound and reports how.
+/// The client stays usable from other tasks while one of them stops the
+/// guest, so a watchdog can end a guest whose command is still running.
 #[derive(Debug)]
 pub struct Guest {
     id: String,
-    vm: Option<Vm>,
+    vm: Mutex<Option<Vm>>,
     client: GuestClient,
-    group: Option<Group>,
-    booted: Instant,
+    group: Mutex<Option<Group>>,
+    boot_time: Duration,
     _reservation: Reservation,
 }
 
@@ -490,21 +492,25 @@ impl Guest {
     }
     /// How long QEMU took from its start to the daemon's handshake.
     pub fn boot_time(&self) -> Duration {
-        let vm = self.vm.as_ref().expect("present until stop");
-        self.booted.saturating_duration_since(vm.started())
+        self.boot_time
     }
 
     /// Ends the guest: QMP `quit`, then a kill. A disposable guest keeps no
     /// state, so it gets no graceful shutdown. Removes its runtime directory
-    /// and cgroup and releases its reservation.
-    pub async fn stop(mut self) -> Result<Stop> {
+    /// and cgroup. The reservation is released when the guest is dropped.
+    /// A second call, also from another task, does nothing and returns
+    /// `None`.
+    pub async fn stop(&self) -> Result<Option<Stop>> {
         self.client.close("teardown");
-        let vm = self.vm.take().expect("present until stop");
+        let Some(vm) = self.vm.lock().unwrap().take() else {
+            return Ok(None);
+        };
         let stop = vm.stop(Duration::ZERO).await?;
-        if let Some(group) = self.group.take() {
+        let group = self.group.lock().unwrap().take();
+        if let Some(group) = group {
             group.remove()?;
         }
-        Ok(stop)
+        Ok(Some(stop))
     }
 }
 

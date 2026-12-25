@@ -210,8 +210,16 @@ async fn boots_answers_and_tears_down_two_isolated_guests() {
             .join("cgroup.procs");
         assert_eq!(fs::read_to_string(procs).unwrap(), "0\n");
     }
-    assert_eq!(a.stop().await.unwrap(), Stop::Quit);
-    assert_eq!(b.stop().await.unwrap(), Stop::Quit);
+    assert!(a.boot_time() > Duration::ZERO);
+    // Stopping from two tasks at once stops the guest exactly once.
+    let (first, second) = tokio::join!(a.stop(), a.stop());
+    let stops: Vec<_> = [first.unwrap(), second.unwrap()]
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(stops, [Stop::Quit]);
+    assert_eq!(b.stop().await.unwrap(), Some(Stop::Quit));
+    drop((a, b));
     assert_eq!(manager.usage(), Usage::default());
     assert!(empty(&fixture.base.0), "runtime files left behind");
     assert!(empty(&fixture.cgroups.0), "cgroups left behind");
