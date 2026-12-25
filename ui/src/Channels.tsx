@@ -8,7 +8,6 @@ import { NetworkDomain } from "./NetworkDomain";
 import { Memory } from "./Memory";
 import { NativeMcpChannelAccess } from "./NativeMcpChannelAccess";
 import { ImageGeneration, type ImageGenerationState } from "./ImageGeneration";
-import { Mockups, type MockupsState } from "./Mockups";
 import { GitHubCache, type GitHubCacheState } from "./GitHubCache";
 import { Heading, PluginMark } from "./shared";
 import { Shell, rememberChannel, rememberedChannels, type ShellChannel } from "./Shell";
@@ -1487,7 +1486,6 @@ function AccessTab({
     links?: Array<{ host?: string; port?: number; name?: string; label?: string }>;
     policy?: NetworkPolicyData;
     github_cache?: GitHubCacheState;
-    mockups?: MockupsState;
     image_generation?: ImageGenerationState;
     admin?: boolean;
     unknown?: boolean;
@@ -1496,7 +1494,6 @@ function AccessTab({
   const [settingsAttempt, setSettingsAttempt] = useState(0);
   const [grantNotice, setGrantNotice] = useState<string>();
   const [networkNotice, setNetworkNotice] = useState<string>();
-  const [mockupsNotice, setMockupsNotice] = useState<string>();
   const [imagesNotice, setImagesNotice] = useState<string>();
   const admin = !!data?.admin;
   useEffect(() => {
@@ -1578,21 +1575,6 @@ function AccessTab({
           onChanged={retry}
         />
       )}
-      {data?.mockups && !data.unknown && (
-        <Mockups
-          key={`mockups:${channel}:${data.mockups.revision}`}
-          csrf={csrf}
-          channel={channel}
-          state={data.mockups}
-          admin={admin}
-          onChanged={(notice) => {
-            setMockupsNotice(notice);
-            retry();
-          }}
-          onEditing={() => setMockupsNotice(undefined)}
-        />
-      )}
-      {mockupsNotice && <p role="status">{mockupsNotice}</p>}
       {data?.image_generation && !data.unknown && (
         <ImageGeneration
           key={`image-generation:${channel}:${data.image_generation.revision}`}

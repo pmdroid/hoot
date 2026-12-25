@@ -1,12 +1,13 @@
-//! Static fragments only. No URL, script, file path or browser flag from a tool.
-use anyhow::{Result, ensure};
+//! Static fragments only. No URL, script or file path from a tool. Hoot no
+//! longer renders pages: what is left validates and exports the static HTML
+//! of mockups made before, checks PNGs and keeps markup out of Slack.
+use anyhow::Result;
 
-mod browser;
 mod css;
 mod fragment;
-pub use browser::Chromium;
-pub(crate) use fragment::{hint, normalize};
+pub(crate) use fragment::normalize;
 
+#[cfg(test)]
 pub fn problem(html: &str) -> Option<&'static str> {
     fragment::parse(html).err()
 }
@@ -31,47 +32,6 @@ pub enum Preset {
     Desktop,
 }
 
-impl Preset {
-    pub(crate) fn named(name: Option<&str>) -> Option<Self> {
-        Some(match name {
-            None => Self::Diagram,
-            Some("phone") => Self::Phone,
-            Some("desktop") => Self::Desktop,
-            Some(_) => return None,
-        })
-    }
-    /// The name `named` reads back. A diagram has none.
-    pub(crate) fn name(self) -> Option<&'static str> {
-        match self {
-            Self::Diagram => None,
-            Self::Phone => Some("phone"),
-            Self::Desktop => Some("desktop"),
-        }
-    }
-    /// Width and height in CSS pixels.
-    pub fn size(self) -> (u32, u32) {
-        match self {
-            Self::Diagram => (1200, 900),
-            Self::Phone => (390, 844),
-            Self::Desktop => (1440, 900),
-        }
-    }
-    /// Device pixels per CSS pixel in the picture.
-    pub fn scale(self) -> u32 {
-        if self == Self::Phone { 2 } else { 1 }
-    }
-    /// The tallest picture, in CSS pixels. A diagram is one screen. A page
-    /// is captured whole up to three screens, which keeps every picture
-    /// under four million pixels.
-    pub fn tallest(self) -> u32 {
-        match self {
-            Self::Diagram => 900,
-            Self::Phone => 3 * 844,
-            Self::Desktop => 3 * 900,
-        }
-    }
-}
-
 /// A normalized fragment with its stylesheet and screen.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Page {
@@ -80,6 +40,7 @@ pub struct Page {
     pub preset: Preset,
 }
 
+#[cfg(test)]
 impl Page {
     /// A fragment alone on the fixed diagram canvas.
     pub fn diagram(html: &str) -> Self {
@@ -87,53 +48,6 @@ impl Page {
             html: html.into(),
             ..Self::default()
         }
-    }
-}
-
-/// What the browser measured, in CSS pixels. Numbers only: nothing from the
-/// page's text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Facts {
-    pub preset: Preset,
-    pub page_width: u32,
-    pub page_height: u32,
-}
-
-impl Facts {
-    /// Content runs past the right edge of the screen.
-    pub fn overflows(&self) -> bool {
-        self.page_width > self.preset.size().0
-    }
-    /// The page is taller than the picture, so its end is not shown.
-    pub fn cut_off(&self) -> bool {
-        self.page_height > self.preset.tallest()
-    }
-    pub(crate) fn report(&self) -> Value {
-        let (width, height) = self.preset.size();
-        json!({
-            "screen": format!("{width}x{height}"),
-            "page_width": self.page_width,
-            "page_height": self.page_height,
-            "overflows_sideways": self.overflows(),
-            "taller_than_screen": self.page_height > height,
-            "cut_off_in_picture": self.cut_off(),
-        })
-    }
-}
-
-/// One render: the picture and, from a real browser, what it measured.
-pub struct Shot {
-    pub png: Vec<u8>,
-    pub facts: Option<Facts>,
-}
-
-impl std::fmt::Debug for Shot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never the picture itself.
-        f.debug_struct("Shot")
-            .field("png_bytes", &self.png.len())
-            .field("facts", &self.facts)
-            .finish()
     }
 }
 
@@ -154,80 +68,15 @@ pub fn document(page: &Page) -> Result<String> {
         r#"<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">{screen}<style>body{{margin:0;font:16px system-ui;color:#211938}}*{{box-sizing:border-box}}</style>{sheet}{html}"#
     ))
 }
-struct Temp(std::path::PathBuf);
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-
-// Chromium's private debugging pipe uses descriptors 3 and 4. No listening
-// socket, navigation, script evaluation or filesystem access from the document.
-struct Pipe {
-    input: tokio::process::ChildStdin,
-    output: BufReader<tokio::process::ChildStdout>,
-    seq: u32,
-    session: Option<String>,
-}
-impl Pipe {
-    async fn send(&mut self, method: &str, params: Value) -> Result<Value> {
-        self.seq += 1;
-        let mut msg = json!({"id":self.seq,"method":method,"params":params});
-        if let Some(session) = &self.session {
-            msg["sessionId"] = json!(session)
-        }
-        let mut request = serde_json::to_vec(&msg)?;
-        request.push(0);
-        self.input.write_all(&request).await?;
-        loop {
-            let mut buf = vec![];
-            (&mut self.output)
-                .take(8_000_000)
-                .read_until(0, &mut buf)
-                .await?;
-            ensure!(buf.pop() == Some(0), "invalid renderer response");
-            let reply: Value = serde_json::from_slice(&buf)?;
-            if reply["id"] == self.seq {
-                ensure!(reply["error"].is_null(), "renderer command failed");
-                return Ok(reply["result"].clone());
-            }
-        }
-    }
-}
-/// The browser is replaceable in tests. Callers validate every result with
-/// [`png`] before keeping it, so a renderer can never supply other content.
-#[async_trait::async_trait]
-pub trait Renderer: Send + Sync {
-    async fn render(&self, page: &Page) -> Result<Shot>;
-    /// Test the renderer's sandbox. Run once at start-up; the answer is the
-    /// fixed reason a host cannot render.
-    async fn check(&self) -> std::result::Result<(), &'static str> {
-        Ok(())
-    }
-    /// The last known answer of [`Renderer::check`], without waiting.
-    fn available(&self) -> bool {
-        true
-    }
-}
-
 pub const MAX_PNG: usize = 5_000_000;
 
 pub fn png(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() < MAX_PNG
 }
 
-/// Width and height from a PNG's header.
-pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    let field = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
-    (png(bytes) && bytes.get(12..16) == Some(b"IHDR")).then_some((field(16)?, field(20)?))
-}
-
 /// The text a person sees in a fragment, never its markup. Headings become the
 /// title and the section list of the accessible description.
 pub struct Outline {
-    pub title: String,
     pub alt: String,
     pub flow: String,
 }
@@ -364,7 +213,6 @@ pub fn outline(html: &str) -> Outline {
     Outline {
         flow,
         alt: clean(&alt, 1000),
-        title,
     }
 }
 
@@ -468,65 +316,5 @@ mod tests {
             assert_eq!(problem(html), Some(label), "{html}");
         }
         assert_eq!(problem("<p>ok</p>"), None);
-    }
-    #[tokio::test]
-    async fn screenshot() {
-        if std::env::var_os("HOOT_TEST_RENDER").is_none() {
-            return;
-        }
-        // The real browser at /usr/bin/chromium, under every limit.
-        let browser = Chromium::default();
-        assert_eq!(browser.check().await, Ok(()));
-        assert!(browser.available());
-        let pages = ["<h1>Hello</h1>", "<p>Again</p>"].map(Page::diagram);
-        let (one, two) = tokio::join!(browser.render(&pages[0]), browser.render(&pages[1]));
-        let (one, two) = (one.unwrap(), two.unwrap());
-        assert!(one.png.len() > 1000 && two.png.len() > 1000);
-        // A diagram fits its fixed canvas.
-        let facts = one.facts.unwrap();
-        assert_eq!((facts.page_width, facts.page_height), (1200, 900));
-        assert!(!facts.overflows() && !facts.cut_off());
-
-        // A phone page: the media query applies at 390 pixels, the wide box
-        // runs past the right edge, and the picture holds the whole page at
-        // two device pixels per pixel.
-        let phone = Page {
-            html: "<main class='page'><div class='wide'>Wide</div><div class='tall'>Tall</div></main>".into(),
-            css: ".wide{width:600px}.tall{height:100px}@media (max-width:400px){.tall{height:1000px}}".into(),
-            preset: Preset::Phone,
-        };
-        let shot = browser.render(&phone).await.unwrap();
-        let facts = shot.facts.unwrap();
-        assert_eq!(facts.page_width, 600);
-        assert!((1000..1200).contains(&facts.page_height), "{facts:?}");
-        assert!(facts.overflows() && !facts.cut_off());
-        assert_eq!(dimensions(&shot.png), Some((780, 2 * facts.page_height)));
-
-        // A one-screen dashboard can exceed the old fragment limit without
-        // crossing the current sandbox bounds or requiring scripts or URLs.
-        let html = include_str!("../tests/fixtures/hoot-mock-preview.html");
-        let css = include_str!("../tests/fixtures/hoot-mock-preview.css");
-        assert!(html.len() > 2_400);
-        let preview = Page {
-            html: normalize(html).unwrap(),
-            css: stylesheet(css).unwrap(),
-            preset: Preset::Desktop,
-        };
-        let shot = browser.render(&preview).await.unwrap();
-        let facts = shot.facts.unwrap();
-        assert_eq!(dimensions(&shot.png), Some((1440, 900)));
-        assert!(!facts.overflows() && !facts.cut_off());
-
-        // A desktop page longer than three screens is cut off, and says so.
-        let long = Page {
-            html: "<div class='tall'>Long</div>".into(),
-            css: ".tall{height:3000px}".into(),
-            preset: Preset::Desktop,
-        };
-        let shot = browser.render(&long).await.unwrap();
-        let facts = shot.facts.unwrap();
-        assert_eq!(facts.page_height, 3000);
-        assert!(facts.cut_off() && !facts.overflows());
-        assert_eq!(dimensions(&shot.png), Some((1440, 2700)));
     }
 }

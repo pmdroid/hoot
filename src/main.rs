@@ -349,7 +349,6 @@ async fn run(command: &str) -> Result<()> {
             );
         }
     }
-    hoot::check_renderer(&app);
     serve(app, tls, role == "all").await
 }
 

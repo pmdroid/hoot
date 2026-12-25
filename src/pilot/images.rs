@@ -369,26 +369,6 @@ async fn image_generation_follows_the_model_the_permission_and_the_caps(db: PgPo
     assert!(!told.contains("PLANTED-PROVIDER-WORDS"));
     assert!(p.providers.choices.lock().unwrap().is_empty());
 
-    // 8. One visual per message: no picture after a mockup was rendered.
-    let seen = p.seen();
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[
-            (
-                "artifact_create_html",
-                json!({"html":crate::visuals::tests::RULECHECK}),
-            ),
-            ("artifact_render_png", json!({})),
-            (crate::images::TOOL, json!({"prompt":PROMPT})),
-        ]),
-        smart_reply("Here is the diagram."),
-    ]);
-    p.ask(8, "U1", "Draw a diagram of the Rulecheck pipeline")
-        .await?;
-    assert_eq!(p.image_requests(), seen.requests);
-    assert_eq!(p.image_posts().len(), seen.posts + 1);
-    assert!(p.told().contains("one visual per message"));
-    assert!(p.providers.choices.lock().unwrap().is_empty());
-
     // 9. The provider refuses the prompt: nothing is posted, the model gets
     // a fixed reason and never the provider's own words, and the refused
     // request does not count against the daily cap.

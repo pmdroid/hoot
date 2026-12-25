@@ -719,7 +719,7 @@ async fn host_and_sdk_runs_offer_each_name_once() {
     let names = offered(&requests[0]);
     let unique: BTreeSet<_> = names.iter().map(String::as_str).collect();
     assert_eq!(unique.len(), names.len(), "duplicate tool names");
-    for name in [remote::SEARCH, "slack_read_channel", "artifact_create_html"] {
+    for name in [remote::SEARCH, "slack_read_channel", "update_plan"] {
         assert!(unique.contains(name), "{name}");
     }
     assert!(!unique.iter().any(|name| name.starts_with("signals_")));
@@ -1011,24 +1011,27 @@ async fn the_image_tool_takes_a_prompt_alone_and_needs_a_picked_model() {
 }
 
 #[tokio::test]
-async fn opening_a_stored_mockup_is_offered_to_people_only_and_once_per_run() {
-    let (names, result) = offered_to(|_| (), vec![text()]).await;
-    assert!(result.is_ok());
-    assert!(names.iter().any(|n| n == "artifact_revise"));
-    let (names, _) = offered_to(|job| job.scheduled = true, vec![text()]).await;
-    assert!(!names.iter().any(|n| n.starts_with("artifact_")));
-    let (names, _) = offered_to(
+async fn no_run_is_offered_a_retired_page_tool_and_none_validates() {
+    for job in [
+        (|_: &mut Job| ()) as fn(&mut Job),
+        |job| job.scheduled = true,
         |job| job.watch_parent = Some(uuid::Uuid::new_v4()),
-        vec![text()],
-    )
-    .await;
-    assert!(!names.iter().any(|n| n.starts_with("artifact_")));
-
+    ] {
+        let (names, result) = offered_to(job, vec![text()]).await;
+        assert!(result.is_ok());
+        assert!(!names.iter().any(|n| n.starts_with("artifact_")));
+    }
     let offer = Offer::default();
-    assert!(offer.validate("artifact_revise", "{}") == Some(Effect::BoundedLocal(1)));
+    for name in [
+        "artifact_create_html",
+        "artifact_render_png",
+        "artifact_revise",
+    ] {
+        assert!(offer.validate(name, "{}").is_none(), "{name}");
+    }
     assert!(
         offer
-            .validate("artifact_revise", r#"{"version":1}"#)
+            .validate("artifact_create_html", r#"{"html":"<p>ok</p>"}"#)
             .is_none()
     );
 }

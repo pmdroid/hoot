@@ -3,6 +3,8 @@ use agent::Effect;
 use std::collections::{HashMap, HashSet};
 
 pub(super) const MAX_REPAIRS: usize = 2;
+/// Image calls one run may make. The host answers the second with data.
+const IMAGE_CALLS: usize = 2;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Ledger {
@@ -164,13 +166,13 @@ impl Ledger {
                 // Drafts are previews. The host stages only the first and
                 // returns explicit deferred feedback for subsequent proposals.
                 effects.insert(effect);
-            } else if matches!(effect, Effect::Stage | Effect::Render | Effect::Image) {
-                // A mockup is staged and rendered at most twice per run: the
-                // first version and one correction. The count is part of the
+            } else if effect == Effect::Image {
+                // A picture is asked for at most twice per run; the host
+                // answers a second call with data. The count is part of the
                 // snapshot, so a resumed run cannot start over.
                 let count = bounded.entry(name).or_default();
                 *count += 1;
-                if *count > crate::visuals::MAX_RENDERS as usize {
+                if *count > IMAGE_CALLS {
                     return Err(refuse("repeated_call"));
                 }
                 effects.insert(effect);
@@ -190,12 +192,11 @@ impl Ledger {
         // a model run, including when both are proposed in a parallel batch.
         if bounded.contains_key(agent::LOAD_IMPORTED_SKILL)
             && (unclassified_local_effect
-                || self.effects.iter().chain(&effects).any(|effect| {
-                    matches!(
-                        effect,
-                        Effect::Draft | Effect::Stage | Effect::Render | Effect::Image
-                    )
-                }))
+                || self
+                    .effects
+                    .iter()
+                    .chain(&effects)
+                    .any(|effect| matches!(effect, Effect::Draft | Effect::Image)))
         {
             return Err(refuse("imported_reference_requires_read_only"));
         }
@@ -263,18 +264,6 @@ impl Ledger {
     }
 }
 
-/// Calls of a skipped batch stay in the conversation but never ran.
-pub(super) fn skipped(messages: &[Value], id: &Value) -> bool {
-    messages.iter().any(|m| {
-        m["role"] == "tool"
-            && &m["tool_call_id"] == id
-            && m["content"]
-                .as_str()
-                .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                .is_some_and(|v| v["batch_skipped"] == true || v["error"] == "batch_skipped")
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,11 +285,6 @@ mod tests {
         assert!(answers[0].contains("batch_skipped"));
         assert!(answers[1].contains("invalid_arguments"));
         assert!(ledger.refusal("a").is_none());
-        for (id, answer) in ["a", "b"].iter().zip(answers) {
-            let messages = [json!({"role":"tool","tool_call_id":id,"content":answer})];
-            assert!(skipped(&messages, &json!(id)));
-            assert!(!skipped(&messages, &json!("c")));
-        }
         assert_eq!(ledger.dispatched().0, 0);
     }
 

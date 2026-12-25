@@ -1,7 +1,7 @@
 //! Run the actual dashboard router, storage, policy and worker with synthetic
 //! identities, Slack deliveries, Linear issues and model responses.
 use super::*;
-use crate::fixtures::{FakeProviders, FakeRenderer, FakeSlack};
+use crate::fixtures::{FakeProviders, FakeSlack};
 use crate::policy::{Decision, Request as AccessRequest};
 use axum::{
     body::{Body, to_bytes},
@@ -31,7 +31,6 @@ struct Pilot {
     app: App,
     slack: Arc<FakeSlack>,
     providers: Arc<FakeProviders>,
-    renderer: Arc<FakeRenderer>,
     headers: HeaderMap,
 }
 impl Pilot {
@@ -47,14 +46,12 @@ impl Pilot {
     async fn fresh(pool: PgPool) -> Result<Self> {
         let slack = Arc::new(FakeSlack::default());
         let providers = Arc::new(FakeProviders::default());
-        let renderer = Arc::new(FakeRenderer::default());
         let mut app = fixtures::app_with_providers(pool, providers.clone()).await;
         app.slack = slack.clone();
         app.http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        app.renderer = renderer.clone();
         let (cookie, csrf) = auth::fixture_session(&app, "U1").await?;
         let mut headers = HeaderMap::new();
         headers.insert(header::COOKIE, cookie.parse()?);
@@ -64,7 +61,6 @@ impl Pilot {
             app,
             slack,
             providers,
-            renderer,
             headers,
         };
         assert!(!workspace(&pilot.app).await?.active);

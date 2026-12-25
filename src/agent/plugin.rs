@@ -1178,13 +1178,9 @@ impl Offer {
             Action::Wait(_) => Effect::BoundedLocal(wait::MAX_WAITS),
             Action::React(_) => Effect::BoundedLocal(extra::REACTIONS),
             Action::File(_) => Effect::BoundedLocal(crate::files::MAX_WRITES),
-            Action::Mockup(_) => Effect::Stage,
-            Action::Render(_) => Effect::Render,
             // The host makes one request per message and answers a second
             // call with data, so a repeated call never fails the run.
             Action::Image(_) => Effect::Image,
-            // One stored mockup may be opened per run.
-            Action::Revise(_) => Effect::BoundedLocal(1),
             action if action.preview() => Effect::Draft,
             action if action.provider() == "local" => Effect::Local,
             _ => Effect::Read,

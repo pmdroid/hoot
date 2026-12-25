@@ -126,26 +126,6 @@ async fn classified_investigations(db: PgPool) -> Result<()> {
     replies(vec![cut]);
     check(&p, 7, question, "invalid_arguments", "validate").await?;
     assert!(requests.lock().unwrap().is_empty());
-    p.renderer.fail.store(true, Ordering::Relaxed);
-    replies(vec![
-        batch(&[
-            (
-                "artifact_create_html",
-                json!({"html":crate::visuals::tests::RULECHECK}),
-            ),
-            ("artifact_render_png", json!({})),
-        ]),
-        smart_reply(""),
-    ]);
-    check(
-        &p,
-        8,
-        "Draw a Rulecheck diagram",
-        "renderer_failed",
-        "[Load rules]",
-    )
-    .await?;
-    assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 1);
     *p.providers.next_result.lock().unwrap() = Some(json!({"items":[]}));
     replies(vec![
         batch(&[("http_fixture_items", json!({"project":"p1"}))]),
