@@ -92,6 +92,15 @@ The host checks every answer against its request (paths inside the workspace and
 - `shell_stop(process_id)` cancels that operation in the guest, which stops its process group, so the command's children stop with it and other commands keep running.
 - Process IDs are 128 random bits (`proc_` and 32 hex digits), never the guest's operation ID and never reused. Each belongs to the run that started it; another run's ID reads as `unknown_process`. When the sandbox closes, `Processes::close_all` cancels every running command, and every ID reads as `expired` from then on.
 - `Processes::poll_finished` returns each process that ended exactly once, leaving out those whose end a tool result already showed. Completion notifications (PAS-4581) call it.
+
+### Background completion notices
+
+The model learns that a background command ended without asking for it, before its next turn, and never through Slack.
+
+- After each successful tool result in a run with an open sandbox, Hoot calls `Processes::poll_finished` and adds what ended to that result: a `background_finished` field on a JSON result, or a line after any other text. Each notice has the process ID, the end state, the exit code when there is one, the elapsed time and the last 600 bytes of each stream, with control characters dropped, marked as untrusted data. `shell_output` reads the rest.
+- Each end is reported once. An end the model already saw in a `shell`, `shell_output` or `shell_stop` result is not reported, and a notice already given is not given again on a retry.
+- A `wait` in a run with an open sandbox ends early when a background command ends, so the run can carry on within the lease and budget it already has. The early wake is still charged as the whole wait. Without a sandbox, `wait` is unchanged.
+- A stopped or finished sandbox reports nothing. Its process table is closed, so a command that ends after teardown never reaches the run, and no notice starts or extends a run.
 - A process that left its process group (with `setsid`, say) is not reached by `shell_stop` or `close_all`; the VM's teardown ends it with the guest.
 - The guest has no network card, so a server a command starts listens only on the guest's own loopback, reachable from other commands in the same guest and from nothing on the host or beyond.
 

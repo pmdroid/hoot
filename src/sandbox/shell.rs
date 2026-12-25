@@ -364,6 +364,9 @@ impl StopReport {
     }
 }
 
+/// The bytes of each stream's end shown in a completion notice.
+pub const NOTICE_TAIL: u32 = 600;
+
 /// A process that reached a terminal state, from [`Processes::poll_finished`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Ended {
@@ -375,6 +378,13 @@ pub struct Ended {
     #[serde(flatten)]
     pub state: ShellState,
     pub elapsed_ms: u64,
+    /// The end of what each stream kept, at most [`NOTICE_TAIL`] bytes,
+    /// with control characters dropped. Empty when the guest could not be
+    /// read. `shell_output` reads the rest.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub stdout_tail: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub stderr_tail: String,
 }
 
 impl Ended {
@@ -1173,10 +1183,68 @@ impl Processes {
     /// when the run is between turns, or on a timer, and tell each owner.
     /// After [`Processes::close_all`] it returns nothing.
     pub async fn poll_finished<G: Guest>(&self, session: &Session<G>) -> Vec<Ended> {
+        self.refresh(session).await;
+        let mut ended: Vec<(Ended, OperationId)> = {
+            let mut table = self.table.lock().unwrap();
+            if table.closed {
+                return Vec::new();
+            }
+            let Table { entries, order, .. } = &mut *table;
+            let mut ended = Vec::new();
+            for id in order.iter() {
+                let Some(entry) = entries.get_mut(id) else {
+                    continue;
+                };
+                if entry.announced {
+                    continue;
+                }
+                if let Some((state, elapsed_ms)) = &entry.end {
+                    entry.announced = true;
+                    ended.push((
+                        Ended {
+                            process_id: id.clone(),
+                            owner: entry.owner.clone(),
+                            command: entry.command.clone(),
+                            state: state.clone(),
+                            elapsed_ms: *elapsed_ms,
+                            stdout_tail: String::new(),
+                            stderr_tail: String::new(),
+                        },
+                        entry.op.clone(),
+                    ));
+                }
+            }
+            ended
+        };
+        let guest = session.guest();
+        for (end, op) in &mut ended {
+            if let Some([stdout, stderr]) = tail(guest, op).await {
+                end.stdout_tail = stdout;
+                end.stderr_tail = stderr;
+            }
+        }
+        ended.into_iter().map(|(end, _)| end).collect()
+    }
+
+    /// Whether a process ended that neither a tool result nor
+    /// [`Processes::poll_finished`] reported yet. It reads only states and
+    /// reports nothing, so a waiting run can wake and then take the notice.
+    pub async fn has_unreported<G: Guest>(&self, session: &Session<G>) -> bool {
+        self.refresh(session).await;
+        let table = self.table.lock().unwrap();
+        !table.closed
+            && table
+                .entries
+                .values()
+                .any(|entry| entry.end.is_some() && !entry.announced)
+    }
+
+    /// Reads the state of every running process and records each end.
+    async fn refresh<G: Guest>(&self, session: &Session<G>) {
         let running: Vec<(String, OperationId)> = {
             let table = self.table.lock().unwrap();
             if table.closed {
-                return Vec::new();
+                return;
             }
             table
                 .entries
@@ -1201,32 +1269,27 @@ impl Processes {
                 }
             }
         }
-        let mut table = self.table.lock().unwrap();
-        if table.closed {
-            return Vec::new();
-        }
-        let Table { entries, order, .. } = &mut *table;
-        let mut ended = Vec::new();
-        for id in order.iter() {
-            let Some(entry) = entries.get_mut(id) else {
-                continue;
-            };
-            if entry.announced {
-                continue;
-            }
-            if let Some((state, elapsed_ms)) = &entry.end {
-                entry.announced = true;
-                ended.push(Ended {
-                    process_id: id.clone(),
-                    owner: entry.owner.clone(),
-                    command: entry.command.clone(),
-                    state: state.clone(),
-                    elapsed_ms: *elapsed_ms,
-                });
-            }
-        }
-        ended
     }
+}
+
+/// The end of each stream an ended operation kept, cleaned, or `None` when
+/// the guest could not be read.
+async fn tail<G: Guest>(guest: &G, op: &OperationId) -> Option<[String; 2]> {
+    let finished = guest.poll(op.clone(), 0, 0, 0).await.ok()?.finished?;
+    let from = |retained: u64| retained.saturating_sub(u64::from(NOTICE_TAIL));
+    let read = guest
+        .poll(
+            op.clone(),
+            from(finished.stdout.retained),
+            from(finished.stderr.retained),
+            NOTICE_TAIL,
+        )
+        .await
+        .ok()?;
+    Some([
+        ops::clean(&read.stdout.data.0).trim().to_owned(),
+        ops::clean(&read.stderr.data.0).trim().to_owned(),
+    ])
 }
 
 /// Moves the polled bytes into `sink` and the offsets past them. Returns

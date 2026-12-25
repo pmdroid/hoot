@@ -1,6 +1,10 @@
 //! The `wait` tool: a bounded pause inside one turn. The timer lives in this
 //! process, reaches nothing and tells the model only how long it waited.
 //!
+//! A command that `shell` started in the run's sandbox may end it early: a
+//! finished background command wakes the run so it can read the notice on
+//! that tool result.
+//!
 //! A wait is refused, never shortened, when it would break a limit. Dropping
 //! the run (a stop, a lost lease or the run's own cutoff) drops the timer, so
 //! a wait ends at once with the run.
@@ -45,7 +49,19 @@ impl Waits {
     }
 
     /// Wait `seconds`, or refuse with a fixed reason and no delay.
+    #[cfg(test)]
     pub(crate) async fn wait(&self, seconds: u64) -> Value {
+        self.wait_or(seconds, std::future::pending()).await
+    }
+
+    /// Wait `seconds` or until `wake` resolves, whichever is first, or
+    /// refuse with a fixed reason and no delay. An early wake is charged as
+    /// the whole wait, so waking never adds waiting time to the run.
+    pub(crate) async fn wait_or(
+        &self,
+        seconds: u64,
+        wake: impl std::future::Future<Output = ()>,
+    ) -> Value {
         if !(1..=MAX_SECONDS).contains(&seconds) {
             return refused("invalid_seconds");
         }
@@ -69,13 +85,22 @@ impl Waits {
             *used = (used.0 + 1, used.1 + pause);
         }
         worker::progress(ProgressPhase::Waiting);
-        tokio::time::sleep(pause).await;
+        let woken = tokio::select! {
+            () = tokio::time::sleep(pause) => false,
+            () = wake => true,
+        };
         tracing::info!(
             event = "agent.wait",
-            outcome = "ok",
+            outcome = if woken { "woken" } else { "ok" },
             elapsed_ms = started.elapsed().as_millis() as u64,
             "wait finished"
         );
+        if woken {
+            return json!({
+                "waited_seconds": started.elapsed().as_secs(),
+                "woken_by": "background_command_finished",
+            });
+        }
         json!({"waited_seconds": seconds})
     }
 }
@@ -114,6 +139,31 @@ mod tests {
         assert_eq!(waits.wait(30).await, json!({"waited_seconds": 30}));
         assert_eq!(started.elapsed(), Duration::from_secs(30));
         assert_eq!(waits.slots.available_permits(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_background_command_ends_a_wait_early() {
+        let waits = run(slots(1), 167, 180);
+        let started = Instant::now();
+        let wake = tokio::time::sleep(Duration::from_secs(7));
+        let result = waits.wait_or(30, wake).await;
+        assert_eq!(
+            result,
+            json!({"waited_seconds": 7, "woken_by": "background_command_finished"})
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(7));
+        // The whole wait stays charged, so waking adds no waiting time.
+        assert_eq!(waits.used.lock().unwrap().1, Duration::from_secs(30));
+        assert_eq!(waits.slots.available_permits(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_wait_never_waits_for_the_wake() {
+        let waits = run(slots(1), 20, 180);
+        let started = Instant::now();
+        let result = waits.wait_or(30, std::future::pending()).await;
+        assert_eq!(result["refused"], "too_close_to_time_limit");
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]
