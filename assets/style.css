@@ -891,6 +891,12 @@ body:has(.app-shell) { padding: 0 }
 .connection-row .status-pill { justify-self: start }
 .connection-row .actions { justify-content: flex-end }
 .connection-row .actions a { font-size: 12px }
+.connections-list .connection-group {
+  border: 0; border-top: 1px solid #e6e3ed; border-radius: 0; padding: 16px 0 0;
+  box-shadow: none; background: transparent;
+}
+.connection-group > .row { padding-bottom: 14px }
+.connection-group h2, .connection-group h3 { font-size: 14px; letter-spacing: 0 }
 
 /* Connections detail drawers */
 .connections-page .drawer-backdrop { background: #160d324f }

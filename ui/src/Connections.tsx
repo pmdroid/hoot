@@ -15,9 +15,11 @@ import { GrantEditor, type GrantEditorProps } from "./Channels";
 import { SearchField, StatusPill } from "./controls";
 import {
   GITHUB_CODE,
+  GITHUB_ICON,
   defaultGitHubCodeMethod,
   githubCodeMethods,
   isGitHubCodeMethod,
+  isGitHubMcpEndpoint,
 } from "./githubCode";
 import { appName } from "./appPresentation";
 import { Guide, Heading, Mark, Notice, PluginMark, useDashboard } from "./shared";
@@ -79,6 +81,8 @@ export type ConnectionRow = {
   category?: string;
   version?: string;
   pendingAccess: boolean;
+  capability?: string;
+  access?: string;
 };
 
 export function healthOf(state?: AppState, installed?: Installed): Health {
@@ -217,6 +221,15 @@ export function connectionRows(
     );
   }
   return rows.sort((left, right) => left.name.localeCompare(right.name));
+}
+
+function sourceAccess(row: ConnectionRow): ConnectionRow {
+  return {
+    ...row,
+    capability: "Source access",
+    access: "Repository scope per channel",
+    auth: row.connected ? row.auth : "Not set up",
+  };
 }
 
 function useInstalls() {
@@ -381,7 +394,14 @@ export function Connections() {
     plugin: "",
     name: row.display_name,
     summary: new URL(row.endpoint).hostname,
-    auth: "",
+    capability: isGitHubMcpEndpoint(row.endpoint) ? "MCP operations" : undefined,
+    access: row.shareable ? undefined : "One person’s sign-in",
+    auth:
+      row.auth === "headers"
+        ? "Access token"
+        : row.auth === "none"
+          ? "No sign-in"
+          : "OAuth sign-in",
     icon: row.icon,
     health: mcpConnectionHealth(row),
     channels: null,
@@ -394,15 +414,21 @@ export function Connections() {
     pendingAccess: false,
   }));
   const rows = [...core, ...connectionRows(apps.data, installs.data), ...hosted];
+  const githubRows = rows.filter((row) => row.plugin === GITHUB_CODE || row.capability);
+  const github = githubRows.map((row) => (row.capability ? row : sourceAccess(row)));
   const needle = query.trim().toLowerCase();
-  const matches = needle
-    ? rows.filter((row) =>
-        [row.name, row.plugin, row.summary, row.category ?? ""]
-          .join(" ")
-          .toLowerCase()
-          .includes(needle),
-      )
-    : rows;
+  const found = (row: ConnectionRow, extra = "") =>
+    [row.name, row.plugin, row.summary, row.category, row.capability, row.account, extra]
+      .join(" ")
+      .toLowerCase()
+      .includes(needle);
+  const matches: (ConnectionRow | ConnectionRow[])[] = [];
+  for (const row of rows) {
+    if (github.some((part) => part.key === row.key)) {
+      if (!matches.includes(github) && github.some((part) => found(part, "github")))
+        matches.push(github);
+    } else if (found(row)) matches.push(row);
+  }
   const pendingAccess = rows.some((row) => row.pendingAccess);
 
   function select(key: string, opener?: HTMLElement | null) {
@@ -487,6 +513,81 @@ export function Connections() {
       )
     : undefined;
 
+  function line(row: ConnectionRow, nested = false) {
+    const Row = nested ? "div" : "section";
+    const Title = nested ? "h3" : "h2";
+    return (
+      <Row
+        key={row.key}
+        className={nested ? "connection-row" : "panel connection-row"}
+        role={nested ? "group" : undefined}
+        aria-label={row.name}
+      >
+        {nested ? <span /> : <PluginMark name={row.name} icon={row.icon} />}
+        <div className="connection-name">
+          <Title>{row.name}</Title>
+          <small>{row.capability ? row.capability + " · " + row.summary : row.summary}</small>
+          {nested && (
+            <small className="connection-category">
+              {"Sign-in · " + row.auth + (row.account ? " · " + row.account : "")}
+            </small>
+          )}
+          {!nested && (row.account || row.category) && (
+            <small className="connection-category">
+              {row.account ?? CATEGORY_LABELS[row.category ?? "other"] ?? CATEGORY_LABELS.other}
+            </small>
+          )}
+        </div>
+        <small>
+          {row.access
+            ? row.access
+            : row.notificationsOnly
+              ? "Workspace notifications"
+              : row.channels === null
+                ? "Access set per channel"
+                : `${row.channels} ${row.channels === 1 ? "channel" : "channels"}`}
+        </small>
+        <StatusPill tone={row.health.tone}>{row.health.label}</StatusPill>
+        <div className="actions">
+          {row.available && (
+            <button
+              className="button"
+              data-connection={row.key}
+              disabled={busy}
+              onClick={(event) =>
+                row.page ? navigate(row.page) : select(row.key, event.currentTarget)
+              }
+            >
+              {row.hasSetup && !row.connected ? (row.connectLabel ?? "Set up") : "Manage"}
+            </button>
+          )}
+          {guides.has(row.plugin) && (
+            <Guide provider={row.plugin as "slack" | "sentry" | "github" | "datadog"} />
+          )}
+        </div>
+      </Row>
+    );
+  }
+
+  function group(parts: ConnectionRow[]) {
+    return (
+      <section
+        key="group:github"
+        className="panel connection-group"
+        aria-label="GitHub Code and MCP"
+      >
+        <div className="row">
+          <PluginMark name="GitHub" icon={GITHUB_ICON} />
+          <div className="connection-name">
+            <h2>GitHub</h2>
+            <small>Each capability keeps its own sign-in and channel access.</small>
+          </div>
+        </div>
+        {parts.map((row) => line(row, true))}
+      </section>
+    );
+  }
+
   if (drawerRow?.hostedConnection)
     return (
       <McpServerPage
@@ -547,53 +648,7 @@ export function Connections() {
           </div>
         ) : (
           <div className="connections-list">
-            {matches.map((row) => (
-              <section key={row.key} className="panel connection-row" aria-label={row.name}>
-                <PluginMark name={row.name} icon={row.icon} />
-                <div className="connection-name">
-                  <h2>{row.name}</h2>
-                  <small>{row.summary}</small>
-                  {(row.account || row.category) && (
-                    <small className="connection-category">
-                      {row.account ??
-                        CATEGORY_LABELS[row.category ?? "other"] ??
-                        CATEGORY_LABELS.other}
-                    </small>
-                  )}
-                </div>
-                <small>
-                  {row.notificationsOnly
-                    ? "Workspace notifications"
-                    : row.channels === null
-                      ? "Access set per channel"
-                      : `${row.channels} ${row.channels === 1 ? "channel" : "channels"}`}
-                </small>
-                <StatusPill tone={row.health.tone}>{row.health.label}</StatusPill>
-                <div className="actions">
-                  {row.available && (
-                    <button
-                      className="button"
-                      data-connection={row.key}
-                      disabled={busy}
-                      onClick={(event) =>
-                        row.page ? navigate(row.page) : select(row.key, event.currentTarget)
-                      }
-                    >
-                      {row.hostedConnection
-                        ? "Manage"
-                        : row.hasSetup
-                          ? row.connected
-                            ? "Manage"
-                            : (row.connectLabel ?? "Set up")
-                          : "Manage"}
-                    </button>
-                  )}
-                  {guides.has(row.plugin) && (
-                    <Guide provider={row.plugin as "slack" | "sentry" | "github" | "datadog"} />
-                  )}
-                </div>
-              </section>
-            ))}
+            {matches.map((item) => (Array.isArray(item) ? group(item) : line(item)))}
           </div>
         )}
       </div>

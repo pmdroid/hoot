@@ -1,3 +1,4 @@
+import starters from "../../src/settings/mcp-starters.json" with { type: "json" };
 import { connectionOf, type AppState } from "./setup";
 
 export const GITHUB_CODE = "github_code";
@@ -25,4 +26,25 @@ export function defaultGitHubCodeMethod(choices: ReturnType<typeof githubCodeMet
     choices.find(({ state }) => state.active) ??
     choices[0]
   );
+}
+
+const githubStarter = starters.find((starter) => starter.id === "github");
+export const GITHUB_ICON = githubStarter?.icon;
+
+function endpointKey(value: string) {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.port || url.username || url.password) return undefined;
+    if (url.search || url.hash) return undefined;
+    return url.hostname + url.pathname.replace(/\/+$/, "");
+  } catch {
+    return undefined;
+  }
+}
+
+const officialMcp = new Set(githubStarter?.endpoints.map(({ url }) => endpointKey(url)));
+
+export function isGitHubMcpEndpoint(endpoint: string) {
+  const key = endpointKey(endpoint);
+  return key !== undefined && officialMcp.has(key);
 }
