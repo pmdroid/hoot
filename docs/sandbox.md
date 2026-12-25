@@ -124,6 +124,18 @@ It is never evidence of KVM behavior, isolation or timing.
 Rerun the check as the dedicated `hoot` account on each production host
 before enabling sandboxes there.
 
+### Loopback servers on a real host
+
+The `shell` tests start `python3 -m http.server` on 127.0.0.1 in the
+background, check readiness from a second command, fetch a file from it, stop
+it and check that the port closed. They run the guest daemon in process on
+the test host, so they check the tools, not isolation. In a VM, the guest has
+no network card, so such a server can only be reached over the guest's own
+loopback. Once `sandbox_start` boots the production image (PAS-4576), repeat
+the check on a KVM host through the real tools, and on the host confirm that
+no new listener appeared (`ss -ltnp` before and after) and that QEMU holds no
+TCP or UDP sockets (`ss -tunap` lists none for its pid).
+
 ## Supported deployment
 
 Hoot supports one layout for sandboxes: the packaged `hoot` service account

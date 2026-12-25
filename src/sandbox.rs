@@ -11,6 +11,8 @@
 //! - [`policy`] decides who may open and use a sandbox and deliver its result.
 //! - [`qemu`] owns the launch arguments, the KVM preflight and teardown.
 //! - [`qmp`] is the host's small, fixed QEMU Machine Protocol client.
+//! - [`shell`] runs foreground and background commands for `shell`,
+//!   `shell_output` and `shell_stop`, and keeps each sandbox's processes.
 //! - [`readiness`] reports whether this host and its guest image can run
 //!   sandboxes, for `hoot check`. Sandbox tools are offered only when it is
 //!   ready.
@@ -21,6 +23,7 @@ pub mod policy;
 pub mod qemu;
 pub mod qmp;
 pub mod readiness;
+pub mod shell;
 
 #[cfg(test)]
 mod smoke;
