@@ -21,6 +21,11 @@
 //! - At the end, [`jobs::finish`] either hands back directions that arrived
 //!   meanwhile, and the agent goes on with them, or closes the job and names
 //!   the directions that came too late.
+//! - The job's VM is bound to the job's own lease ([`JobGate`] names it to
+//!   the supervisor), so the VM stops by itself once the lease, the deadline
+//!   or the channel's permission no longer holds. A thread has one VM at a
+//!   time: while a chat turn's VM holds the thread, the job waits for it
+//!   ([`THREAD_WAIT`] at most), and status, steering and Stop keep working.
 //! - A stop, from the button, the chat tool or another process, cancels the
 //!   running command through its cancel future and ends the run before the
 //!   next model turn. However the run ends, the VM is torn down.
@@ -53,9 +58,10 @@ use super::model::{self, Pinned};
 use super::{controls, summary};
 use crate::App;
 use crate::agent::Failure;
+use crate::sandbox::lease::{self, JobLease};
 use crate::sandbox::ops::EditArgs;
 use crate::sandbox::shell::{ShellArgs, ShellOutputArgs};
-use crate::sandbox::tools::{Key, Open, StartOutcome, Thread};
+use crate::sandbox::tools::{Key, Open, StartOutcome, THREAD_BUSY, Thread};
 
 /// Run a shell command in the job's workspace.
 pub(crate) const EXEC: &str = "sandbox_exec";
@@ -67,6 +73,12 @@ pub(crate) const EDIT: &str = "sandbox_edit";
 pub(crate) const TOOLS: [&str; 3] = [EXEC, POLL, EDIT];
 /// How often the lease is renewed. It lasts 30 seconds.
 const RENEW: Duration = Duration::from_secs(10);
+/// The longest a job waits for a chat turn in its thread to stop its VM.
+/// A chat turn lasts at most the workspace's question time, 15 minutes by
+/// default.
+const THREAD_WAIT: Duration = Duration::from_secs(15 * 60);
+/// How often a waiting job looks whether its thread's VM is gone.
+const THREAD_POLL: Duration = Duration::from_secs(1);
 /// How long the loop sleeps when nothing wakes it.
 const IDLE: Duration = Duration::from_secs(5);
 /// The most model turns one pass of the agent may take.
@@ -92,13 +104,9 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    /// Let this process run jobs. Only a host whose sandboxes can be bound to
-    /// an Implementer lease may call this. Nothing in production does yet:
-    /// the VM supervisor binds a VM to a chat run's lease only.
-    #[allow(
-        dead_code,
-        reason = "enabled once the VM supervisor can bind a VM to an Implementer lease"
-    )]
+    /// Let this process run jobs. Only a host whose sandboxes are bound to an
+    /// Implementer lease may call this: [`crate::sandbox::live::install`]
+    /// does, once this host's QEMU supervisor backs the sandbox tools.
     pub(crate) fn enable(&self) {
         self.enabled.store(true, Ordering::Release);
         self.wake.notify_one();
@@ -229,6 +237,8 @@ struct Job {
     app: App,
     lease: Lease,
     holder: Holder,
+    /// The lease the job's VM is bound to. Its stop flag is set with `halt`.
+    sandbox: JobLease,
     pin: Pinned,
     key: Zeroizing<String>,
     /// True once the job must stop: a stop here, a stop elsewhere (a failed
@@ -334,10 +344,24 @@ pub(crate) async fn run(app: &App, lease: Lease) {
         let end = End::Revoked("model_key_unavailable");
         return close(app, &lease, &holder, end.into(), String::new(), &ledger).await;
     };
+    let sandbox = JobLease {
+        job: lease.id,
+        token: lease.token,
+        team_id: app.config.team_id.clone(),
+        generation: app.config.generation,
+        channel: lease.channel.clone(),
+        root: lease.root.clone(),
+        actor: lease.actor.clone(),
+        scope_revision: scope,
+        sandbox_revision: lease.sandbox_revision.unwrap_or(-1),
+        deadline: lease.deadline,
+        stopped: Arc::default(),
+    };
     let job = Arc::new(Job {
         app: app.clone(),
         lease,
         holder,
+        sandbox,
         pin,
         key,
         halt,
@@ -373,6 +397,7 @@ async fn watch_lease(job: Arc<Job>, halt: watch::Sender<bool>) {
             changed = &mut stopped => {
                 if changed {
                     job.end(End::Stopped);
+                    job.sandbox.stopped.store(true, Ordering::Release);
                     halt.send_replace(true);
                 }
                 return;
@@ -386,6 +411,7 @@ async fn watch_lease(job: Arc<Job>, halt: watch::Sender<bool>) {
                         _ => End::LeaseLost,
                     };
                     job.end(end);
+                    job.sandbox.stopped.store(true, Ordering::Release);
                     halt.send_replace(true);
                     return;
                 }
@@ -418,11 +444,24 @@ async fn work(job: &Arc<Job>) -> (String, Ending) {
     let gate = JobGate {
         app,
         holder: &job.holder,
+        lease: &job.sandbox,
     };
-    let open = match app.sandboxes.start(&gate, key, thread, &Value::Null).await {
-        StartOutcome::Started { open, .. } => open,
-        StartOutcome::Refused(reason) => return ended(End::Sandbox(reason)),
-        StartOutcome::Failed => return ended(End::Sandbox("start_failed")),
+    let waited = tokio::time::Instant::now();
+    let open = loop {
+        match app.sandboxes.start(&gate, key, thread, &Value::Null).await {
+            StartOutcome::Started { open, .. } => break open,
+            StartOutcome::Refused(THREAD_BUSY) => {
+                // One sandbox per thread: a chat turn here still holds its
+                // VM. Wait until it is proven stopped, while status, steering
+                // and Stop keep working, but not past the deadline or the
+                // longest wait.
+                if let Err(end) = wait_for_thread(job, waited).await {
+                    return ended(end);
+                }
+            }
+            StartOutcome::Refused(reason) => return ended(End::Sandbox(reason)),
+            StartOutcome::Failed => return ended(End::Sandbox("start_failed")),
+        }
     };
     let _ = jobs::report(
         app,
@@ -480,6 +519,50 @@ again with a short summary of everything you did."
             }
             Ok(Finished::Closed { .. }) => return (text, Ending::Closed),
             Err(error) => return (text, End::of(&error).into()),
+        }
+    }
+}
+
+/// Wait until no VM holds the job's thread. `Err` when the job must stop
+/// first: a stop, the deadline, a lost lease, or [`THREAD_WAIT`] since
+/// `since`.
+async fn wait_for_thread(job: &Job, since: tokio::time::Instant) -> Result<(), End> {
+    let app = &job.app;
+    let _ = jobs::report(
+        app,
+        &job.lease,
+        jobs::Activity::Working,
+        "Waiting for this thread's sandbox",
+    )
+    .await;
+    controls::refresh(app, job.lease.id).await;
+    let give_up = (since + THREAD_WAIT).min(job.deadline);
+    loop {
+        if job.halted() {
+            return Err(job.end.get().copied().unwrap_or(End::Stopped));
+        }
+        let now = tokio::time::Instant::now();
+        if now >= job.deadline {
+            return Err(End::Deadline);
+        }
+        if now >= give_up {
+            return Err(End::Sandbox(THREAD_BUSY));
+        }
+        let held = lease::thread_held(
+            app,
+            &job.sandbox.team_id,
+            job.sandbox.generation,
+            &job.lease.channel,
+            &job.lease.root,
+        )
+        .await;
+        if matches!(held, Ok(false)) {
+            return Ok(());
+        }
+        let mut halt = job.halt.clone();
+        tokio::select! {
+            _ = halt.wait_for(|halted| *halted) => {}
+            () = tokio::time::sleep_until((now + THREAD_POLL).min(give_up)) => {}
         }
     }
 }
@@ -677,7 +760,8 @@ fn agent(job: &Arc<Job>, open: Arc<Open>) -> rig_agent::Agent {
 }
 
 /// The model calls of one job, through the installation's provider, with the
-/// job's key. Each reply's cost is added to the job.
+/// job's key. Each request is counted in the channel's daily costs, and each
+/// reply's cost is added to the job.
 struct Transport {
     job: Arc<Job>,
 }
@@ -719,10 +803,14 @@ impl HttpClientExt for Transport {
             if body["model"].as_str() != Some(job.pin.model.as_str()) || !body["models"].is_null() {
                 return Err(reject());
             }
-            let reply = job
-                .app
-                .providers
-                .chat(&job.key, &body)
+            // Counted in the channel's daily costs like a chat turn's request,
+            // and in the job's own spend below, which its limit caps.
+            let channel = crate::costs::Channel {
+                team_id: &job.sandbox.team_id,
+                generation: job.sandbox.generation,
+                channel: &job.lease.channel,
+            };
+            let reply = crate::costs::chat_for(&job.app, channel, &job.key, &body)
                 .await
                 .map_err(|_| reject())?;
             let micros = cost_micros(&reply, job.pin.price_nanos);
@@ -774,6 +862,7 @@ impl Tools {
         JobGate {
             app: &self.job.app,
             holder: &self.job.holder,
+            lease: &self.job.sandbox,
         }
     }
 

@@ -112,8 +112,8 @@ struct Supervisor {
 #[async_trait::async_trait]
 impl Lifecycle for Supervisor {
     async fn start(&self, start: &Start, owner: Option<Owner<'_>>) -> anyhow::Result<Started> {
-        // An Implementer start names no chat job.
-        assert!(owner.is_none());
+        // An Implementer start names its own job's lease, never a chat job.
+        assert!(matches!(owner, Some(Owner::Implementer(job)) if job.job == start.run));
         *self.starts.lock().unwrap() += 1;
         let workspace = std::env::temp_dir().join(format!("hoot-implementer-{}", start.disk));
         std::fs::create_dir_all(&workspace)?;
@@ -888,3 +888,5 @@ async fn the_tools_are_offered_only_with_the_runner_sandbox_and_permission(
     assert_eq!(offered(p.app.clone(), job).await, None);
     Ok(())
 }
+
+mod vms;

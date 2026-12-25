@@ -90,6 +90,9 @@ fn ended(state: State, early: Option<End>) -> String {
         }
         (_, Some(End::ToolCallLimit)) => "stopped: it used all of its tool calls".into(),
         (_, Some(End::SpendLimit)) => "stopped: it used all of its budget".into(),
+        (_, Some(End::Sandbox(crate::sandbox::tools::THREAD_BUSY))) => {
+            "failed: another sandbox in this thread was still running".into()
+        }
         (_, Some(End::Sandbox(_))) => "failed: its sandbox could not be started".into(),
         (_, Some(End::Ungranted)) => "failed: it was never granted a model and sandbox".into(),
         (_, Some(End::Model)) => "failed: the model did not answer".into(),
@@ -163,6 +166,19 @@ pub(crate) fn text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_that_waited_too_long_for_its_thread_says_so() {
+        let busy = End::Sandbox(crate::sandbox::tools::THREAD_BUSY);
+        assert_eq!(
+            ended(State::Failed, Some(busy)),
+            "failed: another sandbox in this thread was still running"
+        );
+        assert_eq!(
+            ended(State::Failed, Some(End::Sandbox("start_failed"))),
+            "failed: its sandbox could not be started"
+        );
+    }
 
     #[test]
     fn clip_drops_controls_and_marks_a_cut() {

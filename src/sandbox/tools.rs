@@ -44,6 +44,11 @@ pub const START: &str = "sandbox_start";
 pub const STOP: &str = "sandbox_stop";
 /// The shell commands run with.
 pub const SHELL: &str = "/bin/sh";
+/// A chat turn's start while an Implementer job holds the thread's VM.
+pub const IMPLEMENTER_HOLDS: &str = "implementer_holds_sandbox";
+/// A start while another VM of the thread, not an Implementer job's, is not
+/// yet proven stopped.
+pub const THREAD_BUSY: &str = "thread_sandbox_busy";
 /// Calls of each tool one run may make. A start after the first only reports
 /// the open workspace, so a few are enough.
 pub const MAX_CALLS: usize = 4;
@@ -120,13 +125,43 @@ pub trait Lifecycle: Send + Sync {
     async fn stop(&self, vm: &str) -> anyhow::Result<()>;
 }
 
-/// The claimed job a start is for, and the sandbox revision it was offered
-/// the sandbox under, for a supervisor that binds the VM to the job's lease.
+/// The claimed job a start is for, for a supervisor that binds the VM to the
+/// job's lease.
 #[derive(Clone, Copy)]
-pub struct Owner<'a> {
-    pub job: &'a Job,
-    pub offered: i64,
+pub enum Owner<'a> {
+    /// A chat run, with the sandbox revision it was offered the sandbox
+    /// under.
+    Run { job: &'a Job, offered: i64 },
+    /// A background Implementer job, under the revisions it was admitted
+    /// with.
+    Implementer(&'a super::lease::JobLease),
 }
+
+impl Owner<'_> {
+    /// The run or job ID and the lease token the start must carry.
+    pub fn key(&self) -> Key {
+        match self {
+            Self::Run { job, .. } => Key::of(job),
+            Self::Implementer(lease) => Key {
+                run: lease.job,
+                token: lease.token,
+            },
+        }
+    }
+}
+
+/// A start the supervisor refused before anything booted, with a fixed
+/// reason the tool result names. Any other start error is a failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Refusal(pub &'static str);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "sandbox start refused: {}", self.0)
+    }
+}
+
+impl std::error::Error for Refusal {}
 
 /// The host's decisions for one claimed job.
 #[async_trait]
@@ -161,7 +196,7 @@ impl Policy for JobPolicy<'_> {
     }
 
     fn owner(&self) -> Option<Owner<'_>> {
-        Some(Owner {
+        Some(Owner::Run {
             job: self.job,
             offered: self.offered,
         })
@@ -346,6 +381,12 @@ fn hint(reason: &str) -> &'static str {
             "The workspace can no longer be used. Hoot stops it again when this request ends."
         }
         "unavailable" => "Sandboxes are not available on this host. Continue without one.",
+        IMPLEMENTER_HOLDS => {
+            "A background Implementer job in this thread is using the thread's sandbox, and a thread has one sandbox at a time. Continue without a sandbox. The job's status, steer and stop tools still work."
+        }
+        THREAD_BUSY => {
+            "Another sandbox in this thread is still running, and a thread has one sandbox at a time. Continue without one."
+        }
         "sandbox_off" => "The sandbox is turned off for this channel. Continue without it.",
         _ => "The sandbox is not available for this request. Continue without it.",
     }
@@ -446,6 +487,7 @@ enum State {
 type Slot = Arc<tokio::sync::Mutex<State>>;
 
 /// The thread a job belongs to, as the supervisor is told.
+#[derive(Clone, Copy)]
 pub struct Thread<'a> {
     pub channel: &'a str,
     pub root: &'a str,
@@ -566,10 +608,13 @@ impl Sandboxes {
                     already: false,
                 }
             }
-            Err(error) => {
-                tracing::warn!(run = %key.run, error = %error, "sandbox start failed");
-                StartOutcome::Failed
-            }
+            Err(error) => match error.downcast_ref::<Refusal>() {
+                Some(Refusal(reason)) => StartOutcome::Refused(reason),
+                None => {
+                    tracing::warn!(run = %key.run, error = %error, "sandbox start failed");
+                    StartOutcome::Failed
+                }
+            },
         }
     }
 

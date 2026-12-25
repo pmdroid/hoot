@@ -49,6 +49,18 @@ impl Mode {
     }
 }
 
+/// Whose lease a sandbox is bound to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Lessee {
+    /// A chat run's read lease in `queue_runs`. Opening records the run's
+    /// revisions in `sandbox_runs`.
+    Run,
+    /// A background Implementer job's lease in `implementer_jobs`, while it
+    /// is working (or blocked). The job's row already holds the scope and
+    /// sandbox revisions it was admitted under, so opening records nothing.
+    Implementer,
+}
+
 /// What the caller is about to do.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
@@ -353,10 +365,32 @@ async fn refuse(db: &sqlx::PgPool, team: &str, actor: &str, reason: &str) -> sql
     Ok(())
 }
 
+/// The live state of an Implementer job, its channel and workspace, in the
+/// shape [`decide`] reads. A job's stage is `read` while it holds its lease
+/// (working or blocked), otherwise its stored state; its lease also ends at
+/// its deadline. The revisions it was admitted under stand in for those a
+/// chat run records at open. `$1` is the job, `$2` and `$3` the
+/// installation.
+pub(crate) const IMPLEMENTER_LIVE: &str =
+    "SELECT j.team_id, j.generation, j.channel, j.root, j.actor,
+        COALESCE(j.scope_revision, -1) AS run_scope, j.token,
+        CASE WHEN j.state IN ('working','blocked') THEN 'read' ELSE j.state END AS stage,
+        COALESCE(j.lease_until > clock_timestamp() AND j.deadline > clock_timestamp(), false)
+            AS leased,
+        w.active AS workspace_active, c.active AS channel_active,
+        c.scope_revision AS channel_scope, c.sandbox, c.sandbox_revision,
+        j.scope_revision AS opened_scope, j.sandbox_revision AS opened_sandbox
+     FROM implementer_jobs j
+     LEFT JOIN workspace w ON (w.team_id,w.generation)=(j.team_id,j.generation)
+     LEFT JOIN channel_settings c
+        ON (c.team_id,c.generation,c.channel)=(j.team_id,j.generation,j.channel)
+     WHERE j.id=$1 AND j.team_id=$2 AND j.generation=$3
+     FOR SHARE OF j";
+
 /// Read the live state for `run` and share-lock the run's row, so a
 /// concurrent lease handoff cannot slip between the read and the decision.
 /// `None` when the run does not exist.
-async fn live<'e>(db: impl sqlx::PgExecutor<'e>, run: Uuid) -> sqlx::Result<Option<Live>> {
+async fn live(db: &mut sqlx::PgConnection, run: Uuid) -> sqlx::Result<Option<Live>> {
     sqlx::query_as(
         "SELECT r.team_id, r.generation, r.channel, r.root, r.actor,
                 r.scope_revision AS run_scope, r.token, r.stage,
@@ -376,17 +410,94 @@ async fn live<'e>(db: impl sqlx::PgExecutor<'e>, run: Uuid) -> sqlx::Result<Opti
     .await
 }
 
+/// The live state for `run` under `lessee`, share-locking its row. An
+/// Implementer job is read only within this installation.
+pub(crate) async fn live_for(
+    db: &mut sqlx::PgConnection,
+    lessee: Lessee,
+    team: &str,
+    generation: i64,
+    run: Uuid,
+) -> sqlx::Result<Option<Live>> {
+    match lessee {
+        Lessee::Run => live(db, run).await,
+        Lessee::Implementer => {
+            sqlx::query_as(IMPLEMENTER_LIVE)
+                .bind(run)
+                .bind(team)
+                .bind(generation)
+                .fetch_optional(db)
+                .await
+        }
+    }
+}
+
+/// Audit one decision with the mode and the live sandbox revision. Never a
+/// command, a path or a result.
+pub(crate) async fn audit(
+    db: &mut sqlx::PgConnection,
+    team: &str,
+    request: &Request<'_>,
+    decision: Decision,
+    sandbox_revision: Option<i64>,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO audit_log(team_id,actor,action,run_id,scope_revision,operation,reason,
+            sandbox_mode,sandbox_revision)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+    )
+    .bind(team)
+    .bind(request.actor)
+    .bind(if decision.allowed {
+        "access.allow"
+    } else {
+        "access.deny"
+    })
+    .bind(request.run_id)
+    .bind(request.scope_revision)
+    .bind(request.action.operation())
+    .bind(decision.reason)
+    .bind(request.mode.as_str())
+    .bind(sandbox_revision)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// [`decide`] for `lessee`. An Implementer job opens only under the sandbox
+/// revision it was admitted with.
+fn decide_for(
+    lessee: Lessee,
+    team: &str,
+    generation: i64,
+    live: &Live,
+    r: &Request<'_>,
+) -> Decision {
+    let decision = decide(team, generation, live, r);
+    if decision.allowed
+        && lessee == Lessee::Implementer
+        && r.action == Action::Open
+        && live.opened_sandbox != Some(r.offered)
+    {
+        return Decision::deny("stale_sandbox");
+    }
+    decision
+}
+
 /// Decide, record an opened sandbox and audit, in one transaction.
 async fn decide_and_record(
     db: &sqlx::PgPool,
+    lessee: Lessee,
     team: &str,
     generation: i64,
     request: &Request<'_>,
 ) -> sqlx::Result<Decision> {
     let mut tx = db.begin().await?;
-    let live = live(&mut *tx, request.run_id).await?.unwrap_or_default();
-    let mut decision = decide(team, generation, &live, request);
-    if decision.allowed && request.action == Action::Open {
+    let live = live_for(&mut tx, lessee, team, generation, request.run_id)
+        .await?
+        .unwrap_or_default();
+    let mut decision = decide_for(lessee, team, generation, &live, request);
+    if decision.allowed && request.action == Action::Open && lessee == Lessee::Run {
         // A run opens at most one recorded sandbox. A second open must match
         // what was recorded, so it can never move a run to a newer policy.
         let recorded = sqlx::query(
@@ -413,26 +524,7 @@ async fn decide_and_record(
             decision = Decision::deny("stale_sandbox");
         }
     }
-    sqlx::query(
-        "INSERT INTO audit_log(team_id,actor,action,run_id,scope_revision,operation,reason,
-            sandbox_mode,sandbox_revision)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
-    )
-    .bind(team)
-    .bind(request.actor)
-    .bind(if decision.allowed {
-        "access.allow"
-    } else {
-        "access.deny"
-    })
-    .bind(request.run_id)
-    .bind(request.scope_revision)
-    .bind(request.action.operation())
-    .bind(decision.reason)
-    .bind(request.mode.as_str())
-    .bind(live.sandbox_revision)
-    .execute(&mut *tx)
-    .await?;
+    audit(&mut tx, team, request, decision, live.sandbox_revision).await?;
     tx.commit().await?;
     Ok(decision)
 }
@@ -442,28 +534,44 @@ async fn decide_and_record(
 /// the policy cannot be read or the decision cannot be recorded, it denies
 /// with `unavailable`.
 pub async fn check(app: &App, request: &Request<'_>) -> Decision {
+    check_for(app, Lessee::Run, request).await
+}
+
+/// [`check`] for a sandbox bound to `lessee`'s lease.
+pub async fn check_for(app: &App, lessee: Lessee, request: &Request<'_>) -> Decision {
     if request.actor == app.config.bot_user_id {
         return Decision::deny("audience");
     }
-    decide_and_record(&app.db, &app.config.team_id, app.config.generation, request)
-        .await
-        .unwrap_or_else(|_| Decision::deny("unavailable"))
+    decide_and_record(
+        &app.db,
+        lessee,
+        &app.config.team_id,
+        app.config.generation,
+        request,
+    )
+    .await
+    .unwrap_or_else(|_| Decision::deny("unavailable"))
 }
 
 /// [`check`] without the audit row, for a watchdog that rechecks a running
 /// operation every few seconds. Actions and delivery still use [`check`]. If
 /// the policy cannot be read, it denies with `unavailable`.
 pub async fn peek(app: &App, request: &Request<'_>) -> Decision {
+    peek_for(app, Lessee::Run, request).await
+}
+
+/// [`peek`] for a sandbox bound to `lessee`'s lease.
+pub async fn peek_for(app: &App, lessee: Lessee, request: &Request<'_>) -> Decision {
     if request.actor == app.config.bot_user_id {
         return Decision::deny("audience");
     }
-    match live(&app.db, request.run_id).await {
-        Ok(live) => decide(
-            &app.config.team_id,
-            app.config.generation,
-            &live.unwrap_or_default(),
-            request,
-        ),
+    let (team, generation) = (&app.config.team_id, app.config.generation);
+    let read = async {
+        let mut db = app.db.acquire().await?;
+        live_for(&mut db, lessee, team, generation, request.run_id).await
+    };
+    match read.await {
+        Ok(live) => decide_for(lessee, team, generation, &live.unwrap_or_default(), request),
         Err(_) => Decision::deny("unavailable"),
     }
 }

@@ -1,18 +1,24 @@
-//! Ties a disposable VM to its queue run: the run's lease, its sandbox
-//! authorization and its thread.
+//! Ties a disposable VM to its owner: a chat run's lease or a background
+//! Implementer job's lease, its sandbox authorization and its thread.
 //!
 //! A VM lives only while the run that opened it still holds the read token it
 //! had at start and the sandbox policy still allows it. [`Session`] is that VM
-//! as a worker sees it.
+//! as a worker sees it. A chat run's lease is its read lease in `queue_runs`
+//! ([`Binding::new`]). An Implementer job's is its lease in
+//! `implementer_jobs` while it is working, which also ends at the job's
+//! deadline ([`Binding::implementer`]). Both get every rule below; only the
+//! table that holds the lease differs ([`Lessee`]).
 //!
 //! - [`Binding`] names the owner: the run and its token, this host, the thread
 //!   and the mode. It refuses combinations the policy never allows, such as
 //!   repository fields on a scratch sandbox or an unattended run.
 //! - [`Session::open`] asks [`policy::open`], then claims the thread in
-//!   `sandbox_vms`. At most one VM per thread is not yet proven stopped, so a
-//!   second worker gets [`Refused::Busy`] until the supervisor has proven the
-//!   old guest gone. A VM whose stop could not be proven keeps the thread
-//!   until [`reconcile`] reaps it.
+//!   `sandbox_vms`. At most one VM per thread is not yet proven stopped,
+//!   whoever owns it, so a second worker, or a chat turn while an Implementer
+//!   job holds the thread's VM (and the other way round), gets
+//!   [`Refused::Busy`] until the supervisor has proven the old guest gone.
+//!   [`thread_holder`] says whose VM holds the thread. A VM whose stop could
+//!   not be proven keeps the thread until [`reconcile`] reaps it.
 //! - [`Session::operate`] records the operation ID before it dispatches
 //!   anything to the guest, runs it while a watchdog rechecks the lease and the
 //!   policy, and seals the result only while the run still holds the same
@@ -35,7 +41,7 @@
 //! This module needs only the few calls on that trait. Persistent disks and routing a thread to
 //! another host are not handled here: every VM is disposable and every thread
 //! stays on the host that started its VM.
-use super::policy::{self, Action, Decision, Mode};
+use super::policy::{self, Action, Decision, Lessee, Mode};
 use crate::{App, Job, Stage};
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
@@ -63,8 +69,30 @@ pub struct Binding {
     pub actor: String,
     pub scope_revision: i64,
     pub mode: Mode,
+    /// The table that holds the owner's lease.
+    pub lessee: Lessee,
     deadline: chrono::DateTime<chrono::Utc>,
     cancelled: Arc<AtomicBool>,
+}
+
+/// A claimed Implementer job's lease, as its worker holds it, with what the
+/// job was admitted under.
+#[derive(Clone, Debug)]
+pub struct JobLease {
+    pub job: Uuid,
+    pub token: Uuid,
+    pub team_id: String,
+    pub generation: i64,
+    pub channel: String,
+    pub root: String,
+    /// The requester.
+    pub actor: String,
+    pub scope_revision: i64,
+    /// The sandbox revision the job was offered the sandbox under.
+    pub sandbox_revision: i64,
+    pub deadline: chrono::DateTime<chrono::Utc>,
+    /// Set once the job must stop, here or in another process.
+    pub stopped: Arc<AtomicBool>,
 }
 
 /// A combination a sandbox never accepts.
@@ -121,8 +149,47 @@ impl Binding {
             actor: job.actor.clone(),
             scope_revision: job.scope_revision,
             mode,
+            lessee: Lessee::Run,
             deadline: job.deadline,
             cancelled: job.paused.clone(),
+        })
+    }
+
+    /// The owner of a VM for a claimed Implementer job on `host`, under the
+    /// same rules as [`Binding::new`]. An Implementer job is always attended:
+    /// its requester started it from a chat turn and can stop it.
+    pub fn implementer(
+        job: &JobLease,
+        host: &str,
+        mode: Mode,
+        repository: Option<&str>,
+    ) -> Result<Self, Invalid> {
+        match (mode, repository) {
+            (Mode::Repository, _) => return Err(Invalid::Repository),
+            (Mode::Scratch, Some(_)) => return Err(Invalid::RepositoryOnScratch),
+            (Mode::Scratch, None) => {}
+        }
+        if !valid_host(host)
+            || !job.channel.starts_with('C')
+            || job.root.is_empty()
+            || job.actor.is_empty()
+        {
+            return Err(Invalid::Identity);
+        }
+        Ok(Self {
+            run_id: job.job,
+            token: job.token,
+            host: host.into(),
+            team_id: job.team_id.clone(),
+            generation: job.generation,
+            channel: job.channel.clone(),
+            root: job.root.clone(),
+            actor: job.actor.clone(),
+            scope_revision: job.scope_revision,
+            mode,
+            lessee: Lessee::Implementer,
+            deadline: job.deadline,
+            cancelled: job.stopped.clone(),
         })
     }
 
@@ -141,6 +208,32 @@ impl Binding {
             offered,
         }
     }
+}
+
+/// One fixed SQL statement for each lessee: `$before`, then the rows of the
+/// lessee's table that hold their lease now (as `id`, `token`, `team_id`,
+/// `generation`, `channel` and `root`), then `$after`. A chat run holds its
+/// read lease in `queue_runs`; an Implementer job holds its lease in
+/// `implementer_jobs` while it is working, and never past its deadline.
+macro_rules! leased {
+    ($lessee:expr, $before:literal, $after:literal) => {
+        match $lessee {
+            Lessee::Run => concat!(
+                $before,
+                "(SELECT id, token, team_id, generation, channel, root FROM queue_runs
+                  WHERE stage='read' AND lease_until > clock_timestamp()
+                    AND expires_at > clock_timestamp())",
+                $after
+            ),
+            Lessee::Implementer => concat!(
+                $before,
+                "(SELECT id, token, team_id, generation, channel, root FROM implementer_jobs
+                  WHERE state IN ('working','blocked') AND lease_until > clock_timestamp()
+                    AND deadline > clock_timestamp())",
+                $after
+            ),
+        }
+    };
 }
 
 fn valid_host(host: &str) -> bool {
@@ -326,7 +419,8 @@ impl<S: Supervisor> Session<S> {
             .to_std()
             .unwrap_or_default();
         let deadline = Instant::now() + left.min(timing.lifetime);
-        let decision = policy::check(app, &binding.request(Action::Open, offered)).await;
+        let decision =
+            policy::check_for(app, binding.lessee, &binding.request(Action::Open, offered)).await;
         if !decision.allowed {
             return Err(Refused::Denied(decision.reason));
         }
@@ -366,11 +460,11 @@ impl<S: Supervisor> Session<S> {
             timing,
             ended: None,
         };
-        let running = sqlx::query(
-            "UPDATE sandbox_vms v SET state='running' FROM queue_runs r
-             WHERE v.vm_id=$1 AND v.state='starting' AND r.id=v.run_id AND r.token=v.token AND r.stage='read'
-               AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()"
-        )
+        let running = sqlx::query(leased!(
+            session.binding.lessee,
+            "UPDATE sandbox_vms v SET state='running' FROM ",
+            " r WHERE v.vm_id=$1 AND v.state='starting' AND r.id=v.run_id AND r.token=v.token"
+        ))
         .bind(vm_id)
         .execute(&app.db)
         .await;
@@ -436,7 +530,12 @@ impl<S: Supervisor> Session<S> {
             self.end(ended).await;
             return Err(OpError::Ended(ended));
         }
-        let decision = policy::check(&self.app, &self.binding.request(kind.action(), 0)).await;
+        let decision = policy::check_for(
+            &self.app,
+            self.binding.lessee,
+            &self.binding.request(kind.action(), 0),
+        )
+        .await;
         if !decision.allowed {
             let ended = Ended::Denied(decision.reason);
             self.end(ended).await;
@@ -491,14 +590,14 @@ impl<S: Supervisor> Session<S> {
             let _ = interrupt(&self.app, op).await;
             return Err(OpError::Failed(anyhow::anyhow!("sandbox result too large")));
         }
-        let sealed = sqlx::query(
+        let sealed = sqlx::query(leased!(
+            self.binding.lessee,
             "UPDATE sandbox_operations o SET state='sealed', result=$2,
                 finished_at=clock_timestamp()
-             FROM sandbox_vms v, queue_runs r
-             WHERE o.op_id=$1 AND o.state='dispatched' AND v.vm_id=o.vm_id
-               AND v.state='running' AND r.id=v.run_id AND r.token=v.token AND r.stage='read'
-               AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()",
-        )
+             FROM sandbox_vms v, ",
+            " r WHERE o.op_id=$1 AND o.state='dispatched' AND v.vm_id=o.vm_id
+               AND v.state='running' AND r.id=v.run_id AND r.token=v.token"
+        ))
         .bind(op)
         .bind(&value)
         .execute(&self.app.db)
@@ -539,8 +638,12 @@ impl<S: Supervisor> Session<S> {
         if let Some(ended) = self.local_end() {
             return Some(ended);
         }
-        let Decision { allowed, reason } =
-            policy::peek(&self.app, &self.binding.request(Action::Poll, 0)).await;
+        let Decision { allowed, reason } = policy::peek_for(
+            &self.app,
+            self.binding.lessee,
+            &self.binding.request(Action::Poll, 0),
+        )
+        .await;
         (!allowed).then_some(Ended::Denied(reason))
     }
 
@@ -561,14 +664,15 @@ impl<S: Supervisor> Session<S> {
         if let Some(earlier) = earlier {
             return Ok(recorded(self.binding.run_id, earlier));
         }
-        let inserted = sqlx::query(
+        let inserted = sqlx::query(leased!(
+            self.binding.lessee,
             "INSERT INTO sandbox_operations(op_id,vm_id,run_id,kind,state)
              SELECT $1, v.vm_id, v.run_id, $3, 'dispatched'
-             FROM sandbox_vms v JOIN queue_runs r ON r.id=v.run_id
-             WHERE v.vm_id=$2 AND v.state='running' AND r.id=v.run_id AND r.token=v.token AND r.stage='read'
-               AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
+             FROM sandbox_vms v JOIN ",
+            " r ON r.id=v.run_id
+             WHERE v.vm_id=$2 AND v.state='running' AND r.token=v.token
              ON CONFLICT (op_id) DO NOTHING"
-        )
+        ))
         .bind(op)
         .bind(self.vm_id)
         .bind(kind.as_str())
@@ -619,18 +723,18 @@ fn recorded(
     }
 }
 
-/// Claim the thread for a new VM, while the run still holds its read lease.
+/// Claim the thread for a new VM, while the owner still holds its lease.
 /// `false` when the lease is gone or another VM still holds the thread.
 async fn claim(app: &App, binding: &Binding, vm_id: Uuid) -> sqlx::Result<bool> {
-    let inserted = sqlx::query(
+    let inserted = sqlx::query(leased!(
+        binding.lessee,
         "INSERT INTO sandbox_vms(vm_id,run_id,token,host,team_id,generation,channel,root,mode,state)
          SELECT $1, r.id, r.token, $4, r.team_id, r.generation, r.channel, r.root, $5, 'starting'
-         FROM queue_runs r
-         WHERE r.id=$2 AND r.token=$3 AND r.stage='read'
-           AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
+         FROM ",
+        " r WHERE r.id=$2 AND r.token=$3
            AND (r.team_id,r.generation,r.channel,r.root)=($6,$7,$8,$9)
-         ON CONFLICT DO NOTHING",
-    )
+         ON CONFLICT DO NOTHING"
+    ))
     .bind(vm_id)
     .bind(binding.run_id)
     .bind(binding.token)
@@ -646,12 +750,59 @@ async fn claim(app: &App, binding: &Binding, vm_id: Uuid) -> sqlx::Result<bool> 
 }
 
 async fn lease_held(app: &App, binding: &Binding) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM queue_runs WHERE id=$1 AND token=$2 AND stage='read'
-            AND lease_until > clock_timestamp() AND expires_at > clock_timestamp())",
-    )
+    sqlx::query_scalar(leased!(
+        binding.lessee,
+        "SELECT EXISTS(SELECT 1 FROM ",
+        " r WHERE r.id=$1 AND r.token=$2)"
+    ))
     .bind(binding.run_id)
     .bind(binding.token)
+    .fetch_one(&app.db)
+    .await
+}
+
+/// Whose VM holds `binding`'s thread now, if any VM there is not yet proven
+/// stopped: an Implementer job's, or else a chat run's. Reads PostgreSQL
+/// only and changes nothing.
+pub async fn thread_holder(app: &App, binding: &Binding) -> sqlx::Result<Option<Lessee>> {
+    let implementer: Option<bool> = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM implementer_jobs j WHERE j.id=v.run_id)
+         FROM sandbox_vms v
+         WHERE (v.team_id,v.generation,v.channel,v.root)=($1,$2,$3,$4) AND v.state<>'stopped'
+         LIMIT 1",
+    )
+    .bind(&binding.team_id)
+    .bind(binding.generation)
+    .bind(&binding.channel)
+    .bind(&binding.root)
+    .fetch_optional(&app.db)
+    .await?;
+    Ok(implementer.map(|implementer| {
+        if implementer {
+            Lessee::Implementer
+        } else {
+            Lessee::Run
+        }
+    }))
+}
+
+/// Whether any VM of this thread is not yet proven stopped. Reads
+/// PostgreSQL only, for a worker that waits for the thread's sandbox.
+pub async fn thread_held(
+    app: &App,
+    team: &str,
+    generation: i64,
+    channel: &str,
+    root: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sandbox_vms
+         WHERE (team_id,generation,channel,root)=($1,$2,$3,$4) AND state<>'stopped')",
+    )
+    .bind(team)
+    .bind(generation)
+    .bind(channel)
+    .bind(root)
     .fetch_one(&app.db)
     .await
 }
