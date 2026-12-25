@@ -124,6 +124,17 @@ Include authorized channel memory, Slack context, system instructions, tool defi
 A timeout, incomplete response, missing usage or insufficient budget leaves the last checkpoint intact. Keep the full reservation for unmetered attempts. An inclusive gap identifies omitted sequences, including a checkpoint that could not fit. Treat those turns as unknown and reverify historical claims before acting. If the current request alone is too large, use the existing clipping safeguards and refuse an oversized request without dropping the question.
 
 
+## Implementer model
+
+Background coding jobs (the Implementer, not enabled yet) use the chat model
+unless an admin picks another one in **Settings → Intelligence → Implementer
+model**. Only chat models with tool calls can be picked. When a job starts,
+Hoot fixes its model with the model's limits and prices at that moment, so a
+change to the setting only applies to jobs started afterwards. Before each
+step a job takes, Hoot checks the model again: if it leaves the catalog, loses
+tool calls, gets more expensive or gets a smaller context or output limit, the
+job stops. The OpenRouter key stays on the host.
+
 ## Council
 
 When someone asks for a review, a second opinion or the council, Hoot asks the

@@ -63,11 +63,11 @@ fn conflict(path: &str, reason: impl Into<String>) -> EditOutcome {
     }
 }
 
-fn cstr(name: &str) -> io::Result<CString> {
+pub(crate) fn cstr(name: &str) -> io::Result<CString> {
     CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
 }
 
-fn check(result: libc::c_int) -> io::Result<libc::c_int> {
+pub(crate) fn check(result: libc::c_int) -> io::Result<libc::c_int> {
     if result < 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -75,7 +75,7 @@ fn check(result: libc::c_int) -> io::Result<libc::c_int> {
     }
 }
 
-fn open_dir(path: &Path) -> io::Result<OwnedFd> {
+pub(crate) fn open_dir(path: &Path) -> io::Result<OwnedFd> {
     let path = CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // SAFETY: a valid C string; the descriptor is owned below.
@@ -90,7 +90,7 @@ fn open_dir(path: &Path) -> io::Result<OwnedFd> {
 }
 
 /// Opens a directory below `dir` without following a symbolic link.
-fn open_dir_at(dir: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
+pub(crate) fn open_dir_at(dir: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
     let name = cstr(name)?;
     // SAFETY: a valid descriptor and C string; the result is owned below.
     let fd = check(unsafe {
@@ -105,7 +105,7 @@ fn open_dir_at(dir: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Missing,
     File { mode: u32, size: u64 },
     Link,
@@ -113,7 +113,7 @@ enum Kind {
     Other,
 }
 
-fn kind_at(dir: &OwnedFd, name: &str) -> io::Result<Kind> {
+pub(crate) fn kind_at(dir: &OwnedFd, name: &str) -> io::Result<Kind> {
     let name = cstr(name)?;
     // SAFETY: stat is plain data and fully written on success.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
@@ -197,16 +197,22 @@ fn write_at(dir: &OwnedFd, name: &str, data: &[u8], mode: u32, replace: bool) ->
         file.sync_all()?;
         let cname = cstr(name)?;
         let flags = if replace { 0 } else { libc::RENAME_NOREPLACE };
+        // The raw system call, because the musl the static guest binary links
+        // against has no renameat2 wrapper.
         // SAFETY: valid descriptors and C strings.
-        check(unsafe {
-            libc::renameat2(
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
                 dir.as_raw_fd(),
                 ctemp.as_ptr(),
                 dir.as_raw_fd(),
                 cname.as_ptr(),
                 flags,
             )
-        })?;
+        };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
         Ok(())
     })();
     if written.is_err() {
@@ -392,6 +398,34 @@ fn plan(root: &OwnedFd, patch: &EditPatch) -> Result<Vec<Step>, EditOutcome> {
                         });
                         steps.push(Step::Remove {
                             parent,
+                            mode,
+                            original,
+                        });
+                    }
+                }
+            }
+            EditChange::Write { path, content } => {
+                let data = content.clone().into_bytes();
+                if data.len() as u64 > MAX_EDIT_FILE_BYTES {
+                    return Err(conflict(path, "the file would be larger than 1 MiB"));
+                }
+                let parent = locate(root, path, true)?;
+                let kind = if parent.missing.is_empty() {
+                    kind_at(&parent.dir, &parent.name)
+                        .map_err(|e| refused(format!("{path}: {e}")))?
+                } else {
+                    Kind::Missing
+                };
+                match kind {
+                    Kind::Missing => steps.push(Step::Create { parent, data }),
+                    Kind::Link => return Err(refused(format!("{path}: is a symbolic link"))),
+                    Kind::Directory => return Err(conflict(path, "is a directory, not a file")),
+                    Kind::Other => return Err(conflict(path, "is not a regular file")),
+                    Kind::File { .. } => {
+                        let (parent, mode, original) = existing(root, path)?;
+                        steps.push(Step::Replace {
+                            parent,
+                            data,
                             mode,
                             original,
                         });

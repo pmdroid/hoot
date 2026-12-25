@@ -6,9 +6,10 @@ use serde_json::{Value, json};
 
 pub(crate) const TOOL: &str = "file_write";
 /// Files one answer may carry, and how often the tool may run.
-const MAX_FILES: usize = 5;
+pub(crate) const MAX_FILES: usize = 5;
 pub(crate) const MAX_WRITES: usize = 10;
-const MAX_BYTES: usize = 200_000;
+/// Combined bytes of all files of one answer.
+pub(crate) const MAX_BYTES: usize = 200_000;
 
 /// Plain text only. A browser or a desktop would run some other formats.
 const TYPES: [&str; 28] = [

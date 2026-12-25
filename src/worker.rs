@@ -275,6 +275,7 @@ pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Resul
     }
     if ops.contains(&Operation::Deliver) && job.stage == Stage::Send {
         crate::settings::native_mcp_channel::check_delivery(app, job).await?;
+        crate::sandbox::lease::check_delivery(app, job).await?;
     }
     crate::recall::recheck(app, job).await
 }
@@ -1382,7 +1383,10 @@ pub(crate) async fn run_with<F: Future<Output = ()>>(
                         delay_ms = first.then_some(job.delay_ms),
                         "run claimed"
                     );
-                    if let Err(e) = process(&app, &job).await {
+                    let processed = process(&app, &job).await;
+                    // However the attempt ended, its sandbox goes with it.
+                    app.sandboxes.finish(job.id).await;
+                    if let Err(e) = processed {
                         let c = telemetry::cause(&e);
                         tracing::warn!(
                             event = "run.interrupted",

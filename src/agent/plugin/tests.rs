@@ -842,6 +842,34 @@ fn retired_memory_tools_never_validate() {
 }
 
 #[test]
+fn sandbox_start_and_stop_use_a_small_per_run_budget() {
+    let offer = Offer::default();
+    let bounded = |name: &str, raw: &str| {
+        offer.validate(name, raw) == Some(Effect::BoundedLocal(crate::sandbox::tools::MAX_CALLS))
+    };
+    assert!(bounded("sandbox_start", "{}"));
+    // Unwanted arguments reach the host, which refuses them with a reason.
+    assert!(bounded("sandbox_start", r#"{"repository":"acme/api"}"#));
+    assert!(bounded("sandbox_stop", "{}"));
+    assert!(offer.validate("sandbox_stop", r#"{"vm":"vm-1"}"#).is_none());
+    assert!(offer.validate("sandbox_start", "[]").is_none());
+    let work = |name: &str, raw: &str, limit: usize| {
+        offer.validate(name, raw) == Some(Effect::BoundedLocal(limit))
+    };
+    assert!(work("read", r#"{"path":"a.py"}"#, 60));
+    assert!(work("shell", r#"{"command":"ls"}"#, 60));
+    assert!(work("shell_output", r#"{"process_id":"proc_1"}"#, 120));
+    assert!(
+        offer
+            .validate("shell", r#"{"command":"ls","vm":"vm-1"}"#)
+            .is_none()
+    );
+    for retired in ["sandbox_open", "sandbox_exec", "sandbox_edit"] {
+        assert!(offer.validate(retired, "{}").is_none(), "{retired}");
+    }
+}
+
+#[test]
 fn waits_have_a_hard_per_run_cap_and_the_retired_quick_check_never_validates() {
     let offer = Offer::default();
     // Quick checks are retired: a saved or hallucinated call has no effect
