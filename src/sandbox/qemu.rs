@@ -29,8 +29,9 @@ use tokio::process::{Child, Command};
 
 use super::qmp::Qmp;
 
-/// The name of the guest daemon's virtio-serial port.
-pub const GUESTD_PORT: &str = "org.hoot.guestd.0";
+/// The name of the guest daemon's virtio-serial port, as the protocol crate
+/// defines it.
+pub const GUESTD_PORT: &str = hoot_sandbox_protocol::PORT_NAME;
 /// Where Linux exposes KVM.
 pub const KVM_DEVICE: &str = "/dev/kvm";
 

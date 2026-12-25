@@ -7,12 +7,7 @@ Hoot talks to `hoot-guestd`, the daemon inside each sandbox VM, over a private v
 
 ## Transport
 
-QEMU backs a named port with a per-VM Unix socket that only the Hoot worker can open. QMP keeps its own socket and never carries this protocol.
-
-```text
--chardev socket,id=hootctl,path=<private dir>/guestd.sock,server=on,wait=off
--device virtio-serial-pci -device virtserialport,chardev=hootctl,name=org.hoot.guestd.0
-```
+QEMU backs the port `org.hoot.guestd.0` with `guestd.sock` in the VM's private runtime directory, which only the Hoot worker can open (see [sandbox.md](sandbox.md) and `src/sandbox/qemu.rs`, whose `GUESTD_PORT` comes from this crate). QMP keeps its own socket and never carries this protocol.
 
 Inside the guest the port is `/dev/virtio-ports/org.hoot.guestd.0`. The guest image must keep it owned by root with mode 0600. The daemon runs as root, refuses to start when anyone else could open the device, and runs every command as the unprivileged user given with `--run-as UID:GID`, with no supplementary groups and `no_new_privs` set. The device descriptor is close-on-exec, so commands never inherit it.
 
