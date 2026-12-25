@@ -105,7 +105,6 @@ Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare trace
 | --- | --- |
 | Installed plugins and hosted MCP | The tools each installed plugin declares, and the tools an admin reviewed for each [hosted MCP connection](docs/installation.md#connect-a-hosted-mcp-server) enabled in the channel |
 | Slack | `slack_read_channel`, `slack_read_thread`, `slack_search_messages`, `slack_set_response_mode` |
-| Memory | `memory_read`. When a person asks, `memory_write`, `memory_append` and `memory_edit` save a change at once |
 | Threads | `update_plan`, `schedule_thread` |
 | Tool discovery | `tool_search` for connected app tools, also accepted as `find_tools`. Matches become callable on the next turn |
 | Skills | `load_skill` for plugin guides, `load_imported_skill` for imported MCP skills |
@@ -118,7 +117,7 @@ Hoot no longer renders mockups or diagrams as images; it describes them in text,
 
 Hoot owns permissions, sessions and delivery. The worker loads confirmed turns from PostgreSQL for the current Slack thread and rechecks the caller, audience and job scope before each model request, provider read and Slack reply. Hoot supplies the approved scope and service credentials. Revoking access stops the run and suppresses delivery. Each thread continues as one Rig conversation. What Hoot read from connected apps is stored encrypted with the answer and expires with it. Other tool results are discarded when the question ends.
 
-Each channel has one [`MEMORY.md`](docs/slack.md#channel-and-private-memory) that Hoot updates when you ask, without an approval. Read the plain Markdown and its recent changes in **Memory**. A private DM has its own separate document.
+Each channel has one [`MEMORY.md`](docs/slack.md#channel-and-private-memory) that Hoot loads as quoted context. Read the plain Markdown and its recent changes in **Memory**. A private DM has its own separate document.
 
 ### Operating limits and recovery
 

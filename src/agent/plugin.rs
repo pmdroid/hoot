@@ -1166,9 +1166,6 @@ impl Offer {
                 Effect::Read
             });
         }
-        if super::memory::valid(name, raw) {
-            return Some(Effect::Local);
-        }
         if super::sandbox::valid(name, raw) {
             return Some(Effect::BoundedLocal(super::sandbox::max_calls(name)));
         }

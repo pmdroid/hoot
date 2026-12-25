@@ -154,7 +154,7 @@ impl Ledger {
             } else if matches!(effect, Effect::Read | Effect::Local) {
                 // Local includes durable memory changes. Do not let imported
                 // references share a run with an unclassified local effect.
-                unclassified_local_effect |= effect == Effect::Local && name != "memory_read";
+                unclassified_local_effect |= effect == Effect::Local;
                 let args = serde_json::from_str(&raw).map_err(|_| refuse("malformed_call"))?;
                 if effect == Effect::Read {
                     refreshable.insert(name.clone());

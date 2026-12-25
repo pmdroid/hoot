@@ -587,7 +587,11 @@ macro_rules! tools{
 /// Host tools Hoot no longer offers. A call from an older transcript is
 /// refused before dispatch, its result is never kept for later turns, and a
 /// connected server can never take the name.
-pub(super) const RETIRED: [&str; 4] = [
+pub(super) const RETIRED: [&str; 8] = [
+    "memory_read",
+    "memory_append",
+    "memory_write",
+    "memory_edit",
     "check_run",
     "artifact_create_html",
     "artifact_render_png",

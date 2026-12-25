@@ -127,7 +127,7 @@ eval-agent-all: require-database
 		test -n "$$HOOT_EVAL_MODEL"; \
 		mkdir -p "$${HOOT_EVAL_REPORT_DIR:-/tmp/hoot-agent-evals}"; \
 		failed=0; \
-		for suite in memory memory_tools conversation work artifacts approvals mcp repository handoff plugin recovery; do \
+		for suite in memory conversation work artifacts approvals mcp repository handoff plugin recovery; do \
 			HOOT_EVAL_SUITE="$$suite" HOOT_EVAL_REPORT="$${HOOT_EVAL_REPORT_DIR:-/tmp/hoot-agent-evals}/$$suite.json" $(MAKE) eval-agent || failed=1; \
 			sleep 4; \
 		done; exit $$failed
