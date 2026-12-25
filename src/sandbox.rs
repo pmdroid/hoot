@@ -14,6 +14,8 @@
 //! - [`seed`] loads an approved repository at a pinned revision into a
 //!   fresh workspace, keeping credentials and the trusted manifest on the
 //!   host.
+//! - [`verify`] computes a repository sandbox's changes on the host, checks
+//!   the patch against an independent baseline and seals it for delivery.
 //! - [`readiness`] reports whether this host and its guest image can run
 //!   sandboxes, for `hoot check`. Sandbox tools are offered only when it is
 //!   ready.
@@ -25,6 +27,7 @@ pub mod qemu;
 pub mod qmp;
 pub mod readiness;
 pub mod seed;
+pub mod verify;
 
 #[cfg(test)]
 mod smoke;
