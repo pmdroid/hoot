@@ -172,3 +172,22 @@ QEMU and qemu-img versions, the private runtime base in
 `HOOT_SANDBOX_RUNTIME`, seccomp and Landlock, and delegated cgroup v2
 controllers. Each failing check names its reason. Sandbox tools stay off
 until none is unavailable, and the section never fails `hoot check`.
+
+## Scratch workspaces
+
+`sandbox_open` with no arguments opens a scratch sandbox: a VM on a new,
+empty disk made for that run alone, mounted at `/workspace`. It needs no
+repository provider, token or repository access, and it reads nothing but
+PostgreSQL before asking the VM supervisor for a VM. A repeated open in the
+same run reaches the same workspace. When the run completes, the VM is
+stopped and its disk deleted. A later run, in the same thread or not, gets
+another new disk, so no files, environment or browser state carry over.
+
+Any argument that names or describes a repository is refused: a
+`repository`, well formed or not, and repository details such as `ref`,
+`revision` or `path` without one. The refusal is audited as a repository
+request, records no sandbox and never falls back to scratch. A run records
+its mode when it opens, so the later repository path needs its own
+authorization and its own fresh disk. The mode is stored and sent as
+`{"mode":"scratch"}`, with no repository or revision field.
+`src/sandbox/workspace.rs` holds this rule.

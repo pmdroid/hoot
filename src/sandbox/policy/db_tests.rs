@@ -13,7 +13,7 @@ type AuditRow = (String, String, String, Option<String>, Option<i64>);
 
 /// An active workspace and channel C1 at scope 5, with Quick Checks,
 /// Mockups, image generation and repository reads of any repository all on.
-async fn setup(db: sqlx::PgPool) -> Result<(App, Arc<FakeProviders>)> {
+pub(in crate::sandbox) async fn setup(db: sqlx::PgPool) -> Result<(App, Arc<FakeProviders>)> {
     let providers = Arc::new(FakeProviders::default());
     let app = fixtures::app_with_providers(db, providers.clone()).await;
     sqlx::query("UPDATE workspace SET active=true, channel='C1', scope_revision=5")
@@ -31,8 +31,14 @@ async fn setup(db: sqlx::PgPool) -> Result<(App, Arc<FakeProviders>)> {
 }
 
 /// A run in C1 under scope 5, claimed for reading with a live lease.
-async fn claim(app: &App, root: &str) -> Result<Job> {
+pub(in crate::sandbox) async fn claim(app: &App, root: &str) -> Result<Job> {
+    claim_at(app, root, root).await
+}
+
+/// Like [`claim`], for the message `ts` in the thread `root`.
+pub(in crate::sandbox) async fn claim_at(app: &App, root: &str, ts: &str) -> Result<Job> {
     let mut job = fixtures::job(root);
+    job.ts = ts.into();
     job.scope_revision = 5;
     job.stage = Stage::Read;
     job.answer = None;
@@ -86,7 +92,7 @@ async fn hand_over(app: &App, job: &Job) -> Result<Job> {
     Ok(send)
 }
 
-async fn toggle(app: &App, enabled: bool, revision: i64) -> Result<Setting> {
+pub(in crate::sandbox) async fn toggle(app: &App, enabled: bool, revision: i64) -> Result<Setting> {
     let editor = Editor {
         actor: "UADMIN",
         admin: true,

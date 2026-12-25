@@ -461,6 +461,6 @@ pub async fn recheck(app: &App, job: &Job, action: Action) -> Decision {
 }
 
 #[cfg(test)]
-mod db_tests;
+pub(super) mod db_tests;
 #[cfg(test)]
 mod tests;
