@@ -24,7 +24,8 @@ use std::{
 };
 
 use super::{
-    qemu::{self, Accel, Image, Launch, Limits, Runtime, Stop, Vm},
+    confine::{Confinement, Paths},
+    qemu::{self, Accel, ChildSetup, Image, Launch, Limits, Runtime, Stop, Vm},
     qmp::Qmp,
 };
 
@@ -62,7 +63,9 @@ fn setup() -> Option<Setup> {
             image: Image {
                 kernel: guest.join("vmlinuz"),
                 root: guest.join("root.img"),
+                initrd: None,
                 init: "/init".into(),
+                cmdline: None,
             },
             limits: Limits {
                 vcpus: 2,
@@ -73,7 +76,7 @@ fn setup() -> Option<Setup> {
         },
         base,
         // Software emulation boots several times slower.
-        ready_within: Duration::from_secs(if tcg { 180 } else { 30 }),
+        ready_within: Duration::from_secs(if tcg { 60 } else { 30 }),
     })
 }
 
@@ -102,7 +105,8 @@ async fn wait_ready(vm: &mut Vm, within: Duration) -> BTreeMap<String, String> {
         );
         assert!(
             Instant::now() < deadline,
-            "guest not ready within {within:?}; console:\n{text}"
+            "guest not ready within {within:?}; QEMU said: {}\nconsole:\n{text}",
+            qemu::qemu_errors(vm.runtime())
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -273,6 +277,44 @@ async fn microvm_boots_offline_and_tears_down() {
     assert!(
         !Path::new(&format!("/proc/{pid}")).exists(),
         "QEMU still running"
+    );
+
+    // 4. The same guest boots with the Landlock confinement the manager
+    //    gives every QEMU.
+    let runtime = Runtime::create(&setup.base, "smoke-confined", WORKSPACE_BYTES).unwrap();
+    let image = [
+        setup.launch.image.kernel.as_path(),
+        setup.launch.image.root.as_path(),
+    ];
+    let paths = Paths::for_qemu(
+        &fs::canonicalize(&setup.launch.qemu).unwrap(),
+        &image,
+        runtime.dir(),
+        // Software emulation has no KVM device to allow.
+        Path::new(match setup.accel {
+            Accel::Kvm => qemu::KVM_DEVICE,
+            Accel::TcgPlumbingOnly => "/dev/null",
+        }),
+    );
+    let confinement = Confinement::prepare(&paths).unwrap();
+    report.push(format!("Landlock ABI: {}", confinement.abi()));
+    let child = ChildSetup {
+        cgroup_procs: -1,
+        landlock: confinement.raw(),
+    };
+    let mut vm = setup
+        .launch
+        .spawn_with(setup.accel, runtime, Some(child))
+        .unwrap();
+    drop(confinement);
+    let begun = Instant::now();
+    let confined = wait_ready(&mut vm, setup.ready_within).await;
+    report.push(format!("confined QEMU ready: {:?}", begun.elapsed()));
+    assert_eq!(confined["links"], "lo");
+    assert_eq!(vm.stop(Duration::from_secs(1)).await.unwrap(), Stop::Quit);
+    assert!(
+        remaining(&setup.base).is_empty(),
+        "runtime files left behind"
     );
 
     eprintln!("\nsandbox smoke report\n  {}\n", report.join("\n  "));
