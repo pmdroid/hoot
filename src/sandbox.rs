@@ -14,6 +14,8 @@
 //! - [`policy`] decides who may open and use a sandbox and deliver its result.
 //! - [`lease`] ties each VM to its run's lease, its authorization and its
 //!   thread, records operations before they run and reaps what a restart left.
+//! - [`live`] backs `sandbox_start` with this host's QEMU supervisor, each VM
+//!   bound to its job's lease and checked again before every guest call.
 //! - [`qemu`] owns the launch arguments, the KVM preflight and teardown.
 //! - [`qmp`] is the host's small, fixed QEMU Machine Protocol client.
 //! - [`seed`] loads an approved repository at a pinned revision into a
@@ -36,6 +38,7 @@ pub mod cgroup;
 pub mod confine;
 pub mod files;
 pub mod lease;
+pub mod live;
 pub mod manager;
 pub mod ops;
 pub mod policy;

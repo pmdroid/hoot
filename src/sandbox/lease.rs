@@ -392,6 +392,15 @@ impl<S: Supervisor> Session<S> {
         self.vm_id
     }
 
+    /// The running VM, until it stops. For callers that check the lease
+    /// themselves with [`Session::check`] before each use.
+    pub fn vm(&self) -> Option<&S::Vm> {
+        if self.ended.is_some() {
+            return None;
+        }
+        self.vm.as_ref()
+    }
+
     /// Why the VM stopped, once it has.
     pub fn ended(&self) -> Option<Ended> {
         self.ended

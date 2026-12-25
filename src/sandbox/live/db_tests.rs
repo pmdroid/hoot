@@ -1,0 +1,239 @@
+//! `sandbox_start` and the shell on lease-bound VMs from the QEMU supervisor,
+//! against PostgreSQL and the fake QEMU that serves the real guest daemon.
+use super::*;
+use crate::sandbox::lease::Qemu;
+use crate::sandbox::policy::{self, Change, Editor};
+use crate::sandbox::shell::ShellArgs;
+use crate::sandbox::testing::{empty, fixture, manager};
+use crate::sandbox::tools::{JobPolicy, Key, Sandboxes, StartOutcome, StopOutcome, Thread};
+use crate::{Event, Job, fixtures, queue};
+use anyhow::Result;
+use serde_json::{Value, json};
+use std::time::Duration;
+use uuid::Uuid;
+
+const TIMING: Timing = Timing {
+    tick: Duration::from_millis(20),
+    lifetime: Duration::from_secs(60),
+};
+
+async fn revision(app: &App) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT sandbox_revision FROM channel_settings WHERE team_id='T1' AND channel='C1'",
+    )
+    .fetch_one(&app.db)
+    .await?)
+}
+
+async fn toggle(app: &App, enabled: bool) -> Result<i64> {
+    let editor = Editor {
+        actor: "UADMIN",
+        admin: true,
+    };
+    let change = Change {
+        enabled,
+        revision: revision(app).await?,
+    };
+    policy::change(&app.db, "T1", 1, "C1", editor, change)
+        .await
+        .map(|s| s.revision)
+        .map_err(|e| anyhow::anyhow!("{e:?}"))
+}
+
+async fn vm_state(app: &App, vm: &str) -> Result<String> {
+    Ok(
+        sqlx::query_scalar("SELECT state FROM sandbox_vms WHERE vm_id=$1")
+            .bind(Uuid::parse_str(vm)?)
+            .fetch_one(&app.db)
+            .await?,
+    )
+}
+
+async fn claimed(app: &App, root: &str) -> Result<Job> {
+    let event = Event {
+        team_id: "T1".into(),
+        event_id: format!("E{root}"),
+        actor: "U1".into(),
+        channel: "C1".into(),
+        root: root.into(),
+        ts: root.into(),
+        text: "Add these numbers in the sandbox".into(),
+        mention: true,
+    };
+    assert!(queue::admit(app, &event).await?);
+    Ok(queue::claim(app).await?.expect("a read"))
+}
+
+async fn shell(
+    open: &crate::sandbox::tools::Open,
+    gate: &JobPolicy<'_>,
+    job: &Job,
+    command: &str,
+) -> Value {
+    open.processes
+        .shell(
+            &open.session,
+            gate,
+            &job.id.to_string(),
+            OperationId::new(format!("live-{}", Uuid::new_v4().simple())).unwrap(),
+            &ShellArgs {
+                command: command.into(),
+                workdir: None,
+                background: None,
+                timeout: Some(30),
+            },
+            Duration::from_secs(60),
+            std::future::pending(),
+        )
+        .await
+        .to_json()
+}
+
+/// A turn starts a sandbox through the tools, runs Python in its leased
+/// guest and stops it; the next turn loses the sandbox when it is turned off,
+/// and its guest is torn down before the next call reaches it.
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn sandbox_start_runs_commands_in_a_lease_bound_guest(db: sqlx::PgPool) -> Result<()> {
+    let Some(fixture) = fixture("ok") else {
+        return Ok(());
+    };
+    let app = fixtures::app(db).await;
+    sqlx::query(
+        "UPDATE workspace SET active=true, reply_mode='threads', channel='C1',
+            model='google/flash', tools=true WHERE team_id='T1'",
+    )
+    .execute(&app.db)
+    .await?;
+    fixtures::activate_channel(&app).await;
+    toggle(&app, true).await?;
+    let (qemu, _) = Qemu::start(&app, manager(&fixture)).await?;
+    let runtimes = BTreeMap::from([("python".to_owned(), "3".to_owned())]);
+    let sandboxes = Sandboxes::with(Arc::new(Live::new(app.clone(), qemu, TIMING, runtimes)));
+
+    // Start, run, stop.
+    let job = claimed(&app, "960.000001").await?;
+    let gate = JobPolicy {
+        app: &app,
+        job: &job,
+        offered: revision(&app).await?,
+    };
+    let thread = Thread {
+        channel: &job.channel,
+        root: &job.root,
+    };
+    let open = match sandboxes
+        .start(&gate, Key::of(&job), thread, &json!({}))
+        .await
+    {
+        StartOutcome::Started { open, already } => {
+            assert!(!already);
+            open
+        }
+        other => panic!("not started: {}", other.to_json()),
+    };
+    assert_eq!(open.runtimes.get("python").map(String::as_str), Some("3"));
+    let vm = open_vm(&sandboxes, &app).await?;
+    assert_eq!(vm_state(&app, &vm).await?, "running");
+    let sum = shell(&open, &gate, &job, "python3 -B -c 'print(2 + 3)'").await;
+    assert_eq!(sum["state"], "completed", "{sum}");
+    assert_eq!(
+        sum["stdout"]["text"].as_str().map(str::trim),
+        Some("5"),
+        "{sum}"
+    );
+    assert_eq!(sandboxes.stop(Key::of(&job)).await, StopOutcome::Stopped);
+    assert_eq!(vm_state(&app, &vm).await?, "stopped");
+    assert!(empty(&fixture.base.0));
+    assert!(empty(&fixture.cgroups.0));
+
+    // Another turn, in another thread: the sandbox is turned off while its
+    // guest is up.
+    let job = claimed(&app, "961.000001").await?;
+    assert_eq!(job.root, "961.000001");
+    let gate = JobPolicy {
+        app: &app,
+        job: &job,
+        offered: revision(&app).await?,
+    };
+    let thread = Thread {
+        channel: &job.channel,
+        root: &job.root,
+    };
+    let open = match sandboxes
+        .start(&gate, Key::of(&job), thread, &json!({}))
+        .await
+    {
+        StartOutcome::Started { open, .. } => open,
+        other => panic!("not started: {}", other.to_json()),
+    };
+    let vm = open_vm(&sandboxes, &app).await?;
+    toggle(&app, false).await?;
+    let refused = shell(&open, &gate, &job, "echo late").await;
+    assert_ne!(refused["state"], "completed", "{refused}");
+    assert!(!refused.to_string().contains("late\\n"), "{refused}");
+    // The watchdog stops the idle guest within a few ticks.
+    let mut state = String::new();
+    for _ in 0..100 {
+        state = vm_state(&app, &vm).await?;
+        if state == "stopped" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(state, "stopped");
+    assert!(empty(&fixture.base.0));
+    // Stopping afterwards is harmless.
+    sandboxes.finish(job.id).await;
+    Ok(())
+}
+
+/// A start with no claimed job behind it, or for another job, boots nothing.
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_start_without_its_claimed_job_boots_nothing(db: sqlx::PgPool) -> Result<()> {
+    let Some(fixture) = fixture("ok") else {
+        return Ok(());
+    };
+    let app = fixtures::app(db).await;
+    fixtures::activate_channel(&app).await;
+    let (qemu, _) = Qemu::start(&app, manager(&fixture)).await?;
+    let live = Live::new(app.clone(), qemu, TIMING, BTreeMap::new());
+    let job = crate::fixtures::job("962.000001");
+    let start = Start {
+        run: job.id,
+        token: job.token,
+        channel: job.channel.clone(),
+        thread: job.root.clone(),
+        target: Target::Scratch,
+        disk: Uuid::new_v4(),
+    };
+    assert!(live.start(&start, None).await.is_err());
+    let mut other = start.clone();
+    other.run = Uuid::new_v4();
+    let owner = Owner {
+        job: &job,
+        offered: 0,
+    };
+    assert!(live.start(&other, Some(owner)).await.is_err());
+    // An unclaimed job is refused by the lease before anything boots.
+    assert!(live.start(&start, Some(owner)).await.is_err());
+    assert!(empty(&fixture.base.0));
+    let vms: i64 = sqlx::query_scalar("SELECT count(*) FROM sandbox_vms")
+        .fetch_one(&app.db)
+        .await?;
+    assert_eq!(vms, 0);
+    // Stopping a VM this host never started is harmless.
+    live.stop("not-a-vm").await?;
+    Ok(())
+}
+
+/// The one VM this host holds, by its row in `sandbox_vms`.
+async fn open_vm(_: &Sandboxes, app: &App) -> Result<String> {
+    let vm: Uuid = sqlx::query_scalar(
+        "SELECT vm_id FROM sandbox_vms WHERE state IN ('starting','running') ORDER BY started_at DESC LIMIT 1",
+    )
+    .fetch_one(&app.db)
+    .await?;
+    Ok(vm.to_string())
+}

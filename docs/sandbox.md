@@ -27,8 +27,9 @@ is refused.
 The model gets two tools for the sandbox itself, `sandbox_start` and
 `sandbox_stop`. They are offered only in a run a person started (not in
 scheduled, watch or resumed runs), only while the channel's switch is on,
-and only on a worker that has a VM supervisor installed. Until a supervisor
-is installed, Hoot offers neither tool.
+and only on a worker whose host passed `hoot check` for sandboxes at
+startup. On such a host Hoot backs both tools with the QEMU supervisor
+(`src/sandbox/live.rs`); elsewhere it offers neither tool.
 
 - `sandbox_start` takes no arguments and starts an empty, offline scratch
   workspace at `/workspace` on a new disk. Its result names the shell
@@ -40,6 +41,12 @@ is installed, Hoot offers neither tool.
 - Every start and every later operation checks the lease, the channel and
   the sandbox revision again, so turning the switch off, pausing the channel
   or losing the lease stops the next call.
+- Each VM is bound to the queue lease of the run that started it
+  (`sandbox_vms`, one per thread). Before every call to its guest, and every
+  two seconds while it is idle, Hoot checks that lease and the policy again,
+  so a lost lease, a paused or revoked channel, a turned-off switch, a
+  cancelled run or the VM's 30-minute lifetime stops the guest even when
+  nothing calls it.
 - `sandbox_stop` stops the VM and deletes its disk, and can be called more
   than once. A stopped workspace is not started again in the same request.
   When a request ends, however it ends, Hoot stops its workspace. A stop the

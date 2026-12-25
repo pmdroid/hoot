@@ -112,11 +112,20 @@ pub struct Started {
 #[async_trait]
 pub trait Lifecycle: Send + Sync {
     /// Boot a VM for `start` on a new, empty disk with no repository, host
-    /// share, credential or network card, and connect to its daemon.
-    async fn start(&self, start: &Start) -> anyhow::Result<Started>;
+    /// share, credential or network card, and connect to its daemon. `owner`
+    /// is the claimed job the start is for, when the policy has one.
+    async fn start(&self, start: &Start, owner: Option<Owner<'_>>) -> anyhow::Result<Started>;
     /// Stop the VM and every process in it, and delete its disk and runtime
     /// files. `Ok` means the guest is gone.
     async fn stop(&self, vm: &str) -> anyhow::Result<()>;
+}
+
+/// The claimed job a start is for, and the sandbox revision it was offered
+/// the sandbox under, for a supervisor that binds the VM to the job's lease.
+#[derive(Clone, Copy)]
+pub struct Owner<'a> {
+    pub job: &'a Job,
+    pub offered: i64,
 }
 
 /// The host's decisions for one claimed job.
@@ -124,6 +133,10 @@ pub trait Lifecycle: Send + Sync {
 pub trait Policy: Gate {
     /// May the job open a sandbox on `mode`? Audited.
     async fn open(&self, mode: Mode) -> Decision;
+    /// The claimed job, when this policy decides for one.
+    fn owner(&self) -> Option<Owner<'_>> {
+        None
+    }
 }
 
 /// The production policy: [`policy::open`] and [`policy::recheck`] for a
@@ -145,6 +158,13 @@ impl Gate for JobPolicy<'_> {
 impl Policy for JobPolicy<'_> {
     async fn open(&self, mode: Mode) -> Decision {
         policy::open(self.app, self.job, mode, self.offered).await
+    }
+
+    fn owner(&self) -> Option<Owner<'_>> {
+        Some(Owner {
+            job: self.job,
+            offered: self.offered,
+        })
     }
 }
 
@@ -530,7 +550,7 @@ impl Sandboxes {
             target: requested,
             disk: Uuid::new_v4(),
         };
-        match backend.start(&start).await {
+        match backend.start(&start, policy.owner()).await {
             Ok(started) => {
                 let open = Arc::new(Open {
                     target: requested,
