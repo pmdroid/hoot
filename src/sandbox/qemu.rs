@@ -56,8 +56,13 @@ pub enum Accel {
 pub struct Image {
     pub kernel: PathBuf,
     pub root: PathBuf,
-    /// The init program inside the root image, such as `/sbin/init`.
+    /// An initial RAM disk, when the kernel needs one to find its root.
+    pub initrd: Option<PathBuf>,
+    /// The init program inside the root image, such as `/sbin/init`. Used
+    /// only when the image brings no command line of its own.
     pub init: String,
+    /// The image's own kernel command line, from its verified manifest.
+    pub cmdline: Option<String>,
 }
 
 /// Per-guest resources.
@@ -244,19 +249,33 @@ pub struct Launch {
 
 impl Launch {
     fn kernel_cmdline(&self) -> Result<String> {
-        ensure!(
-            self.image.init.starts_with('/')
-                && self
-                    .image
-                    .init
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)),
-            "invalid guest init path"
-        );
-        let mut line = format!(
-            "console=hvc0 root=/dev/vda ro rootfstype=ext4 init={} panic=-1 quiet",
-            self.image.init
-        );
+        let mut line = match &self.image.cmdline {
+            Some(line) => {
+                ensure!(
+                    !line.is_empty()
+                        && line.len() <= 1024
+                        && line.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+                        && !line.split(' ').any(|word| word.starts_with("hoot.")),
+                    "invalid image command line"
+                );
+                line.clone()
+            }
+            None => {
+                ensure!(
+                    self.image.init.starts_with('/')
+                        && self
+                            .image
+                            .init
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)),
+                    "invalid guest init path"
+                );
+                format!(
+                    "console=hvc0 root=/dev/vda ro rootfstype=ext4 init={} panic=-1 quiet",
+                    self.image.init
+                )
+            }
+        };
         for (key, value) in &self.guest_params {
             let plain = |s: &str| {
                 !s.is_empty()
@@ -341,12 +360,34 @@ impl Launch {
             "-sandbox".into(),
             "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny".into(),
         ];
+        let mut args = args;
+        if let Some(initrd) = &self.image.initrd {
+            let at = args
+                .iter()
+                .position(|a| a == "-append")
+                .expect("kernel arguments");
+            args.splice(
+                at..at,
+                ["-initrd".to_owned(), option_path(initrd)?.to_owned()],
+            );
+        }
         Ok(args.into_iter().map(OsString::from).collect())
     }
 
     /// Starts the guest with an empty environment, no inherited standard
     /// streams and QEMU's errors written into the runtime directory.
     pub fn spawn(&self, accel: Accel, runtime: Runtime) -> Result<Vm> {
+        self.spawn_with(accel, runtime, None)
+    }
+
+    /// Like [`Launch::spawn`], with QEMU placed in a cgroup and confined
+    /// before it executes. See [`ChildSetup`].
+    pub fn spawn_with(
+        &self,
+        accel: Accel,
+        runtime: Runtime,
+        setup: Option<ChildSetup>,
+    ) -> Result<Vm> {
         if accel == Accel::Kvm {
             require_kvm(Path::new(KVM_DEVICE))?;
         }
@@ -366,6 +407,18 @@ impl Launch {
             .stderr(stderr)
             .process_group(0)
             .kill_on_drop(true);
+        if let Some(setup) = setup {
+            // SAFETY: both steps only make system calls on descriptors the
+            // parent keeps open until spawn returns.
+            unsafe {
+                command.pre_exec(move || {
+                    if setup.cgroup_procs >= 0 {
+                        super::cgroup::Group::join(setup.cgroup_procs)?;
+                    }
+                    super::confine::Confinement::apply(setup.landlock)
+                });
+            }
+        }
         let child = command.spawn().context("cannot start QEMU")?;
         let pid = child.id().context("QEMU exited at once")?;
         Ok(Vm {
@@ -375,6 +428,17 @@ impl Launch {
             started: Instant::now(),
         })
     }
+}
+
+/// What a child does between fork and exec, by descriptor: join the guest's
+/// cgroup, then confine itself. The cgroup comes first because the
+/// confinement no longer allows writing to the cgroup file system.
+#[derive(Clone, Copy, Debug)]
+pub struct ChildSetup {
+    /// `cgroup.procs` of the guest's group, or -1 for none.
+    pub cgroup_procs: libc::c_int,
+    /// The prepared Landlock ruleset.
+    pub landlock: libc::c_int,
 }
 
 /// How a guest stopped.
@@ -507,7 +571,9 @@ mod tests {
             image: Image {
                 kernel: "/var/lib/hoot/sandbox/vmlinuz".into(),
                 root: "/var/lib/hoot/sandbox/root.img".into(),
+                initrd: None,
                 init: "/sbin/init".into(),
+                cmdline: None,
             },
             limits: Limits::default(),
             guest_params: vec![],
@@ -624,6 +690,31 @@ mod tests {
         let mut ok = launch();
         ok.guest_params = vec![("smoke".into(), "hang".into())];
         assert!(joined(&ok.args(Accel::Kvm, &runtime).unwrap()).contains(" hoot.smoke=hang"));
+    }
+
+    #[test]
+    fn an_image_brings_its_initrd_and_command_line() {
+        let base = base();
+        let runtime = Runtime::create(&base.0, "vm-7", 1 << 20).unwrap();
+        let mut image = launch();
+        image.image.initrd = Some("/var/lib/hoot/sandbox/initrd.img".into());
+        image.image.cmdline = Some("console=hvc0 root=UUID=6f1d3b52 rootfstype=ext4 ro init=/usr/lib/hoot/init panic=-1 quiet".into());
+        image.guest_params = vec![("mode".into(), "daemon".into())];
+        let args = image.args(Accel::Kvm, &runtime).unwrap();
+        let line = joined(&args);
+        assert!(line.contains(
+            "-initrd /var/lib/hoot/sandbox/initrd.img -append console=hvc0 root=UUID=6f1d3b52"
+        ));
+        assert!(line.contains("init=/usr/lib/hoot/init panic=-1 quiet hoot.mode=daemon"));
+        // The image may not set Hoot's own parameters or carry control text.
+        for bad in [
+            "console=hvc0 hoot.mode=smoke",
+            "console=hvc0\ninit=/bin/sh",
+            "",
+        ] {
+            image.image.cmdline = Some(bad.into());
+            assert!(image.args(Accel::Kvm, &runtime).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
