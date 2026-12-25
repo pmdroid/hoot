@@ -344,6 +344,40 @@ the guest is torn down at once. `make test-db` runs it with the other
 PostgreSQL tests, against the fake QEMU only.
 
 
+## Calculations and data checks
+
+The sandbox replaces the retired Quick Checks tool. When
+`sandbox_start` is offered, the tool guidance tells the model to save the
+data in a file with `write` and read it from a short Python or JavaScript
+script with `shell`, and to say a calculation was not executed when there is
+no sandbox. Scratch is the only mode, so a thread that worked on a repository
+before still gets an empty workspace, and nothing is fetched.
+
+The old Quick Checks cases run in every `cargo test` as scratch commands
+(`scratch_checks_*` in `src/sandbox/tools/tests.rs`): arithmetic in Python and
+Node.js, JSON filtering and a CSV summary compared as structured values,
+invalid input, an endless loop stopped at its timeout, large output that is
+bounded and says what it left out, a cancelled check, and the sandbox still
+serving afterwards. The old one-second script limit is now the command's own
+`timeout`, which the model sets.
+
+### Response time before turning channels on
+
+Record these on a qualified host before relying on the sandbox for
+calculations in a busy channel:
+
+- **Budget.** Agree a Slack response budget for a calculation turn, for
+  example p95 under 15 seconds from the mention to the reply, and keep the
+  measurements that support it with the host's qualification record.
+- **Boot and execution apart.** `make test-sandbox-qualify` reports boot
+  latency; a turn's trace shows the time of each `shell` call. Measure p50
+  and p95 of both, for one turn at a time and for `HOOT_SANDBOX_MAX_VMS`
+  turns at once, and the turns per minute the host sustains.
+- **Comparison.** Quick Checks is already gone, so compare against latency
+  recorded for Quick Checks before PAS-4563, where it exists.
+- **Rollback.** As in step 7 above: turn the sandbox off for the channel or
+  the host. The model then answers without running code and says so.
+
 ## Repository seeding (not enabled)
 
 A repository sandbox starts from one named repository at one pinned commit,
