@@ -711,3 +711,150 @@ async fn background_commands_run_through_the_shared_guest() {
     assert_eq!(foreign["error"], "unknown_process", "{foreign}");
     sandboxes.stop(key).await;
 }
+
+async fn foreground(open: &Open, gate: &dyn Gate, owner: &str, command: &str) -> Value {
+    open.processes
+        .shell(
+            &open.session,
+            gate,
+            owner,
+            OperationId::new(format!("fg-{}", Uuid::new_v4().simple())).unwrap(),
+            &crate::sandbox::shell::ShellArgs {
+                command: command.into(),
+                workdir: None,
+                background: None,
+                timeout: Some(30),
+            },
+            Duration::from_secs(60),
+            std::future::pending(),
+        )
+        .await
+        .to_json()
+}
+
+/// Waits until a background command ended without reporting it.
+async fn until_ended(open: &Open) {
+    for _ in 0..200 {
+        if open.processes.has_unreported(&open.session).await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("no background command ended");
+}
+
+#[tokio::test]
+async fn a_failing_build_is_reported_once_while_other_work_goes_on() {
+    let (_supervisor, sandboxes) = table();
+    let policy = rules();
+    let key = key();
+    let (open, _) = opened(sandboxes.start(&policy, key, THREAD, &json!({})).await);
+    let id = background(
+        &open,
+        &policy,
+        "run-1",
+        "echo building; sleep 0.3; echo 'error: expected one of ;' >&2; exit 2",
+    )
+    .await;
+    // Other work runs meanwhile and is not held up.
+    let other = foreground(&open, &policy, "run-1", "echo other task").await;
+    assert_eq!(other["state"], "completed", "{other}");
+    until_ended(&open).await;
+    // Peeking reports nothing, so the notice still comes once.
+    assert!(open.processes.has_unreported(&open.session).await);
+    let ended = open.processes.poll_finished(&open.session).await;
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    let notice = ended[0].to_json();
+    assert_eq!(notice["process_id"], id.as_str());
+    assert_eq!(notice["state"], "failed", "{notice}");
+    assert_eq!(notice["exit_code"], 2, "{notice}");
+    assert_eq!(notice["stdout_tail"], "building");
+    assert!(
+        notice["stderr_tail"]
+            .as_str()
+            .unwrap()
+            .contains("expected one of")
+    );
+    assert_eq!(notice["untrusted"], true);
+    // A delivery retry finds nothing new.
+    assert!(open.processes.poll_finished(&open.session).await.is_empty());
+    assert!(!open.processes.has_unreported(&open.session).await);
+    sandboxes.stop(key).await;
+}
+
+#[tokio::test]
+async fn a_noisy_command_reports_only_the_end_of_its_output() {
+    let (_supervisor, sandboxes) = table();
+    let policy = rules();
+    let key = key();
+    let (open, _) = opened(sandboxes.start(&policy, key, THREAD, &json!({})).await);
+    background(
+        &open,
+        &policy,
+        "run-1",
+        "seq 1 100000; printf '\\033[31mred\\n'",
+    )
+    .await;
+    until_ended(&open).await;
+    let ended = open.processes.poll_finished(&open.session).await;
+    let tail = &ended[0].stdout_tail;
+    assert!(
+        tail.len() <= crate::sandbox::shell::NOTICE_TAIL as usize,
+        "{tail}"
+    );
+    assert!(
+        tail.ends_with("100000\n[31mred") || tail.ends_with("red"),
+        "{tail}"
+    );
+    assert!(
+        !tail.contains('\u{1b}'),
+        "control characters are dropped: {tail:?}"
+    );
+    assert_eq!(ended[0].to_json()["state"], "completed");
+    sandboxes.stop(key).await;
+}
+
+#[tokio::test]
+async fn an_end_the_model_already_saw_is_not_reported_again() {
+    let (_supervisor, sandboxes) = table();
+    let policy = rules();
+    let key = key();
+    let (open, _) = opened(sandboxes.start(&policy, key, THREAD, &json!({})).await);
+    // Read to the end with shell_output.
+    let read = background(&open, &policy, "run-1", "echo done").await;
+    until_ended(&open).await;
+    assert_eq!(
+        output(&open, &policy, "run-1", &read).await["state"],
+        "completed"
+    );
+    // Stopped with shell_stop.
+    let stopped = background(&open, &policy, "run-1", "sleep 30").await;
+    let stop = open
+        .processes
+        .stop(
+            &open.session,
+            &policy,
+            "run-1",
+            &crate::sandbox::shell::ShellStopArgs {
+                process_id: stopped,
+            },
+        )
+        .await
+        .to_json();
+    assert_eq!(stop["state"], "cancelled", "{stop}");
+    assert!(open.processes.poll_finished(&open.session).await.is_empty());
+    sandboxes.stop(key).await;
+}
+
+#[tokio::test]
+async fn a_command_that_ends_after_teardown_is_never_reported() {
+    let (_supervisor, sandboxes) = table();
+    let policy = rules();
+    let key = key();
+    let (open, _) = opened(sandboxes.start(&policy, key, THREAD, &json!({})).await);
+    background(&open, &policy, "run-1", "sleep 0.5; echo late").await;
+    assert_eq!(sandboxes.stop(key).await, StopOutcome::Stopped);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(!open.processes.has_unreported(&open.session).await);
+    assert!(open.processes.poll_finished(&open.session).await.is_empty());
+}

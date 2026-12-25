@@ -575,6 +575,7 @@ where
         None => None,
     };
     let owner = scope.clone();
+    let sandboxed = scope.clone();
     let acted = scope
         .as_ref()
         .map(|scope| scope.1.acted.clone())
@@ -696,6 +697,7 @@ where
         notes: notes.clone(),
         acted,
     })
+    .add_hook(sandbox::Completions(sandboxed))
     .max_turns(if tools { input.limits.attempts } else { 1 })
     .tool_concurrency(1)
     .max_invalid_tool_call_retries(0)
