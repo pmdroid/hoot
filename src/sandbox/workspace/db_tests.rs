@@ -48,8 +48,8 @@ impl Supervisor for Fake {
         Ok(spec.vm)
     }
 
-    async fn stop(&self, vm: &Uuid) -> anyhow::Result<()> {
-        self.reap(*vm).await
+    async fn stop(&self, vm: Uuid) -> anyhow::Result<()> {
+        self.reap(vm).await
     }
 
     async fn held(&self) -> anyhow::Result<Vec<Uuid>> {
