@@ -549,33 +549,6 @@ const test = base.extend<{
           },
         });
       }
-      if (path === "/api/projects" && req.method() === "GET")
-        return route.fulfill({
-          json: [
-            {
-              channel: "C123",
-              root: "100.1",
-              version: "v1",
-              state: "active",
-              quiet: false,
-              until: null,
-              board: { goal: "Checkout migration", decisions: [], tasks: [] },
-            },
-            {
-              channel: "C456",
-              root: "100.2",
-              version: "v2",
-              state: "active",
-              quiet: false,
-              until: null,
-              board: { goal: "Ops cleanup", decisions: [], tasks: [] },
-            },
-          ],
-        });
-      if (path === "/api/projects" && req.method() === "POST") {
-        writes.push({ project: req.postDataJSON() });
-        return route.fulfill({ json: [] });
-      }
       errors.push("Unexpected " + req.method() + " " + path);
       return route.abort();
     });
@@ -1232,20 +1205,6 @@ test("memory deep links restore the channel document", async ({ page }) => {
   await expect(page.getByRole("article", { name: "MEMORY.md" })).toContainText("Checkout body");
   await page.reload();
   await expect(page.getByRole("article", { name: "MEMORY.md" })).toContainText("Checkout body");
-});
-
-test("canceling Forget has no side effects", async ({ page, writes }) => {
-  await page.goto("/?channel=C123&tab=memory");
-  await page.getByRole("button", { name: "Projects" }).click();
-  await expect(page.getByRole("heading", { name: "Checkout migration" })).toBeVisible();
-  await expect(page.getByText("Ops cleanup")).toHaveCount(0);
-  page.once("dialog", (dialog) => dialog.dismiss());
-  await page.getByRole("button", { name: "Forget project" }).click();
-  await page.waitForTimeout(200);
-  expect(writes).toEqual([]);
-  page.once("dialog", (dialog) => dialog.accept());
-  await page.getByRole("button", { name: "Forget project" }).click();
-  await expect.poll(() => writes).toContainEqual({ project: { version: "v1", change: "forget" } });
 });
 
 test("switching channel resets memory queries and details", async ({ page }) => {

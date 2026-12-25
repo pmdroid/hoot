@@ -220,7 +220,6 @@ pub fn router(app: App) -> Router {
         .merge(crate::notification_setup::routes())
         .merge(crate::paws_webhooks::routes())
         .merge(crate::notes::dashboard::routes())
-        .merge(crate::queue::history::project::routes())
         .merge(settings::routes())
         .merge(crate::channels::routes())
         .merge(settings::setup::routes())

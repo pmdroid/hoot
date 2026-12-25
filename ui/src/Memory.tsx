@@ -3,7 +3,6 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { ApiError } from "./api";
 import { SelectRow } from "./controls";
 import { Markdown } from "./Markdown";
-import { Projects } from "./Projects";
 import type { Channel, Request } from "./types";
 
 export const description = "Shared context Hoot and your team can edit, one document per channel.";
@@ -155,18 +154,12 @@ export function Memory({
   const route = useNavigate();
   const wanted =
     lockedChannel || new URLSearchParams(useLocation().search).get("memory_channel") || "";
-  const [view, setView] = useState<"document" | "projects">("document");
-  const active = view === "document";
-  const choices = useMemory<ChannelChoices>(
-    request,
-    active && !lockedChannel ? "memory/channels" : "",
-  );
+  const choices = useMemory<ChannelChoices>(request, !lockedChannel ? "memory/channels" : "");
   const channels = (choices.data?.channels ?? []).filter(({ id }) => channelId.test(id));
   const selected = wanted || channels[0]?.id || "";
   const valid =
     channelId.test(selected) && (!!lockedChannel || channels.some(({ id }) => id === selected));
-  const path =
-    active && valid ? "channels/" + encodeURIComponent(selected) + "/memory-document" : "";
+  const path = valid ? "channels/" + encodeURIComponent(selected) + "/memory-document" : "";
   const resource = useMemory<MemoryDocument>(request, path);
   const doc = resource.data?.channel === selected ? resource.data : undefined;
 
@@ -174,39 +167,13 @@ export function Memory({
     void route("/?memory&" + new URLSearchParams({ memory_channel: channel }).toString());
   }
 
-  const tabs = lockedChannel && (
-    <div className="actions" role="group" aria-label="Channel context">
-      <button
-        type="button"
-        className={active ? "button primary" : "button"}
-        aria-pressed={active}
-        onClick={() => setView("document")}
-      >
-        Document
+  const actions = lockedChannel && onAllMemory && (
+    <div className="actions">
+      <button type="button" className="link" onClick={onAllMemory}>
+        All memory
       </button>
-      <button
-        type="button"
-        className={active ? "button" : "button primary"}
-        aria-pressed={!active}
-        onClick={() => setView("projects")}
-      >
-        Projects
-      </button>
-      {onAllMemory && (
-        <button type="button" className="link" onClick={onAllMemory}>
-          All memory
-        </button>
-      )}
     </div>
   );
-
-  if (!active)
-    return (
-      <section className="stack memory" aria-label="Projects view">
-        {tabs}
-        <Projects request={request} channel={lockedChannel} />
-      </section>
-    );
 
   const invalid =
     !!wanted && (!channelId.test(wanted) || (!lockedChannel && !!choices.data && !valid));
@@ -218,7 +185,7 @@ export function Memory({
       : resource.error || choices.error;
   return (
     <section className="stack memory" aria-label="Channel memory">
-      {tabs}
+      {actions}
       {!lockedChannel && !!channels.length && (
         <SelectRow
           label="Channel"

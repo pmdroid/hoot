@@ -46,7 +46,6 @@ const kinds: Record<string, string> = {
   mention: "Mention",
   follow_up: "Follow-up",
   ambient: "Channel message",
-  project: "Project reply",
   button: "Button",
   approval: "Approval",
   scheduled: "Scheduled",

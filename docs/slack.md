@@ -272,16 +272,6 @@ Both channels must be active public channels in this workspace. The requester an
 
 Hoot posts once under the destination root and sends the requester a private receipt in the original thread. Continuing makes the approved summary available to subsequent questions there under that channel’s permissions. Mention Hoot in the destination to follow up. Neither mode subscribes the threads to each other or transfers private notes, proposals or approvals.
 
-## Keep a project in one thread
-
-Mention Hoot and say “Let’s keep this thread as our checkout migration project.” Use a model with tools. Check the goal, channel audience, reply behavior and storage limit in the preview. Only the requester can approve it, in the same thread, within ten minutes. Quoted messages cannot start a project.
-
-Eligible channel members can ask “What did we decide?”, “Summarize the project”, “Add a task to run the canary”, “Correct decision 1 to use the new queue” or “Mark task 1 complete”. Check the preview before approving each edit. If another member changed the project first, inspect it again and retry. Automatic thread summaries continue independently. Ask separately to create Linear issues from tasks. The connected app needs the appropriate channel grants and its own approval.
-
-Active projects accept eligible replies after 30 minutes. Mention Hoot if Slack does not deliver untagged replies through `message.channels`. Smart still chooses when to answer. Other threads keep the channel setting, which defaults to Mentions. “Pause the project” returns to channel rules. Mention Hoot to resume the project. “Quiet” mutes unmentioned replies separately, until you mention Hoot and say “resume”.
-
-“End the project” stops project participation and keeps the record until expiry. “Forget the project” deletes Hoot’s project and thread history, including pending work. Slack keeps its messages. The Projects dashboard also offers End and Forget. Channel memory remains separate.
-
 ## Channel write approvals
 
 Each channel has one **Writes** setting in its access settings. It covers installed plugins and hosted MCP servers:

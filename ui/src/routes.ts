@@ -16,17 +16,15 @@ export function workspacePageFromSearch(search: string): Page {
   if (settings === "security") return "security";
   if (settings === "advanced") return "advanced";
   if (settings) return "settings";
-  if (query.has("projects")) return "projects";
   if (query.has("memory")) return "memory";
   const app = query.get("app");
   if (app && PLUGIN_ID.test(app)) return ("app:" + app) as Page;
   return "home";
 }
 
-/** Canonical workspace URL for a page. Memory and Projects keep their own. */
+/** Canonical workspace URL for a page. Memory keeps its own. */
 export function workspaceUrl(page: Page): string | undefined {
   if (page === "memory") return "/?memory";
-  if (page === "projects") return "/?projects";
   if (page.startsWith("app:")) return "/?app=" + encodeURIComponent(page.slice(4));
   if (page === "apps" || page === "plugins") return "/?connections";
   if (page === "activation") return "/?activation";

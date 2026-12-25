@@ -2,7 +2,6 @@ export type Provider = "openrouter";
 // `app:<id>` is the generated setup screen of a plugin from the Apps manifest.
 export type AppPage = `app:${string}`;
 export type Page =
-  | "projects"
   | "memory"
   | "home"
   | "apps"
