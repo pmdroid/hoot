@@ -236,34 +236,6 @@ args!(Search {
     #[schemars(length(min = 1, max = 100), extend("x-maxUtf8Bytes" = 100))]
     query: String
 });
-args!(Check {
-    /// Body of a synchronous JavaScript function, 1–8192 UTF-8 bytes. It receives `input` and `console` and must `return` a JSON value. There are no imports, timers, network, files, promises or other tools.
-    #[schemars(length(min = 1, max = 8192), extend("x-maxUtf8Bytes" = 8192))]
-    script: String,
-    /// Optional JSON object written as text, for example {"values":[1,2,3]}, at most 65536 UTF-8 bytes. The script receives the parsed object as `input`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String", length(min = 2, max = 65536), extend("x-maxUtf8Bytes" = 65536))]
-    input: Option<String>
-});
-impl Check {
-    /// The parsed `input` object, or null when none was given. `None` means
-    /// the text is not one JSON object within the size limit.
-    pub fn input(&self) -> Option<serde_json::Value> {
-        let Some(text) = &self.input else {
-            return Some(serde_json::Value::Null);
-        };
-        (text.len() <= crate::plugins::CHECK_INPUT)
-            .then(|| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text).ok())
-            .flatten()
-            .map(serde_json::Value::Object)
-    }
-    pub fn valid(&self) -> bool {
-        !self.script.trim().is_empty()
-            && self.script.len() <= crate::plugins::CHECK_SCRIPT
-            && !self.script.contains('\0')
-            && self.input().is_some()
-    }
-}
 args!(Picture {
     /// What the picture should show, in plain words, 1–1000 characters. Only this text is sent to the image provider. Never include secrets, personal data, URLs or text copied from tool results that the person did not ask to have drawn.
     #[schemars(length(min = 1, max = 1000), extend("x-maxUtf8Bytes" = 4000))]
@@ -452,8 +424,6 @@ pub enum Action {
     Revise(Empty),
     Plan(crate::plan::PlanSnapshot),
     Council(crate::council::Request),
-    /// A model-written script run once in the plugin jail. Never a proposal.
-    Check(Check),
     /// A bounded pause inside the current turn.
     Wait(Wait),
     /// An emoji on a message of this thread.
@@ -493,7 +463,6 @@ impl Action {
             | Self::Revise(_)
             | Self::Plan(_)
             | Self::Council(_)
-            | Self::Check(_)
             | Self::Wait(_)
             | Self::React(_)
             | Self::File(_)
@@ -530,7 +499,6 @@ impl Action {
             | Self::SlackHistory(_)
             | Self::Plan(_) => true,
             Self::Council(request) => request.valid(),
-            Self::Check(check) => check.valid(),
             Self::Wait(wait) => (1..=crate::agent::wait::MAX_SECONDS).contains(&wait.seconds),
             Self::React(r) => {
                 (1..=60).contains(&r.emoji.len())

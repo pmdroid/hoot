@@ -252,15 +252,13 @@ Hoot keeps the answer only when it is a PNG under 5 MB. It posts the picture in 
 
 When the provider refuses a prompt, fails or sends something else than a PNG, nothing is posted and Hoot says so with a fixed reason. The provider's own words never reach Slack or the logs. The picture and its prompt are stored encrypted with the installation key for 24 hours, like mockups. The switch, every allowed or refused request and a cost above the cap are written to the audit log, without the prompt. Uploaded images follow Slack retention.
 
-## Quick checks and waiting
+## Waiting
 
-Hoot has two small building tools for runs that a person starts. Scheduled replies and watches get neither.
+Hoot has one small building tool for runs that a person starts. Scheduled replies and watches don't get it.
 
 **Waiting.** Hoot can pause inside one turn before it looks at something again, such as a deployment that is still rolling out. Try `@Hoot check whether the deploy finished, and look again in half a minute if not`. One pause lasts 1 to 60 whole seconds. A run can pause five times, for at most half of its time limit in total, and four runs can pause at once on one Hoot process. A pause that would run into the time kept for the final answer is refused at once and Hoot answers with what it has. While it pauses, the status line reads "is waiting before checking again…". Channel access is checked again before every pause, and losing access ends the run. For anything later than the current turn, Hoot uses a scheduled reply.
 
-**Quick checks.** A quick check runs one small JavaScript function body that the model wrote, for a calculation or a check on data already in the run. It is off for every channel until a Hoot admin opens **Channels**, picks the channel and turns on **Allow quick checks in this channel**. Members see the state and cannot change it. The switch and every allowed or refused check are written to the audit log, without the script or its result.
-
-The script runs in the same isolated worker process as plugin code: a fresh process for each check, no network, files, timers, tools or secrets, 1 second of run time, 32 MiB of memory and one check at a time per Hoot process. Limits are 8 KB of script, 64 KB of input, 16 KB of result and three checks per run. Only JavaScript runs. The result goes back to the model as untrusted data. It is never an instruction, an approval or proof that something outside the script happened. On a host where the isolation is unavailable, such as macOS, the switch shows **Unavailable** and the tool is never offered.
+**No code runs.** Hoot does not run scripts or code. Quick checks, which ran a small JavaScript function body for a calculation, have been retired, and the **Allow quick checks in this channel** switch is gone. When a question needs a calculation, Hoot works it out in its answer and says that nothing was executed. A saved Quick checks setting is kept in the database but no longer offers or runs anything, and older audit entries with the operation `QuickCheck` stay readable.
 
 ## Reply to a linked question
 

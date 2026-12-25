@@ -627,13 +627,9 @@ where
                     .flatten()
                     .is_some())
             .then(|| budget.clone());
-            // Scheduled and watch runs are never offered either tool, and a
-            // resumed run keeps host-owned tools closed. The jail is probed
-            // only where the channel permission is on.
+            // Scheduled and watch runs are never offered interactive tools,
+            // and a resumed run keeps host-owned tools closed.
             let interactive = !resuming && !scope.1.scheduled && scope.1.watch_parent.is_none();
-            let checks = interactive
-                && crate::channels::quick_checks::offered(&scope.0, &scope.1).await
-                && crate::plugins::check_ready().await;
             let waits = interactive
                 .then(|| Arc::new(wait::Waits::new(budget.cutoff(), input.limits.duration)));
             let images = if interactive && crate::images::model(&scope.0).await.is_some() {
@@ -655,7 +651,6 @@ where
                 failure: failure.clone(),
                 plan: None,
                 council,
-                checks,
                 waits,
                 people: interactive,
                 images,

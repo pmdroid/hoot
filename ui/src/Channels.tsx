@@ -10,7 +10,6 @@ import { NativeMcpChannelAccess } from "./NativeMcpChannelAccess";
 import { ImageGeneration, type ImageGenerationState } from "./ImageGeneration";
 import { Mockups, type MockupsState } from "./Mockups";
 import { GitHubCache, type GitHubCacheState } from "./GitHubCache";
-import { QuickChecks, type QuickChecksState } from "./QuickChecks";
 import { Heading, PluginMark } from "./shared";
 import { Shell, rememberChannel, rememberedChannels, type ShellChannel } from "./Shell";
 import { SaveBar, useDraft } from "./controls";
@@ -1488,7 +1487,6 @@ function AccessTab({
     links?: Array<{ host?: string; port?: number; name?: string; label?: string }>;
     policy?: NetworkPolicyData;
     github_cache?: GitHubCacheState;
-    quick_checks?: QuickChecksState;
     mockups?: MockupsState;
     image_generation?: ImageGenerationState;
     admin?: boolean;
@@ -1498,7 +1496,6 @@ function AccessTab({
   const [settingsAttempt, setSettingsAttempt] = useState(0);
   const [grantNotice, setGrantNotice] = useState<string>();
   const [networkNotice, setNetworkNotice] = useState<string>();
-  const [checksNotice, setChecksNotice] = useState<string>();
   const [mockupsNotice, setMockupsNotice] = useState<string>();
   const [imagesNotice, setImagesNotice] = useState<string>();
   const admin = !!data?.admin;
@@ -1581,21 +1578,6 @@ function AccessTab({
           onChanged={retry}
         />
       )}
-      {data?.quick_checks && !data.unknown && (
-        <QuickChecks
-          key={`quick-checks:${channel}:${data.quick_checks.revision}`}
-          csrf={csrf}
-          channel={channel}
-          state={data.quick_checks}
-          admin={admin}
-          onChanged={(notice) => {
-            setChecksNotice(notice);
-            retry();
-          }}
-          onEditing={() => setChecksNotice(undefined)}
-        />
-      )}
-      {checksNotice && <p role="status">{checksNotice}</p>}
       {data?.mockups && !data.unknown && (
         <Mockups
           key={`mockups:${channel}:${data.mockups.revision}`}
