@@ -67,6 +67,11 @@ pub enum EditChange {
     },
     /// Removes an existing file.
     Delete { path: String },
+    /// Writes a whole file: creates it, with any missing directories, or
+    /// replaces an existing regular file and keeps its mode. `write` sends
+    /// this only when the caller asked to overwrite; otherwise it sends
+    /// [`EditChange::Add`], which refuses an existing file.
+    Write { path: String, content: String },
 }
 
 /// One replacement. `old` must appear exactly once in the file, after the
@@ -81,7 +86,10 @@ pub struct Hunk {
 impl EditChange {
     pub fn path(&self) -> &str {
         match self {
-            Self::Add { path, .. } | Self::Update { path, .. } | Self::Delete { path } => path,
+            Self::Add { path, .. }
+            | Self::Update { path, .. }
+            | Self::Delete { path }
+            | Self::Write { path, .. } => path,
         }
     }
 
@@ -110,6 +118,11 @@ impl EditChange {
             Self::Delete { path } => ChangedPath {
                 path: path.clone(),
                 action: ChangeAction::Deleted,
+                from: None,
+            },
+            Self::Write { path, .. } => ChangedPath {
+                path: path.clone(),
+                action: ChangeAction::Written,
                 from: None,
             },
         }
@@ -176,7 +189,7 @@ impl EditPatch {
         for change in &self.changes {
             let mut own = vec![change.path()];
             match change {
-                EditChange::Add { content, .. } => {
+                EditChange::Add { content, .. } | EditChange::Write { content, .. } => {
                     if content.contains('\0') {
                         return Err(format!("{}: the content has a NUL byte", change.path()));
                     }
@@ -270,6 +283,8 @@ pub enum ChangeAction {
     Updated,
     Moved,
     Deleted,
+    /// Created or replaced whole by [`EditChange::Write`].
+    Written,
 }
 
 /// Applies the hunks of one change to text, or says which hunk failed.

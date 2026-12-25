@@ -27,6 +27,7 @@
 pub mod client;
 pub mod edit;
 mod frame;
+pub mod fs;
 mod ids;
 mod message;
 

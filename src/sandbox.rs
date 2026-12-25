@@ -5,6 +5,8 @@
 //! removes a guest's private files. Nothing here is reachable from a Slack
 //! turn yet: leases and the Slack tools come in later changes.
 //!
+//! - [`files`] reads, lists, searches and edits workspace files, for `read`,
+//!   `glob`, `workspace_grep`, `edit`, `write` and `patch`.
 //! - [`manager`] reserves host capacity and boots, confines, limits and
 //!   stops each guest's QEMU, with [`cgroup`] and [`confine`].
 //! - [`ops`] runs commands and applies file edits in an open sandbox, for
@@ -17,6 +19,8 @@
 //!   host.
 //! - [`tools`] binds `sandbox_start` and `sandbox_stop` to the job that
 //!   calls them, and holds each attempt's open sandbox.
+//! - [`verify`] computes a repository sandbox's changes on the host, checks
+//!   the patch against an independent baseline and seals it for delivery.
 //! - [`readiness`] reports whether this host and its guest image can run
 //!   sandboxes, for `hoot check`. Sandbox tools are offered only when it is
 //!   ready.
@@ -24,6 +28,7 @@
 //! See docs/sandbox.md for the KVM smoke test and the supported deployment.
 pub mod cgroup;
 pub mod confine;
+pub mod files;
 pub mod manager;
 pub mod ops;
 pub mod policy;
@@ -32,6 +37,11 @@ pub mod qmp;
 pub mod readiness;
 pub mod seed;
 pub mod tools;
+pub mod verify;
 
 #[cfg(test)]
+mod qualify;
+#[cfg(test)]
 mod smoke;
+#[cfg(test)]
+pub(crate) mod testing;

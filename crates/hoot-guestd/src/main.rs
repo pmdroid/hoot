@@ -104,11 +104,37 @@ fn edit(mut args: impl Iterator<Item = String>) -> ExitCode {
     ExitCode::from(hoot_guestd::edit::exit_code(&outcome))
 }
 
+/// `hoot-guestd fs --workspace DIR REQUEST_JSON`, run by the daemon as the
+/// workload account. Reads, lists or searches files, prints one outcome as
+/// JSON and never opens the control device.
+fn fs(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let (Some(flag), Some(workspace), Some(request), None) =
+        (args.next(), args.next(), args.next(), args.next())
+    else {
+        eprintln!("usage: hoot-guestd fs --workspace DIR REQUEST_JSON");
+        return ExitCode::from(2);
+    };
+    if flag != "--workspace" {
+        eprintln!("usage: hoot-guestd fs --workspace DIR REQUEST_JSON");
+        return ExitCode::from(2);
+    }
+    let outcome = hoot_guestd::fs::run(std::path::Path::new(&workspace), &request);
+    match serde_json::to_string(&outcome) {
+        Ok(text) => println!("{text}"),
+        Err(_) => return ExitCode::FAILURE,
+    }
+    ExitCode::from(hoot_guestd::fs::exit_code(&outcome))
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();
     if args.peek().map(String::as_str) == Some(hoot_sandbox_protocol::edit::EDIT_COMMAND) {
         args.next();
         return edit(args);
+    }
+    if args.peek().map(String::as_str) == Some(hoot_sandbox_protocol::fs::FS_COMMAND) {
+        args.next();
+        return fs(args);
     }
     daemon(args)
 }
