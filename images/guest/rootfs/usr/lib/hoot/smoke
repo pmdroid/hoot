@@ -1,0 +1,278 @@
+#!/usr/bin/python3 -I
+"""Guest image smoke test.
+
+The init runs this as the unprivileged workload account when the kernel
+command line holds hoot.mode=smoke. It uses only what the image ships, with
+no network, and prints one line for the host to read:
+
+    HOOT_SMOKE_RESULT {"ok": true, "checks": [...], "versions": {...}}
+
+Every check runs even after one fails, so a single boot reports everything.
+"""
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+WORKSPACE = "/workspace"
+PLAYWRIGHT = "/opt/hoot/playwright/node_modules/playwright-core"
+# Coding-agent command line tools that the standard image must not contain.
+AGENT_CLIS = (
+    "aider",
+    "amp",
+    "claude",
+    "codex",
+    "copilot",
+    "cursor-agent",
+    "gemini",
+    "goose",
+    "opencode",
+    "qwen",
+)
+SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
+
+checks = []
+versions = {}
+
+
+def check(name):
+    """Record a check. The function returns a detail string or raises."""
+
+    def wrap(fn):
+        started = time.monotonic()
+        try:
+            detail = fn() or ""
+            ok = True
+        except Exception as error:  # every failure is reported, never raised
+            detail = f"{type(error).__name__}: {error}"
+            ok = False
+        elapsed = round((time.monotonic() - started) * 1000)
+        checks.append({"name": name, "ok": ok, "detail": detail[:500], "ms": elapsed})
+        return fn
+
+    return wrap
+
+
+def run(args, cwd=None, stdin=None):
+    """Run a command offline and return its standard output."""
+    env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/home/sandbox"), "LANG": "C.UTF-8"}
+    done = subprocess.run(
+        args,
+        cwd=cwd,
+        input=stdin,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if done.returncode != 0:
+        raise RuntimeError(f"{args[0]} exited {done.returncode}: {done.stderr.strip()[:300]}")
+    return done.stdout
+
+
+def expect(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def first_line(text):
+    return text.strip().splitlines()[0] if text.strip() else ""
+
+
+scratch = os.path.join(WORKSPACE, "smoke")
+
+
+@check("unprivileged")
+def _():
+    expect(os.getuid() != 0 and os.geteuid() != 0, "workload runs as root")
+    with open("/proc/self/status") as status:
+        fields = dict(line.split(":", 1) for line in status if ":" in line)
+    expect(fields["NoNewPrivs"].strip() == "1", "no_new_privs is not set")
+    expect(int(fields["CapEff"].strip(), 16) == 0, "workload holds capabilities")
+    ports = "/dev/virtio-ports"
+    for name in os.listdir(ports) if os.path.isdir(ports) else []:
+        try:
+            open(os.path.join(ports, name), "rb").close()
+        except PermissionError:
+            continue
+        raise AssertionError(f"workload can open the control port {name}")
+    return f"uid {os.getuid()}"
+
+
+@check("empty_workspace")
+def _():
+    entries = set(os.listdir(WORKSPACE)) - {"lost+found"}
+    expect(not entries, f"workspace is not empty: {sorted(entries)[:5]}")
+    os.mkdir(scratch)
+    return WORKSPACE
+
+
+@check("devices")
+def _():
+    with open("/proc/mounts") as mounts:
+        table = [line.split() for line in mounts]
+    root = next(m for m in table if m[1] == "/")
+    expect(root[2] == "ext4", f"root is {root[2]}, not ext4")
+    expect("ro" in root[3].split(","), "root is mounted writable")
+    with open("/proc/filesystems") as fs:
+        expect(any(line.split()[-1] == "ext4" for line in fs), "no ext4 support")
+    expect(os.path.isdir("/sys/bus/platform/drivers/virtio-mmio"), "no virtio-mmio driver")
+    disks = sorted(d for d in os.listdir("/sys/block") if d.startswith("vd"))
+    expect(disks, "no virtio block disk")
+    consoles = [c for c in ("hvc0", "ttyS0") if os.path.exists(f"/sys/class/tty/{c}")]
+    expect(consoles, "no virtio or serial console")
+    return "ext4 root (ro), virtio-mmio, " + ", ".join(disks + consoles)
+
+
+@check("loopback_only")
+def _():
+    interfaces = sorted(os.listdir("/sys/class/net"))
+    expect(interfaces == ["lo"], f"network interfaces besides loopback: {interfaces}")
+    with open("/sys/class/net/lo/flags") as flags:
+        expect(int(flags.read(), 16) & 1, "loopback is down")
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+
+    def answer():
+        conn, _ = server.accept()
+        conn.sendall(conn.recv(16))
+        conn.close()
+
+    threading.Thread(target=answer, daemon=True).start()
+    client = socket.create_connection(server.getsockname(), timeout=5)
+    client.sendall(b"ping")
+    expect(client.recv(16) == b"ping", "loopback echo failed")
+    client.close()
+    server.close()
+    return "lo only, TCP echo on 127.0.0.1"
+
+
+@check("interpreters_json")
+def _():
+    data = {"rows": [{"item": "a", "qty": 2, "price": 1.5}, {"item": "b", "qty": 3, "price": 2.25}]}
+    with open(os.path.join(scratch, "input.json"), "w") as f:
+        json.dump(data, f)
+    run(
+        [
+            "python3",
+            "-I",
+            "-c",
+            "import json;d=json.load(open('input.json'));"
+            "json.dump({'total':sum(r['qty']*r['price'] for r in d['rows'])},open('python.json','w'))",
+        ],
+        cwd=scratch,
+    )
+    run(
+        [
+            "node",
+            "-e",
+            "const fs=require('fs');const d=JSON.parse(fs.readFileSync('input.json','utf8'));"
+            "fs.writeFileSync('node.json',JSON.stringify({total:d.rows.reduce((s,r)=>s+r.qty*r.price,0)}))",
+        ],
+        cwd=scratch,
+    )
+    totals = [json.load(open(os.path.join(scratch, f)))["total"] for f in ("python.json", "node.json")]
+    expect(totals == [9.75, 9.75], f"interpreters disagree: {totals}")
+    return "python3 and node read input.json and wrote fixtures"
+
+
+@check("ripgrep")
+def _():
+    src = os.path.join(scratch, "src")
+    os.makedirs(src)
+    with open(os.path.join(src, "app.py"), "w") as f:
+        f.write("def needle():\n    return 42\n")
+    with open(os.path.join(src, "notes.txt"), "w") as f:
+        f.write("nothing here\n")
+    files = sorted(run(["rg", "--files"], cwd=src).split())
+    expect(files == ["app.py", "notes.txt"], f"rg --files listed {files}")
+    hits = run(["rg", "-n", "needle"], cwd=src)
+    expect("app.py:1:def needle" in hits, f"content search returned {hits!r}")
+    return "rg --files and content search"
+
+
+@check("git_diff")
+def _():
+    repo = os.path.join(scratch, "repo")
+    os.makedirs(repo)
+    git = ["git", "-c", "user.name=Hoot", "-c", "user.email=hoot@localhost", "-c", "init.defaultBranch=main"]
+    run(git + ["init", "-q"], cwd=repo)
+    with open(os.path.join(repo, "a.txt"), "w") as f:
+        f.write("one\n")
+    run(git + ["add", "a.txt"], cwd=repo)
+    run(git + ["commit", "-q", "-m", "first"], cwd=repo)
+    with open(os.path.join(repo, "a.txt"), "a") as f:
+        f.write("two\n")
+    diff = run(git + ["diff"], cwd=repo)
+    expect("+two" in diff, "git diff does not show the change")
+    return "init, commit and diff"
+
+
+@check("offline_tests")
+def _():
+    suite = os.path.join(scratch, "suite")
+    os.makedirs(suite)
+    with open(os.path.join(suite, "test_calc.py"), "w") as f:
+        f.write("import unittest\n\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(2 + 2, 4)\n")
+    with open(os.path.join(suite, "calc.test.mjs"), "w") as f:
+        f.write("import test from 'node:test';\nimport assert from 'node:assert';\ntest('add', () => assert.equal(2 + 2, 4));\n")
+    with open(os.path.join(suite, "add.c"), "w") as f:
+        f.write("int main(void) { return 2 + 2 == 4 ? 0 : 1; }\n")
+    with open(os.path.join(suite, "Makefile"), "w") as f:
+        f.write("test: add\n\t./add\nadd: add.c\n\tcc -O1 -o add add.c\n")
+    run(["python3", "-I", "-m", "unittest", "-q"], cwd=suite)
+    run(["node", "--test", "calc.test.mjs"], cwd=suite)
+    run(["make", "-s", "test"], cwd=suite)
+    return "python unittest, node --test and make with cc"
+
+
+@check("playwright_installed")
+def _():
+    with open(os.path.join(PLAYWRIGHT, "package.json")) as f:
+        version = json.load(f)["version"]
+    run(["node", "-e", f"require({json.dumps(PLAYWRIGHT)})"])
+    expect(os.access("/usr/bin/chromium", os.X_OK), "no /usr/bin/chromium")
+    return f"playwright-core {version} loads; browser behavior is qualified separately"
+
+
+@check("no_agent_clis_or_credentials")
+def _():
+    found = [name for name in AGENT_CLIS if shutil.which(name, path="/usr/local/bin:/usr/bin:/bin:/opt/hoot/bin")]
+    expect(not found, f"coding-agent CLIs present: {found}")
+    leaked = [k for k in os.environ if any(m in k.upper() for m in SECRET_MARKERS)]
+    expect(not leaked, f"credential-like environment variables: {leaked}")
+    home = os.environ.get("HOME", "/home/sandbox")
+    expect(not os.listdir(home), "the workload home is not empty")
+    return "none found"
+
+
+def version(name, args, parse=first_line):
+    try:
+        versions[name] = parse(run(args))
+    except Exception as error:
+        versions[name] = f"unavailable: {type(error).__name__}"
+
+
+version("kernel", ["uname", "-r"])
+version("python", ["python3", "--version"])
+version("node", ["node", "--version"])
+version("git", ["git", "--version"])
+version("ripgrep", ["rg", "--version"])
+version("chromium", ["chromium", "--version"])
+version("bash", ["bash", "--version"])
+try:
+    with open(os.path.join(PLAYWRIGHT, "package.json")) as f:
+        versions["playwright"] = json.load(f)["version"]
+except OSError:
+    versions["playwright"] = "unavailable"
+
+result = {"ok": all(c["ok"] for c in checks), "checks": checks, "versions": versions}
+print("HOOT_SMOKE_RESULT " + json.dumps(result, sort_keys=True), flush=True)
+sys.exit(0 if result["ok"] else 1)

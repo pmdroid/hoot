@@ -1,0 +1,8 @@
+{
+  "name": "hoot-guest-playwright",
+  "private": true,
+  "description": "Playwright for the offline guest image. It drives the image's own Chromium and never downloads a browser.",
+  "dependencies": {
+    "playwright-core": "1.66.1"
+  }
+}

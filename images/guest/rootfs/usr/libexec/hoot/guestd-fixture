@@ -1,0 +1,19 @@
+#!/bin/sh
+# Stand-in for hoot-guestd while the daemon is in development (PAS-4541). Only
+# an image whose manifest says "daemon": {"kind": "fixture"} contains it, and
+# Hoot reports such an image as not ready for a pilot.
+#
+# It announces the image on the org.hoot.guestd.0 port, then echoes each line it
+# receives, so the host can test a round trip before the real protocol exists.
+set -u
+port=/dev/virtio-ports/org.hoot.guestd.0
+image=$(cat /usr/lib/hoot/image-id 2>/dev/null || echo unknown)
+if [ ! -e "$port" ]; then
+	echo "hoot-guest: no $port, fixture stops" >/dev/console
+	exit 1
+fi
+exec 3<>"$port"
+printf '{"fixture":true,"image":"%s"}\n' "$image" >&3
+while IFS= read -r line <&3; do
+	printf '%s\n' "$line" >&3
+done

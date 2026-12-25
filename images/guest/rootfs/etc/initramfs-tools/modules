@@ -1,0 +1,6 @@
+# Loaded by the initrd before the root file system is mounted. QEMU's microvm
+# machine describes its devices on virtio-mmio, so these come first.
+virtio_mmio
+virtio_blk
+virtio_console
+ext4
