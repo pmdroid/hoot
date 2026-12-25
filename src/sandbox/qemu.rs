@@ -29,8 +29,9 @@ use tokio::process::{Child, Command};
 
 use super::qmp::Qmp;
 
-/// The name of the guest daemon's virtio-serial port.
-pub const GUESTD_PORT: &str = "org.hoot.guestd.0";
+/// The name of the guest daemon's virtio-serial port, as the protocol crate
+/// defines it.
+pub const GUESTD_PORT: &str = hoot_sandbox_protocol::PORT_NAME;
 /// Where Linux exposes KVM.
 pub const KVM_DEVICE: &str = "/dev/kvm";
 
@@ -437,6 +438,11 @@ impl Vm {
             .expect("runtime present until stop")
             .remove()?;
         Ok(stop)
+    }
+
+    /// Whether QEMU has already exited, without waiting.
+    pub fn has_exited(&mut self) -> Result<bool> {
+        Ok(self.child.try_wait()?.is_some())
     }
 
     async fn exited_within(&mut self, limit: Duration) -> Result<bool> {

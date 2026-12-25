@@ -6,6 +6,22 @@ disposable workspace and no network card. This page covers the foundation
 that exists so far, the KVM smoke test, and the one supported deployment.
 Nothing here runs from a Slack turn yet, and every sandbox setting is off.
 
+## Turning the sandbox on for a channel
+
+Each channel has its own **Sandbox** switch on its Tools & access tab in the
+dashboard. It is off for every channel, existing ones included, until a Hoot
+admin turns it on there; members see its state but cannot change it, and a
+member's attempt is refused and audited. Repository access, image generation
+and app permissions never turn it on. A save names the revision the admin
+saw, so a stale page cannot undo a newer change, and every change raises the
+revision, which stops sandbox work that has not been delivered yet.
+
+The panel also says whether this host can start a sandbox. On a host without
+`/dev/kvm`, or where the service account cannot open it, no sandbox starts
+whatever is saved, and ordinary replies and reads keep working. Sandboxes
+only ever get an empty scratch workspace for now; a request for a repository
+is refused.
+
 ## What the launch looks like
 
 `src/sandbox/qemu.rs` builds the whole QEMU argument list. Nothing else is
@@ -103,7 +119,10 @@ It is never evidence of KVM behavior, isolation or timing.
 | Host | Accelerator | Result |
 | --- | --- | --- |
 | CI-style cloud container, Linux 6.18, QEMU 8.2.2, unprivileged account | TCG plumbing check only | Boot to readiness in about 5 s, QEMU peak memory about 275 MiB for a 512 MiB guest. All guest checks and all three teardowns passed, with nothing left behind. |
-| Linux x86-64 KVM host | KVM | **Not run yet.** Run the procedure above and record the report here before choosing production flags. |
+| Linux x86-64 KVM host, Ubuntu kernel 7.0.0-38, QEMU 10.2.1 (Debian 1:10.2.1+ds-1ubuntu3.4), qboot sha256 `ec530cd7…9260960`, guest kernel 7.0.0-48 | KVM | Passed on 2026-12-25 with the `systemd-run` permissions below, as the operator's own account (uid 1000), not a dedicated `hoot` account. Boot to readiness in 820 ms, QEMU peak memory 208 MiB for a 512 MiB guest. All guest checks passed. Graceful shutdown 1.0 s, QMP quit 2.0 s, frozen QEMU killed after 6.0 s, nothing left behind. Delegated controllers: `cpuset cpu io memory hugetlb pids rdma misc dmem`. |
+
+Rerun the check as the dedicated `hoot` account on each production host
+before enabling sandboxes there.
 
 ## Supported deployment
 

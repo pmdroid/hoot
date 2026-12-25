@@ -4,6 +4,7 @@ mod costs;
 pub(crate) mod images;
 mod queue;
 pub(crate) mod repositories;
+mod sandbox;
 use crate::{ApiError, App, Job, audit, auth};
 use axum::{
     Json, Router,
@@ -54,6 +55,7 @@ pub(crate) fn routes() -> Router<App> {
             get(repositories::get).post(repositories::save),
         )
         .route("/api/channels/{id}/image-generation", post(images::save))
+        .route("/api/channels/{id}/sandbox", post(sandbox::save))
         .route("/api/channels/{id}/activity", get(activity))
         .route(
             "/api/channels/{id}/activity/{run}/transcript",
@@ -1244,12 +1246,14 @@ async fn access(
     });
     let repository_cache = repositories::state(&app, &id).await?;
     let image_generation = images::state(&app, &id).await?;
+    let sandbox = sandbox::state(&app, &id).await?;
     let mut body = json!({
         "channel": id,
         "behavior_revision": channel.behavior_revision,
         "access_revision": channel.scope_revision,
         "github_cache": repository_cache,
         "image_generation": image_generation,
+        "sandbox": sandbox,
         "entries": entries,
         "destinations": request_destinations,
         "links": links,
