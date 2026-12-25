@@ -88,12 +88,7 @@ fn scratch_carries_no_repository_or_revision() {
 
 #[test]
 fn tool_results_name_the_mode_and_nothing_of_the_host() {
-    let opened = Outcome::Opened(Opened {
-        run: Uuid::nil(),
-        workspace: Workspace::Scratch {},
-        vm: "vm-secret-id".into(),
-        disk: Uuid::nil(),
-    });
+    let opened = Outcome::Opened(Workspace::Scratch {});
     assert_eq!(
         opened.to_json(),
         json!({"status": "opened", "workspace": {"mode": "scratch"}, "cwd": "/workspace"})
@@ -101,9 +96,5 @@ fn tool_results_name_the_mode_and_nothing_of_the_host() {
     assert_eq!(
         Outcome::Refused("repository_unavailable").to_json(),
         json!({"status": "refused", "reason": "repository_unavailable"})
-    );
-    assert_eq!(
-        Outcome::Failed.to_json(),
-        json!({"status": "failed", "reason": "start_failed"})
     );
 }

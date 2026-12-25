@@ -1,35 +1,79 @@
-//! Opening scratch workspaces against PostgreSQL, with a fake VM backend.
+//! Opening scratch workspaces against PostgreSQL, with a fake VM supervisor.
 use super::*;
+use crate::sandbox::lease::Spec;
 use crate::sandbox::policy::db_tests::{claim, claim_at, setup, toggle};
 use anyhow::Result;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
-/// Records what it was asked to start and stop. Each VM gets a new id.
+const HOST: &str = "host-1";
+
+const TIMING: Timing = Timing {
+    tick: Duration::from_millis(20),
+    lifetime: Duration::from_secs(60),
+};
+
+/// Records what it was asked to start and which VMs it still holds.
 #[derive(Default)]
-struct FakeBackend {
-    starts: Mutex<Vec<Start>>,
-    stops: Mutex<Vec<String>>,
+struct Fake {
+    starts: Mutex<Vec<(Uuid, Uuid, Mode)>>,
+    held: Mutex<BTreeSet<Uuid>>,
     fail: AtomicBool,
 }
 
 #[async_trait::async_trait]
-impl Backend for FakeBackend {
-    async fn start(&self, start: &Start) -> anyhow::Result<String> {
+impl Supervisor for Fake {
+    type Vm = Uuid;
+
+    fn host(&self) -> &str {
+        HOST
+    }
+
+    async fn start(&self, spec: &Spec) -> anyhow::Result<Uuid> {
         // Let a concurrent open reach the run's lock while this one boots.
         tokio::task::yield_now().await;
         let mut starts = self.starts.lock().unwrap();
-        // A disk id is never handed out twice.
-        assert!(starts.iter().all(|s| s.disk != start.disk));
-        starts.push(*start);
-        if self.fail.load(Ordering::SeqCst) {
-            anyhow::bail!("qemu exited: /srv/hoot/private/{}", start.disk);
-        }
-        Ok(format!("vm-{}", starts.len()))
+        // A VM, and with it its disk, is never started twice.
+        assert!(starts.iter().all(|(vm, _, _)| *vm != spec.vm));
+        starts.push((spec.vm, spec.run, spec.mode));
+        anyhow::ensure!(
+            !self.fail.load(Ordering::SeqCst),
+            "qemu exited: /srv/hoot/private/{}",
+            spec.vm
+        );
+        self.held.lock().unwrap().insert(spec.vm);
+        Ok(spec.vm)
     }
-    async fn stop(&self, vm: &str) -> anyhow::Result<()> {
-        self.stops.lock().unwrap().push(vm.to_owned());
+
+    async fn stop(&self, vm: &Uuid) -> anyhow::Result<()> {
+        self.reap(*vm).await
+    }
+
+    async fn held(&self) -> anyhow::Result<Vec<Uuid>> {
+        Ok(self.held.lock().unwrap().iter().copied().collect())
+    }
+
+    async fn reap(&self, vm: Uuid) -> anyhow::Result<()> {
+        self.held.lock().unwrap().remove(&vm);
         Ok(())
     }
+}
+
+impl Fake {
+    fn starts(&self) -> Vec<(Uuid, Uuid, Mode)> {
+        self.starts.lock().unwrap().clone()
+    }
+    fn holds(&self) -> usize {
+        self.held.lock().unwrap().len()
+    }
+}
+
+fn sandboxes() -> (Arc<Fake>, Sandboxes<Fake>) {
+    let fake = Arc::new(Fake::default());
+    (fake.clone(), Sandboxes::new(fake, TIMING))
 }
 
 /// Channel C1 with the sandbox on at revision 1, no repository access and no
@@ -49,12 +93,7 @@ async fn scratch_only(db: sqlx::PgPool) -> Result<(App, Arc<crate::fixtures::Fak
     Ok((app, providers))
 }
 
-fn opened(outcome: Outcome) -> Opened {
-    match outcome {
-        Outcome::Opened(opened) => opened,
-        other => panic!("expected an open sandbox, got {other:?}"),
-    }
-}
+const SCRATCH: Outcome = Outcome::Opened(Workspace::Scratch {});
 
 async fn recorded(app: &App) -> Result<Vec<(Uuid, String)>> {
     Ok(
@@ -64,34 +103,35 @@ async fn recorded(app: &App) -> Result<Vec<(Uuid, String)>> {
     )
 }
 
+async fn vms(app: &App) -> Result<Vec<(Uuid, Uuid, String)>> {
+    Ok(
+        sqlx::query_as("SELECT vm_id, run_id, mode FROM sandbox_vms ORDER BY started_at")
+            .fetch_all(&app.db)
+            .await?,
+    )
+}
+
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn scratch_opens_an_empty_workspace_without_a_provider(db: sqlx::PgPool) -> Result<()> {
     let (app, providers) = scratch_only(db).await?;
-    let backend = FakeBackend::default();
-    let sandboxes = Sandboxes::default();
+    let (fake, sandboxes) = sandboxes();
     let job = claim(&app, "200.000001").await?;
 
     // Two opens racing in one run start one VM and agree on it.
     let (empty, none) = (json!({}), Value::Null);
     let (a, b) = tokio::join!(
-        sandboxes.open(&app, &job, &empty, 1, &backend),
-        sandboxes.open(&app, &job, &none, 1, &backend),
+        sandboxes.open(&app, &job, &empty, 1),
+        sandboxes.open(&app, &job, &none, 1),
     );
-    let (a, b) = (opened(a), opened(b));
-    assert_eq!(a, b);
-    assert_eq!(a.workspace, Workspace::Scratch {});
-    let starts = backend.starts.lock().unwrap().clone();
-    assert_eq!(
-        starts,
-        [Start {
-            run: job.id,
-            workspace: Workspace::Scratch {},
-            disk: a.disk,
-        }]
-    );
-    assert_eq!(sandboxes.get(job.id).await, Some(a.clone()));
+    assert_eq!((a, b), (SCRATCH, SCRATCH));
+    let starts = fake.starts();
+    assert_eq!(starts.len(), 1);
+    let (vm, run, mode) = starts[0];
+    assert_eq!((run, mode), (job.id, Mode::Scratch));
+    assert_eq!(sandboxes.session(job.id).await.map(|s| s.id()), Some(vm));
     assert_eq!(recorded(&app).await?, [(job.id, "scratch".to_owned())]);
+    assert_eq!(vms(&app).await?, [(vm, job.id, "scratch".to_owned())]);
 
     // Nothing reached a provider, a repository, a token exchange or an
     // outside service.
@@ -103,10 +143,10 @@ async fn scratch_opens_an_empty_workspace_without_a_provider(db: sqlx::PgPool) -
     assert!(providers.refresh_scope.lock().unwrap().is_none());
 
     // Completion stops the VM and deletes its disk, once.
-    sandboxes.close(job.id, &backend).await?;
-    sandboxes.close(job.id, &backend).await?;
-    assert_eq!(*backend.stops.lock().unwrap(), std::slice::from_ref(&a.vm));
-    assert_eq!(sandboxes.get(job.id).await, None);
+    assert!(sandboxes.close(job.id).await);
+    assert!(sandboxes.close(job.id).await);
+    assert_eq!(fake.holds(), 0);
+    assert!(sandboxes.session(job.id).await.is_none());
     Ok(())
 }
 
@@ -114,29 +154,27 @@ async fn scratch_opens_an_empty_workspace_without_a_provider(db: sqlx::PgPool) -
 #[ignore = "requires disposable PostgreSQL"]
 async fn every_run_gets_its_own_new_disk(db: sqlx::PgPool) -> Result<()> {
     let (app, _) = scratch_only(db).await?;
-    let backend = FakeBackend::default();
-    let sandboxes = Sandboxes::default();
+    let (fake, sandboxes) = sandboxes();
     let first = claim(&app, "200.000002").await?;
     let other_thread = claim(&app, "200.000003").await?;
-    let a = opened(sandboxes.open(&app, &first, &json!({}), 1, &backend).await);
-    let b = opened(
-        sandboxes
-            .open(&app, &other_thread, &json!({}), 1, &backend)
-            .await,
+    assert_eq!(sandboxes.open(&app, &first, &json!({}), 1).await, SCRATCH);
+    assert_eq!(
+        sandboxes.open(&app, &other_thread, &json!({}), 1).await,
+        SCRATCH
     );
-    assert_ne!(a.disk, b.disk);
-    assert_ne!(a.vm, b.vm);
-    sandboxes.close(first.id, &backend).await?;
+    assert!(sandboxes.close(first.id).await);
 
-    // A later run in the same thread starts clean: a new disk, a new VM.
+    // A later run in the same thread starts clean: a new VM on a new disk.
     // Nothing of the earlier run is passed on.
     let later = claim_at(&app, "200.000002", "200.000009").await?;
-    let c = opened(sandboxes.open(&app, &later, &json!({}), 1, &backend).await);
-    assert_ne!(c.disk, a.disk);
-    assert_ne!(c.vm, a.vm);
-    assert_eq!(backend.starts.lock().unwrap().len(), 3);
-    assert_eq!(sandboxes.get(first.id).await, None);
-    assert_eq!(sandboxes.get(other_thread.id).await, Some(b));
+    assert_eq!(sandboxes.open(&app, &later, &json!({}), 1).await, SCRATCH);
+    let starts = fake.starts();
+    let ids: BTreeSet<Uuid> = starts.iter().map(|(vm, _, _)| *vm).collect();
+    assert_eq!(ids.len(), 3);
+    let runs: Vec<Uuid> = starts.iter().map(|(_, run, _)| *run).collect();
+    assert_eq!(runs, [first.id, other_thread.id, later.id]);
+    assert!(starts.iter().all(|(_, _, mode)| *mode == Mode::Scratch));
+    assert_eq!(fake.holds(), 2);
     Ok(())
 }
 
@@ -144,8 +182,7 @@ async fn every_run_gets_its_own_new_disk(db: sqlx::PgPool) -> Result<()> {
 #[ignore = "requires disposable PostgreSQL"]
 async fn repository_requests_are_refused_and_never_fall_back(db: sqlx::PgPool) -> Result<()> {
     let (app, providers) = scratch_only(db).await?;
-    let backend = FakeBackend::default();
-    let sandboxes = Sandboxes::default();
+    let (fake, sandboxes) = sandboxes();
     let job = claim(&app, "200.000004").await?;
     let cases = [
         (
@@ -164,21 +201,20 @@ async fn repository_requests_are_refused_and_never_fall_back(db: sqlx::PgPool) -
     ];
     for (args, reason) in &cases {
         assert_eq!(
-            sandboxes.open(&app, &job, args, 1, &backend).await,
+            sandboxes.open(&app, &job, args, 1).await,
             Outcome::Refused(reason),
             "{args}"
         );
     }
     assert_eq!(
-        sandboxes
-            .open(&app, &job, &json!({"image": "x"}), 1, &backend)
-            .await,
+        sandboxes.open(&app, &job, &json!({"image": "x"}), 1).await,
         Outcome::Refused("unknown_argument")
     );
     // No VM, no recorded sandbox, nothing to run a command in.
-    assert!(backend.starts.lock().unwrap().is_empty());
-    assert_eq!(sandboxes.get(job.id).await, None);
+    assert!(fake.starts().is_empty());
+    assert!(sandboxes.session(job.id).await.is_none());
     assert!(recorded(&app).await?.is_empty());
+    assert!(vms(&app).await?.is_empty());
     assert_eq!(
         policy::recheck(&app, &job, policy::Action::Exec)
             .await
@@ -210,22 +246,15 @@ async fn repository_requests_are_refused_and_never_fall_back(db: sqlx::PgPool) -
     assert_eq!(named, 0);
 
     // Only an explicit scratch call opens scratch, and it opens it clean.
-    let scratch = opened(sandboxes.open(&app, &job, &json!({}), 1, &backend).await);
-    assert_eq!(scratch.workspace, Workspace::Scratch {});
+    assert_eq!(sandboxes.open(&app, &job, &json!({}), 1).await, SCRATCH);
     // Once scratch is open, a repository request still cannot attach one.
     assert_eq!(
         sandboxes
-            .open(
-                &app,
-                &job,
-                &json!({"repository": "pmdroid/hoot"}),
-                1,
-                &backend
-            )
+            .open(&app, &job, &json!({"repository": "pmdroid/hoot"}), 1)
             .await,
         Outcome::Refused("repository_unavailable")
     );
-    assert_eq!(backend.starts.lock().unwrap().len(), 1);
+    assert_eq!(fake.starts().len(), 1);
     assert_eq!(recorded(&app).await?, [(job.id, "scratch".to_owned())]);
     Ok(())
 }
@@ -236,38 +265,47 @@ async fn nothing_starts_without_permission_and_a_failed_start_keeps_nothing(
     db: sqlx::PgPool,
 ) -> Result<()> {
     let (app, _) = setup(db).await?;
-    let backend = FakeBackend::default();
-    let sandboxes = Sandboxes::default();
+    let (fake, sandboxes) = sandboxes();
     let job = claim(&app, "200.000005").await?;
     // Off by default.
     assert_eq!(
-        sandboxes.open(&app, &job, &json!({}), 0, &backend).await,
+        sandboxes.open(&app, &job, &json!({}), 0).await,
         Outcome::Refused("sandbox_off")
     );
     // Offered under an older revision than the channel's.
     toggle(&app, true, 0).await?;
     assert_eq!(
-        sandboxes.open(&app, &job, &json!({}), 0, &backend).await,
+        sandboxes.open(&app, &job, &json!({}), 0).await,
         Outcome::Refused("stale_sandbox")
     );
-    assert!(backend.starts.lock().unwrap().is_empty());
+    assert!(fake.starts().is_empty());
 
     // A VM that fails to start leaves no sandbox and shows no host detail.
-    backend.fail.store(true, Ordering::SeqCst);
-    let failed = sandboxes.open(&app, &job, &json!({}), 1, &backend).await;
-    assert_eq!(failed, Outcome::Failed);
+    fake.fail.store(true, Ordering::SeqCst);
+    let failed = sandboxes.open(&app, &job, &json!({}), 1).await;
+    assert_eq!(failed, Outcome::Refused("start_failed"));
     assert!(!failed.to_json().to_string().contains("/srv"));
-    assert_eq!(sandboxes.get(job.id).await, None);
-    // Trying again starts on another new disk.
-    backend.fail.store(false, Ordering::SeqCst);
-    let retried = opened(sandboxes.open(&app, &job, &json!({}), 1, &backend).await);
-    let starts = backend.starts.lock().unwrap().clone();
+    assert!(sandboxes.session(job.id).await.is_none());
+    // Trying again starts another new VM.
+    fake.fail.store(false, Ordering::SeqCst);
+    assert_eq!(sandboxes.open(&app, &job, &json!({}), 1).await, SCRATCH);
+    let starts = fake.starts();
     assert_eq!(starts.len(), 2);
-    assert_ne!(starts[0].disk, retried.disk);
+    assert_ne!(starts[0].0, starts[1].0);
+
+    // Turning the sandbox off stops the open VM on the next open.
+    toggle(&app, false, 1).await?;
+    assert_eq!(
+        sandboxes.open(&app, &job, &json!({}), 1).await,
+        Outcome::Refused("sandbox_off")
+    );
+    assert_eq!(fake.holds(), 0);
 
     // After close, an open that was waiting cannot start a VM nobody stops.
+    // The VM was already stopped, so close has nothing left to prove.
     let slot = sandboxes.slot(job.id);
-    sandboxes.close(job.id, &backend).await?;
+    sandboxes.close(job.id).await;
     assert!(matches!(*slot.lock().await, State::Closed));
+    assert_eq!(fake.holds(), 0);
     Ok(())
 }

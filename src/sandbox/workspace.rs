@@ -3,34 +3,37 @@
 //! `sandbox_open` takes no repository argument for scratch work. Its run gets
 //! a VM on a new, empty disk made for that run alone, mounted at
 //! [`WORKSPACE_PATH`]. Nothing is downloaded, no provider is asked and no
-//! credential is exchanged: opening reads PostgreSQL through
-//! [`policy::open`] and asks the [`Backend`] for a VM, and nothing else.
+//! credential is exchanged: opening reads PostgreSQL through the sandbox
+//! policy and asks the VM supervisor for a VM, and nothing else.
 //!
 //! Any argument that names or describes a repository is refused, and so is a
 //! malformed one. The refusal is audited as a repository request and never
 //! becomes scratch work: the caller has to ask again without a repository.
 //! When the repository path ships, it needs its own authorization and its
 //! own fresh disk, because a run records one mode when it opens and every
-//! start gets a disk nobody has used before.
+//! VM gets a new ID and a disk nobody has used before.
 //!
-//! The mode is [`Workspace`] everywhere: in `sandbox_runs.mode`, in what the
-//! backend is asked to start and in the tool result. Scratch has no
-//! repository, revision or path field, so there is nothing to fill with a
-//! placeholder.
+//! The mode is [`Workspace`] in the tool result and [`Mode::Scratch`] in
+//! `sandbox_runs`, `sandbox_vms` and what the supervisor is asked to start.
+//! Scratch has no repository, revision or path field, so there is nothing to
+//! fill with a placeholder.
 //!
-//! The [`Backend`] is the VM supervisor's narrow side: start one VM on a
-//! fresh disk, and stop it and delete what it owned. [`Sandboxes`] keeps at
-//! most one VM per run, so a repeated open in the same run reaches the same
+//! The VM itself is a [`lease::Session`]: it holds the run's lease, the one
+//! writer per thread and the stop conditions. [`Sandboxes`] keeps at most one
+//! session per run, so a repeated open in the same run reaches the same
 //! workspace and a later run never sees an earlier one's files.
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
 
+use tokio::sync::OwnedMappedMutexGuard;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::lease::{self, Binding, Ended, Invalid, Session, Supervisor, Timing};
 use super::policy::{self, Mode};
 use crate::{App, Job};
 
@@ -151,116 +154,128 @@ fn well_formed(name: &str) -> bool {
     })
 }
 
-/// What the backend is asked to start.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Start {
-    pub run: Uuid,
-    pub workspace: Workspace,
-    /// A new id for the workspace disk. The backend creates a new, empty
-    /// disk under it and refuses an id that already exists, so no start
-    /// ever reuses a disk.
-    pub disk: Uuid,
-}
-
-/// The VM supervisor, as far as opening a workspace needs it.
-#[async_trait::async_trait]
-pub trait Backend: Send + Sync {
-    /// Boot a VM for `start` on a new, empty disk with no repository, host
-    /// share, credential or network card. Returns the VM's id.
-    async fn start(&self, start: &Start) -> anyhow::Result<String>;
-    /// Stop the VM and delete its disk and runtime files.
-    async fn stop(&self, vm: &str) -> anyhow::Result<()>;
-}
-
-/// A run's open sandbox.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Opened {
-    pub run: Uuid,
-    pub workspace: Workspace,
-    pub vm: String,
-    pub disk: Uuid,
-}
-
 /// What a `sandbox_open` call came to.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
-    Opened(Opened),
-    /// Refused by its arguments or by policy, with a fixed reason.
+    Opened(Workspace),
+    /// Refused by its arguments, by policy, by the thread's other VM or
+    /// because no VM could be started, with a fixed reason. Nothing is kept.
     Refused(&'static str),
-    /// Allowed, but no VM could be started. Nothing was kept.
-    Failed,
 }
 
 impl Outcome {
     /// The tool result. It names the mode and the working directory, and
-    /// never a VM id, a disk, a host path or an error's text.
+    /// never a VM ID, a disk, a host path or an error's text.
     pub fn to_json(&self) -> Value {
         match self {
-            Self::Opened(opened) => json!({
+            Self::Opened(workspace) => json!({
                 "status": "opened",
-                "workspace": opened.workspace,
+                "workspace": workspace,
                 "cwd": WORKSPACE_PATH,
             }),
             Self::Refused(reason) => json!({"status": "refused", "reason": reason}),
-            Self::Failed => json!({"status": "failed", "reason": "start_failed"}),
         }
+    }
+}
+
+/// A fixed word for why a VM was not opened.
+fn refused(refused: lease::Refused) -> &'static str {
+    match refused {
+        lease::Refused::Invalid(Invalid::Repository | Invalid::RepositoryOnScratch) => {
+            "repository_unavailable"
+        }
+        lease::Refused::Invalid(Invalid::Stage) => "stage",
+        lease::Refused::Invalid(Invalid::Unattended) => "unattended",
+        lease::Refused::Invalid(Invalid::Identity) => "identity",
+        lease::Refused::Denied(reason) => reason,
+        lease::Refused::Busy => "busy",
+        lease::Refused::Boot => "start_failed",
+    }
+}
+
+/// A fixed word for why an open VM stopped.
+fn ended(ended: Ended) -> &'static str {
+    match ended {
+        Ended::Closed => "closed",
+        Ended::Cancelled => "cancelled",
+        Ended::Deadline => "deadline",
+        Ended::Denied(reason) => reason,
     }
 }
 
 /// One run's sandbox. `Closed` stays in a slot a caller may still hold
 /// after [`Sandboxes::close`] removed it, so a late open cannot start a VM
 /// nobody would stop.
-#[derive(Default)]
-enum State {
-    #[default]
+enum State<S: Supervisor> {
     Empty,
-    Open(Opened),
+    Open(Workspace, Box<Session<S>>),
     Closed,
 }
 
-type Slot = Arc<tokio::sync::Mutex<State>>;
+type Slot<S> = Arc<tokio::sync::Mutex<State<S>>>;
 
-/// The open sandboxes of this worker, one per run.
-#[derive(Default)]
-pub struct Sandboxes {
-    runs: Mutex<HashMap<Uuid, Slot>>,
+/// A run's open session, held for one operation at a time.
+pub struct Held<S: Supervisor>(OwnedMappedMutexGuard<State<S>, Session<S>>);
+
+impl<S: Supervisor> std::ops::Deref for Held<S> {
+    type Target = Session<S>;
+    fn deref(&self) -> &Session<S> {
+        &self.0
+    }
 }
 
-impl Sandboxes {
-    fn slot(&self, run: Uuid) -> Slot {
+impl<S: Supervisor> std::ops::DerefMut for Held<S> {
+    fn deref_mut(&mut self) -> &mut Session<S> {
+        &mut self.0
+    }
+}
+
+/// The open sandboxes of this worker, one per run.
+pub struct Sandboxes<S: Supervisor> {
+    supervisor: Arc<S>,
+    timing: Timing,
+    runs: Mutex<HashMap<Uuid, Slot<S>>>,
+}
+
+impl<S: Supervisor> Sandboxes<S> {
+    pub fn new(supervisor: Arc<S>, timing: Timing) -> Self {
+        Self {
+            supervisor,
+            timing,
+            runs: Mutex::default(),
+        }
+    }
+
+    fn slot(&self, run: Uuid) -> Slot<S> {
         self.runs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(run)
-            .or_default()
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(State::Empty)))
             .clone()
     }
 
-    /// The run's open sandbox, if any.
-    pub async fn get(&self, run: Uuid) -> Option<Opened> {
+    /// The run's open session, for its commands and edits. Held until it
+    /// drops, so operations in one run take turns.
+    pub async fn session(&self, run: Uuid) -> Option<Held<S>> {
         let slot = self
             .runs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&run)
             .cloned()?;
-        match &*slot.lock().await {
-            State::Open(opened) => Some(opened.clone()),
+        tokio::sync::OwnedMutexGuard::try_map(slot.lock_owned().await, |state| match state {
+            State::Open(_, session) => Some(&mut **session),
             State::Empty | State::Closed => None,
-        }
+        })
+        .ok()
+        .map(Held)
     }
 
     /// Handle `sandbox_open` for a claimed run, offered the sandbox under
-    /// sandbox revision `offered`. A repeated open in the same run returns
-    /// the same workspace once policy allows it again.
-    pub async fn open(
-        &self,
-        app: &App,
-        job: &Job,
-        args: &Value,
-        offered: i64,
-        backend: &dyn Backend,
-    ) -> Outcome {
+    /// sandbox revision `offered`. A repeated open in the same run rechecks
+    /// the lease and the policy and returns the same workspace.
+    pub async fn open(&self, app: &App, job: &Job, args: &Value, offered: i64) -> Outcome {
         let workspace = match parse(args) {
             Ok(workspace) => workspace,
             Err(refused) if refused.repository() => {
@@ -277,52 +292,44 @@ impl Sandboxes {
         };
         let slot = self.slot(job.id);
         let mut state = slot.lock().await;
-        if matches!(*state, State::Closed) {
-            return Outcome::Refused("closed");
-        }
-        let decision = policy::open(app, job, workspace.into(), offered).await;
-        if !decision.allowed {
-            return Outcome::Refused(decision.reason);
-        }
-        if let State::Open(opened) = &*state {
-            return Outcome::Opened(opened.clone());
-        }
-        let start = Start {
-            run: job.id,
-            workspace,
-            disk: Uuid::new_v4(),
-        };
-        match backend.start(&start).await {
-            Ok(vm) => {
-                let opened = Opened {
-                    run: job.id,
-                    workspace,
-                    vm,
-                    disk: start.disk,
+        match &mut *state {
+            State::Closed => return Outcome::Refused("closed"),
+            State::Open(open, session) => {
+                return match session.check().await {
+                    Ok(()) => Outcome::Opened(*open),
+                    Err(stopped) => Outcome::Refused(ended(stopped)),
                 };
-                *state = State::Open(opened.clone());
-                Outcome::Opened(opened)
             }
-            Err(error) => {
-                tracing::warn!(run = %job.id, error = %error, "sandbox start failed");
-                Outcome::Failed
+            State::Empty => {}
+        }
+        let binding = match Binding::new(job, self.supervisor.host(), workspace.into(), None) {
+            Ok(binding) => binding,
+            Err(invalid) => return Outcome::Refused(refused(lease::Refused::Invalid(invalid))),
+        };
+        match Session::open(app, self.supervisor.clone(), binding, offered, self.timing).await {
+            Ok(session) => {
+                *state = State::Open(workspace, Box::new(session));
+                Outcome::Opened(workspace)
             }
+            Err(why) => Outcome::Refused(refused(why)),
         }
     }
 
-    /// Stop the run's sandbox and delete its disk, when the run completes or
-    /// is stopped. Closing a run with no sandbox does nothing.
-    pub async fn close(&self, run: Uuid, backend: &dyn Backend) -> anyhow::Result<()> {
+    /// Stop the run's VM and delete its disk, when the run completes or is
+    /// stopped. `true` once the stop is proven, also when there was no VM.
+    /// `false` when the VM had already stopped for another reason, which its
+    /// session recorded then.
+    pub async fn close(&self, run: Uuid) -> bool {
         let slot = self
             .runs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&run);
-        let Some(slot) = slot else { return Ok(()) };
+        let Some(slot) = slot else { return true };
         let state = std::mem::replace(&mut *slot.lock().await, State::Closed);
         match state {
-            State::Open(opened) => backend.stop(&opened.vm).await,
-            State::Empty | State::Closed => Ok(()),
+            State::Open(_, session) => session.close().await,
+            State::Empty | State::Closed => true,
         }
     }
 }
