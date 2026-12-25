@@ -38,7 +38,8 @@ use hoot_sandbox_protocol::edit::{
     EDIT_COMMAND, EditChange, EditOutcome, EditPatch, Hunk, MAX_EDIT_REASON_CHARS, check_path,
 };
 use hoot_sandbox_protocol::{
-    CommandSpec, ErrorCode, Finished, GuestLimits, OperationId, Outcome, StreamKind, StreamSummary,
+    CommandSpec, ErrorCode, Finished, GuestLimits, OperationId, Outcome, PollResult, StreamKind,
+    StreamSummary,
 };
 use rig_core::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -172,6 +173,35 @@ pub trait Guest: Send + Sync {
     ) -> Result<Box<dyn GuestRun>, ClientError>;
     /// Asks the guest to stop an operation.
     async fn cancel(&self, op: OperationId) -> Result<bool, ClientError>;
+    /// Starts or replays an operation without streaming it, for commands
+    /// that outlive one call. Returns whether the guest replayed it. Read
+    /// its output with [`Guest::poll`]. A guest that cannot do this refuses.
+    async fn start_detached(
+        &self,
+        op: OperationId,
+        rerun_of: Option<OperationId>,
+        command: CommandSpec,
+    ) -> Result<bool, ClientError> {
+        let _ = (op, rerun_of, command);
+        Err(ClientError::InvalidRequest(
+            "this guest cannot run detached commands".into(),
+        ))
+    }
+    /// Reads an operation's retained output from the given offsets and its
+    /// terminal state once it has one. Never starts a command and never
+    /// moves its deadline.
+    async fn poll(
+        &self,
+        op: OperationId,
+        stdout_offset: u64,
+        stderr_offset: u64,
+        max_bytes: u32,
+    ) -> Result<PollResult, ClientError> {
+        let _ = (op, stdout_offset, stderr_offset, max_bytes);
+        Err(ClientError::InvalidRequest(
+            "this guest cannot poll commands".into(),
+        ))
+    }
 }
 
 /// The event stream of one started operation.
@@ -214,6 +244,28 @@ impl Guest for GuestClient {
 
     async fn cancel(&self, op: OperationId) -> Result<bool, ClientError> {
         GuestClient::cancel(self, op).await
+    }
+
+    async fn start_detached(
+        &self,
+        op: OperationId,
+        rerun_of: Option<OperationId>,
+        command: CommandSpec,
+    ) -> Result<bool, ClientError> {
+        match rerun_of {
+            Some(earlier) => self.start_rerun(op, earlier, command).await,
+            None => GuestClient::start(self, op, command).await,
+        }
+    }
+
+    async fn poll(
+        &self,
+        op: OperationId,
+        stdout_offset: u64,
+        stderr_offset: u64,
+        max_bytes: u32,
+    ) -> Result<PollResult, ClientError> {
+        GuestClient::poll(self, op, stdout_offset, stderr_offset, max_bytes).await
     }
 }
 
@@ -350,17 +402,18 @@ impl EditReport {
 }
 
 #[derive(Default)]
-struct History {
+pub(super) struct History {
     /// Every operation ID this session sent, with its arguments' digest.
     sent: HashMap<OperationId, [u8; 32]>,
     /// The latest operation for each set of arguments, for `rerun_of`.
-    latest: HashMap<[u8; 32], OperationId>,
+    pub(super) latest: HashMap<[u8; 32], OperationId>,
 }
 
 /// One open sandbox's operations. Operations run one at a time.
 pub struct Session<G> {
     guest: G,
-    history: Mutex<History>,
+    /// Held for the whole of each operation, which keeps them in order.
+    pub(super) history: Mutex<History>,
 }
 
 /// One operation's place in a session's order, for operations defined
@@ -373,14 +426,14 @@ pub(super) struct Turn<'a> {
 
 /// Keeps the start and the end of a stream in bounded memory.
 #[derive(Default)]
-struct Keep {
+pub(super) struct Keep {
     head: Vec<u8>,
     tail: std::collections::VecDeque<u8>,
     received: u64,
 }
 
 impl Keep {
-    fn push(&mut self, mut data: &[u8]) {
+    pub(super) fn push(&mut self, mut data: &[u8]) {
         self.received += data.len() as u64;
         if self.head.len() < SHOWN_HEAD {
             let take = data.len().min(SHOWN_HEAD - self.head.len());
@@ -397,7 +450,7 @@ impl Keep {
         self.tail.extend(data);
     }
 
-    fn shown(self, summary: Option<&StreamSummary>) -> Shown {
+    pub(super) fn shown(self, summary: Option<&StreamSummary>) -> Shown {
         let kept = (self.head.len() + self.tail.len()) as u64;
         let omitted = self.received - kept;
         let mut text = clean(&self.head);
@@ -429,7 +482,7 @@ pub(super) fn clip(text: &str, max: usize) -> String {
 }
 
 /// Checks a workspace-relative working directory.
-fn check_cwd(cwd: &str) -> Result<(), String> {
+pub(super) fn check_cwd(cwd: &str) -> Result<(), String> {
     check_path(cwd)
         .map(|_| ())
         .map_err(|why| format!("cwd: {why}"))
@@ -486,7 +539,7 @@ impl<G: Guest> Session<G> {
 
     /// Works out `rerun_of` for an operation, or refuses an ID reused with
     /// other arguments. Records the operation as sent.
-    fn plan(
+    pub(super) fn plan(
         history: &mut History,
         op: &OperationId,
         command: &CommandSpec,

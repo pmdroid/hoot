@@ -407,6 +407,23 @@ impl GuestClient {
         Ok(handle.replay)
     }
 
+    /// Starts the same command again on purpose, as a new operation, without
+    /// streaming. Read its output with [`GuestClient::poll`].
+    pub async fn start_rerun(
+        &self,
+        op: OperationId,
+        rerun_of: OperationId,
+        command: CommandSpec,
+    ) -> Result<bool, ClientError> {
+        if op == rerun_of {
+            return Err(ClientError::InvalidRequest(
+                "a rerun needs a new operation ID".into(),
+            ));
+        }
+        let handle = self.start_exec(op, command, Some(rerun_of), false).await?;
+        Ok(handle.replay)
+    }
+
     /// Runs a new operation and collects its output.
     pub async fn run(
         &self,
