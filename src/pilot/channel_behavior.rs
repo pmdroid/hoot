@@ -31,6 +31,89 @@ async fn call(
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn debug_transcripts_require_a_recorded_public_reply_a_channel_member_and_admin_access(
+    db: PgPool,
+) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    let admin = auth::test_headers(&p.app, "U1").await;
+    let member = auth::test_headers(&p.app, "U2").await;
+    let activity = "/api/channels/C1/activity";
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Earlier answer"));
+    let prior = p.ask(1, "U2", "Earlier question").await?;
+    let older = format!("{activity}/{prior}/transcript");
+    assert_eq!(
+        call(&p.app, &admin, Method::GET, &older, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let mut config = fixtures::config();
+    config.debug_transcripts = true;
+    p.app.config = Arc::new(config);
+    assert_eq!(
+        call(&p.app, &admin, Method::GET, &older, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("tool_search", json!({"query":"private_argument_marker"}))]),
+        smart_reply("Here is the answer."),
+    ]);
+    let run = p.ask(2, "U2", "Which tools?\npassword=planted").await?;
+    let path = format!("{activity}/{run}/transcript");
+    let (status, list, _) = call(&p.app, &admin, Method::GET, activity, None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["groups"][0]["requests"][0]["transcript"], true);
+    assert!(!list.to_string().contains("Which tools?"));
+    let (_, list, _) = call(&p.app, &member, Method::GET, activity, None).await;
+    assert_eq!(list["groups"][0]["requests"][0]["transcript"], false);
+    assert_eq!(
+        call(&p.app, &member, Method::GET, &path, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, data, headers) = call(&p.app, &admin, Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(data["question"], "Which tools?\n[redacted]");
+    assert_eq!(data["answer"], "Here is the answer.");
+    assert_eq!(data["tools"][0]["tool"], "tool_search");
+    assert!(data["tools"][0]["outcome"].is_string());
+    assert!(!data.to_string().contains("private_argument_marker"));
+    *p.slack.channel_members.lock().unwrap() = Some(Default::default());
+    assert_ne!(
+        call(&p.app, &admin, Method::GET, &path, None).await.0,
+        StatusCode::OK
+    );
+    *p.slack.channel_members.lock().unwrap() = None;
+    p.app.config = Arc::new(fixtures::config());
+    assert_eq!(
+        call(&p.app, &admin, Method::GET, &path, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let mut config = fixtures::config();
+    config.debug_transcripts = true;
+    p.app.config = Arc::new(config);
+    let mut db = p.app.db.acquire().await?;
+    crate::queue::history::forget_channel(&p.app, &mut db, "C1").await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT debug_transcript IS NULL FROM queue_runs WHERE id=$1"
+        )
+        .bind(run)
+        .fetch_one(&mut *db)
+        .await?
+    );
+    drop(db);
+    assert_eq!(
+        call(&p.app, &admin, Method::GET, &path, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn channel_behavior_http_roundtrip_and_locks(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     let u1 = auth::test_headers(&p.app, "U1").await;
@@ -707,6 +790,84 @@ async fn sleeping_smart_and_every_conversation_admission(db: PgPool) -> Result<(
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn network_custom_domains_follow_workspace_and_channel_rules(db: PgPool) -> Result<()> {
+    let p = access_fixture(db).await?;
+    let admin = auth::test_headers(&p.app, "U1").await;
+    let workspace = "/api/workspace/network";
+    let channel = "/api/channels/C1/network";
+    let origin = "https://new.fixture.example";
+    for invalid in [
+        "https://localhost",
+        "https://bot.local",
+        "http://new.fixture.example",
+        "https://127.0.0.1",
+        "https://x@y.example",
+        "https://a.example/path",
+        "https://a.example/..",
+        "https://*.example.com",
+        "https://a..example",
+        "https://example.com:1234",
+    ] {
+        let (status, _, _) = call(
+            &p.app,
+            &admin,
+            Method::POST,
+            workspace,
+            Some(json!({"revision":1,"origins":[invalid]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+    }
+    let first = json!({"revision":1,"workspace_revision":1,"mode":"allowlist","origins":[origin]});
+    let (status, preview, _) = call(
+        &p.app,
+        &admin,
+        Method::POST,
+        "/api/channels/C1/network/preview",
+        Some(first.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["effective_origins"], json!([origin]));
+    let (status, saved, _) = call(&p.app, &admin, Method::POST, channel, Some(first)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, data, _) = call(&p.app, &admin, Method::GET, channel, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        data["available_origins"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(origin))
+    );
+    let (status, data, _) = call(
+        &p.app,
+        &admin,
+        Method::POST,
+        workspace,
+        Some(json!({"revision":1,"origins":["https://NEW.fixture.example/"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    assert_eq!(data["effective_origins"], json!([origin]));
+    let (_, data, _) = call(&p.app, &admin, Method::GET, workspace, None).await;
+    assert!(
+        data["available_origins"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(origin))
+    );
+    assert!(crate::channels::network_allowed(&p.app, "T1", 1, "C1", origin).await?);
+    assert!(
+        !crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://sub.new.fixture.example")
+            .await?
+    );
+    let (status, _, _) = call(&p.app,&admin,Method::POST,channel,Some(json!({"revision":2,"workspace_revision":2,"mode":"allowlist","origins":["https://elsewhere.example"]}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn network_restrictions_preview_version_intersection_and_access(db: PgPool) -> Result<()> {
     let p = access_fixture(db).await?;
     sqlx::query("INSERT INTO native_mcp_connections(team_id,generation,id,revision,display_name,endpoint,auth)
@@ -732,7 +893,7 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
         &u1,
         Method::POST,
         "/api/workspace/network",
-        Some(json!({"revision": 1, "origins": ["https://evil.example"]})),
+        Some(json!({"revision": 1, "origins": ["https://*.evil.example"]})),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");

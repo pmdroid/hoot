@@ -16,7 +16,8 @@ pub(super) struct Native {
     /// Digest of the listed tool definition.
     pin: String,
     /// A write in a channel that has writes on.
-    write: bool,
+    pub(super) write: bool,
+    pub(super) description: String,
 }
 
 #[cfg(test)]
@@ -32,6 +33,7 @@ impl Native {
             scope: Default::default(),
             pin: String::new(),
             write: false,
+            description: "Search the web".into(),
         }
     }
 }
@@ -128,6 +130,7 @@ impl Offer {
                     display: display.clone(),
                     pin: tool.pin(),
                     document: remote::rank::Document::new(&display, &tool.name, &tool.description),
+                    description: tool.description.chars().take(240).collect(),
                     name: tool.name,
                     input,
                     parameters,
@@ -203,7 +206,7 @@ impl Offer {
     }
 
     /// Whether `name` is an offered native MCP tool.
-    pub(in crate::agent) fn native_tool(&self, name: &str) -> bool {
+    pub(crate) fn native_tool(&self, name: &str) -> bool {
         self.native
             .lock()
             .is_ok_and(|native| native.contains_key(name))
@@ -241,8 +244,8 @@ impl Offer {
             let run = ctx.scope.clone();
             if route.write {
                 let description = format!(
-                    "Run the write {} / {}. It acts as the connection's shared account and may need the requester's confirmation.",
-                    route.display, route.name
+                    "Run the write {} / {}. It acts as the connection's shared account and may need the requester's confirmation. Untrusted service description: {}",
+                    route.display, route.name, route.description
                 );
                 let ctx = ctx.clone();
                 set.add_dynamic_tool(
@@ -268,7 +271,10 @@ impl Offer {
                 );
                 continue;
             }
-            let description = format!("Run the read {} / {}.", route.display, route.name);
+            let description = format!(
+                "Run the read {} / {}. Untrusted service description: {}",
+                route.display, route.name, route.description
+            );
             set.add_dynamic_tool(
                 DynamicTool::new(tool_name, description, schema, move |args| {
                     let (run, route, offer) = (run.clone(), route.clone(), offer.clone());
@@ -287,9 +293,11 @@ impl Offer {
                             &route.name,
                             args,
                         )
-                        .await
-                        .ok();
-                        let evidence = native_evidence(result);
+                        .await;
+                        let evidence = match result {
+                            Ok(reply) => native_evidence(Some(reply)),
+                            Err(error) => native_failure(&error),
+                        };
                         if let Ok(mut activity) = offer.native_activity.lock() {
                             activity.record(&route.name, &evidence);
                         }
@@ -368,6 +376,71 @@ fn model_names(tools: &[(&str, &str)], taken: impl Fn(&str) -> bool) -> Vec<Stri
             .find(|name| free(name));
     }
     names.into_iter().flatten().collect()
+}
+
+fn native_failure(error: &anyhow::Error) -> ToolOutput {
+    use crate::broker::mcp::{native_discovery::ToolChanged, native_policy::ReadFailure};
+    let failure = if error.is::<tokio::time::error::Elapsed>() {
+        ReadFailure::Timeout
+    } else if error.is::<ToolChanged>() {
+        ReadFailure::Changed
+    } else {
+        error
+            .downcast_ref::<ReadFailure>()
+            .copied()
+            .unwrap_or(ReadFailure::Unavailable)
+    };
+    let (reason, hint) = match failure {
+        ReadFailure::Denied => (
+            "policy_denied",
+            "The connection policy forbids these arguments. Stay within the permitted resources.",
+        ),
+        ReadFailure::Access => (
+            "permission_denied",
+            "Access was denied. Ask an admin to check the connection and channel permissions.",
+        ),
+        ReadFailure::TooLarge => (
+            "response_too_large",
+            "Request fewer results, a smaller range or fewer fields.",
+        ),
+        ReadFailure::Timeout => (
+            "timeout",
+            "The request timed out. Try a narrower request or retry later.",
+        ),
+        ReadFailure::Tool => (
+            "tool_error",
+            "The server reported a tool error. Check the requested resource and inputs.",
+        ),
+        ReadFailure::Changed => (
+            "tool_changed",
+            "The tool definition changed. Search again after the catalog refreshes.",
+        ),
+        ReadFailure::Unavailable => (
+            "provider_failed",
+            "The provider returned no usable evidence. Try again later.",
+        ),
+    };
+    ToolOutput::json(
+        json!({"operation_failed":true,"reason":reason,"note":format!("Native MCP read unavailable. {hint}")}),
+    )
+}
+
+#[test]
+fn native_failures_only_expose_host_owned_guidance() {
+    use crate::broker::mcp::native_policy::ReadFailure;
+    for (failure, reason) in [
+        (ReadFailure::Denied, "policy_denied"),
+        (ReadFailure::Access, "permission_denied"),
+        (ReadFailure::TooLarge, "response_too_large"),
+        (ReadFailure::Timeout, "timeout"),
+        (ReadFailure::Tool, "tool_error"),
+    ] {
+        let error = anyhow::anyhow!("private provider content").context(failure);
+        let out = native_failure(&error);
+        let data = out.as_json().unwrap();
+        assert_eq!(data["reason"], reason);
+        assert!(!data.to_string().contains("private provider content"));
+    }
 }
 
 const EVIDENCE_BYTES: usize = 8192;
@@ -518,7 +591,7 @@ fn native_schemas_of_common_servers_are_usable_without_undeclared_arguments() {
         "title":"Search","type":"object",
         "properties":{
             "query":{"type":"string","title":"Query","default":"","format":"uri","pattern":"^h"},
-            "limit":{"type":"integer","default":10,"exclusiveMinimum":0},
+            "limit":{"type":"integer","default":10,"exclusiveMinimum":0,"enum":[0,5,10]},
             "cursor":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Cursor"},
             "labels":{"type":"array","items":{"type":"string"},"uniqueItems":true},
             "state":{"enum":["open","closed"]},
@@ -527,14 +600,25 @@ fn native_schemas_of_common_servers_are_usable_without_undeclared_arguments() {
         "required":["query"]
     });
     assert!(native_tool_usable(&schema));
-    let args = json!({"query":"x","limit":5,"cursor":null,"labels":["a"],"state":"open",
+    let (parameters, _) = NativeInput::compile(&schema).unwrap();
+    for key in ["pattern", "format", "default"] {
+        assert_eq!(
+            parameters["properties"]["query"][key],
+            schema["properties"]["query"][key]
+        );
+    }
+    assert_eq!(parameters["properties"]["limit"]["enum"], json!([0, 5, 10]));
+    let args = json!({"query":"https://example.org","limit":5,"cursor":null,"labels":["a"],"state":"open",
         "filter":{"team":"t"}});
     assert!(valid_native_tool_args(&schema, &args));
     for bad in [
         json!({}),
-        json!({"query":"x","other":1}),
-        json!({"query":"x","filter":{"other":"t"}}),
-        json!({"query":"x","state":"merged"}),
+        json!({"query":"x"}),
+        json!({"query":"https://example.org","limit":0}),
+        json!({"query":"https://example.org","limit":7}),
+        json!({"query":"https://example.org","other":1}),
+        json!({"query":"https://example.org","filter":{"other":"t"}}),
+        json!({"query":"https://example.org","state":"merged"}),
         json!({"query":null}),
     ] {
         assert!(!valid_native_tool_args(&schema, &bad), "{bad}");
@@ -637,7 +721,7 @@ fn native_mcp_schema_preserves_fields_that_have_routing_annotations() {
             "repo":{"type":"string","x-mcp-header":"Repo"}
         },"required":["repo"]
     });
-    let projected = native_tool_schema(&raw).unwrap();
+    let projected = NativeInput::compile(&raw).unwrap().0;
     assert!(projected["properties"]["repo"]["x-mcp-header"].is_null());
     assert!(valid_native_tool_args(&raw, &json!({"repo":"project"})));
     assert!(!valid_native_tool_args(&raw, &json!({"repo":42})));

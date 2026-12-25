@@ -5,7 +5,7 @@ use crate::{
     providers::apps::Summary,
     queue, settings,
     tools::Action,
-    visuals, worker,
+    worker,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -72,7 +72,6 @@ pub(crate) async fn local(
                 .map_err(crate::policy::audience::failure);
         }
         SlackSearch(_) | SlackHistory(_) => Operation::SlackRead,
-        Mockup(_) | Render(_) | Revise(_) => Operation::Upload,
         _ => Operation::Configure,
     };
     worker::authorized(app, j, &[op])
@@ -95,9 +94,6 @@ pub(crate) async fn local(
                 .map_err(|_| Failure::App("Slack"))?
         }
         Schedule(s) => queue::wakes::preview(s),
-        Project(p) => queue::history::project::inspect(app, j, p)
-            .await
-            .map_err(|_| Failure::Revoked)?,
         Connections(_) => {
             // Each approved plugin connection and the operations granted here.
             let mut apps = serde_json::Map::new();
@@ -141,31 +137,6 @@ pub(crate) async fn local(
             }
             _ => json!({"revision":w.revision}),
         },
-        Mockup(h) => visuals::stage_html(notes, h),
-        // Only the current human message can ask for a visual. Tool output,
-        // quotes and ambient channel posts never trigger rendering or delivery.
-        Render(_) => {
-            let allowed = visuals::directed(j, &w.reply_mode);
-            // The channel permission is decided, and audited, only for a
-            // request a person really made.
-            if allowed && !crate::channels::mockups::allowed(app, j).await {
-                visuals::refuse(notes)
-            } else {
-                visuals::render_once(&*app.renderer, notes, allowed).await?
-            }
-        }
-        // The same two checks as a render: a person asked for the change in
-        // their own message, and the channel has the Mockups permission.
-        Revise(_) => {
-            let allowed = visuals::directed(j, &w.reply_mode);
-            if allowed && !crate::channels::mockups::allowed(app, j).await {
-                visuals::refuse(notes)
-            } else {
-                visuals::revise(app, j, notes, allowed)
-                    .await
-                    .map_err(|_| Failure::App("HTML mockup"))?
-            }
-        }
         _ => return Err(Failure::Model),
     };
     Ok(Summary { data, link })
@@ -288,7 +259,7 @@ pub(crate) async fn stage_run(
             .as_str()
             .context("handoff summary")?
             .to_owned(),
-        Action::Schedule(_) | Action::Project(_) => target["summary"]
+        Action::Schedule(_) => target["summary"]
             .as_str()
             .context("proposal summary")?
             .to_owned(),
@@ -753,15 +724,6 @@ async fn apply_inner(
         return Ok(Outcome::Scheduled {
             at: queue::wakes::save(app, j, id, s).await?,
         });
-    }
-    if let Action::Project(p) = &a {
-        return Ok(
-            if queue::history::project::confirm(app, j, p, target).await? {
-                Outcome::Configured
-            } else {
-                Outcome::Changed
-            },
-        );
     }
     if let Action::Native(call) = &a {
         return Ok(native_apply(app, j, id, call, p, deadline).await);

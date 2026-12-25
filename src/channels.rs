@@ -2,9 +2,7 @@
 //! effective access read model and read-only channel tabs.
 mod costs;
 pub(crate) mod images;
-pub(crate) mod mockups;
 mod queue;
-pub(crate) mod quick_checks;
 pub(crate) mod repositories;
 use crate::{ApiError, App, Job, audit, auth};
 use axum::{
@@ -55,10 +53,12 @@ pub(crate) fn routes() -> Router<App> {
             "/api/channels/{id}/github-cache",
             get(repositories::get).post(repositories::save),
         )
-        .route("/api/channels/{id}/quick-checks", post(quick_checks::save))
-        .route("/api/channels/{id}/mockups", post(mockups::save))
         .route("/api/channels/{id}/image-generation", post(images::save))
         .route("/api/channels/{id}/activity", get(activity))
+        .route(
+            "/api/channels/{id}/activity/{run}/transcript",
+            get(transcript),
+        )
         .route("/api/channels/{id}/artifacts", get(artifacts))
         .route(
             "/api/channels/{id}/artifacts/{artifact}/image",
@@ -992,7 +992,7 @@ async fn access(
     } else {
         declared_network_origins(&app)
     };
-    let available_network = effective_network(workspace_origins, &declared);
+    let available_network = network.available(declared);
     let mut network_policy = json!({
         "ownership": if channel_mode != NetworkMode::Inherit { "channel+workspace" } else if !workspace_origins.is_empty() { "workspace" } else { "approved_plugins" },
         "workspace": {
@@ -1204,16 +1204,12 @@ async fn access(
         a["responsible_plugin"] == b["responsible_plugin"] && a["template"] == b["template"]
     });
     let repository_cache = repositories::state(&app, &id).await?;
-    let quick_checks = quick_checks::state(&app, &id).await?;
-    let mockups = mockups::state(&app, &id).await?;
     let image_generation = images::state(&app, &id).await?;
     Ok(Json(json!({
         "channel": id,
         "behavior_revision": channel.behavior_revision,
         "access_revision": channel.scope_revision,
         "github_cache": repository_cache,
-        "quick_checks": quick_checks,
-        "mockups": mockups,
         "image_generation": image_generation,
         "entries": entries,
         "destinations": request_destinations,
@@ -1266,6 +1262,7 @@ fn slack_link(channel: &str, root: &str) -> Option<String> {
 
 #[derive(FromRow)]
 struct ActivityRow {
+    recorded: bool,
     id: Uuid,
     root: String,
     actor: String,
@@ -1274,7 +1271,6 @@ struct ActivityRow {
     stage: String,
     mention: bool,
     scheduled: bool,
-    project_reply: bool,
     watch_parent: Option<Uuid>,
     edit_of: Option<Uuid>,
     proposal: Option<Value>,
@@ -1317,8 +1313,6 @@ fn activity_category(row: &ActivityRow) -> &'static str {
         "button"
     } else if row.mention {
         "mention"
-    } else if row.project_reply {
-        "project"
     } else if row.root == row.ts {
         "ambient"
     } else {
@@ -1346,7 +1340,7 @@ async fn activity(
 ) -> Result<Json<Value>, ApiError> {
     let Query(query) = query.map_err(|_| ApiError::bad("Invalid activity query."))?;
     let (actor, admin) = member(&app, &headers, false).await?;
-    authorized_row(&app, &actor, &id).await?;
+    let channel = authorized_row(&app, &actor, &id).await?;
     let limit = query.limit.unwrap_or(25);
     if !(1..=100).contains(&limit) {
         return Err(ApiError::bad("Invalid activity limit."));
@@ -1357,14 +1351,21 @@ async fn activity(
     }
     let needle = query.q.unwrap_or_default().trim().to_lowercase();
     let rows: Vec<ActivityRow> = sqlx::query_as(
-        "SELECT id,root,actor,ts,received_at,stage,mention,scheduled,project_reply,
-            watch_parent,edit_of,proposal,consumed_at,edit_outcome,reply_ts
-         FROM queue_runs WHERE team_id=$1 AND generation=$2 AND channel=$3
+        "SELECT id,root,actor,ts,received_at,stage,mention,scheduled,
+            watch_parent,edit_of,proposal,consumed_at,edit_outcome,reply_ts,
+            $4 AND r.scope_revision=$5 AND debug_transcript IS NOT NULL AND stage='sent' AND reply_ts IS NOT NULL
+            AND proposal IS NULL AND edit_of IS NULL AND answer IS NOT NULL
+            AND EXISTS(SELECT 1 FROM queue_threads t WHERE t.team_id=r.team_id AND t.generation=r.generation
+                AND t.channel=r.channel AND t.root=r.root AND t.scope_revision=r.scope_revision
+                AND t.forgotten_through<r.cutoff) AS recorded
+         FROM queue_runs r WHERE team_id=$1 AND generation=$2 AND channel=$3
            AND expires_at > now() ORDER BY received_at DESC, id DESC",
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
     .bind(&id)
+    .bind(admin && app.config.debug_transcripts)
+    .bind(channel.scope_revision)
     .fetch_all(&app.db)
     .await?;
     let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
@@ -1376,6 +1377,7 @@ async fn activity(
         let logical = row.edit_of.unwrap_or(row.id);
         let item = json!({
             "id": row.id,
+            "transcript": row.recorded,
             "logical_request": logical,
             "origin_request": logical,
             "reference": reference,
@@ -1423,6 +1425,62 @@ async fn activity(
         "items": page,
         "next_cursor": next,
         "admin": admin,
+    })))
+}
+
+fn transcript_text(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if crate::notes::validate(line).is_err()
+                || ["sk-or-", "glpat-", "hooks.slack.com/", "-----begin"]
+                    .iter()
+                    .any(|marker| lower.contains(marker))
+            {
+                "[redacted]"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn transcript(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path((id, run)): Path<(String, Uuid)>,
+) -> Result<Json<Value>, ApiError> {
+    let missing = || ApiError::new(StatusCode::NOT_FOUND, "Transcript unavailable.");
+    if !app.config.debug_transcripts {
+        return Err(missing());
+    }
+    let (actor, admin) = member(&app, &headers, false).await?;
+    if !admin {
+        return Err(forbidden());
+    }
+    let channel = authorized_row(&app, &actor, &id).await?;
+    let (question, answer, trace): (String, String, Value) = sqlx::query_as(
+        "SELECT r.text,r.answer,r.debug_transcript FROM queue_runs r
+         JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
+         WHERE r.id=$1 AND r.team_id=$2 AND r.generation=$3 AND r.channel=$4 AND r.scope_revision=$5
+         AND r.expires_at>clock_timestamp() AND r.stage='sent' AND r.reply_ts IS NOT NULL
+         AND r.proposal IS NULL AND r.edit_of IS NULL AND r.answer IS NOT NULL
+         AND r.debug_transcript IS NOT NULL AND r.cutoff>t.forgotten_through",
+    )
+    .bind(run)
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(&id)
+    .bind(channel.scope_revision)
+    .fetch_optional(&app.db)
+    .await?
+    .ok_or_else(missing)?;
+    Ok(Json(json!({
+        "question": transcript_text(&question),
+        "answer": transcript_text(&answer),
+        "tools": trace["tools"],
+        "error": trace["error"],
     })))
 }
 
@@ -2360,6 +2418,15 @@ struct ChannelNetworkSnapshot {
 }
 
 impl ChannelNetworkSnapshot {
+    fn available(&self, mut declared: BTreeSet<String>) -> BTreeSet<String> {
+        if self.workspace_origins.is_empty() {
+            declared.extend(self.channel_origins.iter().cloned());
+            declared
+        } else {
+            self.workspace_origins.clone()
+        }
+    }
+
     fn mode(&self) -> NetworkMode {
         NetworkMode::stored(self.block_all, &self.channel_origins)
     }
@@ -2429,7 +2496,7 @@ fn effective_network(origins: &BTreeSet<String>, available: &BTreeSet<String>) -
     if origins.is_empty() {
         available.clone()
     } else {
-        origins.intersection(available).cloned().collect()
+        origins.clone()
     }
 }
 
@@ -2509,6 +2576,24 @@ async fn network_preview(
     }))
 }
 
+fn custom_domain(raw: &str, origin: &str) -> bool {
+    let Ok(url) = url::Url::parse(origin) else {
+        return false;
+    };
+    let Some(domain) = url.domain() else {
+        return false;
+    };
+    url.port().is_none()
+        && raw
+            .trim()
+            .strip_suffix('/')
+            .unwrap_or(raw.trim())
+            .eq_ignore_ascii_case(origin)
+        && !domain.contains('*')
+        && crate::broker::manifest::valid_redirect_host(domain)
+        && crate::egress::admit(&url).is_ok()
+}
+
 fn parse_network_origins(
     raw: &[String],
     available: &BTreeSet<String>,
@@ -2520,9 +2605,9 @@ fn parse_network_origins(
                 "Restrictions accept only exact HTTPS origins with optional port.",
             ));
         };
-        if !available.contains(&origin) {
+        if !available.contains(&origin) && !custom_domain(value, &origin) {
             return Err(ApiError::bad(
-                "That origin does not match a configured connection or plugin operation.",
+                "Enter one exact public HTTPS domain without a port, wildcard or path.",
             ));
         }
         origins.insert(origin);
@@ -2542,8 +2627,9 @@ struct NetworkChange {
 }
 
 pub(crate) async fn workspace_network_json(app: &App) -> Result<Value, ApiError> {
-    let available = approved_network_origins(app).await?;
+    let mut available = approved_network_origins(app).await?;
     let origins: BTreeSet<String> = workspace_network_origins(app).await?;
+    available.extend(origins.iter().cloned());
     let revision = workspace_network_revision(app).await?;
     Ok(json!({
         "ownership": "workspace",
@@ -2615,13 +2701,14 @@ async fn workspace_network_change(
         .origins
         .or(change.allowed_origins)
         .ok_or_else(|| ApiError::bad("Provide the allowed origins list."))?;
-    let available = approved_network_origins(app).await?;
+    let mut available = approved_network_origins(app).await?;
     let proposed = parse_network_origins(&raw, &available)?;
     let current_revision = workspace_network_revision(app).await?;
     if change.revision != current_revision {
         return Err(conflict());
     }
     let current: BTreeSet<String> = workspace_network_origins(app).await?;
+    available.extend(current.iter().chain(&proposed).cloned());
     let before = effective_network(&current, &available);
     let after = effective_network(&proposed, &available);
     let mut preview = network_preview(app, None, &proposed, &available, &before, &after).await?;
@@ -2702,10 +2789,7 @@ async fn get_channel_network(
     load_channel(&app, &id).await?.ok_or_else(forbidden)?;
     let network = channel_network_snapshot(&app, &id).await?;
     let mode = network.mode();
-    let available = effective_network(
-        &network.workspace_origins,
-        &approved_network_origins(&app).await?,
-    );
+    let available = network.available(approved_network_origins(&app).await?);
     let effective = mode.effective(&network.channel_origins, &available);
     Ok(Json(json!({
         "ownership": "channel",
@@ -2780,9 +2864,10 @@ async fn channel_network_change(
     {
         return Err(conflict());
     }
-    let declared = approved_network_origins(app).await?;
-    let available = effective_network(&network.workspace_origins, &declared);
+    let mut declared = approved_network_origins(app).await?;
     let proposed = parse_network_origins(&raw, &declared)?;
+    declared.extend(proposed.iter().cloned());
+    let available = network.available(declared);
     if !proposed.is_subset(&available) {
         return Err(ApiError::bad(
             "The workspace does not allow that destination.",

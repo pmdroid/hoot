@@ -1,10 +1,10 @@
 //! Offline checks for requested visuals. The PostgreSQL path is covered by
 //! `pilot::visuals`, which runs with `make test-db`.
 use super::*;
-use crate::fixtures::FakeRenderer;
-use std::sync::atomic::Ordering;
+use serde_json::json;
 
-/// A multi-section Rulecheck-like diagram, as a model would write it.
+/// A multi-section Rulecheck-like diagram, as a model wrote it when Hoot
+/// still rendered mockups.
 pub(crate) const RULECHECK: &str = concat!(
     "<main style=\"padding:24px;background:#f7f5ff;font-family:system-ui\">",
     "<h1>Rulecheck pipeline</h1>",
@@ -18,16 +18,6 @@ pub(crate) const RULECHECK: &str = concat!(
     "<h2>Report</h2><p>Same deterministic output locally and in CI.</p></section>",
     "</main>"
 );
-
-/// The tool arguments for a fragment alone, as a diagram is staged.
-fn fragment(html: &str) -> crate::tools::Html {
-    crate::tools::Html {
-        html: html.into(),
-        css: None,
-        screen: None,
-        alt: None,
-    }
-}
 
 pub(crate) fn job(text: &str, mention: bool, ts: &str) -> Job {
     Job {
@@ -50,6 +40,7 @@ pub(crate) fn job(text: &str, mention: bool, ts: &str) -> Job {
         audience: Default::default(),
         recalled: Default::default(),
         exchange: Default::default(),
+        transcript: Default::default(),
         id: Uuid::new_v4(),
         token: Uuid::new_v4(),
         team_id: "T1".into(),
@@ -79,17 +70,13 @@ fn rulecheck_diagram_is_a_valid_static_fragment_with_a_text_outline() {
     assert!(RULECHECK.len() <= 2400, "{}", RULECHECK.len());
     assert!(artifacts::valid(RULECHECK));
     let outline = artifacts::outline(RULECHECK);
-    assert_eq!(outline.title, "Rulecheck pipeline");
     assert_eq!(
         outline.alt,
         "Rulecheck pipeline. 4 sections: Load rules, Scan repository, Cross-file checks, Report."
     );
-    for text in [&outline.title, &outline.alt] {
-        assert!(!text.contains(['<', '>']));
-        assert!(!artifacts::has_markup(text));
-    }
+    assert!(!outline.alt.contains(['<', '>']));
+    assert!(!artifacts::has_markup(&outline.alt));
     let plain = artifacts::outline("<div><p>Checkout <strong>button</strong> states</p></div>");
-    assert_eq!(plain.title, "Requested visual");
     assert_eq!(plain.alt, "Requested visual. Checkout button states");
 }
 
@@ -111,7 +98,7 @@ fn markup_is_detected_without_flagging_links_or_mentions() {
 }
 
 #[test]
-fn only_an_explicit_request_addressed_to_hoot_can_render() {
+fn only_a_directed_interactive_turn_counts_as_a_mockup_request() {
     for text in [
         "Draw a diagram of the Rulecheck pipeline",
         "can you mock up the settings page?",
@@ -119,7 +106,6 @@ fn only_an_explicit_request_addressed_to_hoot_can_render() {
         "Please render a wireframe",
         "visualize the release flow",
     ] {
-        assert!(requested(text), "{text}");
         assert!(directed(&job(text, true, "100.000001"), "mentions"));
     }
     for text in [
@@ -128,7 +114,7 @@ fn only_an_explicit_request_addressed_to_hoot_can_render() {
         "the drawer animation is broken",
         "renderer crashed again",
     ] {
-        assert!(!requested(text), "{text}");
+        assert!(!page_requested(text), "{text}");
     }
     let ask = "Draw a diagram of the Rulecheck pipeline";
     // Ambient posts in Smart and All mode are never addressed to Hoot.
@@ -162,268 +148,11 @@ fn only_an_explicit_request_addressed_to_hoot_can_render() {
         poll.engaged
             .store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(!directed(&poll, mode));
-        let chat = job("thanks, looks good", false, "100.000004");
+        let chat = job("Mach den Button blau", false, "100.000004");
         chat.engaged
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(!directed(&chat, mode));
+        assert!(directed(&chat, mode));
     }
-}
-
-#[tokio::test]
-async fn correction_stages_only_normalized_html() {
-    let renderer = FakeRenderer::default();
-    let notes = Mutex::new(Notes::default());
-    let bad = stage_html(&notes, &fragment("<svg>private</svg>"));
-    assert_eq!(bad["generated"], false);
-    assert!(!bad["hint"].as_str().unwrap().contains("private"));
-    assert!(notes.lock().unwrap().page.is_none());
-    let good = stage_html(
-        &notes,
-        &fragment("<div class='box'>Input → Check<br/>Done</div>"),
-    );
-    assert_eq!(good["generated"], true);
-    render_once(&renderer, &notes, true).await.unwrap();
-    assert_eq!(renderer.calls.load(Ordering::Relaxed), 1);
-    let n = notes.lock().unwrap();
-    let html = &n.visual.as_ref().unwrap().page.html;
-    assert_eq!(html, "<div class=\"box\">Input → Check<br>Done</div>");
-    assert!(
-        fallback(html, "Input is checked.", RENDER_FAILED)
-            .contains("[Input]\n  ↓\n[Check]\n  ↓\n[Done]")
-    );
-}
-
-#[tokio::test]
-async fn renders_once_and_keeps_the_validated_png() {
-    let renderer = FakeRenderer::default();
-    let notes = Mutex::new(Notes::default());
-    // Not requested: nothing renders, nothing is kept.
-    assert_eq!(stage_html(&notes, &fragment(RULECHECK))["generated"], true);
-    let denied = render_once(&renderer, &notes, false).await.unwrap();
-    assert_eq!(denied["rendered"], false);
-    assert_eq!(renderer.calls.load(Ordering::Relaxed), 0);
-    assert!(notes.lock().unwrap().visual.is_none());
-
-    let first = render_once(&renderer, &notes, true).await.unwrap();
-    assert_eq!(first["rendered"], true);
-    assert!(!first.to_string().contains("<h1>"));
-    let again = render_once(&renderer, &notes, true).await.unwrap();
-    assert_eq!(again["rendered"], true);
-    assert_eq!(renderer.calls.load(Ordering::Relaxed), 1);
-    let n = notes.lock().unwrap();
-    let visual = n.visual.as_ref().unwrap();
-    assert_eq!(visual.page.html, RULECHECK);
-    assert_eq!(visual.page.preset, artifacts::Preset::Diagram);
-    assert!(artifacts::png(&visual.png));
-    assert_eq!(n.renders, 1);
-}
-
-fn page(html: &str, css: &str, screen: &str, alt: Option<&str>) -> crate::tools::Html {
-    crate::tools::Html {
-        html: html.into(),
-        css: Some(css.into()),
-        screen: Some(screen.into()),
-        alt: alt.map(Into::into),
-    }
-}
-
-#[tokio::test]
-async fn a_page_gets_its_layout_facts_and_one_corrected_render() {
-    let renderer = FakeRenderer::default();
-    let notes = Mutex::new(Notes::default());
-    // The browser will report a phone page 520 pixels wide and 1300 long.
-    *renderer.measures.lock().unwrap() = Some((520, 1300));
-    let first = page(
-        "<main class='page'><h1>Checkout</h1><div class='row'>Total</div></main>",
-        ".row { width: 520px }",
-        "phone",
-        Some("A checkout screen with the total."),
-    );
-    assert_eq!(stage_html(&notes, &first)["generated"], true);
-    let result = render_once(&renderer, &notes, true).await.unwrap();
-    assert_eq!(result["rendered"], true);
-    assert_eq!(
-        result["layout"],
-        json!({"screen":"390x844","page_width":520,"page_height":1300,
-            "overflows_sideways":true,"taller_than_screen":true,"cut_off_in_picture":false})
-    );
-    assert!(
-        result["next"]
-            .as_str()
-            .unwrap()
-            .contains("one corrected page")
-    );
-    // Numbers and fixed words only: nothing of the page comes back.
-    assert!(!result.to_string().contains("Checkout") && !result.to_string().contains("row"));
-    {
-        let n = notes.lock().unwrap();
-        let visual = n.visual.as_ref().unwrap();
-        assert_eq!(visual.page.css, ".row{width:520px}");
-        assert_eq!(visual.page.preset, artifacts::Preset::Phone);
-        assert_eq!(
-            visual.alt.as_deref(),
-            Some("A checkout screen with the total.")
-        );
-    }
-    // Asking again without a new page renders nothing.
-    let again = render_once(&renderer, &notes, true).await.unwrap();
-    assert_eq!(
-        again["note"].as_str().unwrap().split('.').next(),
-        Some("Already rendered")
-    );
-    assert_eq!(renderer.calls.load(Ordering::Relaxed), 1);
-
-    // One corrected page replaces the first picture.
-    *renderer.measures.lock().unwrap() = Some((390, 1300));
-    let fixed = page(
-        "<main class='page'><h1>Checkout</h1><div class='row'>Total due</div></main>",
-        ".row{width:100%}",
-        "phone",
-        None,
-    );
-    let staged = stage_html(&notes, &fixed);
-    assert_eq!(staged["generated"], true);
-    assert!(
-        staged["next"]
-            .as_str()
-            .unwrap()
-            .contains("replaces the first picture")
-    );
-    let result = render_once(&renderer, &notes, true).await.unwrap();
-    assert_eq!(result["rendered"], true);
-    assert_eq!(result["layout"]["overflows_sideways"], false);
-    assert!(result.get("next").is_none());
-    assert_eq!(renderer.calls.load(Ordering::Relaxed), 2);
-    {
-        let n = notes.lock().unwrap();
-        let visual = n.visual.as_ref().unwrap();
-        assert!(visual.page.html.contains("Total due"));
-        assert_eq!(visual.page.css, ".row{width:100%}");
-        assert_eq!(visual.alt, None);
-        assert_eq!(n.renders, MAX_RENDERS);
-    }
-    // Two renders are the limit: no third page, no third render.
-    assert_eq!(
-        stage_html(&notes, &fragment("<h1>Other</h1>"))["generated"],
-        false
-    );
-    render_once(&renderer, &notes, true).await.unwrap();
-    assert_eq!(renderer.calls.load(Ordering::Relaxed), 2);
-    assert!(
-        notes
-            .lock()
-            .unwrap()
-            .visual
-            .as_ref()
-            .unwrap()
-            .page
-            .html
-            .contains("Total due")
-    );
-}
-
-#[tokio::test]
-async fn the_first_picture_stands_when_its_correction_does_not_render() {
-    let renderer = FakeRenderer::default();
-    let notes = Mutex::new(Notes::default());
-    stage_html(&notes, &fragment(RULECHECK));
-    render_once(&renderer, &notes, true).await.unwrap();
-    renderer.fail.store(true, Ordering::Relaxed);
-    assert_eq!(
-        stage_html(&notes, &fragment("<h1>Fixed</h1>"))["generated"],
-        true
-    );
-    let result = render_once(&renderer, &notes, true).await.unwrap();
-    assert_eq!(result["rendered"], false);
-    assert!(result["reason"].as_str().unwrap().contains("first picture"));
-    let n = notes.lock().unwrap();
-    assert!(!n.render_failed);
-    assert_eq!(n.visual.as_ref().unwrap().page.html, RULECHECK);
-    assert_eq!(n.renders, MAX_RENDERS);
-}
-
-#[test]
-fn a_page_outside_the_grammar_is_refused_with_a_fixed_hint() {
-    let notes = Mutex::new(Notes::default());
-    for (request, word) in [
-        (
-            page("<p>x</p>", ".a{background:url(private.png)}", "phone", None),
-            "selectors",
-        ),
-        (
-            page("<p>x</p>", &".a{color:red}".repeat(700), "phone", None),
-            "8192",
-        ),
-        (page("<p>x</p>", "", "watch", None), "phone or desktop"),
-        (
-            page("<p>x</p>", "", "desktop", Some("See <b>private</b>")),
-            "plain sentence",
-        ),
-        (
-            page("<p>x</p>", "", "desktop", Some("at https://example.org")),
-            "plain sentence",
-        ),
-        (page("<img>", "", "desktop", None), "listed static elements"),
-    ] {
-        let refused = stage_html(&notes, &request);
-        assert_eq!(refused["generated"], false);
-        let hint = refused["hint"].as_str().unwrap();
-        assert!(hint.contains(word), "{hint}");
-        assert!(!hint.contains("private"));
-        assert!(!crate::tools::Action::Mockup(request).valid());
-    }
-    assert!(notes.lock().unwrap().page.is_none());
-}
-
-#[tokio::test]
-async fn renderer_failure_and_pending_proposals_stop_safely() {
-    let renderer = FakeRenderer::default();
-    renderer.fail.store(true, Ordering::Relaxed);
-    let notes = Mutex::new(Notes::default());
-    stage_html(&notes, &fragment(RULECHECK));
-    for _ in 0..2 {
-        let result = render_once(&renderer, &notes, true).await.unwrap();
-        assert_eq!(result["reason"], RENDER_FAILED);
-    }
-    assert_eq!(renderer.calls.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        stage_html(&notes, &fragment("<p>Replacement</p>"))["generated"],
-        false
-    );
-    let text = fallback(RULECHECK, RULECHECK, RENDER_FAILED);
-    assert!(!artifacts::has_markup(&text));
-    assert!(text.contains("[Load rules]"));
-    let mixed = fallback(
-        RULECHECK,
-        "Run `rulecheck` in CI.\n```html\n<main>private</main>\n```",
-        RENDER_FAILED,
-    );
-    assert!(mixed.starts_with("Run `rulecheck` in CI."));
-    assert!(!mixed.contains("private"));
-    assert_eq!(mixed.matches("```").count(), 2);
-    assert!(notes.lock().unwrap().render_failed);
-    assert!(notes.lock().unwrap().visual.is_none());
-    assert!(!RENDER_FAILED.contains('<'));
-
-    // Without a fragment there is nothing to render.
-    let empty = Mutex::new(Notes::default());
-    assert!(render_once(&renderer, &empty, true).await.is_err());
-
-    // An external write stays a proposal. The visual waits for a new message.
-    let renderer = FakeRenderer::default();
-    let drafted = Mutex::new(Notes::default());
-    stage_html(&drafted, &fragment(RULECHECK));
-    drafted.lock().unwrap().draft = Some((
-        crate::tools::Action::Behavior(crate::tools::Mode {
-            mode: "smart".into(),
-            instructions: None,
-            clear_instructions: None,
-        }),
-        json!({}),
-    ));
-    let held = render_once(&renderer, &drafted, true).await.unwrap();
-    assert_eq!(held["rendered"], false);
-    assert_eq!(renderer.calls.load(Ordering::Relaxed), 0);
 }
 
 #[test]

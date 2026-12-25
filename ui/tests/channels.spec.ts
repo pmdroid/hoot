@@ -21,16 +21,21 @@ const test = base.extend<{
   mode: Mode;
   writes: unknown[];
   initiallyBlockNetwork: boolean;
+  unrestrictedWorkspace: boolean;
   nativeMode: NativeMode;
 }>({
   mode: "member",
   initiallyBlockNetwork: [false, { option: true }],
+  unrestrictedWorkspace: [false, { option: true }],
   nativeMode: ["off", { option: true }],
   writes: async ({ browserName }, use) => {
     void browserName;
     await use([]);
   },
-  page: async ({ page, baseURL, mode, writes, initiallyBlockNetwork, nativeMode }, use) => {
+  page: async (
+    { page, baseURL, mode, writes, initiallyBlockNetwork, unrestrictedWorkspace, nativeMode },
+    use,
+  ) => {
     const origin = new URL(baseURL!).origin;
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
@@ -190,7 +195,10 @@ const test = base.extend<{
         writes.push(preview ? { networkPreview: body } : { network: body });
         if (body.revision !== networkRevision || body.workspace_revision !== workspaceRevision)
           return route.fulfill({ status: 409, json: { error: "Rules changed." } });
-        if (body.origins.some((origin) => !approvedOrigins.includes(origin)))
+        if (
+          !unrestrictedWorkspace &&
+          body.origins.some((origin) => !approvedOrigins.includes(origin))
+        )
           return route.fulfill({ status: 400, json: { error: "Workspace destination denied." } });
         if (!preview) {
           networkRevision += 1;
@@ -452,9 +460,9 @@ const test = base.extend<{
             policy: {
               ownership: "approved_plugins",
               workspace: {
-                restricted: true,
+                restricted: !unrestrictedWorkspace,
                 revision: workspaceRevision,
-                origins: approvedOrigins,
+                origins: unrestrictedWorkspace ? [] : approvedOrigins,
               },
               channel: {
                 mode: networkMode,
@@ -540,33 +548,6 @@ const test = base.extend<{
             can_edit: false,
           },
         });
-      }
-      if (path === "/api/projects" && req.method() === "GET")
-        return route.fulfill({
-          json: [
-            {
-              channel: "C123",
-              root: "100.1",
-              version: "v1",
-              state: "active",
-              quiet: false,
-              until: null,
-              board: { goal: "Checkout migration", decisions: [], tasks: [] },
-            },
-            {
-              channel: "C456",
-              root: "100.2",
-              version: "v2",
-              state: "active",
-              quiet: false,
-              until: null,
-              board: { goal: "Ops cleanup", decisions: [], tasks: [] },
-            },
-          ],
-        });
-      if (path === "/api/projects" && req.method() === "POST") {
-        writes.push({ project: req.postDataJSON() });
-        return route.fulfill({ json: [] });
       }
       errors.push("Unexpected " + req.method() + " " + path);
       return route.abort();
@@ -945,6 +926,32 @@ test("a member sees grant readouts without an editor", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Channel grants" })).toHaveCount(0);
 });
 
+test.describe("unrestricted workspace", () => {
+  test.use({ unrestrictedWorkspace: true });
+  test("channel network accepts an exact domain before an app is configured", async ({
+    page,
+    writes,
+  }) => {
+    await page.goto("/?channel=C123&tab=access&test-mode=admin");
+    const rules = page.getByRole("region", { name: "Network policy" });
+    await rules.getByRole("radio", { name: /Only selected destinations/ }).check();
+    await rules.getByLabel("HTTPS domain").fill("New.example.com");
+    await rules.getByRole("button", { name: "Add domain" }).click();
+    await rules.getByRole("button", { name: "Review changes" }).click();
+    await expect(rules.getByText("Allow only new.example.com")).toBeVisible();
+    await rules.getByRole("button", { name: "Save network rules" }).click();
+    await expect(page.getByText("Channel network rules saved.")).toBeVisible();
+    expect(writes).toContainEqual({
+      network: {
+        revision: 1,
+        workspace_revision: 7,
+        mode: "allowlist",
+        origins: ["https://new.example.com"],
+      },
+    });
+  });
+});
+
 test("channel network rules can be added, removed, reviewed and saved", async ({
   page,
   writes,
@@ -964,6 +971,10 @@ test("channel network rules can be added, removed, reviewed and saved", async ({
   await expect(preview).toBeDisabled();
   const picker = rules.getByRole("region", { name: "Choose channel destinations" });
   await expect(picker.getByRole("button", { name: /metrics.example.com/ })).toHaveCount(0);
+  await picker.getByLabel("HTTPS domain").fill("metrics.example.com");
+  await picker.getByRole("button", { name: "Add domain" }).click();
+  await expect(picker.getByRole("alert")).toContainText("workspace network settings first");
+  await expect(preview).toBeDisabled();
   await picker.getByLabel("Filter destinations").fill("linear");
   await expect(picker.getByRole("button", { name: "Add api.github.com" })).toHaveCount(0);
   await picker.getByRole("button", { name: "Add api.linear.app" }).click();
@@ -1111,6 +1122,53 @@ test("artifact details stay in the selected channel", async ({ page }) => {
   );
 });
 
+test("an admin opens a debug transcript on demand", async ({ page }) => {
+  let requests = 0;
+  const path = "**/api/channels/C123/activity";
+  await page.route(path, (route) =>
+    route.fulfill({
+      json: {
+        admin: true,
+        groups: [
+          {
+            root: "100.000001",
+            requests: [
+              { id: "one", reference: "first", transcript: true },
+              { id: "two", reference: "second", transcript: false },
+            ],
+          },
+        ],
+      },
+    }),
+  );
+  await page.route(path + "/one/transcript", (route) => {
+    requests++;
+    return route.fulfill({
+      json: {
+        question: "Find my issue",
+        answer: "<img src=x> No issue found.",
+        tools: [{ tool: "ListIssues", outcome: "unavailable", error: "timeout" }],
+        error: "tool_budget",
+      },
+    });
+  });
+  await page.goto("/?channel=C123&tab=activity&test-mode=admin");
+  const view = page.getByRole("button", { name: "View transcript" });
+  await expect(view).toHaveCount(1);
+  expect(requests).toBe(0);
+  await view.click();
+  const transcript = page.getByRole("region", { name: "Debug transcript" });
+  await expect(transcript).toContainText("Find my issue");
+  await expect(transcript).toContainText("ListIssues");
+  await expect(transcript).toContainText("timeout");
+  await expect(transcript).toContainText("tool_budget");
+  await expect(transcript).toContainText("<img src=x> No issue found.");
+  await expect(transcript.locator("img")).toHaveCount(0);
+  await page.getByRole("button", { name: "Hide transcript" }).click();
+  await expect(transcript).toHaveCount(0);
+  expect(requests).toBe(1);
+});
+
 test("a missing history capability has an explanatory state", async ({ page }) => {
   await page.route("**/api/channels/C123/activity", (route) =>
     route.fulfill({ status: 404, json: { error: "Not found." } }),
@@ -1147,20 +1205,6 @@ test("memory deep links restore the channel document", async ({ page }) => {
   await expect(page.getByRole("article", { name: "MEMORY.md" })).toContainText("Checkout body");
   await page.reload();
   await expect(page.getByRole("article", { name: "MEMORY.md" })).toContainText("Checkout body");
-});
-
-test("canceling Forget has no side effects", async ({ page, writes }) => {
-  await page.goto("/?channel=C123&tab=memory");
-  await page.getByRole("button", { name: "Projects" }).click();
-  await expect(page.getByRole("heading", { name: "Checkout migration" })).toBeVisible();
-  await expect(page.getByText("Ops cleanup")).toHaveCount(0);
-  page.once("dialog", (dialog) => dialog.dismiss());
-  await page.getByRole("button", { name: "Forget project" }).click();
-  await page.waitForTimeout(200);
-  expect(writes).toEqual([]);
-  page.once("dialog", (dialog) => dialog.accept());
-  await page.getByRole("button", { name: "Forget project" }).click();
-  await expect.poll(() => writes).toContainEqual({ project: { version: "v1", change: "forget" } });
 });
 
 test("switching channel resets memory queries and details", async ({ page }) => {
@@ -1450,130 +1494,26 @@ test.describe("inactive native MCP channel", () => {
   });
 });
 
-test("an admin turns quick checks on for one channel", async ({ page }) => {
-  let state = { enabled: false, revision: 4, available: true };
-  const saves: unknown[] = [];
+test("retired quick checks and mockups switches are never shown", async ({ page }) => {
+  // An older server or a cached response may still name both switches.
   await page.route("**/api/channels/C123/access", (route) =>
     route.fulfill({
       json: {
         entries: [],
         admin: true,
-        quick_checks: state,
-        mockups: { enabled: false, revision: 4, available: true },
+        quick_checks: { enabled: true, revision: 4, available: true },
+        mockups: { enabled: true, revision: 4, available: true },
         image_generation: { enabled: false, revision: 4, available: true },
       },
     }),
   );
-  await page.route("**/api/channels/C123/quick-checks", (route) => {
-    const body = route.request().postDataJSON() as { revision: number; enabled: boolean };
-    saves.push(body);
-    if (body.revision !== state.revision)
-      return route.fulfill({
-        status: 409,
-        json: { error: "Quick checks changed. Reload and try again." },
-      });
-    state = { ...state, enabled: body.enabled, revision: state.revision + 1 };
-    return route.fulfill({ json: state });
-  });
   await page.goto("/?channel=C123&tab=access&test-mode=admin");
-  const checks = page.getByRole("region", { name: "Quick checks" });
-  await expect(checks.getByText("Off", { exact: true })).toBeVisible();
-  const allow = checks.getByRole("checkbox", { name: "Allow quick checks in this channel" });
-  await expect(allow).not.toBeChecked();
-  await expect(checks.getByRole("button", { name: "Save quick checks" })).toBeDisabled();
-  await allow.check();
-  await checks.getByRole("button", { name: "Save quick checks" }).click();
-  await expect(page.getByText("Quick checks are on for this channel.")).toBeVisible();
-  expect(saves).toEqual([{ revision: 4, enabled: true }]);
-  await expect(checks.getByText("On", { exact: true })).toBeVisible();
-  await expect(allow).toBeChecked();
+  await expect(page.getByRole("region", { name: "Image generation" })).toBeVisible();
   for (const name of ["Quick checks", "Mockups"]) {
-    const section = page.getByRole("region", { name, exact: true });
-    await expect(section.getByRole("checkbox")).toHaveCount(1);
-    await expect(section.getByRole("button", { name: "Save " + name.toLowerCase() })).toHaveCount(
-      1,
-    );
+    await expect(page.getByRole("region", { name, exact: true })).toHaveCount(0);
   }
-
-  // A change made elsewhere is reported and nothing is overwritten.
-  state = { ...state, revision: 9 };
-  await allow.uncheck();
-  await checks.getByRole("button", { name: "Save quick checks" }).click();
-  await expect(checks.getByRole("alert")).toContainText("Quick checks changed.");
-  expect(state.enabled).toBe(true);
-});
-
-test("a member sees the quick checks state without a switch", async ({ page }) => {
-  await page.route("**/api/channels/C123/access", (route) =>
-    route.fulfill({
-      json: {
-        entries: [],
-        admin: false,
-        quick_checks: { enabled: true, revision: 2, available: false },
-      },
-    }),
-  );
-  await page.goto("/?channel=C123&tab=access");
-  const checks = page.getByRole("region", { name: "Quick checks" });
-  await expect(checks.getByText("Unavailable", { exact: true })).toBeVisible();
-  await expect(checks.getByText("Only a Hoot admin can change this.")).toBeVisible();
-  await expect(checks.getByRole("checkbox")).toHaveCount(0);
-});
-
-test("an admin turns mockups on for one channel", async ({ page }) => {
-  let state = { enabled: false, revision: 4, available: true };
-  const saves: unknown[] = [];
-  await page.route("**/api/channels/C123/access", (route) =>
-    route.fulfill({ json: { entries: [], admin: true, mockups: state } }),
-  );
-  await page.route("**/api/channels/C123/mockups", (route) => {
-    const body = route.request().postDataJSON() as { revision: number; enabled: boolean };
-    saves.push(body);
-    if (body.revision !== state.revision)
-      return route.fulfill({
-        status: 409,
-        json: { error: "Mockups changed. Reload and try again." },
-      });
-    state = { ...state, enabled: body.enabled, revision: state.revision + 1 };
-    return route.fulfill({ json: state });
-  });
-  await page.goto("/?channel=C123&tab=access&test-mode=admin");
-  const mockups = page.getByRole("region", { name: "Mockups" });
-  await expect(mockups.getByText("Off", { exact: true })).toBeVisible();
-  const allow = mockups.getByRole("checkbox", { name: "Allow mockups in this channel" });
-  await expect(allow).not.toBeChecked();
-  await expect(mockups.getByRole("button", { name: "Save mockups" })).toBeDisabled();
-  await allow.check();
-  await mockups.getByRole("button", { name: "Save mockups" }).click();
-  await expect(page.getByText("Mockups are on for this channel.")).toBeVisible();
-  expect(saves).toEqual([{ revision: 4, enabled: true }]);
-  await expect(mockups.getByText("On", { exact: true })).toBeVisible();
-  await expect(allow).toBeChecked();
-
-  // A change made elsewhere is reported and nothing is overwritten.
-  state = { ...state, revision: 9 };
-  await allow.uncheck();
-  await mockups.getByRole("button", { name: "Save mockups" }).click();
-  await expect(mockups.getByRole("alert")).toContainText("Mockups changed.");
-  expect(state.enabled).toBe(true);
-});
-
-test("a member sees the mockups state without a switch", async ({ page }) => {
-  await page.route("**/api/channels/C123/access", (route) =>
-    route.fulfill({
-      json: {
-        entries: [],
-        admin: false,
-        mockups: { enabled: true, revision: 2, available: false },
-      },
-    }),
-  );
-  await page.goto("/?channel=C123&tab=access");
-  const mockups = page.getByRole("region", { name: "Mockups" });
-  await expect(mockups.getByText("Unavailable", { exact: true })).toBeVisible();
-  await expect(mockups.getByText("has not passed the sandbox test")).toBeVisible();
-  await expect(mockups.getByText("Only a Hoot admin can change this.")).toBeVisible();
-  await expect(mockups.getByRole("checkbox")).toHaveCount(0);
+  await expect(page.getByText("Allow quick checks in this channel")).toHaveCount(0);
+  await expect(page.getByText("Allow mockups in this channel")).toHaveCount(0);
 });
 
 test("an admin turns image generation on for one channel", async ({ page }) => {

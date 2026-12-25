@@ -4,12 +4,11 @@ import { useNavigate } from "react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { ApiError, client } from "./api";
+import { NetworkDomain } from "./NetworkDomain";
 import { Memory } from "./Memory";
 import { NativeMcpChannelAccess } from "./NativeMcpChannelAccess";
 import { ImageGeneration, type ImageGenerationState } from "./ImageGeneration";
-import { Mockups, type MockupsState } from "./Mockups";
 import { GitHubCache, type GitHubCacheState } from "./GitHubCache";
-import { QuickChecks, type QuickChecksState } from "./QuickChecks";
 import { Heading, PluginMark } from "./shared";
 import { Shell, rememberChannel, rememberedChannels, type ShellChannel } from "./Shell";
 import { SaveBar, useDraft } from "./controls";
@@ -1487,8 +1486,6 @@ function AccessTab({
     links?: Array<{ host?: string; port?: number; name?: string; label?: string }>;
     policy?: NetworkPolicyData;
     github_cache?: GitHubCacheState;
-    quick_checks?: QuickChecksState;
-    mockups?: MockupsState;
     image_generation?: ImageGenerationState;
     admin?: boolean;
     unknown?: boolean;
@@ -1497,8 +1494,6 @@ function AccessTab({
   const [settingsAttempt, setSettingsAttempt] = useState(0);
   const [grantNotice, setGrantNotice] = useState<string>();
   const [networkNotice, setNetworkNotice] = useState<string>();
-  const [checksNotice, setChecksNotice] = useState<string>();
-  const [mockupsNotice, setMockupsNotice] = useState<string>();
   const [imagesNotice, setImagesNotice] = useState<string>();
   const admin = !!data?.admin;
   useEffect(() => {
@@ -1580,36 +1575,6 @@ function AccessTab({
           onChanged={retry}
         />
       )}
-      {data?.quick_checks && !data.unknown && (
-        <QuickChecks
-          key={`quick-checks:${channel}:${data.quick_checks.revision}`}
-          csrf={csrf}
-          channel={channel}
-          state={data.quick_checks}
-          admin={admin}
-          onChanged={(notice) => {
-            setChecksNotice(notice);
-            retry();
-          }}
-          onEditing={() => setChecksNotice(undefined)}
-        />
-      )}
-      {checksNotice && <p role="status">{checksNotice}</p>}
-      {data?.mockups && !data.unknown && (
-        <Mockups
-          key={`mockups:${channel}:${data.mockups.revision}`}
-          csrf={csrf}
-          channel={channel}
-          state={data.mockups}
-          admin={admin}
-          onChanged={(notice) => {
-            setMockupsNotice(notice);
-            retry();
-          }}
-          onEditing={() => setMockupsNotice(undefined)}
-        />
-      )}
-      {mockupsNotice && <p role="status">{mockupsNotice}</p>}
       {data?.image_generation && !data.unknown && (
         <ImageGeneration
           key={`image-generation:${channel}:${data.image_generation.revision}`}
@@ -1768,9 +1733,6 @@ function ChannelNetwork({
   const currentMode = rules?.mode ?? (rules?.restricted ? "allowlist" : "inherit");
   const currentOrigins = rules?.origins ?? [];
   const workspaceOrigins = policy.workspace?.origins ?? [];
-  const candidateOrigins = (policy.available_origins ?? []).filter(
-    (origin) => !policy.workspace?.restricted || workspaceOrigins.includes(origin),
-  );
   const endpoints = destinations.map((destination) => {
     const origin =
       destination.origin ??
@@ -1790,6 +1752,9 @@ function ChannelNetwork({
   const blockedCount = endpoints.filter(({ allowed }) => allowed === false).length;
   const [mode, setMode] = useState<ChannelNetworkMode>(currentMode);
   const [selected, setSelected] = useState(currentOrigins);
+  const candidateOrigins = policy.workspace?.restricted
+    ? workspaceOrigins
+    : [...new Set([...(policy.available_origins ?? []), ...selected])].sort();
   const [filter, setFilter] = useState("");
   const [preview, setPreview] = useState<{
     effective_origins?: string[];
@@ -1931,6 +1896,18 @@ function ChannelNetwork({
                 <h3>Workspace-approved destinations</h3>
                 <p className="muted">Add the destinations allowed in this channel.</p>
               </div>
+              <NetworkDomain
+                selected={selected}
+                allowed={policy.workspace?.restricted ? workspaceOrigins : undefined}
+                disabled={busy || stale}
+                onAdd={(origin) => {
+                  onEditing();
+                  setSelected([...selected, origin]);
+                  setFilter("");
+                  setPreview(undefined);
+                  setError(undefined);
+                }}
+              />
               {candidateOrigins.length > 0 && (
                 <label className="tight">
                   Filter destinations
@@ -2031,6 +2008,7 @@ function ChannelNetwork({
             <div className="stack preview-scope" role="status">
               <strong>Review channel network rules</strong>
               <p>{channelNetworkHelp[mode]}</p>
+              {mode === "allowlist" && <p>Allow only {selected.map(originLabel).join(", ")}</p>}
               {preview.effective_origins && endpoints.length > 0 && (
                 <p>
                   {
@@ -2622,6 +2600,7 @@ function ArtifactsTab({
 }
 
 type ActivityRequest = {
+  transcript?: boolean;
   id: string;
   reference?: string;
   status?: string;
@@ -2633,6 +2612,57 @@ type ActivityRequest = {
   slack_link?: string;
 };
 
+type DebugTranscript = {
+  question: string;
+  answer: string;
+  tools: { tool: string; outcome: string; error?: string }[];
+  error?: string;
+};
+
+function Transcript({
+  csrf,
+  path,
+  onDenied,
+}: {
+  csrf: string;
+  path: string;
+  onDenied: () => void;
+}) {
+  const { data, loading, error } = useChannelResource<DebugTranscript>(csrf, path, null, onDenied);
+  if (loading) return <p role="status">Loading transcript…</p>;
+  if (!data || error) return <p role="alert">This transcript is unavailable.</p>;
+  return (
+    <section className="preview-scope stack debug-transcript" aria-label="Debug transcript">
+      <div className="tight">
+        <strong>Slack question</strong>
+        <p>{data.question}</p>
+      </div>
+      {data.tools.length > 0 && (
+        <div className="tight">
+          <strong>Tool calls</strong>
+          <ol>
+            {data.tools.map((call, index) => (
+              <li key={index}>
+                <code>{call.tool}</code> <span className="badge">{call.outcome}</span>
+                {call.error && <code> {call.error}</code>}
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+      {data.error && (
+        <p>
+          Run error · <code>{data.error}</code>
+        </p>
+      )}
+      <div className="tight">
+        <strong>Hoot reply</strong>
+        <p>{data.answer}</p>
+      </div>
+    </section>
+  );
+}
+
 function ActivityTab({
   csrf,
   channel,
@@ -2642,7 +2672,9 @@ function ActivityTab({
   channel: string;
   onDenied: () => void;
 }) {
+  const [opened, setOpened] = useState<string>();
   const resource = usePagedResource<{
+    admin?: boolean;
     groups?: Array<{ root: string; thread_link?: string; requests?: ActivityRequest[] }>;
     next_cursor?: string | null;
   }>(csrf, "channels/" + encodeURIComponent(channel) + "/activity", onDenied);
@@ -2666,8 +2698,9 @@ function ActivityTab({
   return (
     <section className="stack channel-stream-feed" aria-label="Activity">
       <p className="muted">
-        Safe summaries only. Private prompts, proposals, credentials and raw payloads are never
-        shown.
+        {resource.data?.admin && groups.some((group) => group.requests?.some((r) => r.transcript))
+          ? "Debug transcripts include Slack messages and tool outcomes. Open a run to inspect it."
+          : "Activity shows request summaries and links to Slack threads."}
       </p>
       {groups.length === 0 ? (
         <p>No retained activity for this channel.</p>
@@ -2689,6 +2722,31 @@ function ActivityTab({
                       ? `· ${request.duration_ms} ms`
                       : "· duration unavailable"}{" "}
                     {request.reference ? <code>{request.reference}</code> : null}
+                    {resource.data?.admin && request.transcript && (
+                      <div className="stack">
+                        <button
+                          className="button"
+                          type="button"
+                          aria-expanded={opened === request.id}
+                          onClick={() => setOpened(opened === request.id ? undefined : request.id)}
+                        >
+                          {opened === request.id ? "Hide transcript" : "View transcript"}
+                        </button>
+                        {opened === request.id && (
+                          <Transcript
+                            csrf={csrf}
+                            path={
+                              "channels/" +
+                              encodeURIComponent(channel) +
+                              "/activity/" +
+                              encodeURIComponent(request.id) +
+                              "/transcript"
+                            }
+                            onDenied={onDenied}
+                          />
+                        )}
+                      </div>
+                    )}
                   </li>
                 ))}
               </ul>

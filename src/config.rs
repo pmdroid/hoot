@@ -102,6 +102,7 @@ pub struct Config {
     pub(crate) plugin_signatures: crate::registry::signature::Policy,
     pub threads: Threads,
     pub(crate) audit_days: i32,
+    pub(crate) debug_transcripts: bool,
     pub limits: crate::limits::Policy,
     pub(crate) council_model: Option<String>,
     pub team_id: String,
@@ -175,6 +176,10 @@ impl Config {
         let older_keys = crate::keyring::OlderKeys::from_env(&key_id, &key)?;
         Ok(Self {
             threads: Threads::parse(|name| env::var_os(name))?,
+            debug_transcripts: matches!(
+                env::var("HOOT_DEBUG_TRANSCRIPTS").as_deref(),
+                Ok("true" | "1")
+            ),
             audit_days: audit_days(env::var_os("HOOT_AUDIT_RETENTION_DAYS"))?,
             limits: crate::limits::Policy::from_env()?,
             council_model: crate::council::parse_model(env::var_os("HOOT_COUNCIL_MODEL"))?,

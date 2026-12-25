@@ -237,6 +237,8 @@ pub struct Job {
     /// What this attempt read from connected apps, saved with its answer.
     #[sqlx(skip)]
     pub(crate) exchange: std::sync::Arc<std::sync::Mutex<Vec<rig_agent::completion::Message>>>,
+    #[sqlx(skip)]
+    pub(crate) transcript: std::sync::Arc<std::sync::Mutex<crate::agent::Transcript>>,
     pub deadline: chrono::DateTime<chrono::Utc>,
     pub mention: bool,
     pub watch_parent: Option<uuid::Uuid>,

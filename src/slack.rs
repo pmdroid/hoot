@@ -522,7 +522,7 @@ pub(crate) fn visual_message(
 
 /// Map a Slack files.* or conversations.open response without its body.
 fn file_result(status: StatusCode, data: Value) -> Result<Value, FileError> {
-    if status == StatusCode::TOO_MANY_REQUESTS {
+    if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
         return Err(FileError::Retry);
     }
     if !status.is_success() {
@@ -672,6 +672,9 @@ impl Client {
             .send()
             .await
             .map_err(|_| FileError::Retry)?;
+        if sent.status() == StatusCode::TOO_MANY_REQUESTS || sent.status().is_server_error() {
+            return Err(FileError::Retry);
+        }
         if !sent.status().is_success() {
             return Err(FileError::Failed);
         }
@@ -682,9 +685,16 @@ impl Client {
                 body["thread_ts"] = json!(thread);
             }
         }
-        let done = self
-            .files_call(self.api_post("files.completeUploadExternal").json(&body))
-            .await?;
+        let complete = || request(self.api_post("files.completeUploadExternal").json(&body));
+        let (mut status, mut reply) = complete().await.map_err(|_| FileError::Failed)?;
+        if status.is_server_error() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            (status, reply) = complete().await.map_err(|_| FileError::Failed)?;
+            if !status.is_success() {
+                return Err(FileError::Failed);
+            }
+        }
+        let done = file_result(status, reply)?;
         if done["files"][0]["id"] != id.as_str() {
             return Err(FileError::Failed);
         }

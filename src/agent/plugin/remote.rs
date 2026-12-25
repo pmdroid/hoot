@@ -11,7 +11,8 @@ use rig_core::vector_store::{
 };
 
 pub(crate) const SEARCH: &str = "tool_search";
-pub(super) const ACTIVE_LIMIT: usize = 8;
+const SEARCH_LIMIT: usize = 8;
+pub(super) const ACTIVE_LIMIT: usize = SEARCH_LIMIT * 4;
 const CATALOG_LIMIT: usize = 512;
 
 #[derive(Deserialize)]
@@ -25,7 +26,7 @@ impl Query {
             return None;
         }
         let terms = rank::tokens(&self.query);
-        (!terms.is_empty() && terms.len() <= 12).then_some(terms)
+        (!terms.is_empty()).then_some(terms)
     }
 }
 
@@ -106,7 +107,7 @@ impl Offer {
         DynamicTool::new(
             ToolName::new(SEARCH).expect("stable tool name"),
             "Find tools of the apps connected to this channel. Search by app, operation or capability, in the language of the app, usually English. Use an exact operation name, such as CreateIssue, when you know it. Use a match's callable tool name when it appears on the next turn. Refine the search if none of the matches fits.",
-            json!({"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":160}},"required":["query"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"query":{"type":"string","description":"App, operation name or capability, up to 160 UTF-8 bytes.","minLength":1,"maxLength":160}},"required":["query"],"additionalProperties":false}),
             move |args| {
                 let offer = offer.clone();
                 let dispatch = dispatch.clone();
@@ -120,7 +121,7 @@ impl Offer {
     async fn search_remote(&self, dispatch: &Dispatch, args: Value) -> Result<ToolOutput, Failure> {
         let query: Query = serde_json::from_value(args).map_err(|_| Failure::Model)?;
         let terms = query.terms().ok_or(Failure::Model)?;
-        let matches = self.ranked(&terms, ACTIVE_LIMIT);
+        let matches = self.ranked(&terms, SEARCH_LIMIT);
         let routes = {
             let routes = self.remote.lock().unwrap();
             matches
@@ -144,17 +145,32 @@ impl Offer {
         remember_matches(&mut selected, &matches);
         let mut found = Vec::new();
         for (id, _) in matches {
-            let (app, name) = match (self.get(&id), routes.get(&id), native.get(&id)) {
-                (Some(tool), _, _) => (&tool.provider, &tool.name),
-                (_, Some(route), _) => (&route.plugin, &route.name),
-                (_, _, Some(tool)) => (&tool.display, &tool.name),
-                _ => continue,
+            let (app, name, description, write) =
+                match (self.get(&id), routes.get(&id), native.get(&id)) {
+                    (Some(tool), _, _) => (
+                        &tool.provider,
+                        &tool.name,
+                        &tool.description,
+                        Some(tool.writes),
+                    ),
+                    (_, Some(route), _) => (&route.plugin, &route.name, &route.description, None),
+                    (_, _, Some(tool)) => (
+                        &tool.display,
+                        &tool.name,
+                        &tool.description,
+                        Some(tool.write),
+                    ),
+                    _ => continue,
+                };
+            let access = match write {
+                Some(true) => "write",
+                Some(false) => "read",
+                None => "channel_policy",
             };
-            if selected.contains_key(&id) {
-                found.push(json!({"tool":id,"plugin":app,"name":name}));
-            }
+            found.push(json!({"tool":id,"plugin":app,"name":name,"access":access,
+                "untrusted_description":description.chars().take(240).collect::<String>()}));
         }
-        let mut reply = json!({"matches":found,"limit":ACTIVE_LIMIT});
+        let mut reply = json!({"matches":found,"limit":SEARCH_LIMIT});
         if found.is_empty() {
             let apps: std::collections::BTreeSet<_> = routes
                 .values()
@@ -231,9 +247,10 @@ fn best_matches(matches: &HashMap<String, f64>, limit: usize) -> Vec<String> {
 }
 
 fn remember_matches(selected: &mut HashMap<String, f64>, hits: &[(String, f64)]) {
-    for (id, score) in hits {
-        let best = selected.entry(id.clone()).or_insert(*score);
-        *best = best.max(*score);
+    let mut order = selected.values().copied().fold(0.0, f64::max);
+    for (id, _) in hits.iter().rev() {
+        order += 1.0;
+        selected.insert(id.clone(), order);
     }
     let keep = best_matches(selected, ACTIVE_LIMIT);
     selected.retain(|id, _| keep.contains(id));
@@ -243,11 +260,23 @@ fn remember_matches(selected: &mut HashMap<String, f64>, hits: &[(String, f64)])
 fn an_exact_match_remains_selected_after_another_search() {
     let mut selected = HashMap::new();
     remember_matches(&mut selected, &[("create_issue".into(), 200.0)]);
-    let related = (0..ACTIVE_LIMIT)
+    let related = (0..SEARCH_LIMIT)
         .map(|n| (format!("other_{n}"), 4.0))
         .collect::<Vec<_>>();
     remember_matches(&mut selected, &related);
-    assert_eq!(best_matches(&selected, 1), ["create_issue"]);
+    assert!(selected.contains_key("create_issue"));
+    assert_eq!(best_matches(&selected, 1), ["other_0"]);
+    for n in 0..ACTIVE_LIMIT {
+        remember_matches(&mut selected, &[(format!("old_{n}"), 500.0)]);
+    }
+    remember_matches(&mut selected, &related);
+    assert_eq!(
+        best_matches(&selected, SEARCH_LIMIT),
+        related
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+    );
     assert_eq!(selected.len(), ACTIVE_LIMIT);
 }
 

@@ -32,7 +32,7 @@ Follow the [installation guide](installation.md) to migrate PostgreSQL and set t
 | `chat:write` | Show progress and post replies in the original thread. |
 | `reactions:write` | Mark accepted messages with 🦉, let Hoot react with other emoji and show fallback working status. |
 | `assistant:write` | Optional App Agent scope. Add it if Slack asks for it for your installation’s native assistant status. |
-| `files:write` | Optional. Post written files, and requested mockups and diagrams as images. |
+| `files:write` | Optional. Post written files and generated images. |
 | `im:history` | Optional. Receive `message.im` events for private DM memory. |
 | `im:write` | Send **Download HTML** files in direct messages. |
 
@@ -202,32 +202,18 @@ Hoot formats short headings, bold and italic text, lists, inline code and fenced
 - With a tool-capable model, an admin can ask `@Hoot only answer when tagged` to propose mentions only, or `@Hoot keep an eye on this channel and jump in when useful`, `@Hoot respond to every message in this channel` (**All**) or `@Hoot switch back to thread follow-ups` (**Threads**, 30 minutes after each accepted question). Confirm the proposal in the same thread within ten minutes. Smart and All can increase costs. Review the mode before activation.
 - Ask `@Hoot which apps are connected?` to check status. Hoot admins can ask to test an existing connection, get setup instructions or disconnect a data source. Confirming disconnection deletes the credential and immediately pauses Hoot, including its confirmation reply. Review the dashboard and reactivate. Manage app credentials in Apps. Disconnecting leaves separately saved app configuration in place. Never paste them in Slack.
 
-## Mockups and diagrams
+## Diagrams and retired mockups
 
-For a simple explanation, try `@Hoot explain how Rulecheck works with a diagram`. Hoot can answer with a short explanation and a monospace flow like `[Rules] → [Scan repository] → [Report findings]`. This works without Chromium or file permissions.
+For a simple explanation, try `@Hoot explain how Rulecheck works with a diagram`. Hoot answers with a short explanation and a monospace flow like `[Rules] → [Scan repository] → [Report findings]`. This needs no browser and no file permissions.
 
-For rendered diagrams and screen mockups, install Chromium at `/usr/bin/chromium` on Linux and run Hoot as a non-root user. Give the service a writable temporary directory. Reinstall Slack with `files:write` and `im:write` and allow HTTPS to `files.slack.com`.
+Hoot no longer renders diagrams or screen mockups as images. The host Chromium renderer, its sandbox test and the **Allow mockups in this channel** switch are gone, so a host needs no browser. When someone asks for a mockup, Hoot describes the layout or the steps in text. If the model still writes HTML for it, Hoot posts a short note that it can describe the layout in text instead, and the markup never reaches Slack. Asking for source code, such as `show me the HTML`, is not a mockup request and is answered as usual.
 
-Hoot never starts the browser with its sandbox switched off. Each render starts a fresh browser in its own user and network namespace, so the host must allow unprivileged user namespaces. On Ubuntu 24.04 that means `kernel.apparmor_restrict_unprivileged_userns=0` or an AppArmor profile for Hoot, and Docker's default seccomp profile blocks it. The namespace has no network interface that is up, so a page cannot reach the network whatever it contains. JavaScript is off. A render gets 15 seconds, 30 seconds of processor time, 1,024 processes and about 1 GiB of memory, which Hoot checks four times a second and enforces by stopping the browser. One render runs at a time on each Hoot process, and the whole browser process group is stopped when a render ends.
+Mockups posted before the upgrade keep their buttons until they expire, 24 hours after they were made:
 
-When Hoot starts, it renders a fixed test page and checks that the browser's own sandbox filter is on the page process. The same check runs on every render before the browser gets any content. A host that fails gets the text flow instead of an image, and Hoot tests again after ten minutes. The log line `render.sandbox` reports `ready` and a fixed `reason`: `browser_missing`, `jail_unavailable`, `sandbox_missing`, `browser_failed`, `browser_timeout` or `unsupported_host`. Run `HOOT_TEST_RENDER=1 cargo test --lib artifacts::tests::screenshot` on the host to verify rendering.
+- **Download HTML** still sends the stored static HTML privately to the person who asked for it, with the same restrictive content security policy. Slack doesn't run it.
+- **Regenerate** no longer renders a new version. Hoot tells the person privately that the mockup can't be regenerated and that Download HTML still works.
 
-**The Mockups permission.** A Hoot admin opens **Channels**, picks the channel and turns **Allow mockups in this channel** on or off. Members see the state and cannot change it. Channels that existed before this permission keep mockups on, and a channel activated afterwards starts with mockups off. While it is off, a request gets the explanation with the text flow and a line saying that an admin can turn mockups on. The switch and every allowed or refused request are written to the audit log, without the page.
-
-Try `@Hoot render a PNG diagram of the release pipeline` or `@Hoot mock up the checkout page`. Hoot renders the image and posts it in the same thread with a short caption, alt text and two buttons. It needs no approval and sends no separate success message. The request must mention Hoot, or be a reply in a **Threads** follow-up, and must ask for a visual in words such as mockup, diagram, wireframe or draw. Posts Hoot only reads in **Smart** or **All** mode never produce a visual, and neither do tool results or quoted text.
-
-- **Download HTML** sends the static HTML source as a file to the requester's direct messages with Hoot. Nobody else gets a copy and there is no public link. The file has a restrictive content security policy and Slack doesn't run it.
-- **Regenerate** reruns the original request in the same thread and posts the next version. Earlier versions stay in the thread.
-
-**Changing a mockup.** Anyone in the thread can ask for a change, not only the person who asked first. Try `@Hoot make the mockup work on a phone` in the thread of the picture. Hoot opens the newest version that was posted in that thread, changes it and posts the result as the next version, with buttons that belong to the person who asked for the change. The request follows the same rules as a new visual: it mentions Hoot or is a **Threads** follow-up, it names the visual in words such as mockup or diagram, and the channel has the Mockups permission. A mockup has at most 20 versions. A version that was never posted, one from another thread, one older than 24 hours and one made before the channel's access changed cannot be opened. When two people ask at the same time, both start from the newest posted version and each result gets its own version number. The stored page goes to the model as data and never to Slack as text.
-
-Only the person who asked can use the buttons. Each click rechecks their channel membership, the channel's approved sources, the thread and the upload permission. A button stops working after 24 hours, after a newer version exists or when the channel's access changes. Hoot then explains why in a message only the person who clicked can see. Slack redeliveries of a click are ignored, and Hoot makes one new version at a time.
-
-Hoot accepts one balanced static fragment up to 20 levels deep and 16 KB before and after normalization. Use div, span, p, section, main, header, footer, nav, aside, article, h1 through h6, button, label, small, strong, em, ul, ol, li, table, thead, tbody, tr, th, td, blockquote, pre, code, br and hr. Each element may carry a class list and a quoted inline style for basic layout, colors, borders, spacing and typography such as `font:14px/1.4 sans-serif`. Use text arrows between boxes. It rejects scripts, external resources and file paths.
-
-A page mockup may add one stylesheet of up to 8 KB and name a screen: phone (390 × 844) or desktop (1440 × 900). The stylesheet takes class and element selectors, `:first-child`, `:last-child` and `:nth-child()`, the same declarations as inline styles, flexbox, grid and `@media` width and height queries. It has no ids, attribute selectors, quotes, `!important`, variables, URLs, fixed positioning or animation. Fonts are the ones installed on the host. A page is captured from the top for up to three screens. After the render Hoot tells the model the page width and height, whether the page overflows sideways and whether the picture was cut off. The model may then send one corrected page. Hoot renders at most twice per request and posts only the last picture. The model may supply the alt text as one plain sentence of up to 300 characters; otherwise Hoot builds it from the page's labels.
-
-PNG capture uses a fresh sandboxed Chromium profile with JavaScript and the network off, at 1200 × 900 for a diagram or at the chosen screen for a page. Hoot stores the request, HTML and PNG encrypted with the installation key for 24 hours. Slack only receives the PNG and an opaque button value. Generated mock HTML never appears in Slack messages or logs. If a mock request ends without a render, Hoot reports that instead of pasting the source. If rendering fails, the host fails the sandbox test, mockups are off in the channel, or `files:write` is missing, Hoot keeps the explanation and includes a text flow from the visual labels in the same reply. Uploaded images follow Slack retention.
+Only the person who asked can use the buttons. Each click rechecks their channel membership, the channel's approved sources, the thread and the upload permission, and a button stops working after 24 hours or when the channel's access changes. A mockup that was rendered but not yet posted when Hoot was upgraded is still posted once, from the stored picture. Nothing is rendered again.
 
 ## Files
 
@@ -237,30 +223,28 @@ One answer can carry five files with 200 KB together. HTML, images and office fo
 
 ## Generated images
 
-Hoot can make a picture from a text prompt, such as an illustration, an icon idea or a hero image, which the mockup renderer cannot draw. Try `@Hoot generate an image of a paper lantern on a desk`. The picture is made by an image model at OpenRouter and every picture is a paid request, so it is off until two switches are set.
+Hoot can make a picture from a text prompt, such as an illustration, an icon idea or a hero image. Try `@Hoot generate an image of a paper lantern on a desk`. The picture is made by an image model at OpenRouter and every picture is a paid request, so it is off until two switches are set.
 
 - **The image model.** A Hoot owner or admin opens **Apps → OpenRouter → Manage**, selects **Choose an image model**, picks one and selects **Save image model**. Hoot lists only models that can return one square PNG, and saving checks the model's listed price against the price cap. That check is free: Hoot makes no test picture. Picking **Off** turns image generation off for the whole workspace.
 - **The Image generation permission.** A Hoot admin opens **Channels**, picks the channel and turns on **Allow image generation in this channel**. It is off for every channel by default. Members see the state and cannot change it.
 
-The request follows the same rules as a mockup: it mentions Hoot or is a **Threads** follow-up, and the person's own message asks for a visual in words such as image, picture or draw. Scheduled replies and watches never get the tool. Hoot asks for no approval per picture. The person's request and the channel permission are the approval.
+The request must come from a person: it mentions Hoot or is a **Threads** follow-up, and the person's own message asks for a visual in words such as image, picture or draw. Scheduled replies and watches never get the tool. Hoot asks for no approval per picture. The person's request and the channel permission are the approval.
 
 Hoot sends OpenRouter the prompt and nothing else: no Slack files, no reference images, and no address, model or size chosen by the model. The prompt is up to 1,000 characters and can carry what the model read during the run, so it goes to the same company that already receives the run's text. The image endpoint has no `data_collection` setting, so the OpenRouter account's [privacy settings](https://openrouter.ai/settings/privacy) decide which providers may serve it. Hoot asks for one 1024 × 1024 PNG from the cheapest provider that lists a price, with fallback off, and never retries the request. One request runs at a time on each Hoot process, with up to 60 seconds, and a run that has less than 15 seconds left is refused instead.
 
 **Spend.** The workspace's OpenRouter key pays. Before each request Hoot reads the provider's listed price and refuses a picture that costs more than `HOOT_IMAGE_MICRO_USD` (USD 0.10 by default) or has no fixed price per picture. A channel gets `HOOT_IMAGES_PER_CHANNEL_DAY` pictures (20 by default) in any 24 hours. Requests the provider refused or failed without billing don't count, and requests that timed out do. After the request Hoot records the cost OpenRouter reported. A picture that cost more than the cap is still posted, because it is already paid for, and the log and the audit log record it. Keep the key's own credit limit as the outer cap.
 
-Hoot keeps the answer only when it is a PNG under 5 MB. It posts the picture in the same thread with a short caption, alt text and one button. **Regenerate** reruns the original request for the person who asked, as a new paid request that counts against both caps. There is no **Download HTML**, because a generated image has no page. The model learns only that a picture was made, never the bytes. One message gets one image request, and one visual, so a mockup and a generated image never come from the same message.
+Hoot keeps the answer only when it is a PNG under 5 MB. It posts the picture in the same thread with a short caption, alt text and one button. **Regenerate** reruns the original request for the person who asked, as a new paid request that counts against both caps. There is no **Download HTML**, because a generated image has no page. The model learns only that a picture was made, never the bytes. One message gets one image request.
 
-When the provider refuses a prompt, fails or sends something else than a PNG, nothing is posted and Hoot says so with a fixed reason. The provider's own words never reach Slack or the logs. The picture and its prompt are stored encrypted with the installation key for 24 hours, like mockups. The switch, every allowed or refused request and a cost above the cap are written to the audit log, without the prompt. Uploaded images follow Slack retention.
+When the provider refuses a prompt, fails or sends something else than a PNG, nothing is posted and Hoot says so with a fixed reason. The provider's own words never reach Slack or the logs. The picture and its prompt are stored encrypted with the installation key for 24 hours. The switch, every allowed or refused request and a cost above the cap are written to the audit log, without the prompt. Uploaded images follow Slack retention.
 
-## Quick checks and waiting
+## Waiting
 
-Hoot has two small building tools for runs that a person starts. Scheduled replies and watches get neither.
+Hoot has one small building tool for runs that a person starts. Scheduled replies and watches don't get it.
 
 **Waiting.** Hoot can pause inside one turn before it looks at something again, such as a deployment that is still rolling out. Try `@Hoot check whether the deploy finished, and look again in half a minute if not`. One pause lasts 1 to 60 whole seconds. A run can pause five times, for at most half of its time limit in total, and four runs can pause at once on one Hoot process. A pause that would run into the time kept for the final answer is refused at once and Hoot answers with what it has. While it pauses, the status line reads "is waiting before checking again…". Channel access is checked again before every pause, and losing access ends the run. For anything later than the current turn, Hoot uses a scheduled reply.
 
-**Quick checks.** A quick check runs one small JavaScript function body that the model wrote, for a calculation or a check on data already in the run. It is off for every channel until a Hoot admin opens **Channels**, picks the channel and turns on **Allow quick checks in this channel**. Members see the state and cannot change it. The switch and every allowed or refused check are written to the audit log, without the script or its result.
-
-The script runs in the same isolated worker process as plugin code: a fresh process for each check, no network, files, timers, tools or secrets, 1 second of run time, 32 MiB of memory and one check at a time per Hoot process. Limits are 8 KB of script, 64 KB of input, 16 KB of result and three checks per run. Only JavaScript runs. The result goes back to the model as untrusted data. It is never an instruction, an approval or proof that something outside the script happened. On a host where the isolation is unavailable, such as macOS, the switch shows **Unavailable** and the tool is never offered.
+**No code runs.** Hoot does not run scripts or code. Quick checks, which ran a small JavaScript function body for a calculation, have been retired, and the **Allow quick checks in this channel** switch is gone. When a question needs a calculation, Hoot works it out in its answer and says that nothing was executed. A saved Quick checks setting is kept in the database but no longer offers or runs anything, and older audit entries with the operation `QuickCheck` stay readable.
 
 ## Reply to a linked question
 
@@ -271,16 +255,6 @@ Review the destination and exact plain text in the private preview. Only the req
 Both channels must be active public channels in this workspace. The requester and Hoot must belong to both. The threads must be different and unmuted. Hoot verifies the canonical Slack link and requires a common approved resource and operation. With equivalent grants it can use the latest eligible confirmed answer from the source thread. With different grants it rebuilds the answer from the destination question and discussion alone. A link never supplies its owner's permissions.
 
 Hoot posts once under the destination root and sends the requester a private receipt in the original thread. Continuing makes the approved summary available to subsequent questions there under that channel’s permissions. Mention Hoot in the destination to follow up. Neither mode subscribes the threads to each other or transfers private notes, proposals or approvals.
-
-## Keep a project in one thread
-
-Mention Hoot and say “Let’s keep this thread as our checkout migration project.” Use a model with tools. Check the goal, channel audience, reply behavior and storage limit in the preview. Only the requester can approve it, in the same thread, within ten minutes. Quoted messages cannot start a project.
-
-Eligible channel members can ask “What did we decide?”, “Summarize the project”, “Add a task to run the canary”, “Correct decision 1 to use the new queue” or “Mark task 1 complete”. Check the preview before approving each edit. If another member changed the project first, inspect it again and retry. Automatic thread summaries continue independently. Ask separately to create Linear issues from tasks. The connected app needs the appropriate channel grants and its own approval.
-
-Active projects accept eligible replies after 30 minutes. Mention Hoot if Slack does not deliver untagged replies through `message.channels`. Smart still chooses when to answer. Other threads keep the channel setting, which defaults to Mentions. “Pause the project” returns to channel rules. Mention Hoot to resume the project. “Quiet” mutes unmentioned replies separately, until you mention Hoot and say “resume”.
-
-“End the project” stops project participation and keeps the record until expiry. “Forget the project” deletes Hoot’s project and thread history, including pending work. Slack keeps its messages. The Projects dashboard also offers End and Forget. Channel memory remains separate.
 
 ## Channel write approvals
 

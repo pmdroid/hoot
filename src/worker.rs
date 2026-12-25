@@ -411,7 +411,7 @@ async fn investigate_with_context(
     if !app.config.limits.accepts(&job.text) {
         return Ok(explain(job, Gap::Size, None));
     }
-    if !job.scheduled && initial.missing && !queue::history::project::direct(&job.text) {
+    if !job.scheduled && initial.missing {
         return Ok(Read::notice(
             "I can't see the original post. Can you paste the alert or tell me when it happened?"
                 .into(),
@@ -483,27 +483,6 @@ async fn investigate_with_context(
     match result {
         Ok(answer) => {
             let notes = answer.notes;
-            if !notes.files.is_empty() {
-                crate::files::save(app, job, &notes.files).await?;
-            }
-            if notes.render_failed {
-                // A channel without the Mockups permission is not a failure
-                // of the renderer, and the log says which of the two it was.
-                let (gap, reason) = if notes.mockups_off {
-                    (Gap::Mockups, crate::visuals::MOCKUPS_OFF)
-                } else {
-                    (Gap::Renderer, crate::visuals::RENDER_FAILED)
-                };
-                return Ok(explain(
-                    job,
-                    gap,
-                    Some(crate::visuals::fallback(
-                        notes.page.as_ref().map_or("", |s| s.page.html.as_str()),
-                        &answer.text,
-                        reason,
-                    )),
-                ));
-            }
             if let Some(question) = notes.clarification {
                 let _ = crate::plan::waiting(app, job).await;
                 return Ok(explain(job, Gap::Context, Some(question)));
@@ -518,16 +497,10 @@ async fn investigate_with_context(
                     .await
                     .map(Read::notice);
             }
-            // A page mock is not delivered unless the host actually rendered it.
-            // This also covers exhausted or tool-disabled model recovery.
-            if mock_requested {
-                return Ok(Read::incomplete(crate::visuals::MOCK_NOT_RENDERED.into()));
-            }
-            // Generated markup never reaches Slack, even if the model pasted it.
-            if (notes.page.is_some() || crate::visuals::requested(&job.text))
-                && crate::artifacts::has_markup(&answer.text)
-            {
-                return Ok(Read::notice(crate::visuals::NO_MARKUP.into()));
+            // Hoot no longer renders mockups. Markup the model pasted for a
+            // requested mockup never reaches Slack; the person is offered text.
+            if mock_requested && crate::artifacts::has_markup(&answer.text) {
+                return Ok(Read::notice(crate::visuals::MOCKUPS_RETIRED.into()));
             }
             let Ok(mut text) = response(
                 &app.tools.registry,
@@ -537,15 +510,8 @@ async fn investigate_with_context(
             ) else {
                 return Ok(explain(job, Gap::Incomplete, None));
             };
-            let claimed = crate::notes::claim(&text)
-                || (notes.memory_failed && !notes.memory_saved && {
-                    let lower = text.to_ascii_lowercase();
-                    ["saved", "stored", "remembered"]
-                        .iter()
-                        .any(|word| lower.contains(word))
-                });
-            if claimed && !notes.memory_saved {
-                text = "I didn’t save anything. This applies only to this thread.".into();
+            if !notes.memory_saved && (notes.memory_failed || crate::notes::claim(&text)) {
+                text.push_str("\n\nHoot didn’t change channel memory in this turn.");
             }
             // Everyone in the thread sees a change to the shared document.
             if notes.memory_saved {
@@ -571,6 +537,7 @@ async fn investigate_with_context(
                         "investigation result"
                     );
                     Read::Answer {
+                        files: notes.files,
                         text,
                         eligible: !notes.setup,
                         incomplete: false,
@@ -578,17 +545,13 @@ async fn investigate_with_context(
                 }
                 Some(gap) => explain(job, gap, Some(text)),
                 None => Read::Answer {
+                    files: notes.files,
                     text,
                     eligible: !notes.setup,
                     incomplete: false,
                 },
             })
         }
-        Err(Failure::Stopped(Gap::Size)) if mock_requested => Ok(explain(
-            job,
-            Gap::Size,
-            Some(crate::visuals::MOCK_NOT_RENDERED.into()),
-        )),
         // The model provider failed before any tool ran. The queue may run
         // the attempt again; the same notice follows if it does not.
         Err(Failure::Stopped(Gap::ProviderTimeout)) if recovery::repeatable(job) => {
@@ -623,11 +586,6 @@ async fn investigate_with_context(
         ),
         Err(Failure::Read(_)) => failed("provider_failed", NO_DATA.into()),
         Err(Failure::Temporary(_)) => Ok(explain(job, Gap::Upstream, None)),
-        Err(Failure::Model) if mock_requested => Ok(explain(
-            job,
-            Gap::Unknown,
-            Some(crate::visuals::MOCK_NOT_RENDERED.into()),
-        )),
         Err(Failure::Model) => Ok(explain(job, Gap::Unknown, None)),
         Err(Failure::Unavailable) => failed("provider_failed", NO_DATA.into()),
         Err(Failure::Revoked) => anyhow::bail!("job authorization lost"),
@@ -679,6 +637,7 @@ fn native_sources_footer_is_host_owned() {
 pub(crate) enum Read {
     Edit(crate::actions::Outcome),
     Answer {
+        files: Vec<crate::files::Written>,
         text: String,
         eligible: bool,
         incomplete: bool,
@@ -689,6 +648,7 @@ pub(crate) enum Read {
 impl Read {
     fn notice(text: String) -> Self {
         Self::Answer {
+            files: Vec::new(),
             text,
             eligible: false,
             incomplete: false,
@@ -697,6 +657,7 @@ impl Read {
 
     fn incomplete(text: String) -> Self {
         Self::Answer {
+            files: Vec::new(),
             text,
             eligible: false,
             incomplete: true,
@@ -1227,6 +1188,7 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                     result
                 }
                 Ok(Read::Answer {
+                    files,
                     text: answer,
                     eligible,
                     incomplete,
@@ -1251,7 +1213,12 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                     } else {
                         let _ = crate::plan::done(app, job).await;
                     }
-                    queue::complete_turn(app, job, &answer, eligible).await?;
+                    let attachments = if eligible && !incomplete {
+                        files.as_slice()
+                    } else {
+                        &[]
+                    };
+                    queue::complete_with_files(app, job, &answer, eligible, attachments).await?;
                     tracing::info!(
                         event = "run.read",
                         outcome = "answered",
@@ -1290,9 +1257,11 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 finish("cancelled", "delivery_denied", started);
                 return Ok(());
             }
-            crate::files::deliver(app, job).await?;
             if let Some(visual) = crate::visuals::stored(app, job).await? {
                 return crate::visuals::deliver(app, job, visual, started).await;
+            }
+            if job.proposal.is_none() && job.edit_of.is_none() {
+                crate::files::deliver(app, job).await?;
             }
             let delivery = queue::dispatch_reply(app, job, answer).await?;
             settle(app, job, delivery, started).await
@@ -1486,6 +1455,7 @@ mod tests {
             text: reply,
             eligible: false,
             incomplete: true,
+            ..
         } = (async { explain(&job, Gap::Incomplete, None) })
             .instrument(telemetry::run_span(&job))
             .await

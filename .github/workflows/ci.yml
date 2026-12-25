@@ -208,18 +208,14 @@ jobs:
         run: |
           npm ci --prefix packages/sdk --ignore-scripts
           npm ci --prefix ui --ignore-scripts
-      - name: Allow sandboxed renders and find the browser
+      - name: Allow unprivileged user namespaces for plugin workers
         run: |
-          # Each render runs the browser in its own user and network namespace.
+          # Each plugin worker asks for its own user and network namespace.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          test -x /usr/bin/chromium || sudo ln -s "$(command -v chromium-browser || command -v google-chrome)" /usr/bin/chromium
-          /usr/bin/chromium --version
       - name: Run the Bun tests and every Rust test outside the PostgreSQL suite (make test)
         # All test targets, including the bundle digest test and
         # tests/mcp_skill_review.rs. The database job runs the ignored tests.
         run: make test
-      - name: Render mockups with the real browser
-        run: HOOT_TEST_RENDER=1 cargo test --locked --all-features --lib -- --exact artifacts::tests::screenshot --nocapture
       - name: Verify the documented PostgreSQL runtime role grants
         # With pipefail, a failed assertion in the Python driver fails the
         # step. The default shell would only report psql's exit status.
@@ -295,9 +291,8 @@ jobs:
         run: |
           npm ci --prefix packages/sdk --ignore-scripts
           npm ci --prefix ui --ignore-scripts
-      - name: Allow sandboxed renders
-        # Seven ignored renderer tests run a stand-in browser in its own user
-        # and network namespace.
+      - name: Allow unprivileged user namespaces for plugin workers
+        # Each plugin worker asks for its own user and network namespace.
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run offline ignored Rust tests against PostgreSQL (make test-db)
         run: make test-db

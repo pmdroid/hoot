@@ -106,15 +106,15 @@ Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare trace
 | Installed plugins and hosted MCP | The tools each installed plugin declares, and the tools an admin reviewed for each [hosted MCP connection](docs/installation.md#connect-a-hosted-mcp-server) enabled in the channel |
 | Slack | `slack_read_channel`, `slack_read_thread`, `slack_search_messages`, `slack_set_response_mode` |
 | Memory | `memory_read`. When a person asks, `memory_write`, `memory_append` and `memory_edit` save a change at once |
-| Threads | `update_plan`, `thread_project`, `schedule_thread` |
+| Threads | `update_plan`, `schedule_thread` |
 | Tool discovery | `tool_search` for connected app tools |
 | Skills | `load_skill` for plugin guides, `load_imported_skill` for imported MCP skills |
 | Files and reactions | `file_write` posts text files such as CSV or Markdown with the answer, `slack_react` adds an emoji to a message in the thread |
-| Visuals | `artifact_create_html`, `artifact_render_png`, `artifact_revise`, and `image_generate` where a Hoot admin picked an image model and turned image generation on for the channel |
-| Building | `wait`, and `check_run` where a Hoot admin turned quick checks on for the channel |
+| Visuals | `image_generate` where a Hoot admin picked an image model and turned image generation on for the channel |
+| Building | `wait` |
 | Feedback | `ask_council` asks the [council](docs/openrouter.md#council) for feedback on a draft plan or research |
 
-Requested mockups and diagrams are posted as images in the thread without a preview, with **Download HTML** and **Regenerate** buttons for the requester. Hoot previews one action per investigation in a private Slack message visible only to the requester. The requester uses the action or **Cancel** button in the Slack preview within ten minutes. Hoot consumes each proposal once and rechecks access before applying it. If a write times out, verify the result before making a new request. Proposals and follow-up state share the PostgreSQL queue's 24-hour retention. See [Slack setup](docs/slack.md) for response modes, channel search, connection management, mockups, diagrams and generated images.
+Hoot no longer renders mockups or diagrams as images; it describes them in text, and mockups posted before keep **Download HTML** until they expire. Hoot previews one action per investigation in a private Slack message visible only to the requester. The requester uses the action or **Cancel** button in the Slack preview within ten minutes. Hoot consumes each proposal once and rechecks access before applying it. If a write times out, verify the result before making a new request. Proposals and follow-up state share the PostgreSQL queue's 24-hour retention. See [Slack setup](docs/slack.md) for response modes, channel search, connection management, diagrams and generated images.
 
 Hoot owns permissions, sessions and delivery. The worker loads confirmed turns from PostgreSQL for the current Slack thread and rechecks the caller, audience and job scope before each model request, provider read and Slack reply. Hoot supplies the approved scope and service credentials. Revoking access stops the run and suppresses delivery. Each thread continues as one Rig conversation. What Hoot read from connected apps is stored encrypted with the answer and expires with it. Other tool results are discarded when the question ends.
 

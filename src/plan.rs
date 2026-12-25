@@ -74,12 +74,25 @@ fn safe_text(value: &str, max: usize) -> bool {
         && !lower.contains("http://")
         && !lower.contains("https://")
         && !lower.contains("www.")
-        && !lower.contains("bearer")
-        && !lower.contains("secret")
-        && !lower.contains("password")
-        && !lower.contains("api_key")
-        && !lower.contains("token")
-        && !lower.contains("credential")
+        && crate::notes::validate(value).is_ok()
+        && !lower.contains("sk-or-")
+        && ![
+            "api_key",
+            "credential",
+            "credentials",
+            "api key",
+            "access key",
+            "token",
+            "secret",
+            "password",
+        ]
+        .iter()
+        .any(|label| {
+            lower
+                .split(label)
+                .skip(1)
+                .any(|tail| tail.trim_start().starts_with([':', '=']))
+        })
         && !lower.contains("xox")
         && !lower.contains("ghp_")
         && !value
@@ -399,8 +412,8 @@ pub(crate) async fn record_host(app: &App, job: &Job, snapshot: &PlanSnapshot) -
 }
 
 async fn record_with(app: &App, job: &Job, snapshot: &PlanSnapshot, host: bool) -> PlanAck {
-    if snapshot.validate().is_err() {
-        return PlanAck::Rejected("invalid_plan");
+    if let Err(reason) = snapshot.validate() {
+        return PlanAck::Rejected(reason);
     }
     let Some((origin, grants, expires_at)) = authorized_job(app, job).await else {
         return PlanAck::Rejected("stale");

@@ -26,7 +26,6 @@ pub(super) struct Grant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LengthRetry {
     Planning(u64),
-    Artifact(u64),
     Answer(u64),
 }
 
@@ -34,24 +33,18 @@ impl LengthRetry {
     fn phase(self) -> &'static str {
         match self {
             Self::Planning(_) => "planning_retry",
-            Self::Artifact(_) => "artifact_retry",
             Self::Answer(_) => "answer_retry",
         }
     }
 
     fn previous(self) -> u64 {
         match self {
-            Self::Planning(cap) | Self::Artifact(cap) | Self::Answer(cap) => cap,
+            Self::Planning(cap) | Self::Answer(cap) => cap,
         }
     }
 }
 
-fn output_guidance(
-    limits: Limits,
-    cap: u64,
-    retry: Option<LengthRetry>,
-    artifact_pending: bool,
-) -> String {
+fn output_guidance(limits: Limits, cap: u64, retry: Option<LengthRetry>) -> String {
     let planning = PLAN_OUTPUT.min(limits.model_output);
     let answer = ANSWER_OUTPUT.min(limits.model_output);
     // A rough English estimate, not a promise for code or other languages.
@@ -66,12 +59,6 @@ fn output_guidance(
         notice.push_str(
             " The previous answer was cut off and discarded. Write a new, complete answer within this cap. Use the supplied conversation and tool results; do not call tools or repeat actions.",
         );
-    }
-    if artifact_pending {
-        notice.push_str(" Put compact HTML and CSS only in the artifact tool arguments, then render it. Never paste markup in the Slack answer.");
-        if matches!(retry, Some(LengthRetry::Artifact(_))) {
-            notice.push_str(" The previous generation was cut off and discarded. Use the selected artifact tool now, without writing prose or repeating a completed tool call.");
-        }
     }
     notice
 }
@@ -199,58 +186,6 @@ impl Limits {
 const FINAL_TIME: [Duration; 2] = [Duration::from_secs(13), Duration::from_secs(60)];
 /// The conversation that the held-back money always pays for.
 const HELD_BYTES: usize = 32 * 1024;
-const ARTIFACT_CREATE: &str = "artifact_create_html";
-const ARTIFACT_RENDER: &str = "artifact_render_png";
-const ARTIFACT_REVISE: &str = "artifact_revise";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ArtifactStep {
-    Create,
-    Revise,
-    ReviseOrCreate,
-    Render,
-}
-
-impl ArtifactStep {
-    fn selected(self) -> Option<&'static str> {
-        match self {
-            Self::Create => Some(ARTIFACT_CREATE),
-            Self::Revise => Some(ARTIFACT_REVISE),
-            Self::Render => Some(ARTIFACT_RENDER),
-            Self::ReviseOrCreate => None,
-        }
-    }
-
-    fn accepts(self, name: &str) -> bool {
-        self.selected().map_or_else(
-            || matches!(name, ARTIFACT_REVISE | ARTIFACT_CREATE),
-            |selected| name == selected,
-        )
-    }
-}
-
-/// The messages after the question being answered. Anything before it is an
-/// earlier turn of the thread, with calls this run never made.
-pub(super) fn current_turn(messages: &Value) -> &[Value] {
-    let messages = messages.as_array().map(Vec::as_slice).unwrap_or_default();
-    let asked = messages.iter().rposition(|m| m["role"] == "user");
-    &messages[asked.map_or(0, |at| at + 1)..]
-}
-
-/// Whether any earlier round of this request called an artifact tool. Read
-/// from the host-built conversation, never from model text.
-fn artifact_called(body: &Value) -> bool {
-    current_turn(&body["messages"])
-        .iter()
-        .filter(|message| message["role"] == "assistant")
-        .flat_map(|message| message["tool_calls"].as_array().into_iter().flatten())
-        .any(|call| {
-            call["function"]["name"].as_str().is_some_and(|name| {
-                matches!(name, ARTIFACT_CREATE | ARTIFACT_RENDER | ARTIFACT_REVISE)
-            })
-        })
-}
-
 /// The most a small helper request may cost, such as a Smart decision.
 pub(super) const PER_REQUEST: u64 = 720_000;
 
@@ -294,10 +229,6 @@ pub(crate) struct Budget {
     pub(crate) recall: Option<Arc<(crate::App, crate::Job)>>,
     /// The run's mark for content the requester did not type.
     pub(crate) behavior_guidance: Option<String>,
-    pub(crate) artifact_requested: bool,
-    /// The run's host notes. A stored visual opened by `artifact_revise`
-    /// makes this a visual run even when the request named no visual.
-    pub(crate) visual: Option<Arc<Mutex<agent::Notes>>>,
     /// The request carries evidence from a tool the host already ran.
     pub(crate) supplied: bool,
 }
@@ -309,8 +240,6 @@ impl Budget {
             state: Mutex::default(),
             recall: None,
             behavior_guidance: None,
-            artifact_requested: false,
-            visual: None,
             supplied: false,
             native_offer: None,
             closing_time: (deadline.saturating_duration_since(Instant::now()) / 10)
@@ -374,69 +303,6 @@ impl Budget {
         }
     }
 
-    /// A visual run: the person asked Hoot for a visual, or this run opened a
-    /// stored one to change it. `artifact_revise` is offered on every tool
-    /// run, so being offered alone never counts.
-    fn visual_run(&self) -> bool {
-        self.artifact_requested
-            || self
-                .visual
-                .as_ref()
-                .is_some_and(|notes| notes.lock().unwrap().revises.is_some())
-    }
-
-    fn artifact_next(&self, body: &Value) -> Option<ArtifactStep> {
-        if !self.tools || !(self.visual_run() || artifact_called(body)) {
-            return None;
-        }
-        let offered = |name: &str| {
-            body["tools"]
-                .as_array()
-                .is_some_and(|tools| tools.iter().any(|def| def["function"]["name"] == name))
-        };
-        if !offered(ARTIFACT_CREATE) || !offered(ARTIFACT_RENDER) {
-            return None;
-        }
-        let mut next = if offered(ARTIFACT_REVISE) {
-            ArtifactStep::ReviseOrCreate
-        } else {
-            ArtifactStep::Create
-        };
-        let turn = current_turn(&body["messages"]);
-        for message in turn {
-            if message["role"] != "assistant" {
-                continue;
-            }
-            for call in message["tool_calls"].as_array().into_iter().flatten() {
-                if repair::skipped(turn, &call["id"]) {
-                    continue;
-                }
-                match call["function"]["name"].as_str() {
-                    Some(ARTIFACT_REVISE) => next = ArtifactStep::Create,
-                    Some(ARTIFACT_CREATE) => next = ArtifactStep::Render,
-                    // A generated image is this message's one visual.
-                    Some(ARTIFACT_RENDER | crate::images::TOOL) => return None,
-                    _ => {}
-                }
-            }
-        }
-        // Respect a previously forced tool choice; this is not a way for a
-        // visual request to override a separate, scoped host decision.
-        let choice = &body["tool_choice"];
-        if choice.is_null() || choice == "auto" || choice == "required" {
-            return Some(next);
-        }
-        match choice["function"]["name"]
-            .as_str()
-            .filter(|name| next.accepts(name))?
-        {
-            ARTIFACT_CREATE => Some(ArtifactStep::Create),
-            ARTIFACT_REVISE => Some(ArtifactStep::Revise),
-            ARTIFACT_RENDER => Some(ArtifactStep::Render),
-            _ => None,
-        }
-    }
-
     /// The host's answer to a call of a refused batch, which must not run.
     pub(crate) fn refusal(&self, id: &str) -> Option<String> {
         self.state.lock().unwrap().ledger.refusal(id)
@@ -448,11 +314,18 @@ impl Budget {
             // Plain-text notices (including drafts) are not observations.
             return;
         };
+        if name == "wait"
+            && data["waited_seconds"]
+                .as_u64()
+                .is_some_and(|seconds| seconds > 0)
+        {
+            state.ledger.after_wait();
+        }
         if data["operation_failed"] == true {
             state.failed_reads.push(name.to_owned());
             return;
         }
-        if name.starts_with("artifact_") || data.get("clarification").is_some() {
+        if data.get("clarification").is_some() {
             return;
         }
         state.empty |= crate::diag::Shape::of(&data).outcome() == "empty";
@@ -583,7 +456,6 @@ impl Budget {
         let held = if reserve > 0 { self.limits.held() } else { 0 };
         let available = micros.saturating_sub(held);
         let answer = final_round || !self.tools || answer_retry;
-        let artifact_pending = !answer && self.artifact_next(body).is_some();
         let target = match (answer, time >= FINAL_TIME[0]) {
             (true, true) => ("answer", ANSWER_OUTPUT),
             (true, false) => ("time", MAX_OUTPUT),
@@ -604,7 +476,7 @@ impl Budget {
         };
         let closing = state.closing.clone().filter(|_| final_round);
         let guidance = |output| {
-            let ceilings = output_guidance(self.limits, output, length_retry, artifact_pending);
+            let ceilings = output_guidance(self.limits, output, length_retry);
             match &closing {
                 Some(note) => format!("{note}\n{ceilings}"),
                 None => ceilings,
@@ -634,7 +506,7 @@ impl Budget {
         }
         if reserve > 0 && !answer_retry {
             let report = format!(
-                "Remaining budget: ${:.2}, {} s, {calls} tool calls. Never repeat identical calls.",
+                "Remaining budget: ${:.2}, {} s, {calls} tool calls. Repeat a status read only after a successful wait.",
                 available as f64 / 1_000_000.0,
                 time.saturating_sub(self.closing_time).as_secs(),
             );
@@ -652,8 +524,7 @@ impl Budget {
             return Err("cost_limit");
         }
         let (output, binding) = self.limits.output(estimated, available, target)?;
-        if matches!(length_retry, Some(LengthRetry::Planning(previous) | LengthRetry::Artifact(previous)) if output <= previous)
-        {
+        if matches!(length_retry, Some(LengthRetry::Planning(previous)) if output <= previous) {
             return Err("no_larger_output_cap");
         }
         body["max_tokens"] = json!(output);
@@ -856,28 +727,16 @@ impl Budget {
         let mut attempt = 1;
         let mut retrying_timeout = false;
         let mut length_retry: Option<LengthRetry> = None;
-        let mut artifact_next = (!final_round).then(|| self.artifact_next(&body)).flatten();
         loop {
             let mut request = body.clone();
             let answer_retry = matches!(length_retry, Some(LengthRetry::Answer(_)));
             if answer_retry || final_round {
                 forbid_tools(&mut request, self.limits.tool_choice);
             }
-            if matches!(length_retry, Some(LengthRetry::Artifact(_))) {
-                let Some(step) = artifact_next else {
-                    return Err(Failure::Model);
-                };
-                request["tool_choice"] = step.selected().map_or_else(
-                    || json!("required"),
-                    |name| json!({"type":"function","function":{"name":name}}),
-                );
-            }
             let phase = length_retry
                 .map(LengthRetry::phase)
                 .unwrap_or(if final_round {
                     "synthesis"
-                } else if artifact_next.is_some() {
-                    "artifact_planning"
                 } else if self.tools {
                     "planning"
                 } else {
@@ -896,7 +755,6 @@ impl Budget {
                 self.close(reason);
                 final_round = true;
                 offered.clear();
-                artifact_next = None;
                 attempt = 1;
                 turn = stats.round(&offered);
                 continue;
@@ -993,19 +851,6 @@ impl Budget {
                     state.spent_micros = state
                         .spent_micros
                         .saturating_sub(grant.micros.saturating_sub(cost));
-                    if matches!(length_retry, Some(LengthRetry::Artifact(_))) {
-                        let calls = &data["choices"][0]["message"]["tool_calls"];
-                        let required =
-                            artifact_next.ok_or_else(|| refuse("artifact_retry_tool_required"))?;
-                        if !calls.as_array().is_some_and(|calls| {
-                            calls.len() == 1
-                                && calls[0]["function"]["name"]
-                                    .as_str()
-                                    .is_some_and(|name| required.accepts(name))
-                        }) {
-                            return Err(refuse("artifact_retry_tool_required"));
-                        }
-                    }
                     let Some(batch) = data["choices"][0]["message"]["tool_calls"]
                         .as_array_mut()
                         .filter(|b| !b.is_empty())
@@ -1032,9 +877,37 @@ impl Budget {
                             call["function"]["name"] = json!(alias);
                         }
                     }
-                    let decision = state.ledger.prepare(batch, &offered, check, self.limits)?;
+                    let includes_native = self.native_offer.as_ref().is_some_and(|offer| {
+                        batch.iter().any(|call| {
+                            call["function"]["name"]
+                                .as_str()
+                                .is_some_and(|name| offer.native_tool(name))
+                        })
+                    });
+                    let validate = |name: &str, raw: &str| {
+                        if includes_native && agent::memory_write_tool(name) {
+                            Some(agent::Effect::BlockedBySource)
+                        } else {
+                            check(name, raw)
+                        }
+                    };
+                    let decision = state
+                        .ledger
+                        .prepare(batch, &offered, &validate, self.limits)?;
                     state.batches += 1;
-                    if matches!(decision, repair::Decision::Refuse(_)) {
+                    if let repair::Decision::Refuse(rejection) = &decision {
+                        for call in batch.iter() {
+                            if let Some(name) = call["function"]["name"].as_str() {
+                                let reason = match rejection {
+                                    Some(r) if r.tool.as_deref() == Some(name) => {
+                                        r.cause.unwrap_or(r.reason)
+                                    }
+                                    Some(_) => "batch_skipped",
+                                    None => "already_read",
+                                };
+                                stats.record_tool(name, "skipped", Some(reason));
+                            }
+                        }
                         // Assistant prose, reasoning and provider metadata can
                         // repeat the refused arguments. Rig gets the calls only.
                         let calls = data["choices"][0]["message"]["tool_calls"].take();
@@ -1067,7 +940,9 @@ impl Budget {
                             Some(&data),
                             tool,
                         );
-                        stats.invalid();
+                        if r.reason != "policy_denied" {
+                            stats.invalid();
+                        }
                         return Ok(data);
                     }
                     Err(r) => {
@@ -1084,6 +959,11 @@ impl Budget {
                             (tool.copied(), r.cause),
                         );
                         if r.cause.is_some() || r.reason == "unknown_tool" {
+                            stats.record_tool(
+                                tool.copied().unwrap_or("unknown"),
+                                "rejected",
+                                Some(r.cause.unwrap_or(r.reason)),
+                            );
                             stats.invalid();
                         }
                         if let Some((limit, used, max)) = r.limit {
@@ -1100,15 +980,9 @@ impl Budget {
                         }
                         if r.reason == "truncated_reply" {
                             let calls = &data["choices"][0]["message"]["tool_calls"];
-                            let artifact_retry = artifact_next.is_some();
-                            // Once an artifact tool ran, a retry keeps the tools:
-                            // a tool-free regeneration cannot finish the visual.
-                            let text_answer = !artifact_retry
-                                && !artifact_called(&body)
-                                && (calls.is_null() || calls.as_array().is_some_and(Vec::is_empty));
-                            let kind = if artifact_retry {
-                                LengthRetry::Artifact(grant.output)
-                            } else if text_answer {
+                            let text_answer =
+                                calls.is_null() || calls.as_array().is_some_and(Vec::is_empty);
+                            let kind = if text_answer {
                                 LengthRetry::Answer(grant.output)
                             } else {
                                 LengthRetry::Planning(grant.output)
@@ -1153,11 +1027,7 @@ impl Budget {
                         let terminal = if answer_retry && r.reason == "tools_not_offered" {
                             // A regeneration without tools still asked for one:
                             // the work was too large to finish, not a wrong app.
-                            let stop = if self.visual_run() || artifact_called(&body) {
-                                "visual_unfinished"
-                            } else {
-                                "answer_unfinished"
-                            };
+                            let stop = "answer_unfinished";
                             if !final_round {
                                 self.stop(stop);
                             }
@@ -1216,11 +1086,7 @@ impl Budget {
                 }
                 _ => return Err(err),
             };
-            if final_round
-                || answer_retry
-                || matches!(length_retry, Some(LengthRetry::Artifact(_)))
-                || grant.left <= usize::from(self.tools)
-            {
+            if final_round || answer_retry || grant.left <= usize::from(self.tools) {
                 if !final_round && self.tools && !retrying_timeout {
                     self.stop("request_limit");
                 }
@@ -1844,19 +1710,19 @@ async fn resumed_runs_cannot_replay_writes_and_revoked_evidence_is_never_summari
     let write = |id: &str| {
         vec![json!({"id":id,"type":"function","function":{"name":"write","arguments":"{}"}})]
     };
-    let stage = |_: &str, _: &str| Some(agent::Effect::Stage);
+    let image = |_: &str, _: &str| Some(agent::Effect::Image);
     let prepare = |budget: &Budget, id| {
         budget
             .state
             .lock()
             .unwrap()
             .ledger
-            .prepare(&mut write(id), &["write"], &stage, quick)
+            .prepare(&mut write(id), &["write"], &image, quick)
             .map(|_| ())
             .map_err(|r| r.reason)
     };
-    // A mockup may be staged twice in one run: the first version and one
-    // correction. A resumed run inherits the count and gets no third.
+    // A picture may be asked for twice in one run: the host answers the
+    // second with data. A resumed run inherits the count and gets no third.
     assert_eq!(prepare(&first, "w1"), Ok(()));
     assert_eq!(prepare(&first, "w2"), Ok(()));
     let mut resumed = Budget::new(quick, Instant::now() + quick.duration, true, Arc::default());
@@ -2081,76 +1947,6 @@ async fn exact_catalog_price_allows_large_context_with_bounded_router_and_missin
 }
 
 #[tokio::test]
-async fn visual_artifact_length_retry_keeps_tools_and_accepts_valid_html_dispatch() {
-    let limits = crate::limits::Policy::default().run();
-    let mut budget = Budget::new(
-        limits,
-        Instant::now() + limits.duration,
-        true,
-        Arc::default(),
-    );
-    budget.artifact_requested = crate::visuals::requested("Build a mockup of the dashboard");
-    let body = json!({
-        "model":"provider/test",
-        "messages":[{"role":"system","content":"test"},{"role":"user","content":"Build a mockup of the dashboard"}],
-        "tools":[{"type":"function","function":{"name":ARTIFACT_CREATE}},
-                 {"type":"function","function":{"name":ARTIFACT_RENDER}}]
-    });
-    let replies = [
-        json!({"usage":{"prompt_tokens":50,"completion_tokens":4000,"cost":0.01},
-               "choices":[{"finish_reason":"length","message":{"role":"assistant","content":"UNFINISHED_MOCK_HTML"}}]}),
-        json!({"usage":{"prompt_tokens":60,"completion_tokens":4200,"cost":0.01},
-        "choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
-            {"id":"create-1","type":"function","function":{"name":ARTIFACT_CREATE,
-             "arguments":r#"{"html":"<div><h1>Build overview</h1></div>"}"#}}
-        ]}}]}),
-    ];
-    let sent = Mutex::new(Vec::new());
-    let checked = Mutex::new(0);
-    let send = |value| {
-        let mut requests = sent.lock().unwrap();
-        let reply = replies[requests.len()].clone();
-        requests.push(value);
-        std::future::ready(Ok(reply))
-    };
-    let reply = budget
-        .exchange(
-            body,
-            "provider/test".into(),
-            &send,
-            &|name, raw| {
-                *checked.lock().unwrap() += 1;
-                (name == ARTIFACT_CREATE && agent::valid_arguments(name, raw))
-                    .then_some(agent::Effect::Stage)
-            },
-            false,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        reply["choices"][0]["message"]["tool_calls"][0]["id"],
-        "create-1"
-    );
-    assert_eq!(*checked.lock().unwrap(), 1);
-    let requests = sent.into_inner().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0]["max_tokens"], PLAN_OUTPUT);
-    assert_eq!(requests[1]["max_tokens"], ANSWER_OUTPUT);
-    assert_eq!(requests[0]["tools"], requests[1]["tools"]);
-    assert_eq!(
-        requests[1]["tool_choice"]["function"]["name"],
-        ARTIFACT_CREATE
-    );
-    assert!(!requests[1].to_string().contains("UNFINISHED_MOCK_HTML"));
-    assert!(
-        requests[1]["messages"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("previous generation was cut off and discarded")
-    );
-}
-
-#[tokio::test]
 async fn long_answer_retry_timeout_is_scoped_and_clamps_to_run_deadline() {
     let mut limits = crate::limits::Policy::default().run();
     limits.chat_timeout = Duration::from_secs(45);
@@ -2164,7 +1960,7 @@ async fn long_answer_retry_timeout_is_scoped_and_clamps_to_run_deadline() {
     assert_eq!(upgraded, Duration::from_secs(90));
     assert_eq!(budget.attempt_timeout(None, 8000), Duration::from_secs(45));
     assert_eq!(
-        budget.attempt_timeout(Some(LengthRetry::Artifact(4000)), 8000),
+        budget.attempt_timeout(Some(LengthRetry::Planning(4000)), 8000),
         Duration::from_secs(45)
     );
     assert_eq!(
@@ -2193,159 +1989,18 @@ async fn long_answer_retry_timeout_is_scoped_and_clamps_to_run_deadline() {
     );
 }
 
-#[test]
-fn visual_artifact_retry_never_bypasses_an_offered_revision_step() {
-    let limits = crate::limits::Policy::default().run();
-    let mut budget = Budget::new(
-        limits,
-        Instant::now() + limits.duration,
-        true,
-        Arc::default(),
-    );
-    budget.artifact_requested = true;
-    let mut body = json!({
-        "tools":[{"function":{"name":ARTIFACT_CREATE}},
-                 {"function":{"name":ARTIFACT_RENDER}},
-                 {"function":{"name":ARTIFACT_REVISE}}]
-    });
-    let pending = budget.artifact_next(&body).unwrap();
-    assert_eq!(pending, ArtifactStep::ReviseOrCreate);
-    assert!(pending.accepts(ARTIFACT_CREATE) && pending.accepts(ARTIFACT_REVISE));
-    assert!(!pending.accepts("unrelated_write") && !pending.accepts(ARTIFACT_RENDER));
-    body["tool_choice"] = json!({"type":"function","function":{"name":ARTIFACT_REVISE}});
-    assert_eq!(budget.artifact_next(&body), Some(ArtifactStep::Revise));
-    body["tool_choice"] = json!("auto");
-    body["messages"] =
-        json!([{"role":"assistant","tool_calls":[{"function":{"name":ARTIFACT_REVISE}}]}]);
-    assert_eq!(budget.artifact_next(&body), Some(ArtifactStep::Create));
-    body["messages"] =
-        json!([{"role":"assistant","tool_calls":[{"function":{"name":ARTIFACT_CREATE}}]}]);
-    assert_eq!(budget.artifact_next(&body), Some(ArtifactStep::Render));
-}
-
-#[cfg(test)]
-fn revision_body() -> Value {
-    json!({
-        "model":"provider/test",
-        "messages":[{"role":"system","content":"test"},
-                    {"role":"user","content":"Change the mockup header to blue"},
-                    {"role":"assistant","tool_calls":[{"id":"revise-1","type":"function",
-                        "function":{"name":ARTIFACT_REVISE,"arguments":"{}"}}]},
-                    {"role":"tool","tool_call_id":"revise-1","content":"{\"found\":true}"}],
-        "tools":[{"type":"function","function":{"name":ARTIFACT_CREATE}},
-                 {"type":"function","function":{"name":ARTIFACT_RENDER}},
-                 {"type":"function","function":{"name":ARTIFACT_REVISE}}]
-    })
-}
-
-#[tokio::test]
-async fn a_revision_without_a_visual_request_keeps_the_artifact_retry() {
-    // A thread reply opened the stored mock, but the run was not marked as a
-    // visual request. The clipped page retries with the artifact tool, never
-    // as a tool-free answer.
-    let limits = crate::limits::Policy::default().run();
-    let budget = Budget::new(
-        limits,
-        Instant::now() + limits.duration,
-        true,
-        Arc::default(),
-    );
-    assert!(!budget.artifact_requested);
-    let usage = |output| json!({"prompt_tokens":50,"completion_tokens":output,"cost":0.01});
-    let revise = json!({"role":"assistant","tool_calls":[{"id":"revise-1","type":"function",
-        "function":{"name":ARTIFACT_REVISE,"arguments":"{}"}}]});
-    let replies = [
-        json!({"usage":usage(20),"choices":[{"finish_reason":"tool_calls","message":revise.clone()}]}),
-        json!({"usage":usage(4000),
-               "choices":[{"finish_reason":"length","message":{"role":"assistant","content":"UNFINISHED_MOCK_HTML"}}]}),
-        json!({"usage":usage(4200),
-        "choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
-            {"id":"create-1","type":"function","function":{"name":ARTIFACT_CREATE,
-             "arguments":r#"{"html":"<div><h1>Build overview</h1></div>"}"#}}
-        ]}}]}),
-    ];
-    let sent = Mutex::new(Vec::new());
-    let send = |value| {
-        let mut requests = sent.lock().unwrap();
-        let reply = replies[requests.len()].clone();
-        requests.push(value);
-        std::future::ready(Ok(reply))
-    };
-    let check = |name: &str, raw: &str| match name {
-        ARTIFACT_REVISE => Some(agent::Effect::BoundedLocal(1)),
-        ARTIFACT_CREATE if agent::valid_arguments(name, raw) => Some(agent::Effect::Stage),
-        _ => None,
-    };
-    let mut body = revision_body();
-    body["messages"].as_array_mut().unwrap().truncate(2);
-    let first = budget
-        .exchange(body.clone(), "provider/test".into(), &send, &check, false)
-        .await
-        .unwrap();
-    let messages = body["messages"].as_array_mut().unwrap();
-    messages.push(first["choices"][0]["message"].clone());
-    messages.push(json!({"role":"tool","tool_call_id":"revise-1","content":"{\"found\":true}"}));
-    let reply = budget
-        .exchange(body, "provider/test".into(), &send, &check, false)
-        .await
-        .unwrap();
-    assert_eq!(
-        reply["choices"][0]["message"]["tool_calls"][0]["id"],
-        "create-1"
-    );
-    let requests = sent.into_inner().unwrap();
-    assert_eq!(requests.len(), 3);
-    assert_eq!(requests[1]["max_tokens"], PLAN_OUTPUT);
-    assert_eq!(requests[2]["max_tokens"], ANSWER_OUTPUT);
-    assert_eq!(requests[1]["tools"], requests[2]["tools"]);
-    assert_eq!(
-        requests[2]["tool_choice"]["function"]["name"],
-        ARTIFACT_CREATE
-    );
-}
-
-#[test]
-fn an_opened_stored_visual_marks_the_run_visual() {
-    let limits = crate::limits::Policy::default().run();
-    let mut budget = Budget::new(
-        limits,
-        Instant::now() + limits.duration,
-        true,
-        Arc::default(),
-    );
-    let notes = Arc::new(Mutex::new(agent::Notes::default()));
-    budget.visual = Some(notes.clone());
-    let body = json!({"tools":[{"function":{"name":ARTIFACT_CREATE}},
-                               {"function":{"name":ARTIFACT_RENDER}},
-                               {"function":{"name":ARTIFACT_REVISE}}]});
-    // Offering artifact_revise alone, as every tool run does, is not a visual run.
-    assert_eq!(budget.artifact_next(&body), None);
-    notes.lock().unwrap().revises = Some(uuid::Uuid::new_v4());
-    assert_eq!(
-        budget.artifact_next(&body),
-        Some(ArtifactStep::ReviseOrCreate)
-    );
-    assert!(artifact_called(&revision_body()));
-    assert!(!artifact_called(&body));
-}
-
 #[tokio::test]
 async fn a_tool_call_in_a_tool_free_regeneration_explains_the_size() {
     let limits = crate::limits::Policy::default().run();
-    for visual in [false, true] {
-        let mut budget = Budget::new(
+    {
+        let budget = Budget::new(
             limits,
             Instant::now() + limits.duration,
             true,
             Arc::default(),
         );
-        if visual {
-            let notes = Arc::new(Mutex::new(agent::Notes::default()));
-            notes.lock().unwrap().revises = Some(uuid::Uuid::new_v4());
-            budget.visual = Some(notes);
-        }
-        // No artifact tools are offered, so a clipped text reply regenerates
-        // without tools, and the model still answers with a tool call.
+        // A clipped text reply regenerates without tools, and the model
+        // still answers with a tool call.
         let body = json!({
             "model":"provider/test",
             "messages":[{"role":"system","content":"test"},{"role":"user","content":"Summarize it"}],
@@ -2378,11 +2033,7 @@ async fn a_tool_call_in_a_tool_free_regeneration_explains_the_size() {
         let requests = sent.into_inner().unwrap();
         assert!(requests.len() >= 2, "{}", requests.len());
         assert!(requests[1].get("tools").is_none());
-        let expected = if visual {
-            Gap::VisualUnfinished
-        } else {
-            Gap::Unfinished
-        };
+        let expected = Gap::Unfinished;
         assert_eq!(result.unwrap_err(), Failure::Stopped(expected));
         assert_ne!(expected.description().1, Gap::Arguments.description().1);
     }

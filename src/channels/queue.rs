@@ -53,7 +53,6 @@ pub(super) async fn overview(
                WHEN r.edit_of IS NOT NULL THEN 'approval'
                WHEN r.ts LIKE 'button:%' THEN 'button'
                WHEN r.mention THEN 'mention'
-               WHEN r.project_reply THEN 'project'
                WHEN r.root = r.ts THEN 'ambient'
                ELSE 'follow_up' END AS kind
         FROM queue_runs r

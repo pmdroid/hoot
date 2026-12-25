@@ -1011,6 +1011,30 @@ test("desktop shell stays plain across Connections and Workspace Settings", asyn
   }
 });
 
+test("workspace network accepts a new exact HTTPS domain", async ({ page, api }) => {
+  api.settings = {
+    ...live,
+    workspace_network: { revision: 1, origins: [], available_origins: [] },
+  };
+  await page.goto("/?settings=security");
+  const network = page.getByRole("region", { name: "Network restrictions" });
+  await network.getByRole("radio", { name: "Only selected destinations" }).check();
+  const domain = network.getByLabel("HTTPS domain");
+  await domain.fill("*.example.com");
+  await domain.press("Enter");
+  await expect(network.getByRole("alert")).toContainText("public domain");
+  await domain.fill("HTTPS://API.Example.COM/");
+  await network.getByRole("button", { name: "Add domain" }).click();
+  await expect(network.getByRole("checkbox", { name: "api.example.com" })).toBeChecked();
+  const change = { revision: 1, origins: ["https://api.example.com"] };
+  api.expectPost("workspace/network/preview", change, { revision: 1 });
+  api.expectPost("workspace/network", change, { revision: 2 });
+  await network.getByRole("button", { name: "Review changes" }).click();
+  await expect(network.getByText("Allow only api.example.com")).toBeVisible();
+  await network.getByRole("button", { name: "Save workspace rules" }).click();
+  await expect(network.getByRole("status")).toContainText("saved");
+});
+
 test("workspace network changes require an explicit mode and a preview", async ({ page, api }) => {
   const linear = "https://api.linear.app";
   const github = "https://api.github.com";

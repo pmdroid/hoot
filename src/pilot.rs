@@ -1,7 +1,7 @@
 //! Run the actual dashboard router, storage, policy and worker with synthetic
 //! identities, Slack deliveries, Linear issues and model responses.
 use super::*;
-use crate::fixtures::{FakeProviders, FakeRenderer, FakeSlack};
+use crate::fixtures::{FakeProviders, FakeSlack};
 use crate::policy::{Decision, Request as AccessRequest};
 use axum::{
     body::{Body, to_bytes},
@@ -24,7 +24,6 @@ mod idle;
 mod mcp_reads;
 mod plans;
 mod privileges;
-mod projects;
 mod queue_budgets;
 mod rekey;
 mod scenario;
@@ -32,7 +31,6 @@ struct Pilot {
     app: App,
     slack: Arc<FakeSlack>,
     providers: Arc<FakeProviders>,
-    renderer: Arc<FakeRenderer>,
     headers: HeaderMap,
 }
 impl Pilot {
@@ -48,14 +46,12 @@ impl Pilot {
     async fn fresh(pool: PgPool) -> Result<Self> {
         let slack = Arc::new(FakeSlack::default());
         let providers = Arc::new(FakeProviders::default());
-        let renderer = Arc::new(FakeRenderer::default());
         let mut app = fixtures::app_with_providers(pool, providers.clone()).await;
         app.slack = slack.clone();
         app.http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        app.renderer = renderer.clone();
         let (cookie, csrf) = auth::fixture_session(&app, "U1").await?;
         let mut headers = HeaderMap::new();
         headers.insert(header::COOKIE, cookie.parse()?);
@@ -65,7 +61,6 @@ impl Pilot {
             app,
             slack,
             providers,
-            renderer,
             headers,
         };
         assert!(!workspace(&pilot.app).await?.active);
@@ -2197,6 +2192,7 @@ async fn progress_tracks_real_work_and_clears_after_access_loss(db: PgPool) -> R
     let gate = Arc::new(tokio::sync::Notify::new());
     *p.providers.chat_gate.lock().unwrap() = Some(gate.clone());
     assert!(queue::admit(&p.app, &question(1, "U2", "Initial")).await?);
+    let job = p.take(Stage::Read).await?;
     let revoke = async {
         for _ in 0..2 {
             tokio::time::timeout(
@@ -2207,9 +2203,10 @@ async fn progress_tracks_real_work_and_clears_after_access_loss(db: PgPool) -> R
             .unwrap();
         }
         p.slack.removed.store(true, Ordering::Relaxed);
+        job.audience.expire().await;
         gate.notify_one();
     };
-    let (result, ()) = tokio::join!(p.step(Stage::Read), revoke);
+    let (result, ()) = tokio::join!(worker::process(&p.app, &job), revoke);
     result?;
     assert_eq!(
         *p.slack.labels.lock().unwrap(),

@@ -1,6 +1,6 @@
 //! The `image_generate` tool: one picture from a text prompt, made by the
-//! workspace's image model at OpenRouter and posted in the thread like a
-//! mockup.
+//! workspace's image model at OpenRouter and posted in the thread with a
+//! Regenerate button.
 //!
 //! Only the prompt leaves Hoot. The address, the model, the size and the
 //! format are fixed by the host, and nothing the model read can pick them.
@@ -22,7 +22,7 @@ use crate::{
     agent::{Failure, Notes},
     artifacts, channels,
     diag::Class,
-    queue, settings, visuals, worker,
+    settings, visuals, worker,
 };
 use serde_json::{Value, json};
 use std::{sync::Mutex, time::Duration};
@@ -201,15 +201,6 @@ pub(crate) async fn generate(
     worker::authorized(app, job, &[Operation::Upload])
         .await
         .map_err(crate::policy::audience::failure)?;
-    let workspace = queue::live_workspace(app, job)
-        .await
-        .map_err(|_| Failure::Revoked)?;
-    // The human message decides, never tool data or the model.
-    if !visuals::directed(job, &workspace.reply_mode) {
-        return Ok(refused(
-            "Generate a picture only when the current speaker explicitly asks Hoot for one.",
-        ));
-    }
     {
         let mut n = notes.lock().unwrap();
         if n.image_asked {
@@ -220,10 +211,8 @@ pub(crate) async fn generate(
                 "A proposal is already pending in this message. Ask for the picture in a separate message.",
             ));
         }
-        if n.page.is_some() || n.visual.is_some() || n.revises.is_some() || n.render_failed {
-            return Ok(refused(
-                "This message already has a mockup. Hoot posts one visual per message.",
-            ));
+        if n.visual.is_some() {
+            return Ok(refused("This message already has a picture."));
         }
         n.image_asked = true;
     }
@@ -368,11 +357,9 @@ pub(crate) async fn generate(
         cost = made.cost_micro_usd, elapsed_ms = started.elapsed().as_millis() as u64,
         "image generated");
     notes.lock().unwrap().visual = Some(visuals::Visual {
-        page: artifacts::Page::default(),
         alt: picture.alt.as_deref().map(|alt| artifacts::clean(alt, 300)),
         png: made.png,
-        revises: None,
-        prompt: Some(picture.prompt.clone()),
+        prompt: picture.prompt.clone(),
     });
     Ok(json!({"generated":true,"posting":POSTING}))
 }
