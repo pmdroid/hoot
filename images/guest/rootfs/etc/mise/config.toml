@@ -1,0 +1,13 @@
+# mise's system configuration in the guest image. The guest has no network
+# and never installs a tool itself: Hoot resolves each job's runtimes on the
+# host, verifies them and provides them read-only (src/sandbox/runtimes.rs).
+[settings]
+offline = true
+paranoid = true
+use_versions_host = false
+auto_install = false
+exec_auto_install = false
+not_found_auto_install = false
+
+[settings.task]
+run_auto_install = false

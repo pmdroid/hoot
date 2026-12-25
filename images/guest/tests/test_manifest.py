@@ -14,11 +14,14 @@ TOOL = os.path.join(GUEST, "manifest.py")
 
 # Example versions only. A real build records what the snapshot served.
 LOCK = """bash\t5.2.37-2
+build-essential\t12.12
 chromium\t143.0.7499.40-1~deb13u1
 coreutils\t9.7-3
+g++\t4:14.2.0-1
 gcc\t4:14.2.0-1
 git\t1:2.47.3-0+deb13u1
 linux-image-6.12.57+deb13-cloud-amd64\t6.12.57-1
+make\t4.4.1-2
 nodejs\t20.19.2+dfsg-1
 python3\t3.13.5-1
 ripgrep\t14.1.1-1+b4
@@ -37,7 +40,7 @@ def tool(*args):
     return subprocess.run([sys.executable, "-I", TOOL, *args], capture_output=True, text=True)
 
 
-def create(out, *extra):
+def create(out, *extra, mise_lock=os.path.join(GUEST, "mise", "package-lock.json")):
     return tool(
         "create",
         out,
@@ -45,6 +48,8 @@ def create(out, *extra):
         os.path.join(GUEST, "pins.env"),
         "--playwright-lock",
         os.path.join(GUEST, "playwright", "package-lock.json"),
+        "--mise-lock",
+        mise_lock,
         "--kernel-version",
         "6.12.57+deb13-cloud-amd64",
         *extra,
@@ -69,6 +74,12 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(m["image"]["debian_suite"], "trixie")
         self.assertEqual(m["runtimes"]["python"], "3.13.5-1")
         self.assertEqual(m["runtimes"]["playwright"], "1.66.1")
+        with open(os.path.join(GUEST, "mise", "package-lock.json")) as f:
+            mise = json.load(f)["packages"]["node_modules/@jdxcode/mise-linux-x64"]
+        self.assertEqual(m["runtimes"]["mise"], mise["version"])
+        self.assertTrue(mise["integrity"].startswith("sha512-"))
+        self.assertEqual(m["runtimes"]["build-essential"], "12.12")
+        self.assertEqual(m["runtimes"]["g++"], "4:14.2.0-1")
         self.assertEqual(m["daemon"]["kind"], "fixture")
         self.assertIn("root=UUID=" + m["rootfs"]["uuid"], m["kernel"]["cmdline"])
         self.assertEqual(m["rootfs"]["size"], len(b"placeholder rootfs.ext4\n"))
@@ -116,6 +127,23 @@ class ManifestTest(unittest.TestCase):
         done = create(self.out, "--daemon", "fixture")
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("nodejs", done.stderr)
+
+    def test_mise_must_be_pinned_with_an_integrity(self):
+        with open(os.path.join(GUEST, "mise", "package-lock.json")) as f:
+            lock = json.load(f)
+        del lock["packages"]["node_modules/@jdxcode/mise-linux-x64"]["integrity"]
+        path = os.path.join(self.out, "mise-lock.json")
+        with open(path, "w") as f:
+            json.dump(lock, f)
+        done = create(self.out, "--daemon", "fixture", mise_lock=path)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("sha512 integrity", done.stderr)
+
+    def test_build_essential_is_required(self):
+        make_artifacts(self.out, LOCK.replace("build-essential\t12.12\n", ""))
+        done = create(self.out, "--daemon", "fixture")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("build-essential", done.stderr)
 
     def test_example_manifest_has_the_same_shape(self):
         create(self.out, "--daemon", "guestd", "--daemon-version", "0.1.0", "--daemon-sha256", "a" * 64)

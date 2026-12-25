@@ -52,12 +52,13 @@ fn reason(live: &Live, request: &Request<'_>) -> &'static str {
     d.reason
 }
 
-const ACTIONS: [Action; 6] = [
+const ACTIONS: [Action; 7] = [
     Action::Open,
     Action::Exec,
     Action::Edit,
     Action::Read,
     Action::Poll,
+    Action::Fetch,
     Action::Deliver,
 ];
 
@@ -78,6 +79,7 @@ fn scratch_is_allowed_on_every_action_with_a_live_lease_and_policy() {
         Action::Edit,
         Action::Read,
         Action::Poll,
+        Action::Fetch,
     ] {
         assert_eq!(reason(&send, &request(action)), "lease", "{action:?}");
     }
@@ -242,6 +244,7 @@ fn actions_and_delivery_need_a_recorded_open() {
         Action::Edit,
         Action::Read,
         Action::Poll,
+        Action::Fetch,
         Action::Deliver,
     ] {
         assert_eq!(reason(&unopened, &request(action)), "not_open");

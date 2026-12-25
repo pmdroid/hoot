@@ -45,10 +45,11 @@ python3-venv
 # Node.js. Playwright (playwright/) and node --test need nothing else.
 nodejs
 
-# A small native test toolchain for compiled fixtures.
-make
-gcc
-libc6-dev
+# Debian's native build toolchain (gcc, g++, make, libc6-dev and dpkg-dev),
+# for compiled fixtures and native package builds. Other language toolchains
+# stay out of the image: Hoot selects approved runtimes from a repository's
+# mise.toml per job (src/sandbox/runtimes.rs).
+build-essential
 
 # Chromium and the fonts and libraries Playwright drives it with. Browser
 # behavior is qualified in the visual milestone, not by the boot smoke test.

@@ -27,6 +27,9 @@
 //!   calls them, and holds each attempt's open sandbox.
 //! - [`verify`] computes a repository sandbox's changes on the host, checks
 //!   the patch against an independent baseline and seals it for delivery.
+//! - [`runtimes`] selects a job's language runtimes from trusted inputs and
+//!   a repository's pinned `mise.toml`, and resolves them to exact versions
+//!   and digests from approved sources before the VM boots.
 //! - [`readiness`] reports whether this host and its guest image can run
 //!   sandboxes, for `hoot check`. Sandbox tools are offered only when it is
 //!   ready.
@@ -45,6 +48,7 @@ pub mod policy;
 pub mod qemu;
 pub mod qmp;
 pub mod readiness;
+pub mod runtimes;
 pub mod seed;
 pub mod shell;
 pub mod tools;
