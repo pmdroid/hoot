@@ -5,6 +5,8 @@
 //! removes a guest's private files. Nothing here is reachable from a Slack
 //! turn yet: leases and the Slack tools come in later changes.
 //!
+//! - [`files`] reads, lists, searches and edits workspace files, for `read`,
+//!   `glob`, `workspace_grep`, `edit`, `write` and `patch`.
 //! - [`manager`] reserves host capacity and boots, confines, limits and
 //!   stops each guest's QEMU, with [`cgroup`] and [`confine`].
 //! - [`ops`] runs commands and applies file edits in an open sandbox, for
@@ -26,6 +28,7 @@
 //! See docs/sandbox.md for the KVM smoke test and the supported deployment.
 pub mod cgroup;
 pub mod confine;
+pub mod files;
 pub mod lease;
 pub mod manager;
 pub mod ops;
@@ -37,4 +40,8 @@ pub mod seed;
 pub mod workspace;
 
 #[cfg(test)]
+mod qualify;
+#[cfg(test)]
 mod smoke;
+#[cfg(test)]
+pub(crate) mod testing;

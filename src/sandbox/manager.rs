@@ -235,7 +235,11 @@ impl Manager {
     }
 
     #[cfg(test)]
-    fn for_tests(config: Config, cgroups: Option<Tree>, accel: Accel) -> Result<Arc<Self>> {
+    pub(crate) fn for_tests(
+        config: Config,
+        cgroups: Option<Tree>,
+        accel: Accel,
+    ) -> Result<Arc<Self>> {
         Self::build(config, cgroups, accel)
     }
 
