@@ -194,6 +194,22 @@ pub fn check(settings: &Settings) -> Report {
     }
 }
 
+/// The verified image as QEMU boots it, or the reason it cannot be used.
+/// Every artifact digest is checked against the pinned manifest first.
+pub fn verified_image(settings: &Settings) -> Result<super::qemu::Image, String> {
+    let (check, found) = image(settings);
+    let Some((manifest, dir)) = found else {
+        return Err(check.detail);
+    };
+    Ok(super::qemu::Image {
+        kernel: dir.join("vmlinuz"),
+        root: dir.join("rootfs.ext4"),
+        initrd: Some(dir.join("initrd.img")),
+        init: "/usr/lib/hoot/init".into(),
+        cmdline: Some(manifest.kernel.cmdline),
+    })
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Manifest {
     pub schema: u32,
@@ -851,10 +867,14 @@ fn confinement() -> Check {
             1u32,
         )
     };
-    if landlock < 1 {
-        return Check::warning(
+    let minimum = super::confine::MIN_ABI;
+    if landlock < libc::c_long::from(minimum) {
+        return Check::unavailable(
             NAME,
-            "seccomp available; Landlock is not, so each VM needs its own unprivileged account to keep QEMU processes apart",
+            format!(
+                "Landlock ABI {minimum} or newer is needed to keep each QEMU process away from Hoot's files, other guests and the network; this kernel has {}",
+                landlock.max(0)
+            ),
         );
     }
     Check::ready(
