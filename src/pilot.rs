@@ -1207,7 +1207,7 @@ async fn slow_turns_show_thread_status_without_affecting_delivery(db: PgPool) ->
         .unwrap()
         .push_back(smart_reply("Hello"));
     p.ask(1, "U1", "Hello").await?;
-    p.slack.statuses.lock().unwrap().clear();
+    p.slack.native_statuses.lock().unwrap().clear();
 
     p.providers.slow_chat.store(true, Ordering::Relaxed);
     for n in 2..=3 {
@@ -1218,17 +1218,17 @@ async fn slow_turns_show_thread_status_without_affecting_delivery(db: PgPool) ->
         p.step(Stage::Read).await?;
         p.step(Stage::Send).await?;
         // Phase labels may refresh the busy status; it is set first and cleared last.
-        let statuses = std::mem::take(&mut *p.slack.statuses.lock().unwrap());
-        let at = |busy| ("C1".to_owned(), "100.000001".to_owned(), busy);
-        assert!(statuses.len() >= 2, "{statuses:?}");
-        assert_eq!(statuses.last(), Some(&at(false)));
-        assert!(
-            statuses[..statuses.len() - 1]
-                .iter()
-                .all(|s| *s == at(true))
-        );
+        let statuses = std::mem::take(&mut *p.slack.native_statuses.lock().unwrap());
+        let at = |state: &str| ("C1".to_owned(), "100.000001".to_owned(), state.to_owned());
+        let busy = statuses
+            .iter()
+            .take_while(|s| **s == at("processing"))
+            .count();
+        assert!(busy > 0 && busy < statuses.len(), "{statuses:?}");
+        assert!(statuses[busy..].iter().all(|s| *s == at("active")));
     }
     assert_eq!(p.slack.sent.lock().unwrap().len(), 3);
+    p.slack.statuses.lock().unwrap().clear();
     p.app.policy = Arc::new(Deny(Operation::Deliver));
     assert!(queue::admit(&p.app, &question(4, "U2", "Tell me more")).await?);
     p.step(Stage::Read).await?;
@@ -1238,6 +1238,14 @@ async fn slow_turns_show_thread_status_without_affecting_delivery(db: PgPool) ->
         [1, 2, 3].map(|n| ("C1".to_owned(), format!("100.{n:06}")))
     );
     assert!(p.slack.statuses.lock().unwrap().is_empty());
+    assert!(
+        p.slack
+            .native_statuses
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, _, state)| state == "active")
+    );
     assert_eq!(p.slack.sent.lock().unwrap().len(), 3);
     Ok(())
 }
