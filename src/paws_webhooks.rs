@@ -339,6 +339,36 @@ pub(crate) async fn paired_origin_fixture_for_linear(app: &App) -> (Uuid, String
     (id, s.workspace, Uuid::from_u128(106))
 }
 
+/// Deliver the real signed callback for an issue created by the synthetic
+/// Linear service, then redeliver it to exercise durable deduplication.
+#[cfg(test)]
+pub(crate) async fn handoff_ready_fixture(app: &App, binding: Uuid, issue: Uuid) -> Result<()> {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let settings = Settings {
+        project: None,
+        ..tests::settings()
+    };
+    let mut event = tests::issue_event();
+    event["project_id"] = serde_json::json!(Uuid::from_u128(106));
+    event["data"]["issue_id"] = serde_json::json!(issue);
+    event["data"]["issue_key"] = serde_json::json!("ENG-42");
+    let body = serde_json::to_vec(&event)?;
+    let id = event["id"].as_str().unwrap();
+    for _ in 0..2 {
+        let mut req = Request::post(format!("/api/integrations/paws/v1/webhooks/{binding}"))
+            .body(Body::from(body.clone()))?;
+        *req.headers_mut() = tests::signed(&settings, id, &body, chrono::Utc::now().timestamp());
+        let response = crate::web::router(app.clone()).oneshot(req).await?;
+        ensure!(
+            response.status() == axum::http::StatusCode::ACCEPTED,
+            "signed event not accepted"
+        );
+        handoff_origin::drain(app, &settings, binding).await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) use tests::issue_event;
 

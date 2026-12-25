@@ -52,6 +52,9 @@ Paws requests the native toolchain from [vm.packages](.agents/paws.yaml) on `mai
 DATABASE_URL=postgresql://localhost/hoot_test make test-db
 ```
 
+For opt-in, real-model product evaluations, see [Agent evaluations](docs/agent-evals.md). The normal CI suite never needs an OpenRouter key.
+Run a named group with `HOOT_EVAL_SUITE=repository make eval-agent` or all 11 groups with `make eval-agent-all` (check the free request quota first).
+
 `make check-archives` rebuilds the committed plugin archives ([Cursor](extensions/cursor/plugin.hoot), [Paws](extensions/paws/paws.hoot) and the two queue archives in `src/registry/`) from their sources and fails when the bytes differ. It needs the pinned Bun. [tests/archives.sh](tests/archives.sh) lists each archive and how it is built.
 
 To test the production React bundle, install Playwright Chromium once or supply an existing Chromium executable. The tests intercept all browser requests and use synthetic workspace data.

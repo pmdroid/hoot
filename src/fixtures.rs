@@ -60,6 +60,7 @@ pub struct FakeSlack {
     pub channel_members: Mutex<Option<Vec<(String, String)>>>,
     pub roots: Mutex<std::collections::HashMap<String, Value>>,
     pub thread_page: Mutex<Option<Value>>,
+    pub recent_page: Mutex<Vec<Value>>,
     pub thread_reads: AtomicUsize,
     /// The same two, only for the next edit of a card.
     pub edit_limit: AtomicBool,
@@ -138,8 +139,20 @@ impl Slack for FakeSlack {
             .push((channel.into(), url.into()));
         Ok(())
     }
-    async fn recent(&self, _: &str, _: &str) -> Result<Value> {
-        Ok(serde_json::json!([]))
+    async fn recent(&self, _: &str, query: &str) -> Result<Value> {
+        Ok(json!(
+            self.recent_page
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|message| {
+                    message["text"]
+                        .as_str()
+                        .is_some_and(|text| text.to_lowercase().contains(&query.to_lowercase()))
+                })
+                .take(10)
+                .collect::<Vec<_>>()
+        ))
     }
     async fn upload_private(
         &self,
