@@ -92,7 +92,7 @@ async fn apply(app: &App, event: &Event, command: Command<'_>) -> super::Result<
     };
     let reply = if let Some(change) = change {
         match scope.change(app, &mut tx, doc.revision, change).await {
-            Ok(_) => "Updated your private MEMORY.md.".into(),
+            Ok(_) => "Updated your private MEMORY.md. Only you can read it, and channel answers never use it.".into(),
             Err(Error::Invalid) => "I didn’t update MEMORY.md. Use plain Markdown without credentials.".into(),
             Err(Error::Conflict) => "I didn’t update MEMORY.md. The document changed or the text didn’t match exactly once.".into(),
             Err(error) => return Err(error),
