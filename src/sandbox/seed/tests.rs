@@ -643,3 +643,236 @@ fn manifests_differ_on_any_mode_link_or_content_change() {
     assert_ne!(changed.manifest().digest(), digest);
     assert!(!changed.manifest().matches(&base));
 }
+
+/// A guest that runs the real `hoot-guestd seed` helper in this process,
+/// against a temporary workspace and staging file.
+struct SeedGuest {
+    root: std::path::PathBuf,
+    starts: AtomicUsize,
+    /// Rewrite the outcome of the step with this number, counted from 1.
+    tamper_at: Option<usize>,
+}
+
+impl SeedGuest {
+    fn new(tamper_at: Option<usize>) -> Self {
+        let root = std::env::temp_dir().join(format!("hoot-seed-guest-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("workspace")).unwrap();
+        Self {
+            root,
+            starts: AtomicUsize::new(0),
+            tamper_at,
+        }
+    }
+
+    fn workspace(&self) -> std::path::PathBuf {
+        self.root.join("workspace")
+    }
+}
+
+impl Drop for SeedGuest {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+struct Events(std::vec::IntoIter<hoot_sandbox_protocol::client::ExecEvent>);
+
+#[async_trait::async_trait]
+impl crate::sandbox::ops::GuestRun for Events {
+    fn replay(&self) -> bool {
+        false
+    }
+    async fn next(
+        &mut self,
+    ) -> Result<
+        Option<hoot_sandbox_protocol::client::ExecEvent>,
+        hoot_sandbox_protocol::client::ClientError,
+    > {
+        Ok(self.0.next())
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::sandbox::ops::Guest for SeedGuest {
+    fn limits(&self) -> hoot_sandbox_protocol::GuestLimits {
+        hoot_sandbox_protocol::GuestLimits {
+            max_output_limit: 1024 * 1024,
+            max_timeout_ms: 600_000,
+            max_concurrent: 4,
+        }
+    }
+
+    async fn start(
+        &self,
+        op: hoot_sandbox_protocol::OperationId,
+        rerun_of: Option<hoot_sandbox_protocol::OperationId>,
+        command: hoot_sandbox_protocol::CommandSpec,
+    ) -> Result<Box<dyn crate::sandbox::ops::GuestRun>, hoot_sandbox_protocol::client::ClientError>
+    {
+        use hoot_sandbox_protocol::{
+            Finished, Outcome, StreamKind, StreamSummary, client::ExecEvent,
+        };
+        assert!(rerun_of.is_none());
+        let n = self.starts.fetch_add(1, Ordering::SeqCst) + 1;
+        assert_eq!(
+            command.argv[..6],
+            [
+                crate::sandbox::ops::EDIT_HELPER,
+                "seed",
+                "--workspace",
+                "/workspace",
+                "--staging",
+                guest::STAGING
+            ]
+        );
+        assert!(command.argv[6].len() < hoot_sandbox_protocol::MAX_COMMAND_BYTES);
+        for secret in [TOKEN, "archives.example", "Authorization"] {
+            assert!(!command.argv[6].contains(secret));
+        }
+        let mut outcome = hoot_guestd::seed::run(
+            &self.workspace(),
+            &self.root.join("seed.tar.gz"),
+            &command.argv[6],
+        );
+        let code = i32::from(hoot_guestd::seed::exit_code(&outcome));
+        if self.tamper_at == Some(n) {
+            outcome = match outcome {
+                hoot_sandbox_protocol::seed::SeedOutcome::Appended { size } => {
+                    hoot_sandbox_protocol::seed::SeedOutcome::Appended { size: size + 1 }
+                }
+                hoot_sandbox_protocol::seed::SeedOutcome::Seeded {
+                    files,
+                    links,
+                    baseline,
+                } => hoot_sandbox_protocol::seed::SeedOutcome::Seeded {
+                    files: files + 1,
+                    links,
+                    baseline,
+                },
+                other => other,
+            };
+        }
+        let stdout = serde_json::to_vec(&outcome).unwrap();
+        let summary = |n: usize| StreamSummary {
+            retained: n as u64,
+            total: n as u64,
+            truncated: false,
+        };
+        Ok(Box::new(Events(
+            vec![
+                ExecEvent::Output {
+                    stream: StreamKind::Stdout,
+                    data: stdout.clone(),
+                },
+                ExecEvent::Finished(Finished {
+                    op,
+                    outcome: Outcome::Exited { code },
+                    elapsed_ms: 1,
+                    stdout: summary(stdout.len()),
+                    stderr: summary(0),
+                }),
+            ]
+            .into_iter(),
+        )))
+    }
+
+    async fn cancel(
+        &self,
+        _: hoot_sandbox_protocol::OperationId,
+    ) -> Result<bool, hoot_sandbox_protocol::client::ClientError> {
+        Ok(false)
+    }
+}
+
+/// A repository whose gzip takes several chunks.
+fn larger_repository(commit: &str) -> Vec<u8> {
+    let comment = pax_comment(commit);
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let noise: Vec<u8> = (0..120_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        })
+        .collect();
+    archive(&[
+        Raw {
+            name: b"pax_global_header",
+            kind: tar::EntryType::XGlobalHeader,
+            mode: 0o666,
+            data: &comment,
+            link: b"",
+        },
+        file("root/.gitignore", b"*.log\n"),
+        file("root/build/keep.log", b"tracked though ignored\n"),
+        file("root/data/noise.bin", &noise),
+        entry("root/src/alias.rs", tar::EntryType::Symlink, "lib.rs"),
+        file("root/src/lib.rs", b"pub fn add() {}\n"),
+    ])
+}
+
+#[tokio::test]
+async fn the_guest_unpacks_the_seed_into_its_workspace_with_a_git_baseline() {
+    let fake = Fake::new(larger_repository(&commit()));
+    let seeded = seed(&fake, &ClaimedDisks::default(), request(disk(1)))
+        .await
+        .unwrap();
+    let guest = SeedGuest::new(None);
+    let baseline = guest::send(&guest, &seeded).await.unwrap();
+    assert_eq!((baseline.files, baseline.links), (4, 1));
+    assert_eq!(baseline.baseline.len(), 40);
+    // More than one chunk was needed, then the finish.
+    let (gzip, _) = guest::archive(&seeded).unwrap();
+    let chunks = gzip
+        .len()
+        .div_ceil(hoot_sandbox_protocol::seed::MAX_SEED_CHUNK_BYTES);
+    assert!(chunks > 1);
+    assert_eq!(guest.starts.load(Ordering::SeqCst), chunks + 1);
+
+    // What the guest unpacked is exactly the host's manifest.
+    let mut unpacked = Tree::read_dir(&guest.workspace()).unwrap();
+    let git: Vec<_> = unpacked
+        .nodes
+        .keys()
+        .filter(|path| path.starts_with(".git/"))
+        .cloned()
+        .collect();
+    assert!(!git.is_empty());
+    for path in git {
+        unpacked.nodes.remove(&path);
+    }
+    assert!(seeded.binding.manifest.matches(&unpacked));
+}
+
+#[tokio::test]
+async fn an_unexpected_guest_answer_refuses_the_seed() {
+    let fake = Fake::new(larger_repository(&commit()));
+    let seeded = seed(&fake, &ClaimedDisks::default(), request(disk(1)))
+        .await
+        .unwrap();
+    // A wrong staged size on the first chunk, and wrong counts at the end.
+    let (gzip, _) = guest::archive(&seeded).unwrap();
+    let last = gzip
+        .len()
+        .div_ceil(hoot_sandbox_protocol::seed::MAX_SEED_CHUNK_BYTES)
+        + 1;
+    for tamper_at in [1, last] {
+        let guest = SeedGuest::new(Some(tamper_at));
+        assert_eq!(
+            guest::send(&guest, &seeded).await.unwrap_err(),
+            Refusal::GuestSeedFailed
+        );
+        assert_eq!(guest.starts.load(Ordering::SeqCst), tamper_at);
+    }
+
+    // A workspace that is not empty is never seeded or cleared.
+    let guest = SeedGuest::new(None);
+    std::fs::write(guest.workspace().join("left.txt"), b"x").unwrap();
+    assert_eq!(
+        guest::send(&guest, &seeded).await.unwrap_err(),
+        Refusal::GuestSeedFailed
+    );
+    assert!(guest.workspace().join("left.txt").exists());
+    assert!(!guest.workspace().join("src").exists());
+}
