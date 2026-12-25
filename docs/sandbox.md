@@ -421,3 +421,35 @@ holds the durable rules they will use, kept in PostgreSQL
   marked interrupted (or expired, past their deadline). They never run
   again, so no write or post repeats. Queued jobs stay queued; a queued job
   past its deadline expires instead of starting.
+
+## Who owns a VM
+
+A VM lives only while the run that started it holds the same read token and
+the sandbox policy still allows it (`src/sandbox/lease.rs`).
+
+- **One writer per thread.** `sandbox_vms` allows one VM per Slack thread
+  that is not yet proven stopped. A second worker on the same thread waits
+  until the supervisor has proven the old guest gone. A stop that cannot be
+  proven keeps the thread held until the next restart reaps it.
+- **Stops.** Slack Stop, a lost or handed-over lease, a paused channel or
+  Hoot, the sandbox turned off or turned off and on again, the run's deadline
+  and an unreadable database stop the VM. A running command is rechecked
+  every two seconds.
+- **Operations.** Every command, edit and poll is recorded in
+  `sandbox_operations` before it reaches the guest. Its result is sealed only
+  while the run still owns the VM; late output from an owner that lost the run
+  is dropped. Repeating an operation ID returns the sealed result, or reports
+  the operation interrupted, and never runs it again.
+- **Restarts.** Each guest's runtime directory and cgroup are named after
+  its VM row. When `hoot serve` starts on a host that `hoot check` reports
+  ready, it builds the VM manager and, before any VM opens, reaps every guest
+  the host still holds: it kills what runs in the guest's cgroup, removes the
+  cgroup and runtime directory, frees the thread and marks unfinished
+  operations interrupted. A host that is not ready runs without sandboxes.
+  VMs are recorded under `HOOT_INSTANCE`, or the host name, so give each
+  Hoot process on one machine its own `HOOT_INSTANCE`.
+- **Delivery.** The delivery worker rechecks the sandbox from its own lease
+  against the revisions recorded when the sandbox opened. If access was
+  revoked in between, the reply, files and visuals are all withheld.
+
+Persistent disks and moving a thread to another host are not handled yet.
