@@ -510,17 +510,6 @@ async fn investigate_with_context(
             ) else {
                 return Ok(explain(job, Gap::Incomplete, None));
             };
-            if !notes.memory_saved && (notes.memory_failed || crate::notes::claim(&text)) {
-                text.push_str("\n\nHoot didn’t change channel memory in this turn.");
-            }
-            // Everyone in the thread sees a change to the shared document.
-            if notes.memory_saved {
-                text.push_str(if notes.memory_forgot {
-                    MEMORY_FORGOT
-                } else {
-                    MEMORY_SAVED
-                });
-            }
             if notes.setup {
                 text.push_str(&format!(
                     " Open <{}> to manage connections.",
@@ -591,11 +580,6 @@ async fn investigate_with_context(
         Err(Failure::Revoked) => anyhow::bail!("job authorization lost"),
     }
 }
-
-/// Written by Hoot under an answer, never by the model.
-pub(crate) const MEMORY_SAVED: &str =
-    "\n\n✅ Saved in this channel’s shared MEMORY.md, which everyone who uses Hoot here can read";
-pub(crate) const MEMORY_FORGOT: &str = "\n\n✅ Updated this channel’s MEMORY.md and cleared what I remember of the threads in this channel";
 
 // The reserved receipt is rendered from actual host activity, not model prose.
 // The completed Slack answer is stored as an encrypted history turn using the
@@ -828,7 +812,6 @@ async fn read_with_limits(
         && !crate::actions::stop_reading(&job.text)
         && let Some(workspace) = Some(queue::live_workspace(app, job).await?)
             .filter(|w| matches!(w.reply_mode.as_str(), "smart" | "smart_sleeping"))
-        && !(follow_up(job) && initial.active() && crate::notes::requested(&job.text))
         && !engage_addressed(app, job, &initial).await?
     {
         let started = std::time::Instant::now();

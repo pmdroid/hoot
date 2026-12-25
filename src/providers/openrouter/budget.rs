@@ -63,7 +63,7 @@ fn output_guidance(limits: Limits, cap: u64, retry: Option<LengthRetry>) -> Stri
     notice
 }
 
-fn append_system(prompt: &mut Value, report: &str) -> Result<(), &'static str> {
+pub(crate) fn append_system(prompt: &mut Value, report: &str) -> Result<(), &'static str> {
     match prompt {
         Value::Array(parts) => parts.push(json!({"type":"text","text":report})),
         Value::String(text) => {
@@ -123,7 +123,7 @@ impl Limits {
     }
 
     /// Choose the output for a request of `input` serialized bytes.
-    fn output(
+    pub(crate) fn output(
         self,
         input: usize,
         micros: u64,
@@ -400,7 +400,6 @@ impl Budget {
                 self.stats.partial(gap);
                 format!("Partial answer. {}\n{text}", stop_reason(gap))
             }
-            "memory_arguments" => format!("{text}\n\n{}", stop_reason(gap)),
             _ => text,
         }
     }
@@ -674,15 +673,6 @@ impl Budget {
             // Channel memory comes before optional thread context.
             let memory = crate::recall::Targets::bytes(targets.memory);
             crate::worker::shed(&mut body, cap.saturating_sub(memory));
-            if body.to_string().len() > cap
-                && let Some(tools) = body["tools"].as_array_mut()
-            {
-                tools.retain(|t| {
-                    !t["function"]["name"]
-                        .as_str()
-                        .is_some_and(|s| s.starts_with("memory_"))
-                });
-            }
             crate::recall::attach(&scope.0, &scope.1, &mut body, cap, memory)
                 .await
                 .map(Arc::new)
@@ -873,23 +863,7 @@ impl Budget {
                             call["function"]["name"] = json!(alias);
                         }
                     }
-                    let includes_native = self.native_offer.as_ref().is_some_and(|offer| {
-                        batch.iter().any(|call| {
-                            call["function"]["name"]
-                                .as_str()
-                                .is_some_and(|name| offer.native_tool(name))
-                        })
-                    });
-                    let validate = |name: &str, raw: &str| {
-                        if includes_native && agent::memory_write_tool(name) {
-                            Some(agent::Effect::BlockedBySource)
-                        } else {
-                            check(name, raw)
-                        }
-                    };
-                    let decision = state
-                        .ledger
-                        .prepare(batch, &offered, &validate, self.limits)?;
+                    let decision = state.ledger.prepare(batch, &offered, check, self.limits)?;
                     state.batches += 1;
                     if let repair::Decision::Refuse(rejection) = &decision {
                         for call in batch.iter() {
@@ -1035,11 +1009,7 @@ impl Budget {
                                 repair::MAX_REPAIRS as u64,
                                 "synthesizing",
                             );
-                            let stop = if r.tool.as_deref().is_some_and(agent::memory_write_tool) {
-                                "memory_arguments"
-                            } else {
-                                "repair_limit"
-                            };
+                            let stop = "repair_limit";
                             self.stop(stop);
                             stop
                         } else {
@@ -1280,9 +1250,7 @@ fn stop_reason(gap: &str) -> &'static str {
 
 /// What the closing turn is told about why it is the last one.
 fn closing(gap: &str, failed_reads: &[String], ran: bool) -> String {
-    let mut note = if gap == "memory_arguments" {
-        "The optional MEMORY.md change could not be validated and no rejected call ran. Answer the user's substantive request from the question, the conversation and general knowledge where appropriate. Do not invent external facts or completed actions. Do not claim that you changed memory. The app will disclose that separately. If the user only requested a memory change, do not pretend it happened.".to_owned()
-    } else {
+    let mut note = {
         let shown = if matches!(gap, "token_limit" | "token_budget" | "deadline") {
             "The app displays this reason separately. Omit budget commentary."
         } else {

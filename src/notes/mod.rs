@@ -1,5 +1,4 @@
 //! A host-scoped Markdown document, not a collection of entries.
-pub(crate) mod agent;
 pub(crate) mod dashboard;
 pub(crate) mod links;
 mod personal;
@@ -53,16 +52,6 @@ pub(crate) enum Change<'a> {
     Edit { old: &'a str, new: &'a str },
 }
 
-impl Change<'_> {
-    fn kind(&self) -> &'static str {
-        match self {
-            Self::Replace(_) => "replace",
-            Self::Append(_) => "append",
-            Self::Edit { .. } => "edit",
-        }
-    }
-}
-
 /// How many changes the dashboard keeps for each document.
 const HISTORY: i64 = 50;
 
@@ -71,8 +60,6 @@ const HISTORY: i64 = 50;
 pub(crate) enum Source {
     /// A member saved the document in the dashboard.
     Dashboard,
-    /// Hoot saved the change for the person who asked in Slack.
-    Slack,
 }
 
 /// Who a change to a channel document is recorded for.
@@ -273,7 +260,6 @@ impl Scope {
         if let Some(author) = author {
             let source = match author.source {
                 Source::Dashboard => "dashboard",
-                Source::Slack => "slack",
             };
             sqlx::query(
                 "INSERT INTO memory_changes(team_id,generation,scope_key,revision,actor,source,kind,
@@ -373,68 +359,6 @@ pub(crate) fn validate(text: &str) -> Result<()> {
         return Err(Error::Invalid);
     }
     Ok(())
-}
-
-/// A message that plainly asks to change memory needs no engagement check.
-pub(crate) fn requested(text: &str) -> bool {
-    let input = text.trim().to_ascii_lowercase();
-    let text = ["please ", "could you ", "can you "]
-        .iter()
-        .find_map(|prefix| input.strip_prefix(prefix))
-        .unwrap_or(&input);
-    // "Forget the project" and "forget this thread" erase project history,
-    // which the project tool handles. They are not memory edits.
-    if let Some(rest) = text.strip_prefix("forget ")
-        && !rest.contains("memory")
-        && rest.split_whitespace().take(3).any(|word| {
-            matches!(
-                word.trim_matches(|c: char| !c.is_alphanumeric()),
-                "project" | "thread" | "history"
-            )
-        })
-    {
-        return false;
-    }
-    [
-        "remember ",
-        "forget ",
-        "update memory.md",
-        "edit memory.md",
-        "append to memory.md",
-        "replace memory.md",
-        "clear memory.md",
-        "save to memory.md",
-        "update your memory",
-        "edit your memory",
-    ]
-    .iter()
-    .any(|prefix| text.starts_with(prefix))
-}
-
-pub(crate) fn can_write_job(job: &Job) -> bool {
-    !job.scheduled
-        && job.watch_parent.is_none()
-        && job.edit_of.is_none()
-        && job.mcp_ticket.is_none()
-}
-
-pub(crate) fn claim(text: &str) -> bool {
-    let text = text.to_lowercase().replace('’', "'");
-    [
-        "i'll remember",
-        "i will remember",
-        "saved to memory",
-        "saved in memory",
-        "saved to channel memory",
-        "saved in channel memory",
-        "saved this to memory",
-        "saved that to memory",
-        "i've remembered",
-        "i updated memory",
-        "memory.md updated",
-    ]
-    .iter()
-    .any(|s| text.contains(s))
 }
 
 pub(crate) async fn lock_workspace(app: &App, db: &mut PgConnection) -> Result<()> {

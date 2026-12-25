@@ -1166,9 +1166,6 @@ impl Offer {
                 Effect::Read
             });
         }
-        if super::memory::valid(name, raw) {
-            return Some(Effect::Local);
-        }
         if !extra::host_owned(name) || !raw.trim_start().starts_with('{') {
             return None;
         }

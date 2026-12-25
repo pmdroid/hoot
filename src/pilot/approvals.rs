@@ -802,11 +802,14 @@ async fn approval_resume_stops_when_memory_document_changes(db: PgPool) -> Resul
     let id = p.ask(2, "U2", "Create a test issue about Goembed").await?;
     assert!(
         p.providers.prompts.lock().unwrap().iter().any(|prompt| {
-            prompt["messages"]
+            let system = &prompt["messages"][0]["content"];
+            system
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|m| serde_json::from_str::<Value>(m["content"].as_str()?).ok())
+                .filter_map(|p| p["text"].as_str())
+                .chain(system.as_str().into_iter().flat_map(str::lines))
+                .filter_map(|s| serde_json::from_str::<Value>(s).ok())
                 .any(|m| {
                     m["document"] == "MEMORY.md" && m["markdown"] == "Goembed lives in sample-api."
                 })

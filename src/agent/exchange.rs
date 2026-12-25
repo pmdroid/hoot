@@ -1,7 +1,7 @@
 //! What a turn read from connected apps, kept with the turn as Rig messages.
 //! The next question in the thread then continues the same Rig conversation
 //! instead of starting from the answers alone.
-use super::{extra, memory, plugin};
+use super::{extra, plugin};
 use crate::providers::openrouter::compact::evidence;
 use rig_agent::completion::{
     Message,
@@ -26,7 +26,6 @@ pub(super) fn kept(name: &str) -> bool {
     name == crate::files::TOOL
         || !(extra::host_owned(name)
             || extra::retired(name)
-            || memory::owned(name)
             || name == super::LOAD_SKILL
             || name == plugin::LOAD_IMPORTED_SKILL
             || name == plugin::TOOL_SEARCH

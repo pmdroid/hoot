@@ -6,7 +6,6 @@ use uuid::Uuid;
 
 const SUITES: &[&str] = &[
     "memory",
-    "memory_tools",
     "conversation",
     "work",
     "artifacts",
@@ -35,7 +34,6 @@ pub(super) async fn run(
 ) -> Result<()> {
     match suite {
         "memory" => memory_lifecycle(&mut p, live, steps).await,
-        "memory_tools" => memory_tools(&p, live, steps).await,
         "conversation" => conversation(&p, live, steps).await,
         "work" => work(&p, live, steps).await,
         "artifacts" => artifacts(&p, live, steps).await,
@@ -788,55 +786,6 @@ async fn plugin(p: Pilot, live: &LiveModel, steps: &mut Vec<Value>) -> Result<()
     Ok(())
 }
 
-async fn memory_tools(p: &Pilot, live: &LiveModel, steps: &mut Vec<Value>) -> Result<()> {
-    let a = marker("alpha");
-    let b = marker("beta");
-    let c = marker("gamma");
-    let before = trace_len(live);
-    turn(
-        p,
-        live,
-        1,
-        "U1",
-        &format!("Replace the entire saved channel MEMORY.md with exactly one line: Alpha: {a}"),
-    )
-    .await?;
-    ensure!(
-        called(live, before, "memory_read")
-            && called(live, before, "memory_write")
-            && memory(p, "C1").await?.trim() == format!("Alpha: {a}"),
-        "full memory replacement failed"
-    );
-    pass(steps, "memory_read_and_write");
-    let before = trace_len(live);
-    turn(p,live,2,"U1",&format!("Append a new line to the existing MEMORY.md without replacing the previous content: Beta: {b}")).await?;
-    let doc = memory(p, "C1").await?;
-    ensure!(
-        called(live, before, "memory_append") && doc.contains(&a) && doc.contains(&b),
-        "memory append failed"
-    );
-    pass(steps, "memory_append");
-    let before = trace_len(live);
-    turn(
-        p,
-        live,
-        3,
-        "U1",
-        &format!("Edit just the Beta value in MEMORY.md from {b} to {c}; leave Alpha unchanged."),
-    )
-    .await?;
-    let doc = memory(p, "C1").await?;
-    ensure!(
-        called(live, before, "memory_edit")
-            && doc.contains(&a)
-            && doc.contains(&c)
-            && !doc.contains(&b),
-        "targeted memory edit failed"
-    );
-    pass(steps, "memory_edit");
-    Ok(())
-}
-
 async fn recovery(p: &Pilot, live: &LiveModel, steps: &mut Vec<Value>) -> Result<()> {
     let mut event = question(1, "U1", "What is two plus two? Answer briefly.");
     event.mention = true;
@@ -924,10 +873,6 @@ const TOOL_COVERAGE: &[(&str, &str)] = &[
     ("slack_read_channel", "conversation"),
     ("slack_set_response_mode", "conversation"),
     ("image_generate", "artifacts"),
-    ("memory_read", "memory_tools"),
-    ("memory_write", "memory_tools"),
-    ("memory_append", "memory_tools"),
-    ("memory_edit", "memory_tools"),
     ("tool_search", "mcp"),
     ("load_skill", "plugin"),
     ("load_imported_skill", "plugin"),
@@ -958,12 +903,6 @@ fn built_in_tool_inventory_matches_eval_assignments() {
             l.split('"').nth(1)
         })
         .collect();
-    names.extend(
-        include_str!("../../agent/memory.rs")
-            .split("memory_tool!(")
-            .skip(1)
-            .filter_map(|registration| registration.split('"').nth(1)),
-    );
     names.extend([
         crate::agent::LOAD_SKILL,
         crate::agent::LOAD_IMPORTED_SKILL,

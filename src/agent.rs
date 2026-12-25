@@ -4,8 +4,6 @@ mod apps;
 pub(crate) mod exchange;
 pub(crate) mod extra;
 mod gap;
-#[rustfmt::skip]
-mod memory;
 pub(crate) mod pause;
 pub(crate) use gap::Gap;
 pub(crate) use plugin::LOAD_IMPORTED_SKILL;
@@ -32,10 +30,6 @@ pub(crate) struct Notes {
     pub setup: bool,
     /// The conversation as of the newest model request.
     messages: Vec<Arc<rig_agent::completion::Message>>,
-    pub memory_saved: bool,
-    pub memory_failed: bool,
-    /// A saved change also cleared the history of the channel's threads.
-    pub memory_forgot: bool,
     pub native_sources: Option<String>,
     pub gap: Option<Gap>,
     pub clarification: Option<String>,
@@ -198,30 +192,22 @@ pub(crate) fn valid_arguments(name: &str, raw: &str) -> bool {
     // Serde also accepts positional arrays for structs, but tools require objects.
     // Migrated providers are checked by their declarations.
     raw.trim_start().starts_with('{')
-        && (memory::valid(name, raw)
-            || plugin::stored_valid(name, raw)
-            || extra::parse(name, raw).is_some())
+        && (plugin::stored_valid(name, raw) || extra::parse(name, raw).is_some())
 }
 
 /// A fixed sub-class for arguments the host refused, for logs and
 /// correction hints. Never derived from text beyond these fixed checks.
-pub(crate) fn invalid_cause(name: &str, raw: &str) -> &'static str {
+pub(crate) fn invalid_cause(_name: &str, raw: &str) -> &'static str {
     let Ok(value) = serde_json::from_str::<Value>(raw) else {
         return "malformed_json";
     };
     if !value.is_object() {
         return "not_object";
     }
-    if let Some(problem) = memory::argument_problem(name, &value) {
-        return problem;
-    }
     "schema"
 }
 
 pub(crate) fn argument_hint(code: &str) -> &'static str {
-    if let Some(hint) = memory::argument_hint(code) {
-        return hint;
-    }
     match code {
         "malformed_json" | "not_object" => "Supply one JSON object with unique keys.",
         "schema" => {
@@ -231,10 +217,6 @@ pub(crate) fn argument_hint(code: &str) -> &'static str {
             "Use only declared fields, required keys, exact types, enum values and ranges from the offered schema."
         }
     }
-}
-
-pub(crate) fn memory_write_tool(name: &str) -> bool {
-    matches!(name, "memory_write" | "memory_append" | "memory_edit")
 }
 
 /// Answers each call of a refused batch with the host's reason instead of
@@ -255,7 +237,6 @@ impl AgentHook for Refuse {
 /// hides the outcome from later hooks.
 struct Guard {
     budget: Arc<openrouter::Budget>,
-    notes: Shared,
     /// Marks the attempt before a tool runs, including one that later fails or
     /// is cut off. The queue reads the mark to decide whether the attempt can
     /// be repeated without repeating a write, a prompt or a saved note.
@@ -284,18 +265,7 @@ impl AgentHook for Guard {
             Some(result) if result.is_skipped() => return OutcomeAction::proceed(),
             _ => return OutcomeAction::stop("Tool unavailable"),
         };
-        if memory::owned(name) {
-            if memory_write_tool(name)
-                && let Ok(v) = serde_json::from_str::<Value>(&result.output().render())
-            {
-                let mut notes = self.notes.lock().unwrap();
-                if v["saved"] == true || v["deleted"] == true {
-                    notes.memory_saved = true;
-                } else if v["status"] != "unchanged" {
-                    notes.memory_failed = true;
-                }
-            }
-        } else if !guide(name) {
+        if !guide(name) {
             self.budget.record(name, result.output().render());
         }
         OutcomeAction::proceed()
@@ -522,15 +492,14 @@ where
             // visuals or settings. Writes to connected apps stay possible
             // and follow the channel's write setting.
             if (offer.imported_used() || offer.native_used())
-                && (memory_write_tool(name) || matches!(effect, Effect::Draft | Effect::Image))
+                && (matches!(effect, Effect::Draft | Effect::Image))
                 && !(effect == Effect::Draft
                     && (offer.native_tool(name) || offer.dispatcher(name, raw).is_some()))
             {
                 return Some(Effect::BlockedBySource);
             }
             if resuming
-                && (memory_write_tool(name)
-                    || extra::host_owned(name)
+                && (extra::host_owned(name)
                     || (effect == Effect::Draft
                         && (declined
                             || !(offer.native_tool(name)
@@ -592,9 +561,6 @@ where
     let mut remote_dispatch = None;
     if tools {
         if let Some(scope) = scope {
-            // Memory tools save at once, but only in a run that a person started.
-            let writable = !resuming && crate::notes::can_write_job(&scope.1);
-            builder = memory::register(builder, scope.clone(), notes.clone(), writable);
             let council = (!resuming
                 && crate::council::model_for(&scope.0, &scope.1.model)
                     .await
@@ -688,7 +654,6 @@ where
     })
     .add_hook(Guard {
         budget: budget.clone(),
-        notes: notes.clone(),
         acted,
     })
     .max_turns(if tools { input.limits.attempts } else { 1 })

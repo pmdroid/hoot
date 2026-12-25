@@ -1553,40 +1553,30 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
         );
         prompts.len()
     };
-    // A note that mentions an agent link is only text. It starts no agent.
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[("memory_read", json!({}))]),
-        batch(&[(
-            "memory_write",
-            json!({"revision":0,"markdown":"This agent link works: https://cursor.com/agents/bc-123"}),
-        )]),
-        smart_reply("Saved to MEMORY.md."),
-    ]);
-    p.ask(
-        4,
-        "U2",
-        "remember this url works <https://cursor.com/agents/bc-123>",
+    super::recall::seed(
+        &p,
+        "This agent link works: https://cursor.com/agents/bc-123",
     )
     .await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("The link is in the notes."));
+    p.ask(4, "U2", "Where is the agent link?").await?;
     assert_eq!(starts.load(Ordering::SeqCst), 1);
-    let scope = crate::notes::Scope::channel(&p.app, "C1").unwrap();
-    let mut conn = p.app.db.acquire().await?;
-    let doc = scope.read(&p.app, &mut conn).await.unwrap();
-    assert_eq!(
-        (doc.revision, doc.markdown.as_str()),
-        (1, "This agent link works: https://cursor.com/agents/bc-123")
-    );
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), before + 3);
-    for request in &prompts[before..before + 2] {
-        let names: Vec<_> = request["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| tool["function"]["name"].as_str().unwrap())
-            .collect();
-        assert!(names.contains(&"memory_write"), "{names:?}");
-    }
+    assert_eq!(prompts.len(), before + 1);
+    assert!(
+        prompts[before]["messages"][0]
+            .to_string()
+            .contains("cursor.com/agents/bc-123")
+    );
+    assert!(
+        !prompts[before]["tools"]
+            .to_string()
+            .contains("memory_write")
+    );
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret-cursor"));
     server.abort();
     Ok(())
