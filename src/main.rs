@@ -151,6 +151,9 @@ async fn serve(app: App, tls: Option<RustlsConfig>, schedule: bool) -> Result<()
     for _ in 0..WORKERS {
         workers.spawn(worker::run(app.clone(), drain.subscribe()).in_current_span());
     }
+    // Closes Implementer jobs a crashed process left, then runs queued ones
+    // once this process enables its runner.
+    workers.spawn(hoot::implementer_worker(app.clone(), drain.subscribe()).in_current_span());
     // One listener wakes this process's workers when queue work is announced.
     workers.spawn(hoot::queue::events::listen(app.clone(), drain.subscribe()).in_current_span());
     let server_handle = handle.clone();
@@ -357,6 +360,12 @@ async fn run(command: &str) -> Result<()> {
             );
         }
     }
+    let mut app = app;
+    // Reaps what an earlier process left before any sandbox opens. A host
+    // that is not ready for sandboxes runs without them.
+    app.sandbox = hoot::sandbox::lease::prepare(&app).await;
+    // The sandbox tools are offered only once this host can start VMs.
+    hoot::sandbox::live::install(&app).await;
     serve(app, tls, role == "all").await
 }
 

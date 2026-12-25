@@ -407,3 +407,86 @@ async fn apps_metadata_is_served_to_admins_only(db: PgPool) {
     assert_eq!(data["manifest"], *apps::MANIFEST);
     assert_eq!(data["connections"], json!({}));
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn the_implementer_inherits_the_chat_model_or_takes_a_tool_capable_one(db: PgPool) {
+    let app = fixtures::app(db).await;
+    let h = auth::admin_headers(&app).await;
+    let revision = workspace(&app).await.unwrap().revision;
+    let first = start(&app, &h, revision, "private-fixture-key").await;
+    let (status, saved) = post_json(&app, &h, "save", first).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["implementer"]["mode"], "inherit");
+    assert_eq!(saved["implementer"]["effective_model"], "google/flash");
+
+    let revision = saved["revision"].as_i64().unwrap();
+    for (model, reason) in [
+        ("other/chat", "tool calls"),
+        ("bad/model", "tool calls"),
+        ("gone/model", "tool calls"),
+        ("has space", "Invalid Implementer"),
+    ] {
+        let (status, data) = post_json(
+            &app,
+            &h,
+            "implementer",
+            json!({"revision":revision,"mode":"selected","model":model}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{model}");
+        assert!(data.to_string().contains(reason), "{model}: {data}");
+    }
+    let (status, _) = post_json(
+        &app,
+        &h,
+        "implementer",
+        json!({"revision":revision,"mode":"inherit","model":"google/flash"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, picked) = post_json(
+        &app,
+        &h,
+        "implementer",
+        json!({"revision":revision,"mode":"selected","model":"google/flash"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{picked}");
+    assert_eq!(picked["implementer"]["mode"], "selected");
+    assert_eq!(picked["implementer"]["model"], "google/flash");
+    let picked_revision = picked["revision"].as_i64().unwrap();
+    assert!(picked_revision > revision);
+    let pinned = crate::implementer::model::pin(
+        &app,
+        "private-fixture-key",
+        "google/flash",
+        picked_revision,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pinned.model, "google/flash");
+    assert!(!pinned.inherited);
+    assert_eq!(pinned.revision, picked_revision);
+
+    // A stale revision changes nothing.
+    let (status, _) = post_json(
+        &app,
+        &h,
+        "implementer",
+        json!({"revision":revision,"mode":"inherit"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, back) = post_json(
+        &app,
+        &h,
+        "implementer",
+        json!({"revision":picked_revision,"mode":"inherit"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{back}");
+    assert_eq!(back["implementer"]["mode"], "inherit");
+    assert!(back["implementer"]["model"].is_null());
+}
