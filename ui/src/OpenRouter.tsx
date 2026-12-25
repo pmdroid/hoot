@@ -275,9 +275,9 @@ function CouncilSettings() {
     <section className="panel pad stack" aria-labelledby="council-heading">
       <h2 id="council-heading">Council</h2>
       <p>
-        Before Hoot gives you a plan or research, it can ask three reviewers for feedback on its
-        draft: one looks for mistakes, one checks the claims, one looks for a better way. This costs
-        extra model requests.
+        When someone asks for a review or a second opinion, Hoot asks three reviewers for feedback
+        on its draft: one looks for mistakes, one checks the claims, one looks for a better way.
+        Delegating to Paws always needs a review. Each review costs extra model requests.
       </p>
       <p>
         {saved?.effective_model ? (
