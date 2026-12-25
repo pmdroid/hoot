@@ -16,7 +16,7 @@ type Catalog = {
   unavailable?: string;
 };
 
-export function useModelPicker(savedId?: string, excludeId?: string) {
+export function useModelPicker(savedId?: string, excludeId?: string, toolsOnly = false) {
   const { request, signal } = useDashboard();
   const [catalog, setCatalog] = useState<Catalog>({});
   const active = useRef<AbortController | null>(null);
@@ -38,7 +38,9 @@ export function useModelPicker(savedId?: string, excludeId?: string) {
         controller.signal,
       );
       if (signal.aborted || controller.signal.aborted) return;
-      const models = response.models.filter((model) => model.id !== excludeId);
+      const models = response.models.filter(
+        (model) => model.id !== excludeId && (!toolsOnly || model.tools),
+      );
       const selected = models.find((item) => item.chat && item.id === preferred);
       setCatalog({
         models,
