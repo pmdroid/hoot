@@ -777,7 +777,13 @@ pub(crate) async fn complete_with_files(
     .bind(transcript)
     .execute(&mut *tx)
     .await?;
-    ensure!(updated.rows_affected() == 1, "read lease or scope lost");
+    if updated.rows_affected() != 1 {
+        // Roll back now. A dropped transaction rolls back only when its
+        // connection is next used, and until then its row lock makes the
+        // next claim skip this run.
+        tx.rollback().await?;
+        anyhow::bail!("read lease or scope lost");
+    }
     if !files.is_empty() || job.attempts > 1 {
         crate::files::save(&mut tx, app, job, files).await?;
     }
