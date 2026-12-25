@@ -34,4 +34,8 @@ pub mod readiness;
 pub mod seed;
 
 #[cfg(test)]
+mod qualify;
+#[cfg(test)]
 mod smoke;
+#[cfg(test)]
+pub(crate) mod testing;

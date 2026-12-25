@@ -237,6 +237,63 @@ QEMU and qemu-img versions, the private runtime base in
 controllers. Each failing check names its reason. Sandbox tools stay off
 until none is unavailable, and the section never fails `hoot check`.
 
+## Qualifying a host
+
+Before any channel gets the sandbox, qualify the host it runs on, as the
+service account and with the service's own permissions.
+
+1. **Host checks.** `hoot check` shows `Sandbox: ready`, with every check
+   ready: the pinned image, `/dev/kvm`, QEMU and qemu-img, the private
+   runtime base, seccomp with Landlock ABI 4 or newer, and the `cpu`,
+   `memory` and `pids` controllers delegated to the service.
+2. **Smoke test.** `make test-kvm` passes, including its last boot under the
+   QEMU confinement.
+3. **Scratch workflow.** `make test-sandbox-qualify` passes. It boots the real
+   image under KVM and runs the scratch scenario in `src/sandbox/qualify.rs`:
+   - an empty workspace,
+   - inline CSV data totalled by Python and checked by Node.js,
+   - a failing test, an edit, and the identical command passing under a new
+     operation ID,
+   - the first operation ID replaying its own failing result,
+   - the result file read back,
+   - outside traffic failing,
+   - a running command cancelled,
+   - teardown with no runtime directory or cgroup left.
+
+   Then it runs `HOOT_SANDBOX_QUALIFY_VMS` guests side by side (default 4),
+   checks that none sees another's files and that one more is refused, and
+   tears them all down. Its report gives boot latency, cancellation time and
+   orphan counts. Set `HOOT_SANDBOX_QUALIFY_VMS` to the `HOOT_SANDBOX_MAX_VMS`
+   you plan to use.
+4. **Sizing.** Hoot runs 16 workers per process, and each sandbox job holds
+   one guest. Set `HOOT_SANDBOX_MAX_VMS` from what the host can spare: each
+   guest takes its memory plus 256 MiB for QEMU, its workspace disk and
+   512 MiB of runtime files. Jobs beyond that count are refused, not queued,
+   until a guest stops.
+5. **Opt-in.** A Hoot admin turns the sandbox on per channel under Channels,
+   Tools & access. Every change is audited with its sandbox revision; turning
+   it off stops open guests and suppresses pending results.
+6. **Audit.** Sandbox decisions are audited as `Sandbox.Open`,
+   `Sandbox.Exec`, `Sandbox.Edit`, `Sandbox.Poll` and `Sandbox.Deliver`, with
+   the mode and revision, and never the command, source, output or
+   credentials.
+7. **Rollback.** Turn the sandbox off for every channel, or unset
+   `HOOT_SANDBOX_IMAGE` and restart Hoot. Either way no guest is admitted and
+   `hoot check` says why. Stopping the service kills every guest, because each
+   QEMU is in the service's cgroup tree, and removes the private runtime
+   directory. Ordinary reads and text answers keep working without KVM.
+
+Keep each step's output with the host's qualification record. Steps 1 to 3
+must pass on every host before a channel there is turned on.
+
+The suite also runs in every `cargo test`, against the fake QEMU from the
+manager's tests. There the commands run on the test host inside the same
+Landlock confinement a QEMU gets, and a shell command stands in for the edit,
+because the fake has no guest image. The queue, the lease and Slack delivery
+join this suite with the lease binding (PAS-4543) and the scratch workspace
+(PAS-4559).
+
+
 ## Repository seeding (not enabled)
 
 A repository sandbox starts from one named repository at one pinned commit,
