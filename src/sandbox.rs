@@ -16,6 +16,7 @@
 //! See docs/sandbox.md for the KVM smoke test and the supported deployment.
 pub mod cgroup;
 pub mod confine;
+pub mod manager;
 pub mod policy;
 pub mod qemu;
 pub mod qmp;

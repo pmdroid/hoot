@@ -240,7 +240,6 @@ impl Confinement {
         // inherits nothing the parent leaked.
         unsafe {
             if libc::setrlimit(libc::RLIMIT_CORE, &core) != 0
-                || libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0
                 || libc::syscall(
                     libc::SYS_close_range,
                     3u32,
@@ -266,7 +265,7 @@ mod tests {
     use super::*;
     use std::{
         fs,
-        os::unix::{ffi::OsStrExt, process::CommandExt},
+        os::unix::process::CommandExt,
         process::{Command, Stdio},
     };
 
@@ -366,21 +365,48 @@ mod tests {
         }
         let (own, image) = (Dir::new(), Dir::new());
         fs::write(image.0.join("rootfs.ext4"), b"").unwrap();
-        // A descriptor deliberately opened without close-on-exec.
         let secret = image.0.join("leaked");
         fs::write(&secret, b"secret").unwrap();
-        let path = std::ffi::CString::new(secret.as_os_str().as_bytes()).unwrap();
-        // SAFETY: a plain open of a file this test made.
-        let leaked = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
-        assert!(leaked > 2);
-        let out = confined(
-            &own.0,
-            &image.0.join("rootfs.ext4"),
-            &format!("cat <&{leaked} || echo closed"),
+        let file = File::open(&secret).unwrap();
+        let raw_file = file.as_raw_fd();
+        let shell = fs::canonicalize("/bin/sh").unwrap();
+        let mut paths = Paths::for_qemu(&shell, &[&image.0], &own.0, Path::new("/dev/null"));
+        paths.read_exec.push("/bin".into());
+        let confinement = Confinement::prepare(&paths).unwrap();
+        let raw = confinement.raw();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "cat <&7 || echo closed; cat <&8 || echo closed"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&own.0)
+            .stdin(Stdio::null());
+        // SAFETY: only system calls. The child gets two descriptors that a
+        // careless parent could leak: a plain duplicate and one opened
+        // without close-on-exec. The confinement must close both.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::dup2(raw_file, 7) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let path = b"/etc/hostname\0";
+                let opened = libc::open(path.as_ptr().cast(), libc::O_RDONLY);
+                if opened >= 0 && libc::dup2(opened, 8) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Confinement::apply(raw)
+            });
+        }
+        let output = command.output().unwrap();
+        drop((confinement, file));
+        let out = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(
+            out.lines().collect::<Vec<_>>(),
+            ["closed", "closed"],
+            "{:?} {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
         );
-        // SAFETY: closes the descriptor opened above.
-        unsafe { libc::close(leaked) };
-        assert_eq!(out.trim(), "closed");
     }
 
     #[test]

@@ -1135,6 +1135,7 @@ dependencies = [
  "futures-util",
  "globset",
  "hmac 0.12.1",
+ "hoot-guestd",
  "hoot-sandbox-protocol",
  "jsonschema",
  "jsonwebtoken",

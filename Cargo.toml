@@ -59,6 +59,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
+# The real guest daemon serves the fake QEMU in the sandbox manager's tests.
+hoot-guestd = { path = "crates/hoot-guestd" }
 tokio = { version = "1", features = ["test-util"] }
 rsa = "0.10"
 # The random number generator that rsa 0.10 accepts. Hoot itself uses rand 0.8.
