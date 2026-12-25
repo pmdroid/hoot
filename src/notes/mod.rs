@@ -46,7 +46,7 @@ pub(crate) struct Document {
     pub(crate) markdown: String,
     pub(crate) revision: i64,
     #[serde(skip)]
-    automatic_lines: Vec<i32>,
+    automatic_sources: Vec<(usize, String)>,
 }
 
 pub(crate) enum Change<'a> {
@@ -60,7 +60,7 @@ const HISTORY: i64 = 50;
 
 /// The path a recorded change to a channel document took.
 pub(crate) enum Source {
-    Automatic(Vec<i32>),
+    Automatic(Vec<(usize, String)>),
     /// A member saved the document in the dashboard.
     Dashboard,
 }
@@ -191,8 +191,8 @@ impl Scope {
     }
 
     pub(crate) async fn read(&self, app: &App, db: &mut PgConnection) -> Result<Document> {
-        let row: Option<(i64, Vec<u8>, Vec<i32>)> = sqlx::query_as(
-            "SELECT revision,sealed_markdown,automatic_lines FROM memory_documents
+        let row = sqlx::query_as::<_, (i64, Vec<u8>, sqlx::types::Json<Vec<(usize, String)>>)>(
+            "SELECT revision,sealed_markdown,automatic_sources FROM memory_documents
              WHERE team_id=$1 AND generation=$2 AND scope_key=$3",
         )
         .bind(&app.config.team_id)
@@ -202,8 +202,8 @@ impl Scope {
         .await?;
         match row {
             None => Ok(Document::default()),
-            Some((revision, sealed, automatic_lines)) => Ok(Document {
-                automatic_lines,
+            Some((revision, sealed, sqlx::types::Json(automatic_sources))) => Ok(Document {
+                automatic_sources,
                 markdown: self.open(app, revision, &sealed)?,
                 revision,
             }),
@@ -238,19 +238,19 @@ impl Scope {
             return Err(Error::Conflict);
         }
         let markdown = changed(&current.markdown, change)?;
-        let automatic_lines = match author.as_ref().map(|a| &a.source) {
+        let automatic_sources = match author.as_ref().map(|a| &a.source) {
             Some(Source::Automatic(lines)) => lines.clone(),
             _ => automatic::unchanged(&current, &markdown),
         };
         let sealed = self.seal(app, revision, &markdown)?;
         let wrote = if expected == 0 {
-            sqlx::query("INSERT INTO memory_documents(team_id,generation,scope_key,revision,sealed_markdown,automatic_lines)
+            sqlx::query("INSERT INTO memory_documents(team_id,generation,scope_key,revision,sealed_markdown,automatic_sources)
                 VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
                 .bind(&app.config.team_id).bind(app.config.generation).bind(&self.key)
-                .bind(revision).bind(sealed).bind(&automatic_lines).execute(&mut **tx).await?
+                .bind(revision).bind(sealed).bind(sqlx::types::Json(&automatic_sources)).execute(&mut **tx).await?
         } else {
             sqlx::query(
-                "UPDATE memory_documents SET revision=$4,sealed_markdown=$5,automatic_lines=$7
+                "UPDATE memory_documents SET revision=$4,sealed_markdown=$5,automatic_sources=$7
                 WHERE team_id=$1 AND generation=$2 AND scope_key=$3 AND revision=$6",
             )
             .bind(&app.config.team_id)
@@ -259,7 +259,7 @@ impl Scope {
             .bind(revision)
             .bind(sealed)
             .bind(expected)
-            .bind(&automatic_lines)
+            .bind(sqlx::types::Json(&automatic_sources))
             .execute(&mut **tx)
             .await?
         };
@@ -300,7 +300,7 @@ impl Scope {
         Ok(Document {
             markdown,
             revision,
-            automatic_lines,
+            automatic_sources,
         })
     }
 }

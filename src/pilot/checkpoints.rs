@@ -351,7 +351,7 @@ async fn conversation_recall_allows_reasoning_and_rejects_partial_summaries(
     Ok(())
 }
 
-async fn learn(p: &Pilot, updates: Value) -> Result<()> {
+pub(super) async fn learn(p: &Pilot, updates: Value) -> Result<()> {
     sqlx::query("UPDATE queue_threads SET recall_due=now()")
         .execute(&p.app.db)
         .await?;
@@ -462,5 +462,46 @@ async fn shared_markdown_is_quoted_system_context_without_memory_tools(db: PgPoo
         1
     );
     assert!(!request["tools"].to_string().contains("memory_"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn daily_notes_survive_thread_expiry_and_protect_manual_text(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let manual = "m".repeat(12 * 1024 - 30);
+    super::recall::seed(&p, &manual).await?;
+    confirm(&p, 1).await?;
+    learn(&p, json!({"changes":[{"source":1,"text":"Canary A."}]})).await?;
+    confirm(&p, 2).await?;
+    learn(&p,json!({"changes":[{"source":1,"text":"Canary B."},{"source":1,"text":"Discussed rollback options.","historical":true},{"source":1,"text":"password: sample","historical":true}]})).await?;
+    let doc = document(&p).await?;
+    assert!(doc.markdown.starts_with(&manual));
+    assert!(doc.markdown.len() <= 12 * 1024);
+    assert!(doc.markdown.contains("Canary B."));
+    assert!(!doc.markdown.contains("Canary A."));
+    assert!(!doc.markdown.contains("rollback"));
+    sqlx::query("DELETE FROM thread_turns")
+        .execute(&p.app.db)
+        .await?;
+    let sealed: Vec<Vec<u8>> = sqlx::query_scalar("SELECT sealed FROM memory_history")
+        .fetch_all(&p.app.db)
+        .await?;
+    assert_eq!(sealed.len(), 2);
+    assert!(
+        sealed
+            .iter()
+            .all(|s| !String::from_utf8_lossy(s).contains("Canary"))
+    );
+    sqlx::query("UPDATE memory_history SET created_at=now()-interval '366 days'")
+        .execute(&p.app.db)
+        .await?;
+    history::purge(&p.app).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM memory_history")
+            .fetch_one(&p.app.db)
+            .await?,
+        0
+    );
     Ok(())
 }

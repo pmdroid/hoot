@@ -20,6 +20,7 @@ macro_rules! authorized {
 }
 
 pub(crate) mod conversations;
+pub(crate) mod daily;
 pub(crate) mod rekey;
 #[derive(Clone, Serialize, FromRow, PartialEq)]
 struct Scope {
@@ -354,6 +355,15 @@ pub async fn prepare(app: &App) -> Result<()> {
 }
 
 pub async fn purge(app: &App) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM memory_history h WHERE h.team_id=$1 AND NOT EXISTS (
+        SELECT 1 FROM channel_settings c WHERE (c.team_id,c.generation,c.channel,c.scope_revision) =
+        (h.team_id,h.generation,h.channel,h.scope_revision)
+        AND h.created_at > now()-make_interval(days=>c.memory_days))",
+    )
+    .bind(&app.config.team_id)
+    .execute(&app.db)
+    .await?;
     sqlx::query(authorized!("DELETE FROM thread_turns h WHERE h.team_id=$1 AND
         (h.expires_at<=clock_timestamp() OR NOT EXISTS (
           SELECT FROM thread_access a WHERE (a.team_id,a.generation,a.channel,a.scope_revision,a.access_scope)
@@ -732,6 +742,7 @@ async fn erase(db: &mut PgConnection, s: &Scope, thread: Option<(&str, i64)>) ->
         WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision)",
         "UPDATE queue_runs SET exchange=NULL,debug_transcript=NULL WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision) AND (exchange IS NOT NULL OR debug_transcript IS NOT NULL)",
         "DELETE FROM mcp_context c USING queue_runs r WHERE c.run_id=r.id AND r.team_id=$1 AND r.generation=$2 AND r.channel=$3 AND r.root=coalesce($4,r.root) AND r.scope_revision=coalesce($5,r.scope_revision)",
+        "DELETE FROM memory_history WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision)",
         "DELETE FROM thread_turns WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision)"]{
         sqlx::query(stmt).bind(&s.team_id).bind(s.generation).bind(&s.channel).bind(root).bind(revision)
         .execute(&mut *db).await?;

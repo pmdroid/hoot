@@ -56,6 +56,16 @@ macro_rules! thread {
 pub(crate) fn specs() -> Vec<Spec> {
     vec![
         Spec {
+            name: "memory_history",
+            table: "memory_history",
+            filter: "t.team_id=$1 AND t.generation=$2",
+            columns: thread!("'null'::jsonb AS access_scope,t.id,t.sealed"),
+            reseal: |config, row| {
+                let id: Uuid = row.try_get("id")?;
+                bound(config, row, "sealed", "access_scope", ("daily", id))
+            },
+        },
+        Spec {
             name: "thread_turns",
             table: "thread_turns",
             filter: "t.team_id=$1 AND t.generation=$2

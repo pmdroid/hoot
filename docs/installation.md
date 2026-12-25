@@ -88,7 +88,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     plugin_credentials, plugin_settings, plugin_setup_candidates, plugin_setup_reads,
     visual_artifacts, image_generations, plugin_oauth_state, plugin_oauth_clients, plugin_grants,
     plugin_write_receipts, plugin_workers, memory_documents, memory_dm_receipts,
-    memory_changes, mcp_context, mcp_skill_snapshots, channel_budgets,
+    memory_changes, memory_history, mcp_context, mcp_skill_snapshots, channel_budgets,
     channel_costs, run_files TO hoot_app;
 
 GRANT SELECT, INSERT ON plugin_provenance, plugin_notices, plugin_versions,
@@ -828,6 +828,8 @@ A failed Slack sign-in is recorded as `login_denied` only when the browser had s
 Automatic updates start enabled for active channels. Each confirmed reply to a new human message resets a 60-second timer for the thread. After that pause, one worker sends the channel’s current `MEMORY.md` and up to 12 new human messages within 8 KiB to the configured chat model. This request counts toward [OpenRouter costs](openrouter.md). The worker excludes assistant replies, tool results and private DMs.
 
 Hoot adds durable facts, preferences and decisions with the speaker’s Slack ID. It can correct its own entries. Editing a line in the dashboard protects it from automatic replacement. The notes remain until edited or cleared, independently of thread retention. Hoot includes the channel document as quoted data in the system prompt, subject to the model’s context budget.
+
+The core document targets 12 KiB. When it grows past that, Hoot moves the oldest automatically maintained lines into encrypted daily history. Manually edited lines stay in the document. The same background model request can record useful discussion details directly in history. History defaults to 365 days, independent of thread retention. Clearing the channel document also erases its daily history.
 
 Workspace admins who belong to the channel can turn **Automatic memory** off in **Memory**. Turning it off cancels pending updates and keeps the document. Turning it on starts with new exchanges. Look for `conversation.extract` warnings if updates stop.
 
