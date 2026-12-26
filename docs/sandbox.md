@@ -435,6 +435,26 @@ Each guest's QEMU then:
 Stopping a guest, or any failed boot, deletes only that guest's runtime
 directory and cgroup and releases its reservation.
 
+## Watching the running VMs
+
+Workspace admins see every VM that is up under Settings, Sandboxes: who it
+runs for, the channel, whether a chat reply, a background job or a preview
+link uses it, its age, and the time left before it is stopped whatever it is
+doing. A preview also shows how long it stays up without a visit. The page
+never shows commands, output or preview links.
+
+Each Hoot process measures its own VMs every 10 seconds and writes the
+figures to `sandbox_vms`, so any process can serve the page for every host:
+
+- **CPU** is the share of all the VM's CPUs used since the last sample.
+- **Memory** is what the VM's cgroup holds, QEMU included. Memory the guest
+  touched once stays counted until the VM stops.
+- **Disk** is the space the workspace takes on the host, not its full size.
+
+A VM whose figures are older than 60 seconds shows as not reporting. Its
+host stopped or lost the database, and the row clears when Hoot starts
+there again.
+
 ## Guest image and host readiness
 
 The production guest is built from `images/guest`: a pinned Debian 13 kernel,

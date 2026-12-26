@@ -2,7 +2,7 @@
 //! Losing this table loses every URL. Only a claimed chat run can publish.
 mod login;
 mod proxy;
-use super::{lease, seed, volumes};
+use super::{lease, seed, stats, volumes};
 use crate::{App, Config, Job};
 use anyhow::{Result, ensure};
 use axum::{
@@ -101,6 +101,21 @@ impl Manager {
             let _ = timeout(Duration::from_secs(10), closed.wait_for(|done| *done)).await??;
         }
         Ok(())
+    }
+    /// The VMs that a published preview holds, and when each preview ends.
+    pub(super) fn held(&self) -> HashMap<Uuid, stats::Preview> {
+        let grants = self.grants.lock().unwrap();
+        grants
+            .values()
+            .map(|grant| {
+                let last = *grant.last.lock().unwrap();
+                let preview = stats::Preview {
+                    ends_at: stats::wall(grant.deadline),
+                    idle_ends_at: stats::wall(last + IDLE),
+                };
+                (grant.vm, preview)
+            })
+            .collect()
     }
     pub(crate) fn configured(&self) -> bool {
         self.domain.is_some()

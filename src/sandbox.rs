@@ -66,6 +66,7 @@ pub mod repository;
 pub mod runtimes;
 pub mod seed;
 pub mod shell;
+pub(crate) mod stats;
 pub mod tools;
 pub mod toolset;
 pub mod verify;
