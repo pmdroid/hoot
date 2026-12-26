@@ -27,6 +27,7 @@ use crate::sandbox::tools::{self as sandboxes, JobPolicy, Key, Open, Thread};
 use crate::{App, Job};
 use hoot_sandbox_protocol::OperationId;
 use rig_core::schemars;
+use std::sync::atomic::Ordering;
 
 pub(super) use crate::sandbox::tools::{START, STOP};
 
@@ -633,13 +634,34 @@ impl AgentHook for Completions {
             return OutcomeAction::proceed();
         };
         let ended = open.processes.poll_finished(&open.session).await;
-        if ended.is_empty() {
+        let spent = open.downloads.load(Ordering::Relaxed) == 0;
+        if ended.is_empty() && !spent {
             return OutcomeAction::proceed();
         }
-        let output = attach(&result.output().render(), &ended);
+        let mut text = result.output().render();
+        if spent {
+            text = without_network(&text);
+        }
+        let output = if ended.is_empty() {
+            ToolOutput::text(text)
+        } else {
+            attach(&text, &ended)
+        };
         OutcomeAction::replace(Ok(rig_core::effect::Answered::ToolResult {
             result: result.clone().with_output(output),
         }))
+    }
+}
+
+const SPENT: &str = "This sandbox reached its 4 GiB download limit, so its network is closed. Do not retry downloads. Tell the person the limit was reached.";
+
+fn without_network(text: &str) -> String {
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(mut fields)) => {
+            fields.insert("sandbox_network".into(), SPENT.into());
+            Value::Object(fields).to_string()
+        }
+        _ => format!("{text}\n\n{SPENT}"),
     }
 }
 
@@ -668,6 +690,14 @@ fn attach(text: &str, ended: &[crate::sandbox::shell::Ended]) -> ToolOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spent_download_limit_is_said_on_the_tool_result() {
+        let json: Value = serde_json::from_str(&without_network(r#"{"status":"ok"}"#)).unwrap();
+        assert_eq!(json["status"], "ok");
+        assert_eq!(json["sandbox_network"], SPENT);
+        assert!(without_network("plain").ends_with(SPENT));
+    }
 
     #[test]
     fn start_takes_any_object_and_stop_takes_none() {

@@ -167,6 +167,7 @@ impl Lifecycle for Supervisor {
             }),
             provisioned: Default::default(),
             outbound: false,
+            downloads: std::sync::Arc::new(1.into()),
             runtimes: BTreeMap::new(),
         })
     }

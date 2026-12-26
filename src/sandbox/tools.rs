@@ -25,6 +25,7 @@
 //! Until a supervisor installs a [`Lifecycle`] with [`Sandboxes::install`],
 //! the tools are not offered at all.
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
@@ -124,6 +125,7 @@ pub struct Started {
     pub runtimes: BTreeMap<String, String>,
     pub provisioned: super::toolset::Inventory,
     pub outbound: bool,
+    pub downloads: Arc<AtomicU64>,
 }
 
 /// The VM supervisor, as far as starting and stopping a workspace needs it.
@@ -295,6 +297,7 @@ pub struct Open {
     pub runtimes: BTreeMap<String, String>,
     pub provisioned: super::toolset::Inventory,
     pub outbound: bool,
+    pub downloads: Arc<AtomicU64>,
     vm: String,
     disk: Uuid,
 }
@@ -733,6 +736,7 @@ impl Sandboxes {
                     runtimes: started.runtimes,
                     provisioned: started.provisioned,
                     outbound: started.outbound,
+                    downloads: started.downloads,
                     vm: started.vm,
                     disk: start.disk,
                 });
