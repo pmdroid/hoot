@@ -8,6 +8,7 @@ import json, os, socket, sys, urllib.request
 
 assert not any(key.startswith(('HOOT_', 'SLACK_', 'AWS_', 'GITHUB_')) or key == 'DATABASE_URL' for key in os.environ)
 if sys.argv[1] == 'online':
+    assert os.environ['BUN_CONFIG_MAX_HTTP_REQUESTS'] == os.environ['npm_config_maxsockets'] == '4'
     assert os.environ['https_proxy'] == os.environ['HTTPS_PROXY'] == 'http://127.0.0.1:18080'
     assert urllib.request.proxy_bypass('localhost')
     with urllib.request.urlopen('https://registry.npmjs.org/cookie/1.1.1', timeout=10) as r:
@@ -16,6 +17,7 @@ if sys.argv[1] == 'online':
         proxy.sendall(b'CONNECT blocked.example.test:443 HTTP/1.1\r\nHost: blocked.example.test:443\r\n\r\n')
         assert proxy.makefile('rb').readline().split()[1] == b'403'
 else:
+    assert 'BUN_CONFIG_MAX_HTTP_REQUESTS' not in os.environ and 'npm_config_maxsockets' not in os.environ
     assert 'HTTPS_PROXY' not in os.environ and 'https_proxy' not in os.environ
     with socket.socket() as s:
         assert s.connect_ex(('127.0.0.1',18080)) != 0
