@@ -14,7 +14,7 @@ pub const LIMIT: usize = 8;
 pub const LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
 pub type Stream = Compat<yamux::Stream>;
 
-fn mux<T: AsyncRead + AsyncWrite + Unpin>(io: T, mode: Mode) -> Connection<Compat<T>> {
+pub(crate) fn mux<T: AsyncRead + AsyncWrite + Unpin>(io: T, mode: Mode) -> Connection<Compat<T>> {
     let mut config = Config::default();
     config
         .set_max_num_streams(LIMIT)
@@ -37,6 +37,10 @@ impl Link {
         if io.read_u8().await? != 1 {
             return Err(io::ErrorKind::ConnectionRefused.into());
         }
+        Ok(Self::from_io(io))
+    }
+
+    pub(crate) fn from_io(io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
         let mut conn = mux(io, Mode::Client);
         let (tx, mut rx) = mpsc::channel::<oneshot::Sender<Stream>>(LIMIT);
         tokio::spawn(async move {
@@ -61,7 +65,7 @@ impl Link {
             })
             .await
         });
-        Ok(Self(tx))
+        Self(tx)
     }
     pub async fn open(&self) -> io::Result<Stream> {
         let (tx, rx) = oneshot::channel();

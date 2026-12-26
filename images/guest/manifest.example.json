@@ -10,7 +10,7 @@
     "debian_suite": "trixie",
     "name": "hoot-guest",
     "source_date_epoch": 1797292800,
-    "version": "2026.12.3"
+    "version": "2026.12.4"
   },
   "initrd": {
     "file": "initrd.img",
