@@ -425,6 +425,7 @@ impl Manager {
             let entry = entry?;
             if entry.file_type()?.is_dir()
                 && let Some(name) = entry.file_name().to_str()
+                && name != super::provision::CACHE_DIR
             {
                 ids.insert(name.to_owned());
             }

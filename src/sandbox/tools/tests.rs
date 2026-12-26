@@ -69,6 +69,7 @@ impl Lifecycle for Supervisor {
             repository: None,
             vm,
             guest: Arc::new(client),
+            provisioned: Default::default(),
             runtimes: BTreeMap::from([
                 ("python".to_owned(), "3.13.5-1".to_owned()),
                 ("node".to_owned(), "20.19.2+dfsg-1".to_owned()),
@@ -1063,6 +1064,22 @@ fn repository_start_accepts_only_an_explicit_approved_target_shape() {
         json!({"repository":"owner/project", "provider":"https://example.test"}),
         json!({"repository":"owner/project", "token":"token"}),
         json!({"revision":"a".repeat(40)}),
+    ] {
+        assert!(parse(&args).is_err());
+    }
+}
+
+#[test]
+fn runtime_requests_apply_only_to_scratch() {
+    assert_eq!(
+        parse(&json!({"tools":{"node":"24","bun":"1.4.4"}})),
+        Ok(Target::Scratch)
+    );
+    for args in [
+        json!({"tools":{"node":24}}),
+        json!({"tools":{"node":"24"},"repository":"acme/project"}),
+        json!({"tools":{"node":"24"},"disk":"host"}),
+        json!({"tools":{"node":"24"},"extra":true}),
     ] {
         assert!(parse(&args).is_err());
     }

@@ -166,6 +166,10 @@ async fn leftovers_from_an_earlier_hoot_are_listed_and_reaped() {
     }
     assert!(manager.held().unwrap().is_empty());
     assert!(empty(&fixture.base.0) && empty(&fixture.cgroups.0));
+    let cache = fixture.base.0.join(crate::sandbox::provision::CACHE_DIR);
+    fs::create_dir(&cache).unwrap();
+    assert!(manager.held().unwrap().is_empty());
+    assert!(cache.exists());
     assert!(manager.reap("../etc").is_err());
 }
 

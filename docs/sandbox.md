@@ -522,26 +522,31 @@ answer with any private or mixed address is refused whole, no redirect is
 followed (`source_redirect`), only `GET` with one fixed `Accept` header is
 sent, nothing is uploaded and nothing the guest wrote goes into a request.
 Each answer has a byte limit (8 MiB for an index, 64 KiB for a checksum list)
-and a 20-second deadline.
+and a 20-second deadline for metadata. Archive requests have a 120-second deadline.
 
 **What a fetch discloses.** Each source sees the Hoot host's address, the
 time, and which tool and version line was asked for, and for Node.js which
 exact release's checksums were read. No repository name, file content,
 Slack identity or credential is sent.
 
-**npm dependencies are separate.** A runtime declaration grants no package
-access, and neither does a lockfile in the guest. Project dependencies need
-their own independently approved lockfile and digest (PAS-4551).
+For scratch work, `sandbox_start` accepts a request such as
+`{"tools":{"node":"24","bun":"1.3.14"}}`. A repository start uses
+`{"repository":"owner/name"}`. Both interactive and background jobs
+resolve their runtimes before the VM boots.
 
-## Runtime cache and locked npm packages (not enabled)
+## Runtime cache and locked npm packages
 
-A sandbox can get more runtimes than the guest image carries, such as the
-exact Node, Bun or Rust that a repository's `mise.toml` asks for, and the npm
-packages its lockfile pins, all without network in the VM. The previous
-section resolves the runtimes to exact versions, platforms and digests;
-`toolset::Selection::from_plan` turns that plan into what the parts below
-serve. Nothing passes a selection to `sandbox_start` yet, so every sandbox
-still starts with the image alone.
+The host checks workspace and channel network rules for downloads and cache
+hits. It stores verified artifacts in `$HOOT_SANDBOX_RUNTIME/.tool-cache`.
+Keep this directory on persistent storage to reuse it across restarts.
+
+**npm dependencies** require a separate operator setting, off by default.
+Set `HOOT_SANDBOX_NPM_LOCKS=repository` to approve the root
+`package-lock.json` in each authorized repository at the commit Hoot
+seeds. Each new revision supplies its own SHA-256 through the host's
+file manifest. This allows a repository author to trigger requests for
+newly pinned public packages. The npm registry sees each requested
+package name and version. Guest edits cannot change the approved inputs.
 
 **The host cache** (`src/sandbox/cache.rs`) keeps immutable, content-addressed
 files in a private directory (mode 0700, files 0400). An entry is keyed by its
@@ -597,15 +602,14 @@ or queries in the URL, or another registry are left out and reported by
 path with a fixed reason; workspace links inside the project and bundled
 packages need nothing. The accepted tarballs come from the cache, checked
 against their integrity, and are laid out as npm's own content cache
-(`_cacache/content-v2`) on the runtime disk. In the guest, `npm ci` then runs
-offline against that read-only cache, so lifecycle scripts run only inside
-the guest and the host never runs npm. A package that is missing makes `npm
-ci` fail offline rather than reach anything else.
+(`_cacache/content-v2`) on the runtime disk. The agent can run `npm ci --offline`
+inside the guest when it needs dependencies. The host only downloads and
+verifies archives. Installation and lifecycle scripts run inside the VM.
 
-`sandbox_start` will report what a start actually got: each runtime's exact
-version, each tool that is missing and why (`downloads_disabled`,
+`sandbox_start` reports each runtime's exact version under `utilities`.
+The `provisioned` field lists missing tools with their reasons (`downloads_disabled`,
 `version_unavailable`, `download_denied`, `not_authorized`,
-`digest_mismatch` and so on), and the npm packages left out. A start with
+`digest_mismatch` and so on), and counts cached and missing npm packages. A start with
 nothing selected gets no runtime disk, so plain scratch work and Playwright
 behave as before with downloads disabled.
 

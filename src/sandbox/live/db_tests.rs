@@ -316,6 +316,7 @@ async fn a_start_without_its_claimed_job_boots_nothing(db: sqlx::PgPool) -> Resu
         channel: job.channel.clone(),
         thread: job.root.clone(),
         target: Target::Scratch,
+        tools: vec![],
         repository: None,
         disk: Uuid::new_v4(),
     };
@@ -399,5 +400,58 @@ async fn a_repository_without_its_own_grant_never_boots_or_falls_back(
     .fetch_one(&app.db)
     .await?;
     assert_eq!(audit, ("access.deny".into(), "repository".into()));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn provisioning_respects_scratch_permissions_and_network_rules(
+    db: sqlx::PgPool,
+) -> Result<()> {
+    let Some(fixture) = fixture("ok") else {
+        return Ok(());
+    };
+    let app = enabled(db).await?;
+    sqlx::query("UPDATE channel_settings SET network_block_all=true WHERE channel='C1'")
+        .execute(&app.db)
+        .await?;
+    let (qemu, _) = Qemu::start(&app, manager(&fixture)).await?;
+    let mut live = Live::new(app.clone(), qemu, TIMING, BTreeMap::new());
+    let mut settings = crate::sandbox::readiness::Settings::from_env(|_| None);
+    settings.runtime = Some(fixture.base.0.clone());
+    live.provisioning = super::super::provision::Host::from_env(&settings, |key| match key {
+        "HOOT_SANDBOX_TOOL_SOURCES" => Some("node,bun".into()),
+        "HOOT_SANDBOX_TOOLS_START" => Some("node@24".into()),
+        _ => None,
+    })?;
+    let sandboxes = Sandboxes::with(Arc::new(live));
+    let job = claimed(&app, "964.000001").await?;
+    let gate = JobPolicy {
+        app: &app,
+        job: &job,
+        offered: revision(&app).await?,
+    };
+    let thread = Thread {
+        channel: &job.channel,
+        root: &job.root,
+    };
+    let started = sandboxes
+        .start(
+            &gate,
+            Key::of(&job),
+            thread,
+            &json!({"tools":{"bun":"1.4.4","node":"24"}}),
+        )
+        .await
+        .to_json();
+    assert_eq!(
+        started["provisioned"]["missing"],
+        json!([
+            {"tool":"bun","reason":"not_allowlisted"},
+            {"tool":"node","reason":"source_refused"}
+        ]),
+        "{started}"
+    );
+    assert_eq!(sandboxes.stop(Key::of(&job)).await, StopOutcome::Stopped);
     Ok(())
 }
