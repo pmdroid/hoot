@@ -1,7 +1,11 @@
 //! Real Axum, PostgreSQL, HTTP and WebSockets over the same byte stream
 //! used by virtio. The fixture replaces only the VM and Slack identity.
 use super::*;
-use crate::sandbox::preview::{Grant, Manager};
+use crate::sandbox::{
+    preview::{Grant, Manager},
+    testing,
+    tools::{Lifecycle, Owner, Refusal, Start, THREAD_BUSY, Target},
+};
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
@@ -238,9 +242,16 @@ async fn private_preview_after_delivery_and_revoked_socket(db: sqlx::PgPool) -> 
 #[ignore = "requires disposable PostgreSQL"]
 async fn preview_deadline_reclaim_and_failed_refresh(db: sqlx::PgPool) -> Result<()> {
     let (app, fake, slack) = configured(db).await?;
-    let (mut job, vm, host) = publish(&app, &fake, "503.000001", TIMING.lifetime).await?;
-    job.id = Uuid::new_v4();
-    app.previews.release(&job).await?;
+    let (job, vm, host) = publish(&app, &fake, "503.000001", TIMING.lifetime).await?;
+    let mut next = Binding::new(&job, HOST, Mode::Scratch, None).unwrap();
+    // Its own run, or anyone else in the thread, leaves the preview up.
+    app.previews.release(&next).await?;
+    next.run_id = Uuid::new_v4();
+    next.actor = "U1".into();
+    app.previews.release(&next).await?;
+    assert!(fake.holds(vm));
+    next.actor = job.actor.clone();
+    app.previews.release(&next).await?;
     assert!(!fake.holds(vm));
     assert_eq!(
         request(&app, &host, "/", "").await.status(),
@@ -270,3 +281,98 @@ async fn preview_deadline_reclaim_and_failed_refresh(db: sqlx::PgPool) -> Result
     .await?;
     Ok(())
 }
+
+/// The three idle minutes of a saved disk do not end a preview. Its own idle
+/// limit does.
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_quiet_preview_outlives_the_idle_limit_of_its_disk(db: sqlx::PgPool) -> Result<()> {
+    let (app, fake, _) = configured(db).await?;
+    let (_, vm, _) = publish(&app, &fake, "506.000001", TIMING.lifetime).await?;
+    sqlx::query(
+        "WITH disk AS (INSERT INTO sandbox_volumes(id,host,team_id,generation,channel,root,mode,
+             history_version,scope_revision,sandbox_revision,image_digest,reserved_bytes,state)
+         SELECT gen_random_uuid(),m.host,m.team_id,m.generation,m.channel,m.root,m.mode,
+             t.history_version,s.scope_revision,s.sandbox_revision,'image-a',4194304,'ready'
+         FROM sandbox_vms m JOIN sandbox_runs s USING(run_id)
+         JOIN queue_threads t ON (t.team_id,t.generation,t.channel,t.root,t.scope_revision)=
+             (m.team_id,m.generation,m.channel,m.root,s.scope_revision)
+         WHERE m.vm_id=$1 RETURNING id)
+         UPDATE sandbox_vms SET volume_id=(SELECT id FROM disk) WHERE vm_id=$1",
+    )
+    .bind(vm)
+    .execute(&app.db)
+    .await?;
+    sqlx::query(
+        "UPDATE sandbox_volumes SET last_activity=clock_timestamp()-interval '175 seconds'",
+    )
+    .execute(&app.db)
+    .await?;
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    assert!(fake.holds(vm));
+    app.previews.quiet_until(Duration::from_secs(1));
+    timeout(Duration::from_secs(5), async {
+        while fake.holds(vm) {
+            tokio::time::sleep(Duration::from_millis(50)).await
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+/// A preview holds its thread's only VM. The person who asked for it can go
+/// on working there, and nobody else can end it.
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn the_requesters_next_sandbox_replaces_their_preview(db: sqlx::PgPool) -> Result<()> {
+    let Some(host) = testing::fixture("ok") else {
+        return Ok(());
+    };
+    let (app, fake, _) = configured(db).await?;
+    let (qemu, _) = Qemu::start(&app, testing::manager(&host)).await?;
+    let live = crate::sandbox::live::Live::new(app.clone(), qemu, TIMING, Default::default());
+    let (_, preview, _) = publish(&app, &fake, "507.000001", TIMING.lifetime).await?;
+    // The admin page can say which VM the preview holds and for how long.
+    let held = app.previews.held()[&preview];
+    let left = held.ends_at - chrono::Utc::now();
+    assert!(left > chrono::TimeDelta::zero() && left <= chrono::TimeDelta::minutes(60));
+    assert!(held.idle_ends_at - chrono::Utc::now() <= chrono::TimeDelta::minutes(30));
+    let offered = revision(&app).await?;
+    for (actor, allowed) in [("U1", false), ("U2", true)] {
+        let mut job = claim(&app, "507.000001").await?;
+        job.actor = actor.into();
+        sqlx::query("UPDATE queue_runs SET actor=$2 WHERE id=$1")
+            .bind(job.id)
+            .bind(actor)
+            .execute(&app.db)
+            .await?;
+        let start = Start {
+            require_saved: false,
+            run: job.id,
+            token: job.token,
+            channel: job.channel.clone(),
+            thread: job.root.clone(),
+            target: Target::Scratch,
+            tools: vec![],
+            repository: None,
+            disk: Uuid::new_v4(),
+        };
+        let owner = Owner::Run { job: &job, offered };
+        let started = live.start(&start, Some(owner)).await;
+        assert_eq!(fake.holds(preview), !allowed);
+        match started {
+            Ok(started) => {
+                assert!(allowed);
+                live.stop(&started.vm).await?;
+            }
+            Err(refused) => {
+                assert!(!allowed, "{refused}");
+                assert_eq!(refused.downcast_ref::<Refusal>().unwrap().0, THREAD_BUSY);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[path = "preview_tailnet_test.rs"]
+mod tailnet;

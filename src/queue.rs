@@ -438,7 +438,7 @@ pub(crate) async fn native_stop(
     }
     let targets: Vec<Job> = sqlx::query_as(
         "SELECT r.* FROM (
-           SELECT qr.*, least(qr.expires_at,clock_timestamp()+interval '30 minutes') AS deadline
+           SELECT qr.*, qr.expires_at AS deadline
            FROM queue_runs qr
            JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
            WHERE qr.team_id=$1 AND qr.generation=$2 AND qr.channel=$3 AND qr.root=$4
@@ -571,7 +571,7 @@ pub async fn claim(app: &App) -> Result<Option<Job>> {
          FROM candidate WHERE r.id=candidate.id RETURNING r.*,
              (1000 * extract(epoch FROM clock_timestamp()-r.received_at))::bigint AS claim_ms,
              greatest(0,1000 * extract(epoch FROM r.ready_at-r.received_at))::bigint AS delay_ms,
-             least(r.expires_at,clock_timestamp() + interval '30 minutes') AS deadline",
+             r.expires_at AS deadline",
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
@@ -1191,7 +1191,7 @@ pub(crate) async fn claim_exhausted(app: &App) -> Result<Option<Job>> {
              FROM candidate WHERE r.id=candidate.id RETURNING r.*,
                  (1000 * extract(epoch FROM clock_timestamp()-r.received_at))::bigint AS claim_ms,
                  greatest(0,1000 * extract(epoch FROM r.ready_at-r.received_at))::bigint AS delay_ms,
-                 least(r.expires_at,clock_timestamp() + interval '30 minutes') AS deadline",
+                 r.expires_at AS deadline",
         )
         .bind(&app.config.team_id)
         .bind(app.config.generation)

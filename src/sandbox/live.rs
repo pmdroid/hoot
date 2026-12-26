@@ -21,6 +21,7 @@
 //! Nothing here runs a command or reads a path on the host.
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hoot_sandbox_protocol::client::ClientError;
@@ -87,6 +88,16 @@ impl<S: Client> Live<S> {
         }
     }
 
+    /// A preview holds its thread's only VM for up to an hour. Its requester
+    /// can go on working in the thread: an allowed start ends the preview. If
+    /// it does not stop in time, the start finds the thread busy.
+    async fn release_preview(&self, binding: &Binding) {
+        if let Err(error) = self.app.previews.release(binding).await {
+            tracing::warn!(event = "sandbox.preview", outcome = "held", %error,
+                "a preview did not stop for its requester's next sandbox");
+        }
+    }
+
     async fn prepare_repository(
         &self,
         start: &Start,
@@ -107,6 +118,7 @@ impl<S: Client> Live<S> {
         if !decision.allowed {
             return Err(Refusal(decision.reason));
         }
+        self.release_preview(binding).await;
         // Do not redownload an archive on every Implementer retry while
         // the parent turn holds the thread. The claim after seeding is
         // still atomic and arbitrates any race with a second worker.
@@ -229,10 +241,18 @@ impl<S: Client> Lifecycle for Live<S> {
                 crate::worker::authorized(&self.app, job, &[])
                     .await
                     .map_err(|_| Refusal("audience"))?;
-                if binding.volume.is_some_and(super::volumes::Request::resume) {
-                    self.app.previews.release(job).await?;
-                }
             }
+        }
+        if seeded.is_none()
+            && policy::peek_for(
+                &self.app,
+                binding.lessee,
+                &binding.request(Action::Open, offered),
+            )
+            .await
+            .allowed
+        {
+            self.release_preview(&binding).await;
         }
         let opened = lease::Session::open_with(
             &self.app,
@@ -293,13 +313,20 @@ impl<S: Client> Lifecycle for Live<S> {
                 binding: Arc::new(seed.binding.clone()),
             })
         });
+        let running = Running::default();
         let guest = Arc::new(Leased {
             held: held.clone(),
+            running: running.clone(),
             env,
             limits,
             repository: repository.clone(),
         });
-        tokio::spawn(watch(held.clone(), self.timing.tick, repository.clone()));
+        tokio::spawn(watch(
+            held.clone(),
+            running,
+            self.timing.tick,
+            repository.clone(),
+        ));
         if let Some((seed, _)) = seeded {
             let result = seed::guest::send(guest.as_ref(), &seed).await;
             if let Err(reason) = result {
@@ -406,9 +433,10 @@ async fn busy(app: &App, binding: &Binding) -> Refusal {
 }
 
 /// Check the session every `tick` until it ends or a stop takes it. A failed
-/// check stops the VM.
+/// check stops the VM. A running command counts as activity.
 async fn watch<S: Client>(
     held: Held<S>,
+    running: Running,
     tick: std::time::Duration,
     repository: Option<Arc<Repository>>,
 ) {
@@ -432,15 +460,33 @@ async fn watch<S: Client>(
         let Some(session) = guard.as_mut() else {
             return;
         };
-        if session.check().await.is_err() {
+        if session.check_for(running.any()).await.is_err() {
             return;
         }
+    }
+}
+
+/// The commands left running in one VM, with the time each must end by. A VM
+/// with one is not idle, even while nothing reads its output.
+#[derive(Clone, Default)]
+struct Running(Arc<Mutex<HashMap<OperationId, Instant>>>);
+
+impl Running {
+    fn table(&self) -> std::sync::MutexGuard<'_, HashMap<OperationId, Instant>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn any(&self) -> bool {
+        let mut table = self.table();
+        table.retain(|_, end| *end > Instant::now());
+        !table.is_empty()
     }
 }
 
 /// The guest daemon of one lease-bound VM, as the tools use it.
 pub struct Leased<S: Client> {
     held: Held<S>,
+    running: Running,
     env: Vec<(String, String)>,
     limits: GuestLimits,
     repository: Option<Arc<Repository>>,
@@ -517,7 +563,12 @@ impl<S: Client> Guest for Leased<S> {
     }
 
     async fn cancel(&self, op: OperationId) -> Result<bool, ClientError> {
-        self.call(|client| Box::pin(client.cancel(op))).await
+        let ended = op.clone();
+        let result = self.call(|client| Box::pin(client.cancel(op))).await;
+        if result.is_ok() {
+            self.running.table().remove(&ended);
+        }
+        result
     }
 
     async fn start_detached(
@@ -527,15 +578,22 @@ impl<S: Client> Guest for Leased<S> {
         command: CommandSpec,
     ) -> Result<bool, ClientError> {
         let command = self.configured(command);
-        self.call(|client| {
-            Box::pin(async move {
-                match rerun_of {
-                    Some(earlier) => client.start_rerun(op, earlier, command).await,
-                    None => client.start(op, command).await,
-                }
+        let id = op.clone();
+        let end = Instant::now() + Duration::from_millis(command.timeout_ms);
+        let result = self
+            .call(|client| {
+                Box::pin(async move {
+                    match rerun_of {
+                        Some(earlier) => client.start_rerun(op, earlier, command).await,
+                        None => client.start(op, command).await,
+                    }
+                })
             })
-        })
-        .await
+            .await;
+        if result.is_ok() {
+            self.running.table().insert(id, end);
+        }
+        result
     }
 
     async fn poll(
@@ -545,8 +603,14 @@ impl<S: Client> Guest for Leased<S> {
         stderr_offset: u64,
         max_bytes: u32,
     ) -> Result<PollResult, ClientError> {
-        self.call(|client| Box::pin(client.poll(op, stdout_offset, stderr_offset, max_bytes)))
-            .await
+        let id = op.clone();
+        let result = self
+            .call(|client| Box::pin(client.poll(op, stdout_offset, stderr_offset, max_bytes)))
+            .await;
+        if result.as_ref().is_ok_and(|poll| poll.finished.is_some()) {
+            self.running.table().remove(&id);
+        }
+        result
     }
 }
 

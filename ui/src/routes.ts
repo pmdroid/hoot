@@ -14,6 +14,7 @@ export function workspacePageFromSearch(search: string): Page {
   if (settings === "costs") return "costs";
   if (settings === "administrators") return "administrators";
   if (settings === "security") return "security";
+  if (settings === "sandboxes") return "sandboxes";
   if (settings === "advanced") return "advanced";
   if (settings) return "settings";
   if (query.has("memory")) return "memory";
@@ -33,6 +34,7 @@ export function workspaceUrl(page: Page): string | undefined {
   if (page === "costs") return "/?settings=costs";
   if (page === "administrators" || page === "admins") return "/?settings=administrators";
   if (page === "security") return "/?settings=security";
+  if (page === "sandboxes") return "/?settings=sandboxes";
   if (page === "advanced") return "/?settings=advanced";
   return "/";
 }

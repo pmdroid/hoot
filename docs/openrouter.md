@@ -69,8 +69,9 @@ Hoot works on a question until it is done or reaches a limit. Then it answers wi
 
 | Setting | Default | Choices |
 | --- | ---: | --- |
-| Budget per question | $5 | $1 to $100 |
-| Time per question | 15 minutes | 5 to 30 minutes |
+| Budget per question | No limit | $1 to $100 |
+| Time per question | No limit | 5 to 30 minutes |
+| Turns per question | No limit | 25 to 1,000 |
 | Monthly budget per channel | No limit | $10 to $5,000 |
 
 A channel can have its own budget per question and month. An admin sets both on the channel's page. When a channel reaches its monthly budget, Hoot tells whoever mentions it and does no paid work there until the next month, or until an admin raises the budget. It stays silent for messages that did not mention it. Several questions that run at the same time can go slightly over the monthly budget. Months follow UTC.
@@ -85,7 +86,7 @@ Before each request Hoot plans its price: one token for every two serialized byt
 
 Hoot always keeps back a tenth of the budget, or more for a small budget, and between 13 and 60 seconds for a last answer without new tool calls. That answer continues the same conversation, so it sees the thread, the question and every tool result. Hoot keeps the definitions of the tools already used and sends `tool_choice: "none"` if the model supports it. A tool call in this turn never runs.
 
-After an approval the run keeps what it already spent and gets its full time again. The approval and sign-in tickets have separate expiry deadlines. As a stop for a run that goes in circles, one question can make at most 200 tool calls.
+After an approval the run keeps what it already spent and gets its full time again. The approval and sign-in tickets have separate expiry deadlines. Without a time limit, a run can last until its stored request expires, 24 hours after it arrived. With no limit set, a run that goes in circles keeps spending until someone presses Stop or a monthly channel budget runs out.
 
 ### Startup settings
 

@@ -18,6 +18,8 @@ hoot serve
 3. Open the printed Slack authorization link, verify the workspace, then approve the installation. If Slack requires an admin's approval, that user must grant it. Hoot receives a one-time code on the temporary callback, exchanges it for the bot token, and checks app, bot, workspace and granted scopes before using it. No app configuration token or refresh token is saved.
 4. The wizard initializes the fresh database and atomically publishes a private `hoot.env` (mode 0600) with just the runtime credentials and installation key. Back up `HOOT_ENCRYPTION_KEY` and its key ID separately from database backups. Then start Hoot as shown above and sign in to claim the workspace.
 
+If the machine is on Tailscale, the wizard offers its Tailscale name as the dashboard address and offers [live previews](https://github.com/pmdroid/hoot/blob/main/docs/sandbox.md#previews-over-tailscale) on its ports. It prints the `tailscale serve` commands for you to run and writes the preview settings. It never changes Tailscale itself. With an answers file it asks nothing about Tailscale.
+
 For stricter workspace selection, supply `--team T123...` with the exact Slack workspace ID. If omitted, the non-distributed app is created in the configuration token's workspace and you confirm the workspace on Slack's authorization screen. When installed, Hoot checks the returned bot token belongs to the created app and that installation's exact workspace.
 
 If you cannot generate a configuration token, answer **no** to automatic app creation. The wizard prints a link with the same manifest prefilled in Slack. Create/install the app there and supply its bot token, app-level token, client ID and client secret using the hidden local prompts. The resulting runtime is identical.
@@ -365,6 +367,7 @@ The repository's `.env.example` lists every variable that configures the `hoot` 
 | `HOOT_AUDIT_RETENTION_DAYS` | Optional. Default `180`. Keep audit rows for 30–3650 days. Only an explicit `0` keeps them indefinitely. See Audit retention below. |
 | `HOOT_ENCRYPTION_PREVIOUS_KEYS` | Optional. Only while you rotate the encryption key: the keys that came before the current one, as comma-separated `ID:KEY` pairs. See **Rotate the encryption key**. |
 | `HOOT_ENCRYPTION_INDEX_KEY` | Optional. One `ID:KEY` pair: the key this installation started with. Required once you have rotated, and kept for good. See **Rotate the encryption key**. |
+| `HOOT_PREVIEW_TLS`, `HOOT_PREVIEW_DOMAIN`, `HOOT_PREVIEW_HOST` and `HOOT_PREVIEW_PORTS` | Optional. Where private live previews open: `proxy` with a wildcard domain, or `tailscale` with ports on this machine's Tailscale name. See [Live previews in Slack](https://github.com/pmdroid/hoot/blob/main/docs/sandbox.md#live-previews-in-slack). |
 | `HOOT_LOG` | Optional. Default `info`. See section 6, Read the logs. |
 | `HOOT_INSTANCE` | Optional replica name shown in every log line. Default `<hostname>-<pid>`. |
 | `HOOT_PLUGIN_SIGNATURES` | Optional JSON with the public keys trusted to sign plugin archives, per publisher. See the section Require signed plugin archives. An invalid value stops startup. |
@@ -879,6 +882,8 @@ When the refused message was addressed to Hoot (a mention or a follow-up in a li
 Workers share capacity instead of serving strictly oldest first. Answers that are ready to post go first. Among requests waiting to be read, a worker prefers the channel with the fewest requests in progress, then the channel served least recently, and applies the same two rules to the member. Order inside one thread is unchanged. A deep backlog in one channel therefore delays that channel and not the others. Capacity is not reserved: when every worker is busy, a new request still waits for one to finish.
 
 Workspace admins can read the current queue at `GET /api/workspace/queue` and under Settings, Advanced in the dashboard. It lists each open request with its channel, the member who asked, stage, state, kind, attempts and age, together with per-channel counts and how many messages were refused in the last hour. It never includes message text or answers.
+
+Workspace admins can also see every running sandbox VM at `GET /api/workspace/sandboxes` and under Settings, Sandboxes. `docs/sandbox.md` in the repository says what each figure means.
 
 ## OAuth client registration
 

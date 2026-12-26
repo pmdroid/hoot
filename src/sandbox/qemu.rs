@@ -150,6 +150,9 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// The guest's workspace disk in its runtime directory.
+pub(super) const WORKSPACE: &str = "workspace.img";
+
 /// One guest's private directory: the workspace disk, the console log, the
 /// QMP and guest daemon sockets and QEMU's own error output. Only the
 /// service account can enter it.
@@ -214,7 +217,7 @@ impl Runtime {
         &self.dir
     }
     pub fn workspace(&self) -> PathBuf {
-        self.dir.join("workspace.img")
+        self.dir.join(WORKSPACE)
     }
     pub fn console(&self) -> PathBuf {
         self.dir.join("console.log")

@@ -5,6 +5,7 @@ pub(crate) mod images;
 mod queue;
 pub(crate) mod repositories;
 mod sandbox;
+mod sandboxes;
 use crate::{ApiError, App, Job, audit, auth};
 use axum::{
     Json, Router,
@@ -32,6 +33,7 @@ pub(crate) fn routes() -> Router<App> {
         )
         .route("/api/channels/{id}/budget", post(costs::save_channel))
         .route("/api/workspace/queue", get(queue::overview))
+        .route("/api/workspace/sandboxes", get(sandboxes::overview))
         .route(
             "/api/channels/workspace-guidance",
             get(get_workspace_guidance).post(update_workspace_guidance),
