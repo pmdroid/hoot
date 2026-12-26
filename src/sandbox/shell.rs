@@ -61,7 +61,7 @@ pub const SHELL_OUTPUT: &str = "shell_output";
 pub const SHELL_STOP: &str = "shell_stop";
 
 pub const SHELL_DESCRIPTION: &str = "Run a shell command with /bin/sh -c in the sandbox \
-workspace, an offline Linux VM with no network. By default it waits up to 30 seconds (or the \
+workspace. Check the sandbox network result for HTTPS access. By default it waits up to 30 seconds (or the \
 timeout, if shorter) and returns the exit code, elapsed time and the start and end of stdout \
 and stderr. A command still running after that keeps running and the result gives its \
 process_id. Set background to start a long-running command such as a local server and get \
