@@ -100,6 +100,9 @@ async fn every_call_and_a_refused_extra_call_produce_one_slack_answer(db: PgPool
         choices.push_back(batch(&[("slack_read_channel", json!({}))]));
         choices.push_back(smart_reply("Checkout keeps timing out."));
     }
+    sqlx::query("UPDATE workspace SET question_turns=20")
+        .execute(&p.app.db)
+        .await?;
     p.ask(1, "U1", "Deep dive into timeouts").await?;
     assert_eq!(requests.lock().unwrap().len(), 199);
     let prompts = p.providers.prompts.lock().unwrap();

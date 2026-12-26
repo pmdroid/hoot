@@ -20,7 +20,7 @@ async fn ask(replies: Vec<Result<Value, Failure>>) -> (Capture, Result<Answer, F
     let requests = Arc::new(std::sync::Mutex::new(0));
     let seen = requests.clone();
     let input = Input {
-        limits: crate::limits::Policy::default().run(),
+        limits: crate::limits::Policy::default().run().capped(),
         deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(90),
         model: "google/flash",
         tools: true,
@@ -325,7 +325,7 @@ async fn tracker_projects_called_and_returned_zero_projects() {
     let agent = crate::providers::openrouter::builder(
         "google/flash",
         Arc::new(crate::providers::openrouter::Budget::new(
-            crate::limits::Policy::default().run(),
+            crate::limits::Policy::default().run().capped(),
             tokio::time::Instant::now() + std::time::Duration::from_secs(90),
             true,
             stats.clone(),

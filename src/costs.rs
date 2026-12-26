@@ -20,6 +20,7 @@ pub(crate) const USED_UP: &str = "This channel has used its Hoot budget for this
 pub(crate) struct Allowance {
     pub question: u64,
     pub duration: Duration,
+    pub turns: Option<usize>,
     /// What is left of the monthly budget, if the channel has one.
     pub left: Option<u64>,
 }
@@ -32,13 +33,17 @@ impl Allowance {
     pub(crate) fn apply(self, limits: &mut Limits) {
         limits.micros = self.question.min(self.left.unwrap_or(u64::MAX));
         limits.duration = self.duration;
+        if let Some(turns) = self.turns {
+            limits.attempts = turns + 1;
+        }
     }
 }
 
 /// Months and days are UTC, like OpenRouter's own.
 pub(crate) async fn allowance(app: &App, job: &Job) -> Result<Allowance> {
-    let (question, seconds, month, spent): (i64, i32, Option<i64>, i64) = sqlx::query_as(
-        "SELECT coalesce(b.question_micros,w.question_micros), w.question_secs,
+    type Stored = (Option<i64>, Option<i32>, Option<i32>, Option<i64>, i64);
+    let (question, seconds, turns, month, spent): Stored = sqlx::query_as(
+        "SELECT coalesce(b.question_micros,w.question_micros), w.question_secs, w.question_turns,
             nullif(coalesce(b.month_micros,w.channel_month_micros),0),
             (SELECT coalesce(sum(c.micros),0)::bigint FROM channel_costs c
              WHERE (c.team_id,c.generation,c.channel)=(w.team_id,w.generation,$3)
@@ -53,8 +58,11 @@ pub(crate) async fn allowance(app: &App, job: &Job) -> Result<Allowance> {
     .fetch_one(&app.db)
     .await?;
     Ok(Allowance {
-        question: question.unsigned_abs(),
-        duration: Duration::from_secs(u64::from(seconds.unsigned_abs())),
+        question: question.map_or(u64::MAX, i64::unsigned_abs),
+        duration: seconds.map_or(crate::limits::LONGEST, |s| {
+            Duration::from_secs(u64::from(s.unsigned_abs()))
+        }),
+        turns: turns.map(|t| t.unsigned_abs() as usize),
         left: month.map(|month| u64::try_from(month - spent).unwrap_or(0)),
     })
 }
@@ -268,10 +276,12 @@ mod tests {
         let mut own = Allowance {
             question: 5_000_000,
             duration: Duration::from_secs(300),
+            turns: Some(7),
             left: None,
         };
         own.apply(&mut limits);
         assert_eq!((limits.micros, limits.duration.as_secs()), (5_000_000, 300));
+        assert_eq!(limits.attempts, 8);
         assert!(!own.used_up());
         own.left = Some(700_000);
         own.apply(&mut limits);

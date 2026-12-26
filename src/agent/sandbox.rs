@@ -52,7 +52,7 @@ pub(super) fn max_calls(name: &str) -> usize {
         START | RESUME | STOP | PREVIEW => MAX_CALLS,
         vision::VIEW => vision::MAX_VIEWS,
         crate::files::SEND => crate::files::MAX_WRITES,
-        _ => crate::limits::CALLS,
+        _ => crate::limits::UNBOUNDED,
     }
 }
 
@@ -773,8 +773,8 @@ mod tests {
         assert!(!owned("grep") && !owned("read_file") && !owned("list_dir"));
         assert!(!owned("sandbox_exec") && !owned("sandbox_edit"));
         assert_eq!(max_calls(START), MAX_CALLS);
-        assert_eq!(max_calls(SHELL), crate::limits::CALLS);
-        assert_eq!(max_calls(SHELL_OUTPUT), crate::limits::CALLS);
+        assert_eq!(max_calls(SHELL), crate::limits::UNBOUNDED);
+        assert_eq!(max_calls(SHELL_OUTPUT), crate::limits::UNBOUNDED);
     }
 
     #[test]

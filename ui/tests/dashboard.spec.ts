@@ -179,6 +179,7 @@ const test = base.extend<{ api: Api }>({
               revision: 0,
               question_micros: 5_000_000,
               question_secs: 900,
+              question_turns: null,
               channel_month_micros: null,
             },
             channels: [],
@@ -919,6 +920,7 @@ test("costs show each channel and save the workspace budget", async ({ page, api
     revision: 0,
     question_micros: 5_000_000,
     question_secs: 900,
+    question_turns: null,
     channel_month_micros: null as number | null,
   };
   await page.route("**/api/workspace/costs", async (route) => {

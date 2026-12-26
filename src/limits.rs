@@ -3,15 +3,8 @@ pub(crate) const ANSWER_BYTES: usize = 64 * 1024;
 use anyhow::{Context, Result, ensure};
 use std::time::Duration;
 
-/// What one question may cost and how long it may take, until an admin
-/// chooses otherwise. The database holds the same defaults.
-pub(crate) const QUESTION_MICROS: u64 = 5_000_000;
-pub(crate) const QUESTION_SECS: u64 = 900;
-/// The longest any question may take, whatever an admin chose. The queue uses
-/// the same horizon for its deadline.
-pub(crate) const LONGEST: Duration = Duration::from_secs(1800);
-/// Not a budget: only a stop for a run that goes in circles.
-pub(crate) const CALLS: usize = 200;
+pub(crate) const LONGEST: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const UNBOUNDED: usize = u32::MAX as usize;
 
 /// What the operator fixes for the installation.
 #[derive(Clone, Copy)]
@@ -110,10 +103,10 @@ impl Policy {
 
     pub(crate) fn run(self) -> Limits {
         Limits {
-            micros: QUESTION_MICROS,
-            duration: Duration::from_secs(QUESTION_SECS),
-            calls: CALLS,
-            attempts: CALLS + 1,
+            micros: u64::MAX,
+            duration: LONGEST,
+            calls: UNBOUNDED,
+            attempts: UNBOUNDED,
             chat_timeout: self.chat_timeout,
             bytes: self.bytes,
             context: self.context,
@@ -121,6 +114,19 @@ impl Policy {
             price_nanos: None,
             tool_choice: true,
             vision: false,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Limits {
+    pub(crate) fn capped(self) -> Self {
+        Self {
+            micros: 5_000_000,
+            duration: Duration::from_secs(900),
+            calls: 200,
+            attempts: 201,
+            ..self
         }
     }
 }

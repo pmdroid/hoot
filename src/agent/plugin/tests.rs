@@ -667,7 +667,7 @@ async fn exchange_in(
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = requests.clone();
     let input = Input {
-        limits: crate::limits::Policy::default().run(),
+        limits: crate::limits::Policy::default().run().capped(),
         deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(90),
         model: "google/flash",
         tools: model_tools,
@@ -857,12 +857,16 @@ fn sandbox_start_and_stop_use_a_small_per_run_budget() {
     let work = |name: &str, raw: &str, limit: usize| {
         offer.validate(name, raw) == Some(Effect::BoundedLocal(limit))
     };
-    assert!(work("read", r#"{"path":"a.py"}"#, crate::limits::CALLS));
-    assert!(work("shell", r#"{"command":"ls"}"#, crate::limits::CALLS));
+    assert!(work("read", r#"{"path":"a.py"}"#, crate::limits::UNBOUNDED));
+    assert!(work(
+        "shell",
+        r#"{"command":"ls"}"#,
+        crate::limits::UNBOUNDED
+    ));
     assert!(work(
         "shell_output",
         r#"{"process_id":"proc_1"}"#,
-        crate::limits::CALLS
+        crate::limits::UNBOUNDED
     ));
     assert!(
         offer
@@ -912,7 +916,7 @@ async fn offered_to(
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = requests.clone();
     let input = Input {
-        limits: crate::limits::Policy::default().run(),
+        limits: crate::limits::Policy::default().run().capped(),
         deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(90),
         model: "google/flash",
         tools: true,

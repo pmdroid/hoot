@@ -79,7 +79,7 @@ async fn a_channel_pays_for_its_questions_until_its_month_is_used_up(db: PgPool)
     let free = json!({"question_micros":null,"month_micros":0});
     assert_eq!(admin_post(&p, &path, free).await?, StatusCode::OK);
     let own = crate::costs::allowance(&p.app, &job).await?;
-    assert_eq!((own.question, own.left), (5_000_000, None));
+    assert_eq!((own.question, own.left), (u64::MAX, None));
     Ok(())
 }
 

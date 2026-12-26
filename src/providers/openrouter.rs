@@ -1279,7 +1279,7 @@ mod tests {
             limits: Limits {
                 calls: 6,
                 attempts: 7,
-                ..crate::limits::Policy::default().run()
+                ..crate::limits::Policy::default().run().capped()
             },
             model: "provider/test:free",
             tools,
@@ -1342,7 +1342,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn provider_timeouts_cannot_be_rewritten_as_tool_exhaustion() {
         let mut job = input(true);
-        job.limits = crate::limits::Policy::default().run();
+        job.limits = crate::limits::Policy::default().run().capped();
         job.limits.chat_timeout = Duration::from_secs(12);
         job.limits.attempts = 5;
         let mut invented = text();
@@ -1821,14 +1821,14 @@ mod tests {
         let mut ignored = reads(7, 7);
         ignored["choices"][0]["message"]["tool_calls"][0]["function"]["name"] =
             json!("config_connections");
-        replies.push(ignored);
+        replies.extend([ignored.clone(), ignored]);
         let (calls, result) = exercise(input(true), replies, Ok(evidence())).await;
         let answer = result.unwrap();
         assert_eq!(answer.notes.evidence.len(), 6);
         assert!(answer.text.contains("tool call limit"));
         assert_eq!(*calls.reads.lock().unwrap(), [1, 2, 3, 4, 5, 6]);
         let requests = calls.requests.lock().unwrap();
-        assert_eq!(requests.len(), 7);
+        assert_eq!(requests.len(), 8);
         for (i, request) in requests.iter().take(6).enumerate() {
             assert!(
                 request["messages"][0]["content"]
