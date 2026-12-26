@@ -345,7 +345,11 @@ where
     let failure = Arc::new(OnceLock::new());
     let notes = Shared::default();
     let probe = Arc::new(Recent::new(lookup, notes.clone(), failure.clone()));
-    let mut question = input.question.to_owned();
+    let app_post = scope.as_ref().is_some_and(|scope| scope.1.automated());
+    let mut question = match scope.as_ref() {
+        Some(scope) => crate::worker::quoted(&scope.1, input.question),
+        None => input.question.to_owned(),
+    };
 
     let selection = scope
         .as_ref()
@@ -361,7 +365,7 @@ where
     let declined = continuing.as_ref().is_some_and(|s| s.declined);
     let command = scope
         .as_ref()
-        .filter(|_| !resuming && selection.is_none())
+        .filter(|_| !resuming && selection.is_none() && !app_post)
         .and_then(|s| s.0.tools.command(&s.1.text, s.1.pinned_grants()))
         .transpose()?;
     let resumed = crate::worker::resume::take_evidence();
@@ -393,9 +397,19 @@ where
     // Host-authored like the evidence above, and short, so a full system
     // prompt cannot trim it away.
     if let Some(scope) = scope.as_ref()
+        && !app_post
         && let Some(note) = crate::registry::retired::guidance(&scope.0, &scope.1).await
     {
         question.push_str(&note);
+    }
+    if app_post {
+        question.push_str(crate::worker::APP_NOTE);
+    }
+    if scope
+        .as_ref()
+        .is_some_and(|scope| scope.1.quiet.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        question.push_str(crate::worker::QUIET_NOTE);
     }
     let tools = input.tools && !explicit && notes.lock().unwrap().links.is_empty();
     *offered = if tools {
@@ -438,7 +452,7 @@ where
             (Some(scope), Some(w)) => {
                 let (app, job) = &**scope;
                 app.tools.scoped_offer(w, |plugin, access| {
-                    if job.scheduled && access == crate::Access::Write {
+                    if job.unattended() && access == crate::Access::Write {
                         return false;
                     }
                     let request = crate::policy::Request::plugin(job, plugin, access);
@@ -454,6 +468,7 @@ where
         && let (Some(owner), Some(w), Some(offer)) =
             (scope.as_ref(), live.as_ref(), Arc::get_mut(&mut offer))
         && !owner.1.scheduled
+        && !app_post
         && offer.add_imports(&owner.0, w).await.is_err()
     {
         tracing::warn!(
@@ -581,9 +596,9 @@ where
                     .flatten()
                     .is_some())
             .then(|| budget.clone());
-            // Scheduled and watch runs are never offered interactive tools,
-            // and a resumed run keeps host-owned tools closed.
-            let interactive = !resuming && !scope.1.scheduled && scope.1.watch_parent.is_none();
+            // Runs without a person behind them are never offered interactive
+            // tools, and a resumed run keeps host-owned tools closed.
+            let interactive = !resuming && !scope.1.unattended();
             let waits = interactive
                 .then(|| Arc::new(wait::Waits::new(budget.cutoff(), input.limits.duration)));
             let images = if interactive && crate::images::model(&scope.0).await.is_some() {
@@ -593,7 +608,7 @@ where
             };
             let handoff = interactive
                 && crate::settings::personal_oauth::handoff::offered(&scope.0, &scope.1);
-            let repository_connections = if interactive {
+            let repository_connections = if interactive || app_post {
                 Box::pin(crate::repositories::connections(&scope.0, &scope.1)).await
             } else {
                 None

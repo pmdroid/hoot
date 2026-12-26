@@ -230,7 +230,7 @@ fn matches_id(value: &Value, pin: Uuid) -> bool {
 /// The configured destination, when this run may be offered the tool:
 /// an interactive run in the destination's channel.
 pub(crate) fn offered(app: &App, job: &Job) -> bool {
-    !job.scheduled && job.watch_parent.is_none() && configured_channel(app, &job.channel)
+    !job.unattended() && configured_channel(app, &job.channel)
 }
 
 /// Whether `channel` is the configured handoff destination's channel.
@@ -293,10 +293,7 @@ async fn prepare<'a>(
     call: &'a Handoff,
     committing: bool,
 ) -> anyhow::Result<Prepared<'a>> {
-    ensure!(
-        call.valid() && !job.scheduled && job.watch_parent.is_none(),
-        "invalid Linear handoff"
-    );
+    ensure!(call.valid() && !job.unattended(), "invalid Linear handoff");
     let config = approved(app, PROVIDER)
         .await
         .map_err(|_| anyhow!("personal Linear authorization unavailable"))?;

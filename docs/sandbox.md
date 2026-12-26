@@ -253,6 +253,9 @@ reset button and send a fresh preview.” Hoot can reuse the files when saved
 workspace storage is enabled. A follow-up that reopens the owner's workspace
 ends the old preview first. Each new preview gets a fresh URL.
 
+If you use Tailscale, [previews over Tailscale](#previews-over-tailscale)
+need no domain or certificate of their own and replace steps 2 and 3.
+
 1. Apply migrations 0025 and 0026. Rebuild and pin the guest with the current
    `hoot-guestd` binary. The host and guest use a second root-only virtio
    port named `org.hoot.preview.0`. No VM listens on a host TCP port.
@@ -308,6 +311,51 @@ to the viewer's local network. The guest's offline isolation does not
 extend to that browser. Use an isolated browser profile and avoid entering
 secrets. Serve only the intended app directory. Every authorized channel
 member who has the link can use its endpoints and see anything they expose.
+
+#### Previews over Tailscale
+
+Hoot can serve each preview on its own HTTPS port of the machine's Tailscale
+name, such as `https://hoot.tail1234.ts.net:8443`. Only devices that can reach
+the machine in your tailnet open these links, and viewers still sign in with
+Slack. Hoot never changes your Tailscale setup. On a fresh installation,
+`hoot init` prints the commands below and writes the settings.
+
+1. In the Tailscale admin console, turn on MagicDNS and HTTPS certificates.
+   Install Tailscale on the machine that runs Hoot and on each viewer's
+   device, phones included. Your tailnet policy must let viewers reach the
+   preview ports.
+2. On the Hoot machine, publish each port once. The setting survives restarts:
+
+   ```bash
+   for port in 8443 8444 8445 8446; do
+     sudo tailscale serve --bg --https=$port http://127.0.0.1:3000
+   done
+   ```
+
+3. Set `HOOT_PREVIEW_TLS=tailscale`, leave `HOOT_PREVIEW_DOMAIN` unset, keep
+   `HOOT_BIND` on loopback and restart Hoot. If the dashboard doesn't use this
+   machine's Tailscale name, also set `HOOT_PREVIEW_HOST=hoot.tail1234.ts.net`.
+
+`HOOT_PREVIEW_PORTS` changes the ports: 1 to 16 numbers from 1024 up,
+separated by commas. The number of ports is the number of previews that can be
+open at once. When all are in use, Hoot says so and posts no link. Hoot
+refuses requests that arrive through Tailscale Funnel, so a preview is never
+public. Don't turn Funnel on for these ports.
+
+Ports are separate origins, but one hostname shares its cookies and ports are
+used again. So this setup is weaker than a dedicated domain:
+
+- The link in Slack names its preview. Once that preview ends, the link
+  returns HTTP 410, even when another preview uses the port. Sign-in also
+  clears storage and cache that an earlier app left on the port.
+- A tab left open from an ended preview shares the origin of the next preview
+  on that port. Hoot reuses the port that has been free the longest. Close old
+  preview tabs, and add ports if you open many previews.
+- When the dashboard uses the same Tailscale name, a hostile app can add or
+  crowd out cookies there and so sign you out, and its address looks almost
+  like the dashboard's. It can't read the dashboard's session cookie or
+  use its API. Hoot logs a warning at startup. To avoid this, give the
+  dashboard another domain and set `HOOT_PREVIEW_HOST`.
 
 ### Inspecting and sending workspace files
 

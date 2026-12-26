@@ -477,6 +477,9 @@ impl Tool for PreviewTool {
                 host.notes.lock().unwrap().preview_url = Some(url);
                 "Preview ready. Finish your answer now. Hoot appends the link."
             }
+            Err(_) if app.previews.full() => {
+                "Preview unavailable. All preview ports are in use. Say that one must end first. Do not invent a link."
+            }
             Err(_) => {
                 "Preview unavailable. Check the background process and loopback port. Do not invent a link."
             }
