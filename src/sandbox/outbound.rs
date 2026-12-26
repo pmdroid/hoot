@@ -23,7 +23,7 @@ use url::Url;
 const SETUP: Duration = Duration::from_secs(15);
 const IDLE: Duration = Duration::from_secs(60);
 const RECHECK: Duration = Duration::from_secs(2);
-const JOB_BYTES: u64 = 512 << 20;
+pub(super) const JOB_BYTES: u64 = 4 << 30;
 const HEADER: usize = 8192;
 
 pub(super) struct Grant {
@@ -40,13 +40,14 @@ impl Grant {
         binding: Binding,
         revision: i64,
         repository: Option<Arc<Repository>>,
+        remaining: Arc<AtomicU64>,
     ) -> Self {
         Self {
             app,
             binding,
             revision,
             repository,
-            remaining: Arc::new(AtomicU64::new(JOB_BYTES)),
+            remaining,
         }
     }
 
@@ -153,11 +154,12 @@ impl Grant {
             .unwrap_or(Err("setup_timeout"));
         let Ok((url, mut remote)) = connected.map_err(|reason| dropped(reason, &self.remaining))
         else {
-            let _ = timeout(
-                RECHECK,
-                stream.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"),
-            )
-            .await;
+            let refusal: &[u8] = if self.remaining.load(Ordering::Relaxed) == 0 {
+                b"HTTP/1.1 403 Sandbox download limit reached\r\nConnection: close\r\n\r\n"
+            } else {
+                b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"
+            };
+            let _ = timeout(RECHECK, stream.write_all(refusal)).await;
             return;
         };
         let origin = url.origin().ascii_serialization();
@@ -192,7 +194,6 @@ impl Grant {
 
 fn cause(error: &io::Error) -> &'static str {
     match error.kind() {
-        io::ErrorKind::QuotaExceeded => "download_limit",
         io::ErrorKind::TimedOut => "setup_timeout",
         io::ErrorKind::PermissionDenied => "tls_name_mismatch",
         io::ErrorKind::InvalidData => "not_tls",
@@ -201,10 +202,17 @@ fn cause(error: &io::Error) -> &'static str {
 }
 
 fn dropped(reason: &'static str, remaining: &AtomicU64) {
+    let left = remaining.load(Ordering::Relaxed);
+    if left > 0 {
+        warn(reason, left);
+    }
+}
+
+fn warn(reason: &'static str, bytes_left: u64) {
     tracing::warn!(
         event = "sandbox.tunnel",
         reason,
-        bytes_left = remaining.load(Ordering::Relaxed),
+        bytes_left,
         "dropped a sandbox connection"
     );
 }
@@ -295,7 +303,12 @@ fn charge(remaining: &AtomicU64, bytes: usize) -> io::Result<()> {
             n.checked_sub(bytes as u64)
         })
         .map(|_| ())
-        .map_err(|_| io::ErrorKind::QuotaExceeded.into())
+        .map_err(|_| {
+            if remaining.swap(0, Ordering::Relaxed) > 0 {
+                warn("download_limit", 0);
+            }
+            io::ErrorKind::QuotaExceeded.into()
+        })
 }
 
 async fn relay(

@@ -20,6 +20,7 @@
 //!
 //! Nothing here runs a command or reads a path on the host.
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -300,9 +301,15 @@ impl<S: Client> Lifecycle for Live<S> {
                 binding: Arc::new(seed.binding.clone()),
             })
         });
+        let downloads = Arc::new(AtomicU64::new(super::outbound::JOB_BYTES));
         let outbound = if let Some(path) = session.vm().and_then(S::outbound_path) {
-            let grant =
-                super::outbound::Grant::new(self.app.clone(), binding, offered, repository.clone());
+            let grant = super::outbound::Grant::new(
+                self.app.clone(),
+                binding,
+                offered,
+                repository.clone(),
+                downloads.clone(),
+            );
             grant
                 .connect(path, session.deadline, &mut session.tunnels, &mut env)
                 .await
@@ -338,6 +345,7 @@ impl<S: Client> Lifecycle for Live<S> {
             runtimes,
             provisioned,
             outbound,
+            downloads,
         })
     }
 
