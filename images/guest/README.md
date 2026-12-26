@@ -68,10 +68,10 @@ On a disposable Debian 13 build host, as root, with `mmdebstrap`,
 `e2fsprogs`, `npm` and `python3`:
 
 ```sh
-sudo images/guest/build.sh /srv/hoot-images/2026.12.3
+sudo images/guest/build.sh /srv/hoot-images/2026.12.4
 # with the guest daemon:
 sudo GUESTD=target/x86_64-unknown-linux-musl/release/hoot-guestd GUESTD_VERSION=0.1.0 \
-    images/guest/build.sh /srv/hoot-images/2026.12.3
+    images/guest/build.sh /srv/hoot-images/2026.12.4
 ```
 
 For workspace file delivery and `view_image`, build `hoot-guestd` from this
@@ -95,9 +95,9 @@ versions.
 ## Verifying
 
 ```sh
-python3 -I images/guest/manifest.py verify /srv/hoot-images/2026.12.3/manifest.json \
+python3 -I images/guest/manifest.py verify /srv/hoot-images/2026.12.4/manifest.json \
     --sha256 PUBLISHED_MANIFEST_DIGEST
-images/guest/boot-smoke.sh /srv/hoot-images/2026.12.3 PUBLISHED_MANIFEST_DIGEST
+images/guest/boot-smoke.sh /srv/hoot-images/2026.12.4 PUBLISHED_MANIFEST_DIGEST
 ```
 
 `boot-smoke.sh` needs `/dev/kvm`. It never falls back to emulation. It boots
@@ -122,11 +122,11 @@ virtio-mmio, block, console and ext4 drivers from the initrd.
 ## Installing on a Hoot host
 
 1. Copy the output directory to the host, owned by root and readable by the
-   Hoot service account, for example `/var/lib/hoot/images/2026.12.3`.
+   Hoot service account, for example `/var/lib/hoot/images/2026.12.4`.
 2. Point Hoot at it and pin the manifest digest:
 
    ```sh
-   HOOT_SANDBOX_IMAGE=/var/lib/hoot/images/2026.12.3/manifest.json
+   HOOT_SANDBOX_IMAGE=/var/lib/hoot/images/2026.12.4/manifest.json
    HOOT_SANDBOX_IMAGE_SHA256=PUBLISHED_MANIFEST_DIGEST
    HOOT_SANDBOX_RUNTIME=/run/hoot-sandbox     # private (0700), owned by the service account
    ```
