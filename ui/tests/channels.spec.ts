@@ -1576,6 +1576,8 @@ test("a member sees the image generation state without a switch", async ({ page 
 test("an admin turns the sandbox on for one channel", async ({ page }) => {
   let state = {
     enabled: false,
+    previews: false,
+    previewsAvailable: true,
     revision: 0,
     mode: "scratch",
     repository: false,
@@ -1595,39 +1597,67 @@ test("an admin turns the sandbox on for one channel", async ({ page }) => {
     }),
   );
   await page.route("**/api/channels/C123/sandbox", (route) => {
-    const body = route.request().postDataJSON() as { revision: number; enabled: boolean };
+    const body = route.request().postDataJSON() as {
+      revision: number;
+      enabled: boolean;
+      previews: boolean;
+    };
     saves.push(body);
     if (body.revision !== state.revision)
       return route.fulfill({
         status: 409,
         json: { error: "The sandbox setting changed. Reload and try again." },
       });
-    state = { ...state, enabled: body.enabled, revision: state.revision + 1 };
+    state = {
+      ...state,
+      enabled: body.enabled,
+      previews: body.previews,
+      revision: state.revision + 1,
+    };
     return route.fulfill({ json: state });
   });
   await page.goto("/?channel=C123&tab=access&test-mode=admin");
   const sandbox = page.getByRole("region", { name: "Sandbox", exact: true });
   // Image generation and repository access being on does not turn it on.
   await expect(sandbox.getByText("Off", { exact: true })).toBeVisible();
-  await expect(sandbox.getByText("empty workspace and no repository")).toBeVisible();
+  await expect(
+    sandbox.getByText(
+      "reopen scratch files for the same requester in this thread for up to 24 hours",
+    ),
+  ).toBeVisible();
   await expect(sandbox.getByText("general shell access")).toBeVisible();
   await expect(sandbox.getByText("no KVM")).toHaveCount(0);
   const allow = sandbox.getByRole("checkbox", { name: "Allow the sandbox in this channel" });
+  const previews = sandbox.getByRole("checkbox", { name: /Allow private live previews/ });
+  await expect(previews).toBeDisabled();
   await expect(allow).not.toBeChecked();
   await expect(sandbox.getByRole("button", { name: "Save sandbox" })).toBeDisabled();
   await allow.check();
   await sandbox.getByRole("button", { name: "Save sandbox" }).click();
   await expect(page.getByText("The sandbox is on for this channel.")).toBeVisible();
-  expect(saves).toEqual([{ revision: 0, enabled: true }]);
+  expect(saves).toEqual([{ revision: 0, enabled: true, previews: false }]);
   await expect(sandbox.getByText("On", { exact: true })).toBeVisible();
   await expect(allow).toBeChecked();
+
+  // Previews require a separate opt-in, even on a configured host.
+  await expect(previews).not.toBeChecked();
+  await previews.check();
+  await sandbox.getByRole("button", { name: "Save sandbox" }).click();
+  await expect.poll(() => state.revision).toBe(2);
+  expect(saves[1]).toEqual({ revision: 1, enabled: true, previews: true });
+  await page.reload();
+  await expect(previews).toBeChecked();
 
   // A change made elsewhere is reported and nothing is overwritten.
   state = { ...state, revision: 9 };
   await allow.uncheck();
+  await expect(previews).toBeDisabled();
+  await expect(previews).not.toBeChecked();
   await sandbox.getByRole("button", { name: "Save sandbox" }).click();
   await expect(sandbox.getByRole("alert")).toContainText("The sandbox setting changed.");
+  expect(saves[2]).toEqual({ revision: 2, enabled: false, previews: false });
   expect(state.enabled).toBe(true);
+  expect(state.previews).toBe(true);
 });
 
 test("a member sees the sandbox state without a switch and is refused a save", async ({ page }) => {
