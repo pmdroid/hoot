@@ -207,7 +207,7 @@ struct Measured {
 
 /// Compare listening socket inodes without opening the port or contacting
 /// any unrelated development server that might already be using it.
-fn host_listeners(port: u16) -> std::collections::BTreeSet<String> {
+pub(super) fn host_listeners(port: u16) -> std::collections::BTreeSet<String> {
     let suffix = format!(":{port:04X}");
     let mut listeners = std::collections::BTreeSet::new();
     for path in ["/proc/net/tcp", "/proc/net/tcp6"] {

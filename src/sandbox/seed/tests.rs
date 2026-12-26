@@ -202,6 +202,20 @@ fn request(disk: DiskId) -> Request<'static> {
     }
 }
 
+pub(crate) async fn seed_fixture(
+    job: Uuid,
+    files: &[(&str, &[u8])],
+) -> (Seeded, impl Provider + use<>) {
+    let files: Vec<_> = files.iter().map(|(path, data)| file(path, data)).collect();
+    let provider = Fake::new(archive(&files));
+    let mut req = request(DiskId(Uuid::new_v4()));
+    req.job = job;
+    let seeded = seed(&provider, &ClaimedDisks::default(), req)
+        .await
+        .unwrap();
+    (seeded, provider)
+}
+
 fn disk(n: u128) -> DiskId {
     DiskId(Uuid::from_u128(n))
 }
