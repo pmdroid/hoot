@@ -474,7 +474,7 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 | `slack.notice` | The requester-only note after a refused message: `sent`, `skipped` (`audience_unverified`, `channel_not_active`) or `failed` (`timeout`, `slack_error`). |
 | `queue.claim` | `claimed` by a worker, with the `claim_source` that woke it (`notified`, `due`, `poll`, `busy`, `startup`, `recovery`). A failed claim names the database `reason`. |
 | `queue.listen` | `listening` (`connected`, `reconnected`) when queue notifications wake this process's workers. `polling` (`connect_failed`, `listen_failed`, `disconnected`, `probe_timeout`) when they do not and workers poll every 400 ms. Logged when the state changes. See **Queue wake-ups**. |
-| `run.smart` | Smart mode: `engage` or `silent` (`smart_declined`, `smart_unavailable`, `smart_timeout`, `app_post`, `awaiting_person`). After `engage`, a run nobody asked for can still finish `silent` with `smart_nothing_to_add` or `smart_incomplete`. |
+| `run.smart` | Smart mode: `engage` or `silent` (`smart_declined`, `smart_remember`, `smart_unavailable`, `smart_timeout`, `app_post`, `awaiting_person`). After `engage`, a run nobody asked for can still finish `silent` with `smart_nothing_to_add` or `smart_incomplete`. |
 | `policy.deny` | The `operation` or `reason` (`audience_unverified`) that stopped the run. |
 | `run.read` | `answered` with `chars`. `failed` with a `reason` when the read could not finish and a short notice with the run reference is queued for the requester. `cancelled` with a `reason` when the run ends without a reply, for example `policy_denied`, `authorization_lost`, `audience_unverified` or `lease_or_scope_lost`. |
 | `run.investigate` | `failed` or `partial` with a fixed reason listed below. Failure replies end with `Reference: <first 8 characters of run_id>`. |
@@ -834,11 +834,13 @@ A failed Slack sign-in is recorded as `login_denied` only when the browser had s
 
 Automatic updates start enabled for active channels. Each confirmed reply to a new human message resets a 60-second timer for the thread. After that pause, one worker sends the channel’s current `MEMORY.md` and up to 12 new human messages within 8 KiB to the configured chat model. This request counts toward [OpenRouter costs](openrouter.md). The worker excludes assistant replies, tool results and private DMs.
 
+In Smart mode, Hoot can also learn from threads where it stays silent. The model that decides whether to step in can choose to only remember what a person just wrote, for example a decision. That choice, or a look that ends without a reply, starts the same 60-second timer. Other silent messages start no update and cost nothing extra, but their text stays available to a later update of the same thread. Hoot keeps the text of silent messages on their queue records for this, until the records expire within 24 hours plus cleanup lag. Forgetting a thread or clearing the channel’s memory deletes it at once. Posts from other apps are never kept or learned from. An update reads one thread at a time, so it does not combine a discussion that is spread over several top-level posts.
+
 Hoot adds durable facts, preferences and decisions with the speaker’s Slack ID. It can correct its own entries. Editing a line in the dashboard protects it from automatic replacement. The notes remain until edited or cleared, independently of thread retention. Hoot includes the channel document as quoted data in the system prompt, subject to the model’s context budget.
 
 The core document targets 12 KiB. When it grows past that, Hoot moves the oldest automatically maintained lines into encrypted daily history. Manually edited lines stay in the document. The same background model request can record useful discussion details directly in history. History defaults to 365 days, independent of thread retention. In **Memory → Browse history**, admins can delete notes or change retention to 1–3,650 days. Saving a shorter period removes older entries immediately. Clearing the channel document also erases its daily history.
 
-Workspace admins who belong to the channel can turn **Automatic memory** off in **Memory**. Turning it off cancels pending updates and keeps the document. Turning it on starts with new exchanges. Look for `conversation.extract` warnings if updates stop.
+Workspace admins who belong to the channel can turn **Automatic memory** off in **Memory**. Turning it off cancels pending updates, keeps the document and stops Hoot from keeping silent messages. Turning it on starts with new exchanges. Look for `conversation.extract` warnings if updates stop.
 
 ## Shared Slack thread history
 

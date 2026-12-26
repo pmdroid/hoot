@@ -222,6 +222,8 @@ pub enum Stage {
     Send,
     Reconcile,
     Sent,
+    /// Only leased to learn from a message that Hoot left unanswered.
+    Cancelled,
 }
 impl Stage {
     pub fn as_str(self) -> &'static str {
@@ -230,6 +232,7 @@ impl Stage {
             Self::Send => "send",
             Self::Reconcile => "reconcile",
             Self::Sent => "sent",
+            Self::Cancelled => "cancelled",
         }
     }
 }

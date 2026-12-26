@@ -714,6 +714,17 @@ impl Read {
     }
 }
 
+/// Whether channel memory may use a message that Hoot left unanswered, and
+/// whether it is worth an update by itself. One that only passed by can still
+/// explain a later one in the same thread.
+fn overheard(reason: &str) -> Option<bool> {
+    match reason {
+        "smart_remember" | "smart_nothing_to_add" | "smart_incomplete" => Some(true),
+        "smart_declined" => Some(false),
+        _ => None,
+    }
+}
+
 fn quiet(job: &Job) -> bool {
     job.quiet.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -936,6 +947,16 @@ async fn read_with_limits(
                     "Smart mode will look into it"
                 );
                 authorized(app, job, &[Operation::Deliver]).await?
+            }
+            Ok(Ok(Engagement::Remember)) => {
+                tracing::info!(
+                    event = "run.smart",
+                    outcome = "silent",
+                    reason = "smart_remember",
+                    elapsed_ms,
+                    "Smart mode stays silent and takes a note"
+                );
+                return Ok(Read::Silent("smart_remember"));
             }
             Ok(Ok(Engagement::Silent)) => {
                 tracing::info!(
@@ -1330,6 +1351,9 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 Ok(Read::Silent(reason)) => {
                     let _ = crate::plan::stopped(app, job).await;
                     queue::cancel(app, job).await?;
+                    if let Some(learn) = overheard(reason) {
+                        queue::history::overhear(app, job, learn).await?;
+                    }
                     finish("silent", reason, started);
                     Ok(())
                 }
@@ -1365,7 +1389,7 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
             let delivery = queue::dispatch_reply(app, job, answer).await?;
             settle(app, job, delivery, started).await
         }
-        Stage::Sent => anyhow::bail!("already delivered"),
+        Stage::Sent | Stage::Cancelled => anyhow::bail!("already finished"),
         Stage::Reconcile => {
             // Never re-post after an ambiguous write. A verified Socket Mode
             // receipt also closes the run, even if the worker has restarted.
