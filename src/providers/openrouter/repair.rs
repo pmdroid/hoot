@@ -288,6 +288,22 @@ mod tests {
     }
 
     #[test]
+    fn a_dispatched_batch_restores_the_repair_budget() {
+        let mut ledger = Ledger::default();
+        let limits = crate::limits::Policy::default().run();
+        let check = |name: &str, raw: &str| (name == "read" && raw != "{}").then_some(Effect::Read);
+        for (id, args) in ["{}", "{}", r#"{"n":1}"#, "{}", "{}"].iter().enumerate() {
+            let mut batch = vec![json!({"id":format!("call-{id}"),"type":"function",
+                "function":{"name":"read","arguments":args}})];
+            assert!(
+                ledger
+                    .prepare(&mut batch, &["read"], &check, limits)
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
     fn imported_references_and_side_effects_cannot_share_a_run() {
         let load = agent::LOAD_IMPORTED_SKILL;
         let write = "draft";

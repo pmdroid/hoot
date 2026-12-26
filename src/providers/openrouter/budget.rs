@@ -2224,6 +2224,41 @@ async fn a_tool_call_in_the_last_turn_never_runs() {
     assert_eq!(*sent.lock().unwrap(), 2);
 }
 
+#[tokio::test]
+async fn refused_arguments_are_answered_with_the_field_and_rule() {
+    let limits = crate::limits::Policy::default().run();
+    let budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    let mut body = lookups();
+    body["tools"][0]["function"]["parameters"] = json!({
+        "type":"object",
+        "additionalProperties":false,
+        "properties":{"page":{"type":"integer"}}
+    });
+    let send = |_| {
+        std::future::ready(Ok(json!({
+            "usage":{"prompt_tokens":50,"completion_tokens":10,"cost":0.001},
+            "choices":[{"finish_reason":"tool_calls","message":{"role":"assistant",
+                "tool_calls":[{"id":"c1","type":"function","function":{
+                    "name":"lookup",
+                    "arguments":"{\"page\":\"PLANTED\",\"limit\":5}"
+                }}]}}]
+        })))
+    };
+    budget
+        .exchange(body, "provider/test".into(), &send, &|_, _| None, false)
+        .await
+        .unwrap();
+    let answer = budget.refusal("c1").unwrap();
+    assert!(answer.contains("/page") && answer.contains("integer"));
+    assert!(answer.contains("limit"));
+    assert!(!answer.contains("PLANTED"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_rate_limit_is_waited_out_and_the_run_continues() {
     let limits = crate::limits::Policy::default().run();
