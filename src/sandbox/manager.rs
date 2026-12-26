@@ -7,9 +7,8 @@
 //! failed boot, an exhausted host or a hung guest releases the reservation
 //! and deletes only the guest's own runtime directory and cgroup.
 //!
-//! Nothing here reaches Slack yet: leases, authorization and the tools come
-//! later. Every guest is disposable: its workspace disk is created empty and
-//! deleted at teardown.
+//! A saved disk is linked into just this guest's runtime. Teardown drops
+//! that link along with every other disposable file.
 use std::{
     ffi::OsString,
     fmt,
@@ -329,9 +328,25 @@ impl Manager {
         job: JobId,
         runtimes: Option<&Path>,
     ) -> Result<Guest> {
+        self.boot_disk(reservation, id, job, runtimes, None).await
+    }
+
+    pub(super) async fn boot_disk(
+        self: &Arc<Self>,
+        reservation: Reservation,
+        id: &str,
+        job: JobId,
+        runtimes: Option<&Path>,
+        saved: Option<(&Path, bool)>,
+    ) -> Result<Guest> {
         let id = id.to_owned();
         let config = &self.config;
-        let runtime = Runtime::create(&config.runtime, &id, config.limits.workspace_bytes)?;
+        let runtime = Runtime::with_disk(
+            &config.runtime,
+            &id,
+            config.limits.workspace_bytes,
+            saved.map(|(path, _)| path),
+        )?;
         let group = match &self.cgroups {
             Some(tree) => Some(tree.create(
                 &id,
@@ -354,11 +369,18 @@ impl Manager {
             .read_exec
             .extend(config.extra_read_exec.iter().cloned());
         let confinement = Confinement::prepare(&paths)?;
+        let mut guest_params = vec![("mode".into(), "daemon".into())];
+        if let Some((_, resume)) = saved {
+            guest_params.push((
+                "workspace".into(),
+                if resume { "resume" } else { "create" }.into(),
+            ));
+        }
         let launch = Launch {
             qemu: config.qemu.clone(),
             image: config.image.clone(),
             limits: config.limits,
-            guest_params: vec![("mode".into(), "daemon".into())],
+            guest_params,
             runtimes: runtimes.map(Path::to_path_buf),
         };
         let setup = ChildSetup {
@@ -369,6 +391,7 @@ impl Manager {
         drop(confinement);
         match handshake(&mut vm, job, config.boot_timeout).await {
             Ok(client) => Ok(Guest {
+                saved: saved.is_some(),
                 id,
                 boot_time: vm.started().elapsed(),
                 vm: Mutex::new(Some(vm)),
@@ -497,6 +520,7 @@ impl Drop for Reservation {
 /// guest, so a watchdog can end a guest whose command is still running.
 #[derive(Debug)]
 pub struct Guest {
+    saved: bool,
     id: String,
     vm: Mutex<Option<Vm>>,
     client: GuestClient,
@@ -523,6 +547,29 @@ impl Guest {
     /// A second call, also from another task, does nothing and returns
     /// `None`.
     pub async fn stop(&self) -> Result<Option<Stop>> {
+        if self.saved {
+            // QMP quit does not flush Linux's page cache. Use the immutable
+            // image's sync binary, without a shell or workspace startup files.
+            use hoot_sandbox_protocol::{CommandSpec, OperationId, Outcome};
+            let flush = self.client.run(
+                OperationId::new(format!("flush-{}", self.id))?,
+                CommandSpec {
+                    argv: vec!["/usr/bin/sync".into()],
+                    cwd: None,
+                    env: vec![],
+                    timeout_ms: 3000,
+                    output_limit: 1024,
+                },
+            );
+            if !matches!(tokio::time::timeout(Duration::from_secs(4),flush).await,
+                Ok(Ok(output)) if output.finished.outcome == (Outcome::Exited{code:0}))
+            {
+                tracing::warn!(
+                    event = "sandbox.flush",
+                    "workspace sync unconfirmed before shutdown"
+                );
+            }
+        }
         self.client.close("teardown");
         let Some(vm) = self.vm.lock().unwrap().take() else {
             return Ok(None);

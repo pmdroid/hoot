@@ -38,10 +38,9 @@
 //!
 //! The VM process belongs to a [`Supervisor`]: [`Qemu`] for the QEMU
 //! manager, which reconciles the host before it hands out the supervisor.
-//! This module needs only the few calls on that trait. Persistent disks and routing a thread to
-//! another host are not handled here: every VM is disposable and every thread
-//! stays on the host that started its VM.
+//! Saved disks stay on the owning host. A different host refuses resume.
 use super::policy::{self, Action, Decision, Lessee, Mode};
+use super::volumes;
 use crate::{App, Job, Stage};
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
@@ -71,6 +70,7 @@ pub struct Binding {
     pub mode: Mode,
     /// The table that holds the owner's lease.
     pub lessee: Lessee,
+    pub(super) volume: Option<volumes::Request>,
     deadline: chrono::DateTime<chrono::Utc>,
     cancelled: Arc<AtomicBool>,
 }
@@ -150,6 +150,7 @@ impl Binding {
             scope_revision: job.scope_revision,
             mode,
             lessee: Lessee::Run,
+            volume: None,
             deadline: job.deadline,
             cancelled: job.paused.clone(),
         })
@@ -188,6 +189,7 @@ impl Binding {
             scope_revision: job.scope_revision,
             mode,
             lessee: Lessee::Implementer,
+            volume: None,
             deadline: job.deadline,
             cancelled: job.stopped.clone(),
         })
@@ -274,6 +276,7 @@ pub struct Spec {
     pub vm: Uuid,
     pub run: Uuid,
     pub mode: Mode,
+    volume: Option<volumes::Request>,
 }
 
 /// The calls this module needs from the VM supervisor.
@@ -440,6 +443,7 @@ impl<S: Supervisor> Session<S> {
             vm: vm_id,
             run: binding.run_id,
             mode: binding.mode,
+            volume: binding.volume,
         };
         let vm = match tokio::time::timeout_at(deadline, supervisor.start(&spec)).await {
             Ok(Ok(vm)) => vm,
@@ -469,7 +473,15 @@ impl<S: Supervisor> Session<S> {
         .execute(&app.db)
         .await;
         match running {
-            Ok(r) if r.rows_affected() == 1 => Ok(session),
+            Ok(r) if r.rows_affected() == 1 => {
+                if session.binding.volume.is_some()
+                    && (!volumes::ready(&app.db, vm_id).await || session.check().await.is_err())
+                {
+                    session.end(Ended::Denied("workspace_unavailable")).await;
+                    return Err(Refused::Denied("workspace_unavailable"));
+                }
+                Ok(session)
+            }
             Ok(_) => {
                 session.end(Ended::Denied("lease")).await;
                 Err(Refused::Denied("lease"))
@@ -503,16 +515,30 @@ impl<S: Supervisor> Session<S> {
     /// Recheck the lease and the policy now, and stop the VM if either no
     /// longer holds. For callers between operations.
     pub async fn check(&mut self) -> Result<(), Ended> {
+        self.check_for(false).await
+    }
+
+    pub(super) async fn check_for(&mut self, activity: bool) -> Result<(), Ended> {
         if let Some(ended) = self.ended {
             return Err(ended);
         }
-        match self.watch().await {
+        match self.watch(activity).await {
             Some(ended) => {
                 self.end(ended).await;
                 Err(ended)
             }
             None => Ok(()),
         }
+    }
+
+    async fn touch(&mut self) -> Result<(), Ended> {
+        if self.binding.volume.is_some() && !volumes::current(&self.app.db, self.vm_id, true).await
+        {
+            let reason = Ended::Denied("workspace_unavailable");
+            self.end(reason).await;
+            return Err(reason);
+        }
+        Ok(())
     }
 
     /// Run operation `op` in the VM once. `run` gets the VM and returns the
@@ -541,6 +567,7 @@ impl<S: Supervisor> Session<S> {
             self.end(ended).await;
             return Err(OpError::Ended(ended));
         }
+        self.touch().await.map_err(OpError::Ended)?;
         match self.record(op, kind).await {
             Ok(Recorded::New) => {}
             Ok(Recorded::Sealed(value)) => return Ok(Outcome::Sealed(value)),
@@ -567,7 +594,7 @@ impl<S: Supervisor> Session<S> {
                     biased;
                     result = &mut work => break Ok(result),
                     _ = tokio::time::sleep_until(next) => {
-                        if let Some(ended) = self.watch().await {
+                        if let Some(ended) = self.watch(false).await {
                             break Err(ended);
                         }
                     }
@@ -634,7 +661,7 @@ impl<S: Supervisor> Session<S> {
         }
     }
 
-    async fn watch(&self) -> Option<Ended> {
+    async fn watch(&self, activity: bool) -> Option<Ended> {
         if let Some(ended) = self.local_end() {
             return Some(ended);
         }
@@ -644,6 +671,12 @@ impl<S: Supervisor> Session<S> {
             &self.binding.request(Action::Poll, 0),
         )
         .await;
+        if allowed
+            && self.binding.volume.is_some()
+            && !volumes::current(&self.app.db, self.vm_id, activity).await
+        {
+            return Some(Ended::Denied("workspace_unavailable"));
+        }
         (!allowed).then_some(Ended::Denied(reason))
     }
 
@@ -865,6 +898,7 @@ async fn stop<S: Supervisor>(app: &App, supervisor: &S, vm_id: Uuid, vm: S::Vm) 
 /// The QEMU supervisor as this module uses it. Each VM's runtime directory
 /// and cgroup are named after its row in `sandbox_vms`.
 pub struct Qemu {
+    store: Option<volumes::Store>,
     manager: Arc<super::manager::Manager>,
     host: String,
 }
@@ -877,11 +911,33 @@ impl Qemu {
         app: &App,
         manager: Arc<super::manager::Manager>,
     ) -> anyhow::Result<(Arc<Self>, Reconciled)> {
+        Self::with_store(app, manager, None).await
+    }
+
+    pub(super) async fn with_store(
+        app: &App,
+        manager: Arc<super::manager::Manager>,
+        store: Option<volumes::Store>,
+    ) -> anyhow::Result<(Arc<Self>, Reconciled)> {
         let qemu = Arc::new(Self {
+            store,
             manager,
             host: this_host(),
         });
         let done = reconcile(app, &*qemu).await?;
+        if let Some(store) = &qemu.store {
+            store.maintain().await;
+            let weak = Arc::downgrade(&qemu);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    let Some(qemu) = weak.upgrade() else { break };
+                    if let Some(store) = &qemu.store {
+                        store.maintain().await;
+                    }
+                }
+            });
+        }
         Ok((qemu, done))
     }
 }
@@ -911,10 +967,24 @@ pub async fn prepare(app: &App) -> Option<Arc<Qemu>> {
                 std::path::Path::new("/sys/fs/cgroup"),
                 std::path::Path::new("/proc/self/cgroup"),
             )?;
-            super::manager::Manager::new(config, tree)
+            let budget = std::env::var("HOOT_SANDBOX_VOLUME_BUDGET_GIB")
+                .ok()
+                .and_then(|v| v.parse::<i64>().ok())
+                .and_then(|n| n.checked_mul(1 << 30))
+                .unwrap_or_default();
+            let store = volumes::Store {
+                host: this_host(),
+                db: app.db.clone(),
+                base: config.runtime.clone(),
+                size: config.limits.workspace_bytes as i64,
+                budget,
+                qemu_img: settings.qemu_img.clone(),
+                image: settings.image_sha256.clone().unwrap_or_default(),
+            };
+            Ok((super::manager::Manager::new(config, tree)?, store))
         });
     let started = match manager {
-        Ok(manager) => Qemu::start(app, manager).await,
+        Ok((manager, store)) => Qemu::with_store(app, manager, Some(store)).await,
         Err(e) => Err(e),
     };
     match started {
@@ -955,8 +1025,26 @@ impl Supervisor for Qemu {
     async fn start(&self, spec: &Spec) -> anyhow::Result<Self::Vm> {
         let reservation = self.manager.reserve()?;
         let job = hoot_sandbox_protocol::JobId::new(spec.run.to_string())?;
+        let saved = match spec.volume {
+            Some(request) => {
+                let store = self
+                    .store
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("workspace unavailable"))?;
+                Some(store.attach(spec.vm, request).await?)
+            }
+            None => None,
+        };
         self.manager
-            .boot(reservation, &guest_id(spec.vm), job)
+            .boot_disk(
+                reservation,
+                &guest_id(spec.vm),
+                job,
+                None,
+                saved
+                    .as_deref()
+                    .map(|path| (path, spec.volume == Some(volumes::Request::Resume))),
+            )
             .await
     }
 
@@ -1046,7 +1134,7 @@ pub async fn check_delivery(app: &App, job: &Job) -> anyhow::Result<()> {
         return Ok(());
     }
     let decision = policy::recheck(app, job, Action::Deliver).await;
-    if !decision.allowed {
+    if !decision.allowed || !volumes::deliverable(&app.db, job.id).await? {
         tracing::info!(
             event = "policy.deny",
             operation = "Sandbox.Deliver",

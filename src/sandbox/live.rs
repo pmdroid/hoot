@@ -100,7 +100,15 @@ impl<S: Client> Lifecycle for Live<S> {
                 job.sandbox_revision,
             ),
         };
-        let binding = binding.map_err(|invalid| anyhow::anyhow!("no binding: {invalid:?}"))?;
+        let mut binding = binding.map_err(|invalid| anyhow::anyhow!("no binding: {invalid:?}"))?;
+        if let Owner::Run { job, .. } = owner {
+            binding.volume = super::volumes::request(job);
+            if binding.volume.is_some() {
+                crate::worker::authorized(&self.app, job, &[])
+                    .await
+                    .map_err(|_| Refusal("audience"))?;
+            }
+        }
         let opened = lease::Session::open(
             &self.app,
             self.supervisor.clone(),
@@ -112,6 +120,9 @@ impl<S: Client> Lifecycle for Live<S> {
         let session = match opened {
             Ok(session) => session,
             Err(Refused::Busy) => return Err(busy(&self.app, &binding).await.into()),
+            Err(Refused::Boot) if binding.volume.is_some() => {
+                return Err(Refusal("workspace_unavailable").into());
+            }
             Err(refused) => anyhow::bail!("not opened: {refused:?}"),
         };
         let vm = session.id().to_string();
@@ -204,7 +215,7 @@ impl<S: Client> Leased<S> {
         let Some(session) = held.as_mut() else {
             return Err(ClientError::Disconnected("the sandbox stopped".into()));
         };
-        if let Err(ended) = session.check().await {
+        if let Err(ended) = session.check_for(true).await {
             return Err(ClientError::Disconnected(format!(
                 "the sandbox stopped: {ended:?}"
             )));

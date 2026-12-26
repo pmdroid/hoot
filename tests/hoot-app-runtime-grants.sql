@@ -185,6 +185,10 @@ UPDATE sandbox_operations SET state='interrupted', finished_at=now() WHERE false
 UPDATE sandbox_vms SET state='stopped', stopped_at=now() WHERE false;
 SELECT vm_id FROM sandbox_vms WHERE false;
 DELETE FROM sandbox_vms WHERE false;
+SELECT id FROM sandbox_current_volumes WHERE false;
+INSERT INTO sandbox_volumes(id) SELECT NULL::uuid WHERE false;
+UPDATE sandbox_volumes SET state='deleting' WHERE false;
+DELETE FROM sandbox_volumes WHERE false;
 
 -- Implementer jobs are admitted, locked, steered and closed by the runtime role.
 INSERT INTO implementer_jobs(id,team_id,generation,channel,root,actor,origin,model,task,

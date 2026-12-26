@@ -2,7 +2,7 @@
 
 The guest image is what every sandbox VM boots: a Debian 13 (trixie) kernel,
 its initrd and a read-only ext4 root file system. It is built once, verified
-by digest and never written to. Each VM gets its own empty workspace disk.
+by digest and never written to. By default, every VM gets a fresh workspace disk.
 
 ## What it contains
 
@@ -68,10 +68,10 @@ On a disposable Debian 13 build host, as root, with `mmdebstrap`,
 `e2fsprogs`, `npm` and `python3`:
 
 ```sh
-sudo images/guest/build.sh /srv/hoot-images/2026.12.1
+sudo images/guest/build.sh /srv/hoot-images/2026.12.2
 # with the guest daemon:
 sudo GUESTD=target/x86_64-unknown-linux-musl/release/hoot-guestd GUESTD_VERSION=0.1.0 \
-    images/guest/build.sh /srv/hoot-images/2026.12.1
+    images/guest/build.sh /srv/hoot-images/2026.12.2
 ```
 
 The build downloads packages from snapshot.debian.org at the timestamp in
@@ -90,9 +90,9 @@ versions.
 ## Verifying
 
 ```sh
-python3 -I images/guest/manifest.py verify /srv/hoot-images/2026.12.1/manifest.json \
+python3 -I images/guest/manifest.py verify /srv/hoot-images/2026.12.2/manifest.json \
     --sha256 PUBLISHED_MANIFEST_DIGEST
-images/guest/boot-smoke.sh /srv/hoot-images/2026.12.1 PUBLISHED_MANIFEST_DIGEST
+images/guest/boot-smoke.sh /srv/hoot-images/2026.12.2 PUBLISHED_MANIFEST_DIGEST
 ```
 
 `boot-smoke.sh` needs `/dev/kvm`. It never falls back to emulation. It boots
@@ -117,11 +117,11 @@ virtio-mmio, block, console and ext4 drivers from the initrd.
 ## Installing on a Hoot host
 
 1. Copy the output directory to the host, owned by root and readable by the
-   Hoot service account, for example `/var/lib/hoot/images/2026.12.1`.
+   Hoot service account, for example `/var/lib/hoot/images/2026.12.2`.
 2. Point Hoot at it and pin the manifest digest:
 
    ```sh
-   HOOT_SANDBOX_IMAGE=/var/lib/hoot/images/2026.12.1/manifest.json
+   HOOT_SANDBOX_IMAGE=/var/lib/hoot/images/2026.12.2/manifest.json
    HOOT_SANDBOX_IMAGE_SHA256=PUBLISHED_MANIFEST_DIGEST
    HOOT_SANDBOX_RUNTIME=/run/hoot-sandbox     # private (0700), owned by the service account
    ```
@@ -147,6 +147,12 @@ The workspace is the VM's second virtio disk: an empty sparse file, as Hoot's
 launch creates it. The guest formats a disk with no signature as ext4,
 labelled `hoot-workspace`, and mounts it at `/workspace` for the workload
 account. It refuses a disk that already holds anything else.
+
+For [shared scratch workspaces](../../docs/sandbox.md#sharing-scratch-files-in-a-slack-thread),
+the host sends `hoot.workspace=create` or `hoot.workspace=resume`. Both
+require a disk. Resume also requires the existing ext4 signature and label,
+so a damaged disk cannot silently become a new workspace. The home and
+temporary directories still use fresh tmpfs mounts on every boot.
 
 ## Upgrading, replacing and rolling back
 

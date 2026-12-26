@@ -33,8 +33,12 @@ mount -t tmpfs -o nosuid,nodev,mode=0700,uid=1000,gid=1000 home /home/sandbox
 # Anything else is refused. With no second disk (a bare kernel smoke run), a
 # RAM workspace stands in.
 root=
+saved=
 for arg in $(cat /proc/cmdline); do
-	case "$arg" in root=*) root=${arg#root=} ;; esac
+	case "$arg" in
+		root=*) root=${arg#root=} ;;
+		hoot.workspace=*) saved=${arg#hoot.workspace=} ;;
+	esac
 done
 case "$root" in *=*) root=$(findfs "$root" 2>/dev/null || true) ;; esac
 # A verified runtime disk the host built (PAS-4551) is labelled hoot-runtimes
@@ -51,8 +55,14 @@ for dev in /dev/vd[a-z]; do
 	fi
 	[ -n "$ws" ] || ws=$dev
 done
+# A saved disk must be present. Never format a damaged resume or
+# silently substitute a RAM directory for a missing disk.
+if [ -n "$saved" ] && [ -z "$ws" ]; then
+	say "missing saved workspace disk"
+	exit 1
+fi
 if [ -n "$ws" ]; then
-	if ! blkid -p "$ws" >/dev/null 2>&1; then
+	if [ "$saved" != resume ] && ! blkid -p "$ws" >/dev/null 2>&1; then
 		mkfs.ext4 -q -F -L hoot-workspace -m 0 -E nodiscard "$ws"
 	fi
 	if [ "$(blkid -p -s TYPE -o value "$ws")" != ext4 ] ||

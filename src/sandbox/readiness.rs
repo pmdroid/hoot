@@ -563,7 +563,7 @@ fn kvm(path: &Path) -> Check {
 
 /// Find a program the way a shell would, so it can then run with an empty
 /// environment.
-fn resolve(program: &Path) -> Option<PathBuf> {
+pub(super) fn resolve(program: &Path) -> Option<PathBuf> {
     if program.components().count() > 1 {
         return program.is_file().then(|| program.to_path_buf());
     }
