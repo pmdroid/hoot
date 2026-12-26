@@ -1884,7 +1884,8 @@ mod tests {
         for seconds in [0, 5] {
             let mut job = input(true);
             job.deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
-            let (calls, result) = exercise(job, vec![reads(1, 1)], Ok(evidence())).await;
+            let (calls, result) =
+                exercise(job, vec![reads(1, 1), reads(1, 1)], Ok(evidence())).await;
             assert!(
                 result
                     .unwrap()
@@ -1893,7 +1894,7 @@ mod tests {
             );
             assert!(calls.reads.lock().unwrap().is_empty());
             let requests = calls.requests.lock().unwrap();
-            assert_eq!(requests.len(), usize::from(seconds > 0));
+            assert_eq!(requests.len(), 2 * usize::from(seconds > 0));
             assert!(requests.iter().all(|r| r.get("tools").is_none()));
         }
     }

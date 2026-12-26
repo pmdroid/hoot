@@ -98,17 +98,18 @@ async fn every_call_and_a_refused_extra_call_produce_one_slack_answer(db: PgPool
             choices.push_back(read);
         }
         choices.push_back(batch(&[("slack_read_channel", json!({}))]));
+        choices.push_back(smart_reply("Checkout keeps timing out."));
     }
     p.ask(1, "U1", "Deep dive into timeouts").await?;
     assert_eq!(requests.lock().unwrap().len(), 199);
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 21);
-    assert!(crate::providers::openrouter::tools_off(&prompts[20]));
-    assert!(prompts[20].to_string().contains("Timeout"));
+    assert_eq!(prompts.len(), 22);
+    assert!(crate::providers::openrouter::tools_off(&prompts[21]));
+    assert!(prompts[21].to_string().contains("Timeout"));
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 1);
     let answer = &posts[0].3;
-    assert!(answer.contains("Partial answer") && answer.contains("http_fixture_detail"));
+    assert!(answer.contains("Checkout keeps timing out."));
     assert!(!answer.contains("OpenRouter") && !answer.contains("admin"));
     Ok(())
 }

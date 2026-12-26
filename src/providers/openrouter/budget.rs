@@ -3,6 +3,9 @@ use agent::Gap;
 use std::{sync::Mutex, time::Duration};
 use tokio::time::{Instant, timeout_at};
 
+const LONGEST_RETRY_WAIT: Duration = Duration::from_secs(60);
+const REWRITE: &str = " Your previous reply was rejected and not shown to anyone. No tool can run now. Write only the answer, in plain sentences, with no tool-call syntax.";
+
 fn reported_tokens(usage: &Value) -> u64 {
     usage["prompt_tokens"]
         .as_u64()
@@ -736,6 +739,7 @@ impl Budget {
         let mut attempt = 1;
         let mut retrying_timeout = false;
         let mut length_retry: Option<LengthRetry> = None;
+        let mut rewritten = false;
         loop {
             let mut request = body.clone();
             let answer_retry = matches!(length_retry, Some(LengthRetry::Answer(_)));
@@ -1040,6 +1044,17 @@ impl Budget {
                                 continue;
                             }
                         }
+                        let reached_for_tools =
+                            matches!(r.reason, "invalid_text" | "tools_not_offered");
+                        if final_round && !rewritten && reached_for_tools {
+                            stats.rejected(r.reason);
+                            if let Some(note) = &mut self.state.lock().unwrap().closing {
+                                note.push_str(REWRITE);
+                            }
+                            rewritten = true;
+                            attempt += 1;
+                            continue;
+                        }
                         let terminal = if answer_retry && r.reason == "tools_not_offered" {
                             // A regeneration without tools still asked for one:
                             // the work was too large to finish, not a wrong app.
@@ -1104,7 +1119,11 @@ impl Budget {
                 }
                 return Err(err);
             }
-            let wait = retry::wait("openrouter.chat", attempt, delay, reason);
+            let longest = self
+                .cutoff()
+                .saturating_duration_since(Instant::now())
+                .clamp(Duration::from_secs(5), LONGEST_RETRY_WAIT);
+            let wait = retry::wait_within("openrouter.chat", attempt, delay, reason, longest);
             let (end, cause) = self.attempt_deadline(false);
             match timeout_at(end, wait).await {
                 Ok(true) => attempt += 1,
@@ -2202,7 +2221,7 @@ async fn a_tool_call_in_the_last_turn_never_runs() {
         .await
         .unwrap();
     assert!(text.starts_with("Partial answer. I reached the tool call limit."));
-    assert_eq!(*sent.lock().unwrap(), 1);
+    assert_eq!(*sent.lock().unwrap(), 2);
 }
 
 #[tokio::test(start_paused = true)]
