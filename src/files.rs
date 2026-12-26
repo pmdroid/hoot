@@ -369,13 +369,25 @@ mod tests {
         write(&mut files, file("Report.csv", "c,d,e"));
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].content, b"c,d,e");
+        for name in [
+            "page.html",
+            "logo.svg",
+            "x.markdown",
+            "run.ts",
+            "run.js",
+            "Makefile",
+            "x.custom",
+        ] {
+            assert_eq!(
+                write(&mut Vec::new(), file(name, "text"))["status"],
+                "written",
+                "{name}"
+            );
+        }
         for (name, content) in [
-            ("page.html", "x"),
-            ("logo.svg", "x"),
-            ("run.exe", "x"),
             ("../secret.txt", "x"),
             (".env", "x"),
-            ("no_ending", "x"),
+            ("a/b.txt", "x"),
             ("empty.txt", " \n"),
             ("nul.txt", "a\0b"),
         ] {
@@ -388,6 +400,8 @@ mod tests {
     #[test]
     fn one_answer_has_a_bounded_number_and_size_of_files() {
         let mut files = Vec::new();
+        assert_eq!(MAX_FILES, 10);
+        assert_eq!(MAX_BYTES, 50 * 1024 * 1024);
         for n in 0..MAX_FILES {
             write(&mut files, file(&format!("{n}.txt"), "text"));
         }
@@ -395,10 +409,28 @@ mod tests {
             write(&mut files, file("more.txt", "text"))["status"],
             "not_written"
         );
-        let long = "x".repeat(MAX_BYTES);
+        let mut large = Vec::new();
+        let video = Written {
+            name: "demo.mp4".into(),
+            content: vec![0; MAX_BYTES - 1],
+            workspace: true,
+        };
+        assert_eq!(stage(&mut large, Ok(video))["status"], "staged");
+        assert_eq!(write(&mut large, file("x.svg", "x"))["status"], "written");
         assert_eq!(
-            write(&mut files, file("0.txt", &long))["status"],
+            write(&mut large, file("x.svg", "xx"))["status"],
             "not_written"
+        );
+        assert_eq!(
+            stage(
+                &mut large,
+                Ok(Written {
+                    name: "extra.webm".into(),
+                    content: vec![0],
+                    workspace: true
+                })
+            )["status"],
+            "not_staged"
         );
         assert_eq!(files.len(), MAX_FILES);
     }
@@ -412,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn a_staged_file_is_immutable_and_counts_towards_the_text_limit() {
+    fn a_staged_file_is_immutable_and_counts_towards_the_limit() {
         let mut files = vec![];
         let selected = Written {
             name: "final.txt".into(),
@@ -430,7 +462,7 @@ mod tests {
             "not_written"
         );
         assert_eq!(
-            write(&mut files, file("extra.txt", &"x".repeat(MAX_BYTES)))["status"],
+            write(&mut files, file("FINAL.txt", "changed"))["status"],
             "not_written"
         );
         assert_eq!(files, [selected]);
