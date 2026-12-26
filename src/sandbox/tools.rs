@@ -123,6 +123,7 @@ pub struct Started {
     /// The runtimes the booted image's manifest lists, name to version.
     pub runtimes: BTreeMap<String, String>,
     pub provisioned: super::toolset::Inventory,
+    pub outbound: bool,
 }
 
 /// The VM supervisor, as far as starting and stopping a workspace needs it.
@@ -293,6 +294,7 @@ pub struct Open {
     /// Runtimes in the image, as its manifest lists them.
     pub runtimes: BTreeMap<String, String>,
     pub provisioned: super::toolset::Inventory,
+    pub outbound: bool,
     vm: String,
     disk: Uuid,
 }
@@ -364,7 +366,8 @@ impl StartOutcome {
                         "refused": npm.refused,
                     })),
                 },
-                "offline": true,
+                "offline": !open.outbound,
+                "network": if open.outbound { "https_proxy" } else { "offline" },
             }),
             Self::Refused(reason) => {
                 json!({"status": "refused", "reason": reason, "hint": hint(reason)})
@@ -729,6 +732,7 @@ impl Sandboxes {
                     processes: Processes::new(),
                     runtimes: started.runtimes,
                     provisioned: started.provisioned,
+                    outbound: started.outbound,
                     vm: started.vm,
                     disk: start.disk,
                 });

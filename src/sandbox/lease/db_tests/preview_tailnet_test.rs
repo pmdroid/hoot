@@ -51,7 +51,7 @@ async fn sign_in(app: &App, authority: &str, open: &str) -> Result<String> {
 #[ignore = "requires disposable PostgreSQL"]
 async fn each_port_has_its_own_preview_and_sign_in(db: sqlx::PgPool) -> Result<()> {
     let (app, fake) = tailnet(db, "9000,9001").await?;
-    let (job, one, open_one) = on_port(&app, &fake, "601.000001").await?;
+    let (_, one, open_one) = on_port(&app, &fake, "601.000001").await?;
     assert!(!app.previews.full());
     let (_, two, open_two) = on_port(&app, &fake, "602.000001").await?;
     assert_eq!(
@@ -61,12 +61,15 @@ async fn each_port_has_its_own_preview_and_sign_in(db: sqlx::PgPool) -> Result<(
 
     // Every port is taken, so another preview fails instead of sharing one.
     assert!(app.previews.full());
+    let third = claim(&app, "603.000001").await?;
+    let mut session = open(&app, &fake, &third).await.unwrap();
     let (link, revision) = (demo().await?, revision(&app).await?);
     assert!(
-        Grant::prepare(&app, &job, Uuid::new_v4(), revision, link, TIMING.lifetime)
+        Grant::prepare(&app, &third, &mut session, revision, link, TIMING.lifetime)
             .await
             .is_err()
     );
+    session.close().await;
 
     // Only the link in Slack starts a sign-in, and only on its own port.
     assert_eq!(status(&app, &one, "/", "").await, StatusCode::FORBIDDEN);

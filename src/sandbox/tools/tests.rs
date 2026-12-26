@@ -70,6 +70,7 @@ impl Lifecycle for Supervisor {
             vm,
             guest: Arc::new(client),
             provisioned: Default::default(),
+            outbound: false,
             runtimes: BTreeMap::from([
                 ("python".to_owned(), "3.13.5-1".to_owned()),
                 ("node".to_owned(), "20.19.2+dfsg-1".to_owned()),
@@ -699,15 +700,17 @@ async fn background_commands_run_through_the_shared_guest() {
     let (open, _) = opened(sandboxes.start(&policy, key, THREAD, &json!({})).await);
     let id = background(&open, &policy, "run-1", "echo ready").await;
     let mut state = Value::Null;
+    let mut stdout = String::new();
     for _ in 0..50 {
         state = output(&open, &policy, "run-1", &id).await;
+        stdout.push_str(state["stdout"]["text"].as_str().unwrap_or_default());
         if state["state"] != "running" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(state["state"], "completed", "{state}");
-    assert!(state.to_string().contains("ready"), "{state}");
+    assert_eq!(stdout, "ready\n", "{state}");
     // Another run cannot read it.
     let foreign = output(&open, &policy, "run-2", &id).await;
     assert_eq!(foreign["error"], "unknown_process", "{foreign}");
