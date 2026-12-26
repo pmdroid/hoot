@@ -139,14 +139,15 @@ pub(super) struct Grant {
 }
 
 impl Grant {
-    pub(super) async fn prepare(
+    pub(super) async fn prepare<S: lease::Supervisor>(
         app: &App,
         job: &Job,
-        vm: Uuid,
+        session: &mut lease::Session<S>,
         revision: i64,
         link: Link,
         lifetime: Duration,
     ) -> Result<Self> {
+        let vm = session.id();
         let domain = app
             .previews
             .domain
@@ -181,6 +182,7 @@ impl Grant {
             members: Default::default(),
         };
         timeout(CHECK, grant.check(app, false)).await??;
+        session.tunnels.shutdown().await;
         Ok(grant)
     }
 

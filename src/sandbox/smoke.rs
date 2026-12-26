@@ -74,6 +74,7 @@ fn setup() -> Option<Setup> {
             },
             guest_params: vec![],
             runtimes: None,
+            outbound: false,
         },
         base,
         // Software emulation boots several times slower.
@@ -224,7 +225,12 @@ async fn microvm_boots_offline_and_tears_down() {
     // virtio-fs (0x1a) or vsock (0x13) device exists.
     assert_eq!(guest["virtio"], "0x0002 0x0002 0x0003");
     // The only named port is the daemon's. QMP has no guest-side device.
-    assert_eq!(guest["ports"], qemu::GUESTD_PORT);
+    let mut ports = guest["ports"].split_whitespace().collect::<Vec<_>>();
+    ports.sort_unstable();
+    assert_eq!(
+        ports,
+        [qemu::GUESTD_PORT, hoot_sandbox_protocol::preview::PORT]
+    );
     assert!(!guest["mounts"].contains("9p") && !guest["mounts"].contains("virtiofs"));
     assert_eq!(guest["root"], "readonly");
     assert_eq!(guest["workspace"], format!("writable {WORKSPACE_BYTES}"));

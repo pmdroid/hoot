@@ -328,7 +328,8 @@ impl Manager {
         job: JobId,
         runtimes: Option<&Path>,
     ) -> Result<Guest> {
-        self.boot_disk(reservation, id, job, runtimes, None).await
+        self.boot_disk(reservation, id, job, runtimes, None, false)
+            .await
     }
 
     pub(super) async fn boot_disk(
@@ -338,6 +339,7 @@ impl Manager {
         job: JobId,
         runtimes: Option<&Path>,
         saved: Option<(&Path, bool)>,
+        outbound: bool,
     ) -> Result<Guest> {
         let id = id.to_owned();
         let config = &self.config;
@@ -382,6 +384,7 @@ impl Manager {
             limits: config.limits,
             guest_params,
             runtimes: runtimes.map(Path::to_path_buf),
+            outbound,
         };
         let setup = ChildSetup {
             cgroup_procs: group.as_ref().map_or(-1, Group::procs_fd),
@@ -392,6 +395,7 @@ impl Manager {
         match handshake(&mut vm, job, config.boot_timeout).await {
             Ok(client) => Ok(Guest {
                 saved: saved.is_some(),
+                outbound,
                 id,
                 boot_time: vm.started().elapsed(),
                 vm: Mutex::new(Some(vm)),
@@ -521,6 +525,7 @@ impl Drop for Reservation {
 /// guest, so a watchdog can end a guest whose command is still running.
 #[derive(Debug)]
 pub struct Guest {
+    outbound: bool,
     saved: bool,
     id: String,
     vm: Mutex<Option<Vm>>,
@@ -533,6 +538,12 @@ pub struct Guest {
 impl Guest {
     pub fn id(&self) -> &str {
         &self.id
+    }
+    pub(super) fn outbound(&self) -> Option<std::path::PathBuf> {
+        if !self.outbound {
+            return None;
+        }
+        Some(self.vm.lock().ok()?.as_ref()?.runtime().outbound())
     }
     pub(super) fn preview(&self) -> Option<std::path::PathBuf> {
         self.vm

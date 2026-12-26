@@ -225,6 +225,9 @@ impl Runtime {
     pub fn preview(&self) -> PathBuf {
         self.dir.join("preview.sock")
     }
+    pub fn outbound(&self) -> PathBuf {
+        self.dir.join("outbound.sock")
+    }
     pub fn guestd(&self) -> PathBuf {
         self.dir.join("guestd.sock")
     }
@@ -269,6 +272,7 @@ pub struct Launch {
     /// It lives in the host cache, outside the runtime directory, and the
     /// guest cannot write it.
     pub runtimes: Option<PathBuf>,
+    pub outbound: bool,
 }
 
 impl Launch {
@@ -369,7 +373,10 @@ impl Launch {
             "-device".into(),
             "virtio-blk-device,drive=workspace".into(),
             "-device".into(),
-            "virtio-serial-device,max_ports=3".into(),
+            format!(
+                "virtio-serial-device,max_ports={}",
+                if self.outbound { 4 } else { 3 }
+            ),
             "-chardev".into(),
             format!("file,id=console,path={}", option_path(&console)?),
             "-device".into(),
@@ -397,6 +404,20 @@ impl Launch {
             "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny".into(),
         ];
         let mut args = args;
+        if self.outbound {
+            args.extend([
+                "-chardev".into(),
+                format!(
+                    "socket,id=outbound,path={},server=on,wait=off",
+                    option_path(&runtime.outbound())?
+                ),
+                "-device".into(),
+                format!(
+                    "virtserialport,chardev=outbound,name={}",
+                    hoot_sandbox_protocol::outbound::PORT
+                ),
+            ]);
+        }
         if runtime.saved {
             // Pin the file driver and forbid a backing chain. Only this
             // VM's private link is in the QEMU process's Landlock rules.
@@ -647,7 +668,32 @@ mod tests {
             limits: Limits::default(),
             guest_params: vec![],
             runtimes: None,
+            outbound: false,
         }
+    }
+
+    #[test]
+    fn https_only_adds_a_private_port_to_an_offline_vm() {
+        let mut launch = launch();
+        let dir = base();
+        let runtime = Runtime::create(&dir.0, "vm-https", 1 << 20).unwrap();
+        let args = |launch: &Launch| {
+            launch
+                .args(Accel::Kvm, &runtime)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.into_string().unwrap())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert!(!args(&launch).contains("outbound"));
+        launch.outbound = true;
+        let line = args(&launch);
+        assert!(line.contains("-nic none") && line.contains("outbound.sock"));
+        assert!(line.contains("max_ports=4"));
+        assert!(line.contains(hoot_sandbox_protocol::outbound::PORT));
+        assert!(line.contains(hoot_sandbox_protocol::preview::PORT));
+        runtime.remove().unwrap();
     }
 
     #[test]

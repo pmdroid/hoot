@@ -1,0 +1,288 @@
+use super::{lease::Binding, policy, repository::Repository};
+use crate::{App, channels, egress};
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use hoot_sandbox_protocol::outbound::{self, LIMIT, PROXY, Stream};
+use std::{
+    io,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpStream, UnixStream},
+    task::JoinSet,
+    time::{Instant, timeout},
+};
+use url::Url;
+
+const SETUP: Duration = Duration::from_secs(15);
+const IDLE: Duration = Duration::from_secs(60);
+const RECHECK: Duration = Duration::from_secs(2);
+const JOB_BYTES: u64 = 512 << 20;
+const HEADER: usize = 8192;
+
+pub(super) struct Grant {
+    app: App,
+    binding: Binding,
+    revision: i64,
+    repository: Option<Arc<Repository>>,
+    remaining: AtomicU64,
+}
+
+impl Grant {
+    pub fn new(
+        app: App,
+        binding: Binding,
+        revision: i64,
+        repository: Option<Arc<Repository>>,
+    ) -> Self {
+        Self {
+            app,
+            binding,
+            revision,
+            repository,
+            remaining: AtomicU64::new(JOB_BYTES),
+        }
+    }
+
+    async fn allowed(&self, origin: &str, audit: bool) -> bool {
+        let b = &self.binding;
+        if b.cancelled.load(Ordering::Acquire) || self.remaining.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let request = b.request(policy::Action::Fetch, 0);
+        let decision = if audit {
+            policy::check_for(&self.app, b.lessee, &request).await
+        } else {
+            policy::peek_for(&self.app, b.lessee, &request).await
+        };
+        if !decision.allowed
+            || !policy::outbound_enabled(&self.app, &b.channel, self.revision)
+                .await
+                .unwrap_or(false)
+        {
+            return false;
+        }
+        if let Some(repo) = &self.repository
+            && repo.check().await.is_err()
+        {
+            return false;
+        }
+        channels::network_allowed(&self.app, &b.team_id, b.generation, &b.channel, origin)
+            .await
+            .unwrap_or(false)
+    }
+
+    pub async fn connect(
+        self,
+        path: PathBuf,
+        deadline: Instant,
+        tasks: &mut JoinSet<()>,
+        env: &mut Vec<(String, String)>,
+    ) -> bool {
+        let Ok(mut socket) = UnixStream::connect(path).await else {
+            return false;
+        };
+        if outbound::handshake(&mut socket).await.is_err() {
+            return false;
+        }
+        tasks.spawn(async move {
+            let (send, mut incoming) = tokio::sync::mpsc::channel(LIMIT);
+            let serve = outbound::serve_ready(socket, move |stream| {
+                let _ = send.try_send(stream);
+            });
+            tokio::pin!(serve);
+            let mut active = FuturesUnordered::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    _ = &mut serve => break,
+                    _ = active.next(), if !active.is_empty() => {},
+                    Some(stream) = incoming.recv(), if active.len() < LIMIT => {
+                        active.push(self.tunnel(stream));
+                    }
+                }
+            }
+        });
+        for name in ["https_proxy", "HTTPS_PROXY"] {
+            env.push((name.into(), PROXY.into()));
+        }
+        for name in ["no_proxy", "NO_PROXY"] {
+            env.push((name.into(), "localhost,127.0.0.1,::1".into()));
+        }
+        true
+    }
+
+    async fn upstream(&self, stream: &mut Stream) -> Option<(Url, TcpStream)> {
+        let url = target(stream).await?;
+        let origin = url.origin().ascii_serialization();
+        if !self.allowed(&origin, true).await {
+            return None;
+        }
+        let addresses = destinations(&url).await?;
+        if !self.allowed(&origin, false).await {
+            return None;
+        }
+        let upstream = TcpStream::connect(addresses.as_slice()).await.ok()?;
+        Some((url, upstream))
+    }
+
+    async fn tunnel(&self, mut stream: Stream) {
+        let Ok(Some((url, mut remote))) = timeout(SETUP, self.upstream(&mut stream)).await else {
+            let _ = timeout(
+                RECHECK,
+                stream.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            return;
+        };
+        let origin = url.origin().ascii_serialization();
+        let guard = async {
+            while let Ok(true) = timeout(RECHECK, self.allowed(&origin, false)).await {
+                tokio::time::sleep(RECHECK).await;
+            }
+        };
+        let forward = async {
+            timeout(SETUP, async {
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await?;
+                let first = client_hello(&mut stream, &url).await?;
+                charge(&self.remaining, first.len())?;
+                remote.write_all(&first).await
+            })
+            .await??;
+            relay(&mut stream, &mut remote, &self.remaining).await
+        };
+        tokio::select! {
+            biased;
+            () = guard => {}
+            _ = forward => {}
+        }
+    }
+}
+
+async fn target(reader: &mut (impl AsyncRead + Unpin)) -> Option<Url> {
+    let mut buf = [0; HEADER];
+    let mut len = 0;
+    loop {
+        let n = reader.read(&mut buf[len..]).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        len += n;
+        if buf[..len].ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut req = httparse::Request::new(&mut headers);
+    if req.parse(&buf[..len]).ok()? != httparse::Status::Complete(len)
+        || req.method != Some("CONNECT")
+    {
+        return None;
+    }
+    let host = req.path?.strip_suffix(":443")?;
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".-:[]".contains(&c))
+    {
+        return None;
+    }
+    let origin = channels::canonical_network_origin(&format!("https://{host}"))?;
+    if !origin.strip_prefix("https://")?.eq_ignore_ascii_case(host) {
+        return None;
+    }
+    let url = Url::parse(&origin).ok()?;
+    if url.port().is_some() {
+        return None;
+    }
+    egress::admit(&url).ok()?;
+    Some(url)
+}
+
+async fn destinations(url: &Url) -> Option<Vec<SocketAddr>> {
+    let local = tokio::task::spawn_blocking(if_addrs::get_if_addrs)
+        .await
+        .ok()?
+        .ok()?;
+    let ips: Vec<_> = local.iter().map(|iface| iface.ip()).collect();
+    egress::resolve_excluding(url, &ips).await.ok()
+}
+
+async fn client_hello(reader: &mut (impl AsyncRead + Unpin), url: &Url) -> io::Result<Vec<u8>> {
+    let mut acceptor = rustls::server::Acceptor::default();
+    let mut data = Vec::new();
+    let mut buf = [0; 4096];
+    while data.len() < 65536 {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n]);
+        let mut chunk = &buf[..n];
+        while !chunk.is_empty() {
+            if acceptor.read_tls(&mut chunk)? == 0 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if let Some(accepted) = acceptor.accept().map_err(|_| io::ErrorKind::InvalidData)? {
+                return match (url.host(), accepted.client_hello().server_name()) {
+                    (Some(url::Host::Domain(name)), Some(sni))
+                        if name.eq_ignore_ascii_case(sni) =>
+                    {
+                        Ok(data)
+                    }
+                    (Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)), None) => Ok(data),
+                    _ => Err(io::ErrorKind::PermissionDenied.into()),
+                };
+            }
+        }
+    }
+    Err(io::ErrorKind::InvalidData.into())
+}
+
+fn charge(remaining: &AtomicU64, bytes: usize) -> io::Result<()> {
+    remaining
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            n.checked_sub(bytes as u64)
+        })
+        .map(|_| ())
+        .map_err(|_| io::ErrorKind::QuotaExceeded.into())
+}
+
+async fn relay(
+    a: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    b: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    remaining: &AtomicU64,
+) -> io::Result<()> {
+    let mut left = [0; 16384];
+    let mut right = [0; 16384];
+    loop {
+        tokio::select! {
+            read = a.read(&mut left) => {
+                let n = read?;
+                if n == 0 { break; }
+                charge(remaining, n)?;
+                timeout(IDLE,b.write_all(&left[..n])).await??;
+            }
+            read = b.read(&mut right) => {
+                let n = read?;
+                if n == 0 { break; }
+                charge(remaining, n)?;
+                timeout(IDLE,a.write_all(&right[..n])).await??;
+            }
+            _ = tokio::time::sleep(IDLE) => break,
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

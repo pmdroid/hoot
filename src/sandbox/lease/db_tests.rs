@@ -958,3 +958,76 @@ async fn a_scratch_turn_runs_from_queue_to_delivery_in_a_guest(db: sqlx::PgPool)
 
 mod preview_test;
 mod volumes_test;
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn outbound_rechecks_each_destination_before_dns_and_drops_the_link(
+    db: sqlx::PgPool,
+) -> Result<()> {
+    use crate::{
+        egress::fake_dns,
+        sandbox::{outbound::Grant, testing::Dir},
+    };
+    use hoot_sandbox_protocol::outbound;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UnixListener,
+        time::timeout,
+    };
+
+    let app = setup(db).await?;
+    let revision = toggle(&app, true).await?;
+    sqlx::query("UPDATE channel_settings SET sandbox_outbound=true WHERE channel='C1'")
+        .execute(&app.db)
+        .await?;
+    let job = claim(&app, "500.300001").await?;
+    let mut session = open(&app, &Arc::new(Fake::default()), &job).await.unwrap();
+    let grant = Grant::new(app.clone(), session.binding.clone(), revision, None);
+    let dir = Dir::new("outbound");
+    let socket = dir.0.join("https");
+    let listener = UnixListener::bind(&socket)?;
+    let mut env = Vec::new();
+    let (started, link) = tokio::join!(
+        grant.connect(socket, session.deadline, &mut session.tunnels, &mut env),
+        async {
+            let (io, _) = listener.accept().await?;
+            outbound::guest(io).await
+        }
+    );
+    assert!(started);
+    let link = link?;
+    let host = "outbound-fixture.test";
+    fake_dns::answer(host, &["127.0.0.1"]);
+    let request = || async {
+        let mut stream = link.open().await.unwrap();
+        stream
+            .write_all(b"CONNECT outbound-fixture.test:443 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = [0; 12];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"HTTP/1.1 403");
+    };
+    let limit = Duration::from_secs(4);
+    timeout(limit, request()).await?;
+    assert_eq!(fake_dns::lookups(host), 1);
+    sqlx::query("INSERT INTO channel_network_rules(team_id,generation,channel,origin) VALUES ('T1',1,'C1','https://other.test')").execute(&app.db).await?;
+    timeout(limit, request()).await?;
+    sqlx::query("DELETE FROM channel_network_rules WHERE channel='C1'")
+        .execute(&app.db)
+        .await?;
+    job.paused.store(true, Ordering::Release);
+    timeout(limit, request()).await?;
+    job.paused.store(false, Ordering::Release);
+    sqlx::query(
+        "UPDATE queue_runs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1",
+    )
+    .bind(job.id)
+    .execute(&app.db)
+    .await?;
+    timeout(limit, request()).await?;
+    assert_eq!(fake_dns::lookups(host), 1);
+    session.close().await;
+    timeout(limit, link.closed()).await?;
+    Ok(())
+}

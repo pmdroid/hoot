@@ -264,6 +264,30 @@ pub async fn setting(
     .await
 }
 
+pub(crate) async fn outbound_enabled(
+    app: &App,
+    channel: &str,
+    revision: i64,
+) -> sqlx::Result<bool> {
+    Ok(crate::channels::network_snapshot(app, channel)
+        .await?
+        .is_some_and(|snapshot| snapshot.outbound_enabled(revision)))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NetworkRevision {
+    pub workspace: i64,
+    pub channel: i64,
+}
+
+#[derive(Default)]
+pub(crate) struct Features {
+    pub previews: Option<bool>,
+    pub outbound: Option<bool>,
+    pub network: Option<NetworkRevision>,
+}
+
 /// Who asks for a change. The caller resolves `admin` from the session.
 pub struct Editor<'a> {
     pub actor: &'a str,
@@ -308,26 +332,55 @@ pub async fn change(
     editor: Editor<'_>,
     change: Change,
 ) -> Result<Setting, ChangeError> {
-    change_with_previews(db, team, generation, channel, editor, change, None).await
+    change_features(
+        db,
+        team,
+        generation,
+        channel,
+        editor,
+        change,
+        Features::default(),
+    )
+    .await
 }
 
-pub(crate) async fn change_with_previews(
+pub(crate) async fn change_features(
     db: &sqlx::PgPool,
     team: &str,
     generation: i64,
     channel: &str,
     editor: Editor<'_>,
     change: Change,
-    previews: Option<bool>,
+    features: Features,
 ) -> Result<Setting, ChangeError> {
     if !editor.admin {
         refuse(db, team, editor.actor, "not_admin").await?;
         return Err(ChangeError::Refused(Refused::NotAdmin));
     }
     let mut tx = db.begin().await?;
+    let granting = change.enabled && features.outbound == Some(true);
+    let channel_revision = if granting {
+        let current: Option<i64> = sqlx::query_scalar(
+            "SELECT network_revision FROM workspace WHERE team_id=$1 AND generation=$2 FOR SHARE",
+        )
+        .bind(team)
+        .bind(generation)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(network) = features.network.filter(|n| Some(n.workspace) == current) else {
+            drop(tx);
+            refuse(db, team, editor.actor, "stale_revision").await?;
+            return Err(ChangeError::Refused(Refused::Conflict));
+        };
+        Some(network.channel)
+    } else {
+        None
+    };
     let Some((enabled, revision, behavior)) = sqlx::query_as::<_, (bool, i64, i64)>(
-        "UPDATE channel_settings SET sandbox=$4, sandbox_previews=$4 AND COALESCE($6,sandbox_previews), sandbox_revision=sandbox_revision+1
+        "UPDATE channel_settings SET sandbox=$4, sandbox_previews=$4 AND COALESCE($6,sandbox_previews),
+            sandbox_outbound=$4 AND COALESCE($7,sandbox_outbound), sandbox_revision=sandbox_revision+1
          WHERE team_id=$1 AND generation=$2 AND channel=$3 AND sandbox_revision=$5
+           AND ($8::bigint IS NULL OR network_revision=$8)
          RETURNING sandbox, sandbox_revision, behavior_revision",
     )
     .bind(team)
@@ -335,7 +388,9 @@ pub(crate) async fn change_with_previews(
     .bind(channel)
     .bind(change.enabled)
     .bind(change.revision)
-    .bind(previews)
+    .bind(features.previews)
+    .bind(features.outbound)
+    .bind(channel_revision)
     .fetch_optional(&mut *tx)
     .await?
     else {
@@ -353,9 +408,12 @@ pub(crate) async fn change_with_previews(
     .bind(editor.actor)
     .bind(behavior)
     .bind({
-        let mut fields=vec![if enabled { "sandbox_on" } else { "sandbox_off" }];
-        if let Some(value)=previews {
-            fields.push(if enabled && value {"sandbox_previews_on"}else{"sandbox_previews_off"});
+        let mut fields = vec![if enabled { "sandbox_on" } else { "sandbox_off" }];
+        if let Some(value) = features.previews {
+            fields.push(if enabled && value { "sandbox_previews_on" } else { "sandbox_previews_off" });
+        }
+        if let Some(value) = features.outbound {
+            fields.push(if enabled && value { "sandbox_outbound_on" } else { "sandbox_outbound_off" });
         }
         fields
     })

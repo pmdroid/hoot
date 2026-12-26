@@ -42,6 +42,9 @@ type Held<S> = Arc<AsyncMutex<Option<lease::Session<S>>>>;
 
 /// How a VM's guest daemon is reached through its supervisor's VM handle.
 pub trait Client: Supervisor {
+    fn outbound_path(_vm: &Self::Vm) -> Option<std::path::PathBuf> {
+        None
+    }
     fn preview_path(_vm: &Self::Vm) -> Option<std::path::PathBuf> {
         None
     }
@@ -49,6 +52,9 @@ pub trait Client: Supervisor {
 }
 
 impl Client for lease::Qemu {
+    fn outbound_path(vm: &Self::Vm) -> Option<std::path::PathBuf> {
+        vm.outbound()
+    }
     fn preview_path(vm: &Self::Vm) -> Option<std::path::PathBuf> {
         vm.preview()
     }
@@ -252,7 +258,7 @@ impl<S: Client> Lifecycle for Live<S> {
                 }),
         )
         .await;
-        let session = match opened {
+        let mut session = match opened {
             Ok(session) => session,
             Err(Refused::Busy) => return Err(busy(&self.app, &binding).await.into()),
             Err(Refused::Boot) if binding.volume.is_some() => {
@@ -275,7 +281,7 @@ impl<S: Client> Lifecycle for Live<S> {
                 });
             }
         }
-        let env = session
+        let mut env = session
             .provisioned
             .disk
             .as_ref()
@@ -285,15 +291,25 @@ impl<S: Client> Lifecycle for Live<S> {
         for runtime in &provisioned.runtimes {
             runtimes.insert(runtime.tool.clone(), runtime.version.clone());
         }
-        let held: Held<S> = Arc::new(AsyncMutex::new(Some(session)));
+
         let repository = seeded.as_ref().map(|(seed, provider)| {
             Arc::new(Repository {
                 app: self.app.clone(),
-                owner: binding,
+                owner: binding.clone(),
                 provider: provider.clone(),
                 binding: Arc::new(seed.binding.clone()),
             })
         });
+        let outbound = if let Some(path) = session.vm().and_then(S::outbound_path) {
+            let grant =
+                super::outbound::Grant::new(self.app.clone(), binding, offered, repository.clone());
+            grant
+                .connect(path, session.deadline, &mut session.tunnels, &mut env)
+                .await
+        } else {
+            false
+        };
+        let held: Held<S> = Arc::new(AsyncMutex::new(Some(session)));
         let guest = Arc::new(Leased {
             held: held.clone(),
             env,
@@ -321,6 +337,7 @@ impl<S: Client> Lifecycle for Live<S> {
             guest,
             runtimes,
             provisioned,
+            outbound,
         })
     }
 
@@ -353,7 +370,7 @@ impl<S: Client> Lifecycle for Live<S> {
         let grant = super::preview::Grant::prepare(
             &self.app,
             job,
-            session.id(),
+            session,
             revision,
             link,
             self.timing.lifetime,
