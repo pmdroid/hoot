@@ -85,6 +85,24 @@ async fn a_channel_pays_for_its_questions_until_its_month_is_used_up(db: PgPool)
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn a_question_has_no_limit_until_an_admin_sets_one(db: PgPool) -> Result<()> {
+    let p = Pilot::fresh(db).await?;
+    let budget = costs(&p).await?["budget"].clone();
+    for key in ["question_micros", "question_secs", "question_turns"] {
+        assert!(budget[key].is_null(), "{key}");
+    }
+    let set = json!({"revision":0,"question_micros":null,"question_secs":null,
+        "question_turns":50,"channel_month_micros":null});
+    assert_eq!(
+        admin_post(&p, "/api/workspace/costs", set).await?,
+        StatusCode::OK
+    );
+    assert_eq!(costs(&p).await?["budget"]["question_turns"], 50);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn budgets_need_an_admin_a_valid_value_and_the_current_revision(db: PgPool) -> Result<()> {
     let p = Pilot::fresh(db).await?;
     let path = "/api/workspace/costs";
