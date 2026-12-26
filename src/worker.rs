@@ -536,6 +536,9 @@ async fn investigate_with_context(
             if mock_requested && crate::artifacts::has_markup(&answer.text) {
                 return Ok(Read::notice(crate::visuals::MOCKUPS_RETIRED.into()));
             }
+            if quiet(job) && crate::providers::openrouter::is_label(&answer.text, NOTHING_TO_ADD) {
+                return Ok(Read::Silent("smart_nothing_to_add"));
+            }
             let Ok(mut text) = response(
                 &app.tools.registry,
                 &answer.text,
@@ -705,8 +708,12 @@ impl Read {
     }
 }
 
+fn quiet(job: &Job) -> bool {
+    job.quiet.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 async fn acknowledge_message(app: &App, job: &Job) {
-    if job.scheduled || job.watch_parent.is_some() || job.ts.starts_with("button:") {
+    if quiet(job) || job.scheduled || job.watch_parent.is_some() || job.ts.starts_with("button:") {
         return;
     }
     let started = std::time::Instant::now();
@@ -757,6 +764,13 @@ fn pending_reply(answer: &str, reply: &str) -> bool {
             "yes" | "do it" | "go ahead" | "send it" | "sent it"
         )
 }
+
+/// What a model answers when it looked into a message nobody addressed to
+/// Hoot and has nothing to add.
+const NOTHING_TO_ADD: &str = "SILENT";
+
+/// Host-authored note for a run nobody asked for.
+pub(crate) const QUIET_NOTE: &str = "\nHost note: nobody addressed Hoot in this message. Nothing shows in Slack unless you reply. If you have nothing worth adding, reply with only SILENT.";
 
 /// A thread reply Smart mode routes to Hoot without triage counts as
 /// directed at Hoot, exactly like one triage engaged on.
@@ -861,7 +875,7 @@ async fn read_with_limits(
         });
     }
     own.apply(limits);
-    let initial = tokio::time::timeout_at(deadline, initial(app, job)).await??;
+    let mut initial = tokio::time::timeout_at(deadline, initial(app, job)).await??;
     if !job.mention
         && job.watch_parent.is_none()
         && !crate::actions::stop_reading(&job.text)
@@ -870,6 +884,9 @@ async fn read_with_limits(
         && !engage_addressed(app, job, &initial).await?
     {
         let started = std::time::Instant::now();
+        if let Some(initial) = Arc::get_mut(&mut initial) {
+            initial.look_around(app, job).await;
+        }
         let decision = timeout(
             Duration::from_secs(12),
             crate::providers::openrouter::should_engage(app, job, &workspace, &initial, limits),
@@ -878,27 +895,18 @@ async fn read_with_limits(
         let elapsed_ms = telemetry::ms(started.elapsed());
         use crate::providers::openrouter::Engagement;
         match decision {
-            Ok(Ok(Engagement::Clarify)) => {
-                authorized(app, job, &[Operation::Deliver]).await?;
-                tracing::info!(
-                    event = "run.smart",
-                    outcome = "clarify",
-                    elapsed_ms,
-                    "Smart mode needs clarification"
-                );
-                acknowledge_message(app, job).await;
-                return Ok(Read::notice("Want me to take this one?".into()));
-            }
             Ok(Ok(Engagement::Answer)) => {
                 if follow_up(job) {
                     job.engaged
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
+                job.quiet
+                    .store(!initial.waiting(job), std::sync::atomic::Ordering::Relaxed);
                 tracing::info!(
                     event = "run.smart",
                     outcome = "engage",
                     elapsed_ms,
-                    "Smart mode will answer"
+                    "Smart mode will look into it"
                 );
                 authorized(app, job, &[Operation::Deliver]).await?
             }
@@ -970,7 +978,13 @@ async fn read_with_limits(
         .await?
     };
     let (_, answer) = tokio::join!(acknowledge, investigate);
-    answer
+    match answer? {
+        // Nobody asked, so nobody needs to hear that Hoot could not finish.
+        Read::Answer {
+            incomplete: true, ..
+        } if quiet(job) => Ok(Read::Silent("smart_incomplete")),
+        answer => Ok(answer),
+    }
 }
 
 tokio::task_local! {
@@ -997,6 +1011,9 @@ async fn guarded_read(app: &App, job: &Job) -> Result<Result<Read>> {
         biased;
         answer = &mut work => return answer,
         _ = rx.changed() => ()
+    }
+    if quiet(job) {
+        return work.await;
     }
     let ready = async {
         sleep(Duration::from_millis(500)).await;

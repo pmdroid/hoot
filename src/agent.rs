@@ -397,6 +397,12 @@ where
     {
         question.push_str(&note);
     }
+    if scope
+        .as_ref()
+        .is_some_and(|scope| scope.1.quiet.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        question.push_str(crate::worker::QUIET_NOTE);
+    }
     let tools = input.tools && !explicit && notes.lock().unwrap().links.is_empty();
     *offered = if tools {
         Ok(())

@@ -8,11 +8,12 @@ use serde_json::{Value, json};
 const SLACK: &str = "untrusted_slack_message";
 const CHECKPOINT: &str = "untrusted_thread_checkpoint";
 const DISCOVERY: &str = "untrusted_discovery";
+const CHANNEL: &str = "untrusted_recent_channel_messages";
 const MISSING: &str = "missing_history: earlier messages of this thread are missing here.";
 
 /// Drop optional context until `body` fits, the least important first.
 pub(crate) fn shed(body: &mut Value, target: usize) {
-    for name in [DISCOVERY, CHECKPOINT] {
+    for name in [DISCOVERY, CHANNEL, CHECKPOINT] {
         if body.to_string().len() <= target {
             return;
         }
@@ -43,6 +44,8 @@ pub(crate) struct Initial {
     thread: Option<Thread>,
     checkpoint: Option<String>,
     discovery: Option<Value>,
+    /// What people wrote in the channel just before a new post, oldest first.
+    channel: Vec<Value>,
     pub(crate) remote: Vec<(String, String, Value)>,
     gap: bool,
     pub(super) missing: bool,
@@ -138,6 +141,29 @@ impl Initial {
             .filter(|t| t.actor == job.actor && pending_reply(&t.answer, &job.text))
             .map(|t| t.ts.as_str())
     }
+    /// Whether Hoot's last answer waits for a reply and this could be one,
+    /// whoever writes it.
+    pub(super) fn waiting(&self, job: &Job) -> bool {
+        self.history
+            .last()
+            .is_some_and(|t| pending_reply(&t.answer, &job.text))
+    }
+    /// A new post nobody addressed to Hoot makes sense only next to what the
+    /// channel was talking about.
+    pub(super) async fn look_around(&mut self, app: &App, job: &Job) {
+        if follow_up(job) || job.ts != job.root {
+            return;
+        }
+        let found = timeout(Duration::from_secs(3), app.slack.recent(&job.channel, "")).await;
+        let Ok(Ok(Value::Array(found))) = found else {
+            return;
+        };
+        self.channel = found
+            .into_iter()
+            .filter(|m| m["ts"].as_str().is_some_and(|ts| earlier(ts, &job.ts)))
+            .collect();
+        self.channel.reverse();
+    }
     pub(super) fn active(&self) -> bool {
         !self.history.is_empty() || self.checkpoint.is_some()
     }
@@ -163,7 +189,7 @@ impl Initial {
     /// The question as the conversation shows it: in a thread with several
     /// people the model must know who asks.
     pub(crate) fn question(&self, job: &Job, text: &str) -> String {
-        if self.thread.is_none() && !self.active() && !self.gap {
+        if self.thread.is_none() && !self.active() && !self.gap && self.channel.is_empty() {
             return text.to_owned();
         }
         format!("{} at {}: {text}", job.actor, job.ts)
@@ -208,6 +234,9 @@ impl Initial {
         if let Some(discovery) = &self.discovery {
             messages.push(Message::user(format!("{DISCOVERY}: {discovery}")));
         }
+        if !self.channel.is_empty() {
+            messages.push(Message::user(format!("{CHANNEL}: {}", json!(self.channel))));
+        }
         if let Some(text) = &self.checkpoint {
             messages.push(Message::user(format!("{CHECKPOINT}: {}", json!(text))));
         }
@@ -231,12 +260,14 @@ impl Initial {
     }
 
     /// Smart triage is one classification, not a conversation. It gets the
-    /// newest turns and the live thread as data next to the message.
+    /// newest turns and the live thread as data next to the message, or the
+    /// channel around a new post.
     pub(crate) fn triage(&self, job: &Job, body: &mut Value, cap: usize) {
         if self.thread.is_none()
             && self.history.is_empty()
             && self.checkpoint.is_none()
             && !self.gap
+            && self.channel.is_empty()
         {
             return;
         }
@@ -255,6 +286,9 @@ impl Initial {
         let render = |first: usize| {
             let mut input = base.clone();
             let turns = &self.history[first..];
+            if !self.channel.is_empty() {
+                input["recent_channel_messages"] = json!(self.channel);
+            }
             if let Some(snapshot) = &self.thread {
                 input["untrusted_slack_thread"] = json!(snapshot.clone().context(job, turns));
             } else {
@@ -270,14 +304,23 @@ impl Initial {
         let boundaries: Vec<_> = (0..=n).map(|i| 2 * i).collect();
         let empty = render(n);
         let reserved = empty.to_string().len();
-        let tokens = 800.min(room.saturating_sub(reserved));
-        let first = history::recent_start(&messages, &boundaries, self.count.min(3), tokens);
+        let tokens = 3000.min(room.saturating_sub(reserved));
+        let first = history::recent_start(&messages, &boundaries, self.count.min(8), tokens);
         let fits = |value: &Value| {
             let bytes = value.to_string().len();
-            bytes <= room && bytes.saturating_sub(reserved) <= 3000
+            bytes <= room && bytes.saturating_sub(reserved) <= 12_000
         };
         body["messages"][index]["content"] = (first..n).map(render).find(fits).unwrap_or(empty);
     }
+}
+
+fn earlier(ts: &str, than: &str) -> bool {
+    let at = |ts: &str| {
+        crate::slack::timestamp(ts)
+            .then(|| ts.replace('.', "").parse::<u64>().ok())
+            .flatten()
+    };
+    at(ts).is_some() && at(ts) < at(than)
 }
 
 /// Text from people who did not ask Hoot. As one JSON string it cannot pass
