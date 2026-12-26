@@ -30,6 +30,7 @@ pub(crate) struct Notes {
     /// Only successful authorized reads populate this run’s ID-to-URL map.
     pub links: std::collections::BTreeMap<String, String>,
     pub setup: bool,
+    plan_recorded: bool,
     /// The conversation as of the newest model request.
     messages: Vec<Arc<rig_agent::completion::Message>>,
     pub native_sources: Option<String>,

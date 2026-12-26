@@ -233,6 +233,17 @@ fn call(id: &str, name: &str, args: Value) -> Value {
         "id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}})
 }
 
+fn sandbox_plan() -> Value {
+    call(
+        "plan",
+        "update_plan",
+        json!({"title":"Build and verify the result","tasks":[
+            {"id":"build","title":"Build in the sandbox","status":"in_progress"},
+            {"id":"check","title":"Check the result","status":"pending"}
+        ]}),
+    )
+}
+
 fn answer(text: &str) -> Value {
     json!({"finish_reason":"stop","message":{"role":"assistant","content":text}})
 }
@@ -382,7 +393,7 @@ async fn private_previews_recheck_the_route_in_chat_and_background(db: PgPool) -
                 answer("Started."),
             ]
         } else {
-            vec![call("open", "sandbox_start", json!({}))]
+            vec![sandbox_plan(), call("open", "sandbox_start", json!({}))]
         };
         choices.extend([
             call(
@@ -430,6 +441,7 @@ async fn sandbox_length_retry_keeps_tools_and_discards_incomplete_text(db: PgPoo
     let mut cut = answer("PLANTED-TRUNCATED <atem:invoke name=\"send_file\">");
     cut["finish_reason"] = json!("length");
     p.providers.choices.lock().unwrap().extend([
+        sandbox_plan(),
         call("open", "sandbox_start", json!({})),
         call(
             "build",
@@ -442,10 +454,10 @@ async fn sandbox_length_retry_keeps_tools_and_discards_incomplete_text(db: PgPoo
     ]);
     p.ask(1, "U2", "Build and send the result").await?;
     let prompts = p.providers.prompts.lock().unwrap();
-    let retry = &prompts[3];
-    assert!(retry["tools"] == prompts[2]["tools"]);
+    let retry = &prompts[4];
+    assert!(retry["tools"] == prompts[3]["tools"]);
     assert_ne!(retry["tool_choice"], "none");
-    assert!(retry["max_tokens"].as_u64() > prompts[2]["max_tokens"].as_u64());
+    assert!(retry["max_tokens"].as_u64() > prompts[3]["max_tokens"].as_u64());
     assert!(!retry.to_string().contains("PLANTED-TRUNCATED"));
     assert_eq!(vms.running(), 0);
     let shared = p.slack.shared.lock().unwrap();
@@ -461,6 +473,7 @@ async fn a_selected_snapshot_survives_teardown_but_not_revocation(db: PgPool) ->
     let command = draw_sample()?;
     for n in [1, 2] {
         p.providers.choices.lock().unwrap().extend([
+            sandbox_plan(),
             call("open", "sandbox_start", json!({})),
             call("drafts", "shell", json!({"command":command})),
             call("pick", "send_file", json!({"path":"result.png"})),
@@ -509,6 +522,7 @@ async fn a_follow_up_can_deliver_a_screenshot_without_repeating_the_request(
     let command = format!("{} && mv result.png dashboard-desktop.png", draw_sample()?);
     p.providers.choices.lock().unwrap().extend([
         answer("The dashboard is ready."),
+        sandbox_plan(),
         call("open", "sandbox_start", json!({})),
         call("render", "shell", json!({"command":command})),
         call("pick", "send_file", json!({"path":"dashboard-desktop.png"})),
@@ -531,6 +545,7 @@ async fn a_reply_can_send_binary_chunks_and_text_without_following_links(db: PgP
     let Setup { p, vms } = setup(db).await?;
     let command = "mkdir out && python3 -c 'open(\"out/demo.webm\", \"wb\").write(bytes(range(256))*9000)' && printf '<svg/>' > logo.svg && ln -s out shortcut && ln -s logo.svg link.svg";
     p.providers.choices.lock().unwrap().extend([
+        sandbox_plan(),
         call("open", "sandbox_start", json!({})),
         call("build", "shell", json!({"command":command})),
         call(
@@ -1338,5 +1353,28 @@ async fn repository_results_follow_the_requester_and_the_child_lease(db: PgPool)
         }
     }
     server.abort();
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn sandbox_requires_the_agents_own_plan_before_booting(db: PgPool) -> Result<()> {
+    let Setup { p, vms } = setup(db).await?;
+    p.providers.choices.lock().unwrap().extend([
+        call("early", "sandbox_start", json!({})),
+        sandbox_plan(),
+        call("start", "sandbox_start", json!({})),
+        answer("Ready."),
+    ]);
+    let run = p.ask(1, "U2", "Run this in a sandbox").await?;
+    p.app.sandboxes.finish(run).await;
+    let prompts = p.providers.prompts.lock().unwrap();
+    let reply = prompts[1]["messages"].as_array().unwrap().last().unwrap();
+    assert!(reply.to_string().contains("plan_required"), "{reply}");
+    assert!(reply.to_string().contains("update_plan"));
+    assert_eq!(vms.starts(), 1);
+    assert_eq!(vms.stops(), 1);
+    let ack = prompts[2]["messages"].as_array().unwrap().last().unwrap();
+    assert!(ack.to_string().contains("accepted"), "{ack}");
     Ok(())
 }
