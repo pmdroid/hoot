@@ -30,6 +30,7 @@ mod frame;
 pub mod fs;
 mod ids;
 mod message;
+pub mod preview;
 pub mod seed;
 
 pub use frame::{

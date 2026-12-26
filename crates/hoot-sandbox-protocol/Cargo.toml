@@ -11,3 +11,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
+yamux = "0.14"
+tokio-util = { version = "0.7", features = ["compat"] }
+futures-util = "0.3"

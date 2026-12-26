@@ -194,6 +194,19 @@ async fn daemon(args: impl Iterator<Item = String>) -> ExitCode {
         }
     };
     let daemon = Daemon::new(options.config);
+    let preview = daemon.clone();
+    tokio::spawn(async move {
+        let path = PathBuf::from(format!(
+            "/dev/virtio-ports/{}",
+            hoot_sandbox_protocol::preview::PORT
+        ));
+        if let Ok(file) = device::open_device(&path, true) {
+            while let Ok(stream) = device::session_stream(&file) {
+                let _ = preview.serve_preview(stream).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    });
     eprintln!("hoot-guestd: instance {} starting", daemon.instance());
     let device = loop {
         match device::open_device(&options.device, options.check_device) {

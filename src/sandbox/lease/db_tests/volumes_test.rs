@@ -313,3 +313,48 @@ async fn shared_sessions_boot_fresh_guests_and_release_the_writer(db: sqlx::PgPo
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL and qemu-utils"]
+async fn automatic_resume_is_bound_to_requester_and_thread(db: sqlx::PgPool) -> Result<()> {
+    let app = setup(db).await?;
+    toggle(&app, true).await?;
+    let dir = Dir::new("owned");
+    let store = store(&app, &dir);
+    let (first, vm) = start(&app, "501.000001", "U1", "build it").await?;
+    assert_eq!(
+        volumes::automatic(&app, &first, HOST).await?,
+        Some(Request::OwnedCreate)
+    );
+    let path = store.attach(vm, Request::OwnedCreate).await?;
+    booted(&app, vm).await?;
+    mark_stopped(&app, vm).await?;
+    let status = volumes::status(&app, &first).await.unwrap();
+    assert_eq!(status["resumed"], false);
+    assert!(
+        status["resume"]
+            .as_str()
+            .unwrap()
+            .contains("sandbox_resume")
+    );
+    assert_eq!(status["shared_in_thread"], false);
+    let (other, wrong) = start(&app, &first.root, "U2", "continue").await?;
+    assert_eq!(
+        volumes::automatic(&app, &other, HOST).await?,
+        Some(Request::OwnedCreate)
+    );
+    assert!(store.attach(wrong, Request::OwnedResume).await.is_err());
+    mark_stopped(&app, wrong).await?;
+    let (_, wrong) = start(&app, &first.root, "U2", "[resume workspace]").await?;
+    assert!(store.attach(wrong, Request::Resume).await.is_err());
+    mark_stopped(&app, wrong).await?;
+    let (next, vm) = start(&app, &first.root, "U1", "adjust the colors").await?;
+    assert_eq!(
+        volumes::automatic(&app, &next, HOST).await?,
+        Some(Request::OwnedResume)
+    );
+    assert_eq!(store.attach(vm, Request::OwnedResume).await?, path);
+    booted(&app, vm).await?;
+    assert_eq!(volumes::status(&app, &next).await.unwrap()["resumed"], true);
+    Ok(())
+}

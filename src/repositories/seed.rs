@@ -38,6 +38,55 @@ impl Live {
         Ok(provider)
     }
 
+    /// Rebuild the pinned target under the preview grant, without creating a
+    /// provider client or extending the chat job's read privileges.
+    pub(crate) async fn check_preview(
+        app: &App,
+        job: &Job,
+        target: &seed::Target,
+    ) -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use seed::Provider;
+        let live = Self::new(app, job)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("no repository"))?;
+        ensure!(
+            live.target(&target.repository, Some(&target.provider))
+                .await?
+                == *target
+        );
+        let provider = live.provider(target)?;
+        for origin in
+            std::iter::once(&provider.source.origin).chain(provider.source.redirect_origin.iter())
+        {
+            ensure!(
+                crate::channels::network_allowed(
+                    app,
+                    &job.team_id,
+                    job.generation,
+                    &job.channel,
+                    origin
+                )
+                .await?
+            );
+        }
+        let workspace = sqlx::query_as::<_, crate::Workspace>(
+            "SELECT * FROM channel_workspace
+            WHERE team_id=$1 AND generation=$2 AND channel=$3 AND scope_revision=$4 AND active",
+        )
+        .bind(&job.team_id)
+        .bind(job.generation)
+        .bind(&job.channel)
+        .bind(job.scope_revision)
+        .fetch_one(&app.db)
+        .await?;
+        for grant in job.pinned_grants() {
+            ensure!(workspace.grants.contains(grant));
+            crate::worker::current_connection(app, &workspace, grant).await?;
+        }
+        Ok(())
+    }
+
     fn broker(&self, provider: &super::Provider) -> broker::Broker {
         provider.broker(&self.app, Some((&self.job, &self.connections.setting)))
     }

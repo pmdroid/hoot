@@ -914,6 +914,12 @@ pub struct Qemu {
 }
 
 impl Qemu {
+    pub(super) fn saves_files(&self) -> bool {
+        self.store
+            .as_ref()
+            .is_some_and(|store| store.size > 0 && store.budget >= store.size)
+    }
+
     /// The supervisor for `manager` on this host, after [`reconcile`] has
     /// reaped what an earlier process left. This is the only way to get one,
     /// so no session opens before the host is clean.
@@ -1053,7 +1059,7 @@ impl Supervisor for Qemu {
                 None,
                 saved
                     .as_deref()
-                    .map(|path| (path, spec.volume == Some(volumes::Request::Resume))),
+                    .map(|path| (path, spec.volume.is_some_and(volumes::Request::resume))),
             )
             .await
     }

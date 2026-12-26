@@ -15,6 +15,7 @@ pub mod device;
 pub mod edit;
 pub mod fs;
 mod operation;
+mod preview;
 pub mod seed;
 
 use std::collections::{HashMap, VecDeque};

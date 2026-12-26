@@ -533,6 +533,13 @@ impl Guest {
     pub fn id(&self) -> &str {
         &self.id
     }
+    pub(super) fn preview(&self) -> Option<std::path::PathBuf> {
+        self.vm
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(|vm| vm.runtime().preview())
+    }
     pub fn client(&self) -> &GuestClient {
         &self.client
     }

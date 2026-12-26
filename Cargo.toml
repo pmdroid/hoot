@@ -17,6 +17,9 @@ default-members = [".", "crates/hoot-sandbox-protocol", "crates/hoot-guestd"]
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
+hyper = { version = "1", features = ["client","http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+psl = "2"
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 base64 = "0.22"
 chacha20poly1305 = "0.10"

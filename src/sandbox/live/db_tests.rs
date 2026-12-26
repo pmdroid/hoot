@@ -129,6 +129,15 @@ async fn sandbox_start_runs_commands_in_a_lease_bound_guest(db: sqlx::PgPool) ->
         channel: &job.channel,
         root: &job.root,
     };
+    // A missing disk must never silently turn resume into a fresh start.
+    assert!(matches!(
+        sandboxes.resume(&gate).await,
+        StartOutcome::Refused("no_saved_workspace")
+    ));
+    let boots: i64 = sqlx::query_scalar("SELECT count(*) FROM sandbox_vms")
+        .fetch_one(&app.db)
+        .await?;
+    assert_eq!(boots, 0);
     let open = match sandboxes
         .start(&gate, Key::of(&job), thread, &json!({}))
         .await
@@ -301,6 +310,7 @@ async fn a_start_without_its_claimed_job_boots_nothing(db: sqlx::PgPool) -> Resu
     let live = Live::new(app.clone(), qemu, TIMING, BTreeMap::new());
     let job = crate::fixtures::job("962.000001");
     let start = Start {
+        require_saved: false,
         run: job.id,
         token: job.token,
         channel: job.channel.clone(),

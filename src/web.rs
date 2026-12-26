@@ -227,5 +227,9 @@ pub fn router(app: App) -> Router {
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn_with_state(app.clone(), auth::gate))
         .layer(middleware::from_fn_with_state(app.clone(), secure))
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            crate::sandbox::preview::route,
+        ))
         .with_state(app)
 }

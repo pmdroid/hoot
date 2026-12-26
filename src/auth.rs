@@ -36,13 +36,13 @@ pub fn routes() -> Router<App> {
         .route("/api/logout", post(logout))
 }
 
-fn random_token() -> String {
+pub(crate) fn random_token() -> String {
     let mut bytes = [0; 32];
     OsRng.fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn digest(purpose: &str, token: &str) -> String {
+pub(crate) fn digest(purpose: &str, token: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{purpose}:{token}")))
 }
 
@@ -56,7 +56,7 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .find_map(|(key, val)| (key == name && val.len() == 43).then_some(val))
 }
 
-fn set_cookie(response: &mut Response, name: &str, token: &str, seconds: u32) {
+pub(crate) fn set_cookie(response: &mut Response, name: &str, token: &str, seconds: u32) {
     let value =
         format!("{name}={token}; Path=/; Max-Age={seconds}; Secure; HttpOnly; SameSite=Lax");
     response.headers_mut().append(
@@ -66,11 +66,21 @@ fn set_cookie(response: &mut Response, name: &str, token: &str, seconds: u32) {
     );
 }
 
-async fn start(State(app): State<App>) -> Result<Response, ApiError> {
+#[derive(Deserialize, Default)]
+struct SignInParams {
+    preview: Option<String>,
+}
+async fn start(
+    State(app): State<App>,
+    Query(params): Query<SignInParams>,
+) -> Result<Response, ApiError> {
     let cfg = &app.config;
     let browser = random_token();
     let state = random_token();
-    let nonce = random_token();
+    let nonce = match params.preview {
+        None => random_token(),
+        Some(value) => app.previews.nonce(&value).ok_or_else(ApiError::forbidden)?,
+    };
     // Expired challenges and sessions are removed by `cleanup`, not here.
     sqlx::query(
         "INSERT INTO dashboard_login(challenge, nonce, team_id, generation) VALUES($1,$2,$3,$4)",
@@ -310,12 +320,17 @@ enum Refused {
     Attempt,
 }
 
+enum Login {
+    Dashboard(String),
+    Preview(String),
+}
+
 async fn accept_login(
     app: &App,
     browser: &str,
     params: Callback,
     old: Option<&str>,
-) -> Result<String, Refused> {
+) -> Result<Login, Refused> {
     let state = params.state.ok_or(Refused::Unknown)?;
     let nonce = consume_login(app, browser, &state)
         .await
@@ -323,8 +338,18 @@ async fn accept_login(
     let session = async {
         let code = params.code.ok_or_else(ApiError::forbidden)?;
         let (actor, team) = exchange(app, &code, &nonce).await?;
+        if nonce.starts_with("preview.") {
+            let redirect = app
+                .previews
+                .ticket(app, &nonce, &team, &actor)
+                .await
+                .ok_or_else(ApiError::forbidden)?;
+            return Ok(Login::Preview(redirect));
+        }
         live_member(app, &actor).await?;
-        Ok::<_, ApiError>(create_session(app, &actor, &team, old).await?)
+        Ok::<_, ApiError>(Login::Dashboard(
+            create_session(app, &actor, &team, old).await?,
+        ))
     };
     session.await.map_err(|_| Refused::Attempt)
 }
@@ -392,7 +417,8 @@ async fn callback(
         None => Err(Refused::Unknown),
     };
     let mut response = match result {
-        Ok(raw) => {
+        Ok(Login::Preview(url)) => Redirect::to(&url).into_response(),
+        Ok(Login::Dashboard(raw)) => {
             let mut r = Redirect::to("/").into_response();
             set_cookie(&mut r, SESSION_COOKIE, &raw, 3600);
             r
@@ -1015,7 +1041,9 @@ mod tests {
     #[ignore = "requires disposable PostgreSQL"]
     async fn login_challenges_are_bound_to_browser_and_single_use(pool: PgPool) {
         let app = fixtures::app(pool).await;
-        let r = start(State(app.clone())).await.unwrap();
+        let r = start(State(app.clone()), Query(SignInParams::default()))
+            .await
+            .unwrap();
         let location = Url::parse(r.headers()[header::LOCATION].to_str().unwrap()).unwrap();
         let query = location
             .query_pairs()
@@ -1318,13 +1346,17 @@ mod tests {
         .execute(&app.db)
         .await
         .unwrap();
-        start(State(app.clone())).await.unwrap();
+        start(State(app.clone()), Query(SignInParams::default()))
+            .await
+            .unwrap();
         sqlx::query("UPDATE dashboard_login SET expires_at=now()-interval '1 minute'")
             .execute(&app.db)
             .await
             .unwrap();
         // Starting a sign-in adds its own challenge and removes nothing.
-        start(State(app.clone())).await.unwrap();
+        start(State(app.clone()), Query(SignInParams::default()))
+            .await
+            .unwrap();
         assert_eq!(count(&app, ROWS).await, 22);
         cleanup(&app).await.unwrap();
         assert_eq!(count(&app, ROWS).await, 11);

@@ -88,6 +88,7 @@ pub struct App {
     pub(crate) tools: Arc<agent::Catalog>,
     /// Limits sign-in requests before they reach the database.
     pub(crate) sign_in: Arc<auth::SignIn>,
+    pub(crate) previews: Arc<sandbox::preview::Manager>,
     /// This worker's open sandboxes. Offered to runs only once a VM
     /// supervisor is installed.
     pub sandboxes: Arc<sandbox::tools::Sandboxes>,
@@ -127,7 +128,7 @@ impl App {
                 client.limits = config.limits;
                 client
             }),
-            config,
+            config: config.clone(),
             http,
             egress: egress::Client::new()?,
             repository_cache: Arc::default(),
@@ -138,6 +139,7 @@ impl App {
             setup: Arc::new(settings::setup::Setup::bundled()?),
             tools,
             sign_in: Arc::default(),
+            previews: Arc::new(sandbox::preview::Manager::from_env(&config)?),
             sandboxes: Arc::default(),
             sandbox: None,
             implementer: Arc::default(),

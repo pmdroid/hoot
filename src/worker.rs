@@ -551,6 +551,14 @@ async fn investigate_with_context(
                 ));
             }
             text = with_native_sources(&text, notes.native_sources.as_deref());
+            if notes.gap.is_none()
+                && !notes.setup
+                && let Some(url) = notes.preview_url
+            {
+                text.push_str(&format!(
+                    "\n\nPrivate preview (up to five minutes, Slack sign-in required): <{url}>"
+                ));
+            }
             if notes.gap.is_none() {
                 let notice = match Box::pin(crate::results::finish_chat(app, job)).await {
                     Some(Ok(sealed)) => Some(crate::results::notice(&sealed)),

@@ -15,8 +15,8 @@
 //! - A background command returns its process ID at once.
 //! - Every command keeps the hard deadline it was started with: the shorter
 //!   of its timeout, [`MAX_COMMAND_SECS`] and the run's remaining budget. The
-//!   guest stops it then. Nothing here moves that deadline or sends the
-//!   command again: `shell_output` only reads, and `shell_stop` only stops.
+//!   guest stops it then unless explicitly handed to a private preview.
+//!   Shell tools never move the deadline or restart the command. `shell_output` only reads, and `shell_stop` only stops.
 //! - Process IDs are random, opaque and never reused. They are not the
 //!   guest's operation IDs, so they cannot be guessed from them, and each
 //!   belongs to the run (the owner) that started it. Another owner's ID reads
@@ -29,8 +29,8 @@
 //!   terminal state exactly once, unless the model already saw that state in
 //!   a tool result. Completion notifications (PAS-4581) build on it.
 //!
-//! The guest has no network card, so a server a command starts can only be
-//! reached from other commands in the same guest, over its loopback.
+//! The guest has no network card. A service stays on loopback. Only an
+//! explicit preview grant can proxy requests over the private serial port.
 //!
 //! The model-tool registration and the [`Session`] and [`Processes`] of each
 //! run live with `sandbox_start` and `sandbox_stop` (PAS-4576).
@@ -1145,6 +1145,16 @@ impl Processes {
             }
         };
         let _ = guest.cancel(op).await;
+    }
+
+    pub(super) fn running(&self, owner: &str, id: &str) -> Option<OperationId> {
+        let table = self.table.lock().unwrap();
+        let entry = table.entries.get(id)?;
+        (!table.closed
+            && entry.owner == owner
+            && entry.end.is_none()
+            && entry.deadline > Instant::now())
+        .then(|| entry.op.clone())
     }
 
     /// Closes the sandbox's process table: asks the guest to stop every
