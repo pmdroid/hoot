@@ -2205,6 +2205,93 @@ async fn a_tool_call_in_the_last_turn_never_runs() {
     assert_eq!(*sent.lock().unwrap(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_rate_limit_is_waited_out_and_the_run_continues() {
+    let limits = crate::limits::Policy::default().run();
+    let budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    let sent = Mutex::new(0);
+    let send = |_| {
+        let mut sent = sent.lock().unwrap();
+        *sent += 1;
+        std::future::ready(if *sent == 1 {
+            Err(Failure::Temporary(crate::providers::retry::Temporary(
+                Duration::from_secs(30),
+            )))
+        } else {
+            Ok(json!({
+                "usage":{"prompt_tokens":50,"completion_tokens":10,"cost":0.001},
+                "choices":[{"finish_reason":"stop",
+                    "message":{"role":"assistant","content":"Done."}}]
+            }))
+        })
+    };
+    let started = Instant::now();
+    let reply = budget
+        .exchange(
+            lookups(),
+            "provider/test".into(),
+            &send,
+            &|_, _| None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["choices"][0]["message"]["content"], "Done.");
+    assert_eq!(*sent.lock().unwrap(), 2);
+    assert!(started.elapsed() >= Duration::from_secs(30));
+}
+
+#[tokio::test]
+async fn a_rejected_closing_reply_is_asked_for_once_more_without_tools() {
+    let limits = crate::limits::Policy::default().run();
+    let budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    budget.record(
+        "list_dir",
+        json!({"entries":[{"path":"src/main.rs"}]}).to_string(),
+    );
+    let sent = Mutex::new(Vec::new());
+    let send = |request: Value| {
+        let mut sent = sent.lock().unwrap();
+        sent.push(request);
+        let content = if sent.len() == 1 {
+            "to=list_dir<|message|>atem:function_calls\n<atem:invoke name=\"list_dir\"></atem:invoke>"
+        } else {
+            "I listed one file."
+        };
+        std::future::ready(Ok(json!({
+            "usage":{"prompt_tokens":50,"completion_tokens":50,"cost":0.001},
+            "choices":[{"finish_reason":"stop",
+                "message":{"role":"assistant","content":content}}]
+        })))
+    };
+    let text = budget
+        .finish(
+            "provider/test",
+            "List source files",
+            &send,
+            Some(Failure::Temporary(crate::providers::retry::Temporary(
+                Duration::ZERO,
+            ))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(text, "I listed one file.");
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert!(tools_off(&sent[1]));
+    assert!(sent[1].to_string().contains("previous reply was rejected"));
+}
+
 #[tokio::test]
 async fn synthesis_tool_markup_is_replaced_by_a_plain_result() {
     let limits = crate::limits::Policy::default().run();
