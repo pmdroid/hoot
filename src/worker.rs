@@ -420,6 +420,9 @@ async fn investigate_with_context(
         return Ok(explain(job, Gap::Size, None));
     }
     if !job.scheduled && initial.missing {
+        if quiet(job) {
+            return Ok(Read::Silent("smart_incomplete"));
+        }
         return Ok(Read::notice(
             "I can't see the original post. Can you paste the alert or tell me when it happened?"
                 .into(),

@@ -142,10 +142,16 @@ async fn looking_and_finding_nothing_leaves_no_trace(db: PgPool) -> Result<()> {
     );
     assert!(p.slack.acknowledgements.lock().unwrap().is_empty());
     assert!(p.slack.statuses.lock().unwrap().is_empty());
+    // Nor does Hoot ask people for a post it could not read.
+    let mut lost = said(2, "U1", "still red");
+    lost.root = "90.000001".into();
+    *p.slack.thread_page.lock().unwrap() = Some(json!({"messages":[]}));
+    assert!(!hears(&p, &lost, &[smart_reply("ANSWER")]).await?.1);
+    *p.slack.thread_page.lock().unwrap() = None;
     assert!(p.slack.sent.lock().unwrap().is_empty());
 
     // Someone who asks always gets a reply, and is never told to be quiet.
-    let mut asked = said(2, "U1", "what do you think?");
+    let mut asked = said(3, "U1", "what do you think?");
     asked.mention = true;
     assert!(hears(&p, &asked, &[smart_reply("Looks flaky.")]).await?.1);
     let wire = p.providers.prompts.lock().unwrap().last().unwrap().clone();
