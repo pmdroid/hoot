@@ -97,8 +97,7 @@ async fn smart_scope_and_storage_failure(db: PgPool) -> Result<()> {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn smart_clarification_and_short_reply(db: PgPool) -> Result<()> {
-    // A write-capable plugin lets the router clarify instead of staying silent.
+async fn smart_offer_and_short_reply(db: PgPool) -> Result<()> {
     let (p, _, _) = super::http::fixture_from(Pilot::fresh(db.clone()).await?, db).await?;
     sqlx::query("UPDATE channel_settings SET reply_mode='smart'")
         .execute(&p.app.db)
@@ -107,7 +106,7 @@ async fn smart_clarification_and_short_reply(db: PgPool) -> Result<()> {
         if n == 5 {
             seed(&p, "Goembed lives in sample-api.").await?;
         }
-        // Ambiguous wording exercises CLARIFY rather than the direct send shortcut.
+        // Ambiguous wording takes the model's decision, not the direct send shortcut.
         let mut event = question(
             n,
             "U2",
@@ -116,7 +115,8 @@ async fn smart_clarification_and_short_reply(db: PgPool) -> Result<()> {
         event.root = event.ts.clone();
         event.mention = false;
         p.providers.choices.lock().unwrap().extend([
-            smart_reply("CLARIFY"),
+            smart_reply("ANSWER"),
+            smart_reply("Want me to take this one?"),
             smart_reply("I can draft the Christmas greeting."),
         ]);
         assert!(queue::admit(&p.app, &event).await?);
@@ -129,7 +129,7 @@ async fn smart_clarification_and_short_reply(db: PgPool) -> Result<()> {
         .bind(&event.ts)
         .fetch_one(&p.app.db)
         .await?;
-        assert_eq!(row, (false, 1, n >= 5));
+        assert_eq!(row, (true, 1, n >= 5));
         let mut follow = question(n + 1, "U2", "you do it");
         follow.root = event.root;
         follow.ts = format!("300.{n:06}");
@@ -137,10 +137,10 @@ async fn smart_clarification_and_short_reply(db: PgPool) -> Result<()> {
         p.step(Stage::Read).await?;
         p.step(Stage::Send).await?;
         let mut prompts = p.providers.prompts.lock().unwrap();
-        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts.len(), 3);
         assert!(prompts[0]["tools"].is_null());
-        assert!(prompts[1]["tools"].is_array());
-        let messages = prompts[1]["messages"].to_string();
+        assert!(prompts[2]["tools"].is_array());
+        let messages = prompts[2]["messages"].to_string();
         assert!(
             messages.contains("you do it")
                 && messages.contains("Christmas wishes")

@@ -343,7 +343,7 @@ pub(super) async fn recover(
         );
         return Ok(());
     }
-    if report(app, job, class, reason, &c, started).await? {
+    if !quiet(job) && report(app, job, class, reason, &c, started).await? {
         return Ok(());
     }
     silence(app, job, reason, &c, started).await

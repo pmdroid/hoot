@@ -248,6 +248,10 @@ pub struct Job {
     /// the worker after triage, never from tool or model data.
     #[sqlx(skip)]
     pub(crate) engaged: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Smart mode picked up a message nobody addressed to Hoot. The run shows
+    /// nothing in Slack until it has something to say, and can end silently.
+    #[sqlx(skip)]
+    pub(crate) quiet: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Set once this attempt has dispatched a tool or plugin call. The queue
     /// never repeats such an attempt on its own, because a second run could
     /// repeat a write, a prompt or a saved note.

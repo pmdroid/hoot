@@ -234,7 +234,7 @@ async fn hosted_mcp_lists_sorts_and_calls_only_reads_of_a_shared_connection(
         let triage: Value =
             serde_json::from_str(prompt["messages"][1]["content"].as_str().unwrap())?;
         assert_eq!(triage["connected_plugins"], json!(["fixture_search"]));
-        assert_eq!(triage["write_capable"], false);
+        assert_eq!(triage["can_open_pull_requests"], false);
         assert!(prompt.get("tools").is_none());
         assert!(!prompt.to_string().contains(KEY));
     }

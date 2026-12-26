@@ -1371,7 +1371,7 @@ fn smart_reply(text: &str) -> Value {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn smart_routes_requests_and_clarifies_without_running_a_tool(db: PgPool) -> Result<()> {
+async fn smart_routes_replies_to_hoot_without_a_second_look(db: PgPool) -> Result<()> {
     // A channel with an approved plugin write, so the router has an action
     // it could take.
     let (p, _, log) = http::fixture_from(Pilot::fresh(db.clone()).await?, db).await?;
@@ -1410,12 +1410,10 @@ async fn smart_routes_requests_and_clarifies_without_running_a_tool(db: PgPool) 
         .choices
         .lock()
         .unwrap()
-        .push_back(smart_reply("CLARIFY"));
+        .push_back(smart_reply("SILENT"));
     assert!(queue::admit(&p.app, &e).await?);
     p.step(Stage::Read).await?;
-    let send = p.take(Stage::Send).await?;
-    assert_eq!(send.answer.as_deref(), Some("Want me to take this one?"));
-    assert!(send.proposal.is_none());
+    assert!(queue::claim(&p.app).await?.is_none());
     let prompts = p.providers.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 6);
     assert!(prompts.last().unwrap().get("tools").is_none());
@@ -1465,7 +1463,9 @@ async fn smart_selects_helpful_turns_before_any_visible_work(db: PgPool) -> Resu
     follow.ts = "300.000005".into();
     assert!(queue::admit(&p.app, &follow).await?);
     p.step(Stage::Read).await?;
-    assert_eq!(p.slack.acknowledgements.lock().unwrap().len(), 1);
+    // Nobody asked, so the answer is the first thing the channel sees.
+    assert!(p.slack.acknowledgements.lock().unwrap().is_empty());
+    assert!(p.slack.statuses.lock().unwrap().is_empty());
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
     let prompts = p.providers.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 6);
@@ -1836,6 +1836,7 @@ mod grants;
 
 mod images;
 mod recall;
+mod teammate;
 mod visuals;
 
 #[sqlx::test(migrations = "./migrations")]
@@ -1874,7 +1875,7 @@ async fn old_slack_alert_precedes_smart_and_text_only_decisions(db: PgPool) -> R
         assert_eq!(triage["current"], event.text);
         assert_eq!(
             asked(&calls[1]),
-            format!("U2 at {}: {}", event.ts, event.text)
+            format!("U2 at {}: {}{}", event.ts, event.text, worker::QUIET_NOTE)
         );
         assert_eq!(context(&calls[1]).len(), 2);
         for call in calls.iter() {
