@@ -110,6 +110,9 @@ impl Grant {
                 }
             }
         });
+        for name in ["BUN_CONFIG_MAX_HTTP_REQUESTS", "npm_config_maxsockets"] {
+            env.push((name.into(), (LIMIT / 2).to_string()));
+        }
         for name in ["https_proxy", "HTTPS_PROXY"] {
             env.push((name.into(), PROXY.into()));
         }

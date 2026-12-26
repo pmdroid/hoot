@@ -42,8 +42,10 @@ approved runtimes and locked npm packages before boot. See
 `https_proxy` as `http://127.0.0.1:18080`. The loopback addresses
 `localhost,127.0.0.1,::1` bypass the proxy through `NO_PROXY` and `no_proxy`.
 
-- Python's `urllib.request` and npm use the proxy environment. Prefer
-  `npm ci --offline` when Hoot staged the packages. For an online install
+- Python's `urllib.request`, Bun and npm use the proxy environment.
+  Hoot sets `BUN_CONFIG_MAX_HTTP_REQUESTS=4` and `npm_config_maxsockets=4`
+  to leave room for other requests while a package manager downloads dependencies.
+  Prefer `npm ci --offline` when Hoot staged the packages. For an online install
   with a separate writable cache, use `npm ci --offline=false --cache /tmp/guest-npm`.
   Guest downloads stay separate from Hoot's verified cache.
 - The guest's `/usr/bin/chromium` uses the proxy for HTTPS. Launch this
