@@ -139,8 +139,7 @@ impl<S: Client> Live<S> {
             || job.root != binding.root
             || job.actor != binding.actor
             || job.scope_revision != binding.scope_revision
-            || job.scheduled
-            || job.watch_parent.is_some()
+            || job.unattended()
             || super::volumes::request(job).is_some()
         {
             return Err(Refusal("repository_access_changed"));

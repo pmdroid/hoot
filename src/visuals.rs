@@ -111,9 +111,7 @@ pub(crate) fn directed(job: &Job, reply_mode: &str) -> bool {
     let engaged = reply
         && matches!(reply_mode, "smart" | "smart_sleeping")
         && job.engaged.load(std::sync::atomic::Ordering::Relaxed);
-    !job.scheduled
-        && job.watch_parent.is_none()
-        && (job.mention || (reply_mode == "threads" && reply) || engaged)
+    !job.unattended() && (job.mention || (reply_mode == "threads" && reply) || engaged)
 }
 
 /// The text Hoot posts in place of a stored mockup whose upload failed:

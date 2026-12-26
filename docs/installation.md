@@ -467,11 +467,11 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 | `slack.ack` | Acknowledgement time in `elapsed_ms` by `transport` and HTTP `status` when applicable. |
 | `slack.reaction` | The worker reports `added`, `already_reacted` or `failed` for the owl reaction. |
 | `slack.socket` | `connected`, `disconnected` (`refresh_requested`, `slack_warning`, `closed`), `failed` with `attempt` and `delay_ms`, `recovered`, `waiting` (`workspace_not_claimed`). |
-| `slack.admission` | `enqueued` with the new `run_id` (`mention`, `follow_up`, `ambient`, `button`). `ignored`: `channel_not_active`, `mentions_only`, `not_in_thread`, `thread_inactive`, `duplicate`, `policy_denied`, `other_workspace`. `refused`: `actor_budget` or `channel_budget`, see Queue budgets and fair sharing below. `failed`: Slack redelivers the event. |
+| `slack.admission` | `enqueued` with the new `run_id` (`mention`, `follow_up`, `ambient`, `button`). `ignored`: `channel_not_active`, `mentions_only`, `not_in_thread`, `thread_inactive`, `duplicate`, `policy_denied`, `other_workspace`, `app_post` (another app posted and the channel is not in Smart mode), `awaiting_person` (another app posted in a thread where Hoot spoke last and no person has written since). `refused`: `actor_budget` or `channel_budget`, see Queue budgets and fair sharing below. `failed`: Slack redelivers the event. |
 | `slack.notice` | The requester-only note after a refused message: `sent`, `skipped` (`audience_unverified`, `channel_not_active`) or `failed` (`timeout`, `slack_error`). |
 | `queue.claim` | `claimed` by a worker, with the `claim_source` that woke it (`notified`, `due`, `poll`, `busy`, `startup`, `recovery`). A failed claim names the database `reason`. |
 | `queue.listen` | `listening` (`connected`, `reconnected`) when queue notifications wake this process's workers. `polling` (`connect_failed`, `listen_failed`, `disconnected`, `probe_timeout`) when they do not and workers poll every 400 ms. Logged when the state changes. See **Queue wake-ups**. |
-| `run.smart` | Smart mode: `engage` or `silent` (`smart_declined`, `smart_unavailable`, `smart_timeout`). After `engage`, a run nobody asked for can still finish `silent` with `smart_nothing_to_add` or `smart_incomplete`. |
+| `run.smart` | Smart mode: `engage` or `silent` (`smart_declined`, `smart_unavailable`, `smart_timeout`, `app_post`, `awaiting_person`). After `engage`, a run nobody asked for can still finish `silent` with `smart_nothing_to_add` or `smart_incomplete`. |
 | `policy.deny` | The `operation` or `reason` (`audience_unverified`) that stopped the run. |
 | `run.read` | `answered` with `chars`. `failed` with a `reason` when the read could not finish and a short notice with the run reference is queued for the requester. `cancelled` with a `reason` when the run ends without a reply, for example `policy_denied`, `authorization_lost`, `audience_unverified` or `lease_or_scope_lost`. |
 | `run.investigate` | `failed` or `partial` with a fixed reason listed below. Failure replies end with `Reference: <first 8 characters of run_id>`. |
@@ -870,7 +870,7 @@ Set the same environment on every replica and restart them together. Omitted val
 | `HOOT_MEMBER_OPEN_RUNS` | `8` | Open requests one member may have across the workspace (1–1000). |
 | `HOOT_CHANNEL_OPEN_RUNS` | `24` | Open requests one channel may have across all its members (1–1000). |
 
-A mention, a follow-up in a live thread, an ambient message that Hoot picks up in All or Smart mode and a retry button each count as one request for the member who sent it. A message over either limit is acknowledged to Slack and dropped. It is not queued for later. `slack.admission` reports `refused` with `actor_budget` or `channel_budget`.
+A mention, a follow-up in a live thread, an ambient message that Hoot picks up in All or Smart mode and a retry button each count as one request for the member who sent it. A post from another app that Smart mode picks up counts for that app. A message over either limit is acknowledged to Slack and dropped. It is not queued for later. `slack.admission` reports `refused` with `actor_budget` or `channel_budget`.
 
 These always get through and are never counted: Stop as text, Slack's native stop, a "stop reading" request, approval and download buttons, scheduled wake-ups, watches, edits of an earlier message and expiry notices. Because every member can still stop their own requests, a full budget never leaves someone unable to free it.
 

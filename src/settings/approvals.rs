@@ -122,7 +122,7 @@ pub(super) async fn configure(
 }
 
 fn eligible(j: &Job) -> bool {
-    !(j.scheduled || j.watch_parent.is_some() || j.edit_of.is_some() || j.ts.starts_with("button:"))
+    !(j.unattended() || j.edit_of.is_some() || j.ts.starts_with("button:"))
 }
 
 /// Whether this person called Hoot by name in this thread. Hoot also reads

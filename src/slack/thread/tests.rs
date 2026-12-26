@@ -230,8 +230,10 @@ async fn expansion_follows_cursor_without_changing_scope() {
         .await
         .unwrap()
         .expanded(&job, false, |_| Some("ref".into()));
-    assert_eq!(result["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(result["messages"].as_array().unwrap().len(), 3);
     assert_eq!(result["messages"][1]["text"], "pause");
+    assert_eq!(result["messages"][2]["author"], "B1");
+    assert_eq!(result["messages"][2]["text"], "PR merged");
     assert_eq!(result["coverage"], json!({"from":job.root,"before":job.ts}));
     assert_eq!(result["truncated"], false);
     assert_eq!(result["root_unavailable"], false);

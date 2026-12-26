@@ -205,6 +205,16 @@ pub struct Event {
     pub text: String,
     pub mention: bool,
 }
+impl Event {
+    /// Posted by another app. See [`Job::automated`].
+    pub(crate) fn automated(&self) -> bool {
+        app_id(&self.actor)
+    }
+}
+/// Slack gives apps bot IDs. People are always U or W.
+pub(crate) fn app_id(actor: &str) -> bool {
+    actor.starts_with('B')
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(type_name = "text", rename_all = "lowercase")]
 pub enum Stage {
@@ -297,6 +307,15 @@ pub struct Job {
     pub grants: Option<sqlx::types::Json<Vec<Grant>>>,
 }
 impl Job {
+    /// Another app posted the message, such as an alert. Nobody asked for
+    /// this run, so it may look things up and never change anything.
+    pub(crate) fn automated(&self) -> bool {
+        app_id(&self.actor)
+    }
+    /// No person is behind this run who could be asked or could approve.
+    pub(crate) fn unattended(&self) -> bool {
+        self.scheduled || self.watch_parent.is_some() || self.automated()
+    }
     pub(crate) fn pinned_grants(&self) -> &[Grant] {
         self.grants
             .as_ref()

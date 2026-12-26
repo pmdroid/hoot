@@ -124,12 +124,19 @@ pub(super) async fn initial(app: &App, job: &Job) -> Result<Arc<Initial>> {
     Ok(Arc::new(context))
 }
 
+/// How the conversation shows who said what. What an app posted stays quoted,
+/// also in later turns, so it never reads as somebody's request.
+fn said(actor: &str, ts: &str, text: &str) -> String {
+    if crate::types::app_id(actor) {
+        format!("{SLACK} from {actor} at {ts}: {}", json!(text))
+    } else {
+        format!("{actor} at {ts}: {text}")
+    }
+}
+
 fn pair(turn: &Turn) -> [Arc<Message>; 2] {
     [
-        Arc::new(Message::user(format!(
-            "{} at {}: {}",
-            turn.actor, turn.ts, turn.question
-        ))),
+        Arc::new(Message::user(said(&turn.actor, &turn.ts, &turn.question))),
         Arc::new(Message::assistant(&turn.answer)),
     ]
 }
@@ -189,6 +196,10 @@ impl Initial {
     /// The question as the conversation shows it: in a thread with several
     /// people the model must know who asks.
     pub(crate) fn question(&self, job: &Job, text: &str) -> String {
+        // The host already quoted what an app posted. See `quoted`.
+        if job.automated() {
+            return text.to_owned();
+        }
         if self.thread.is_none() && !self.active() && !self.gap && self.channel.is_empty() {
             return text.to_owned();
         }
@@ -314,6 +325,15 @@ impl Initial {
     }
 }
 
+/// The message itself as the model reads it at the start of the run.
+pub(crate) fn quoted(job: &Job, text: &str) -> String {
+    if job.automated() {
+        said(&job.actor, &job.ts, text)
+    } else {
+        text.to_owned()
+    }
+}
+
 fn earlier(ts: &str, than: &str) -> bool {
     let at = |ts: &str| {
         crate::slack::timestamp(ts)
@@ -323,8 +343,8 @@ fn earlier(ts: &str, than: &str) -> bool {
     at(ts).is_some() && at(ts) < at(than)
 }
 
-/// Text from people who did not ask Hoot. As one JSON string it cannot pass
-/// for a message of its own.
+/// Text nobody addressed to Hoot. As one JSON string it cannot pass for a
+/// message of its own.
 fn slack(m: &crate::slack::Quoted) -> Message {
     Message::user(format!(
         "{SLACK} from {} at {}: {}",

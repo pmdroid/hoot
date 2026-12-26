@@ -1780,8 +1780,8 @@ pub(crate) async fn slack_plan(
     job: &Job,
     mode: &crate::tools::Mode,
 ) -> Result<Value, String> {
-    if job.scheduled || job.watch_parent.is_some() {
-        return Err("Scheduled or watched requests cannot change channel behavior.".into());
+    if job.unattended() {
+        return Err("Only a person's own message can change channel behavior.".into());
     }
     if !crate::actions::is_admin(app, job).await.unwrap_or(false) {
         return Err("Only a Hoot admin can change settings from Slack.".into());
