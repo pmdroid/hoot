@@ -308,13 +308,25 @@ pub async fn change(
     editor: Editor<'_>,
     change: Change,
 ) -> Result<Setting, ChangeError> {
+    change_with_previews(db, team, generation, channel, editor, change, None).await
+}
+
+pub(crate) async fn change_with_previews(
+    db: &sqlx::PgPool,
+    team: &str,
+    generation: i64,
+    channel: &str,
+    editor: Editor<'_>,
+    change: Change,
+    previews: Option<bool>,
+) -> Result<Setting, ChangeError> {
     if !editor.admin {
         refuse(db, team, editor.actor, "not_admin").await?;
         return Err(ChangeError::Refused(Refused::NotAdmin));
     }
     let mut tx = db.begin().await?;
     let Some((enabled, revision, behavior)) = sqlx::query_as::<_, (bool, i64, i64)>(
-        "UPDATE channel_settings SET sandbox=$4, sandbox_revision=sandbox_revision+1
+        "UPDATE channel_settings SET sandbox=$4, sandbox_previews=$4 AND COALESCE($6,sandbox_previews), sandbox_revision=sandbox_revision+1
          WHERE team_id=$1 AND generation=$2 AND channel=$3 AND sandbox_revision=$5
          RETURNING sandbox, sandbox_revision, behavior_revision",
     )
@@ -323,6 +335,7 @@ pub async fn change(
     .bind(channel)
     .bind(change.enabled)
     .bind(change.revision)
+    .bind(previews)
     .fetch_optional(&mut *tx)
     .await?
     else {
@@ -339,7 +352,13 @@ pub async fn change(
     .bind(channel)
     .bind(editor.actor)
     .bind(behavior)
-    .bind(vec![if enabled { "sandbox_on" } else { "sandbox_off" }])
+    .bind({
+        let mut fields=vec![if enabled { "sandbox_on" } else { "sandbox_off" }];
+        if let Some(value)=previews {
+            fields.push(if enabled && value {"sandbox_previews_on"}else{"sandbox_previews_off"});
+        }
+        fields
+    })
     .execute(&mut *tx)
     .await?;
     sqlx::query(

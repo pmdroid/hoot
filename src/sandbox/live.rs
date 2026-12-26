@@ -42,10 +42,16 @@ type Held<S> = Arc<AsyncMutex<Option<lease::Session<S>>>>;
 
 /// How a VM's guest daemon is reached through its supervisor's VM handle.
 pub trait Client: Supervisor {
+    fn preview_path(_vm: &Self::Vm) -> Option<std::path::PathBuf> {
+        None
+    }
     fn client(vm: &Self::Vm) -> &hoot_sandbox_protocol::client::GuestClient;
 }
 
 impl Client for lease::Qemu {
+    fn preview_path(vm: &Self::Vm) -> Option<std::path::PathBuf> {
+        vm.preview()
+    }
     fn client(vm: &Self::Vm) -> &hoot_sandbox_protocol::client::GuestClient {
         vm.client()
     }
@@ -206,10 +212,25 @@ impl<S: Client> Lifecycle for Live<S> {
             seeded = Some((seed, provider));
         } else if let Owner::Run { job, .. } = owner {
             binding.volume = super::volumes::request(job);
+            if binding.volume.is_none()
+                && self
+                    .app
+                    .sandbox
+                    .as_ref()
+                    .is_some_and(|qemu| qemu.saves_files())
+            {
+                binding.volume = super::volumes::automatic(&self.app, job, &binding.host).await?;
+            }
+            if start.require_saved && !binding.volume.is_some_and(super::volumes::Request::resume) {
+                return Err(Refusal("no_saved_workspace").into());
+            }
             if binding.volume.is_some() {
                 crate::worker::authorized(&self.app, job, &[])
                     .await
                     .map_err(|_| Refusal("audience"))?;
+                if binding.volume.is_some_and(super::volumes::Request::resume) {
+                    self.app.previews.release(job).await?;
+                }
             }
         }
         let opened = lease::Session::open(
@@ -268,6 +289,48 @@ impl<S: Client> Lifecycle for Live<S> {
             guest,
             runtimes: self.runtimes.clone(),
         })
+    }
+
+    async fn preview(
+        &self,
+        vm: &str,
+        job: &crate::Job,
+        op: &OperationId,
+        port: u16,
+        revision: i64,
+    ) -> anyhow::Result<String> {
+        let unavailable = || anyhow::anyhow!("preview unavailable");
+        let held = self
+            .open
+            .lock()
+            .unwrap()
+            .get(vm)
+            .cloned()
+            .ok_or_else(unavailable)?;
+        let mut guard = held.lock().await;
+        let session = guard.as_mut().ok_or_else(unavailable)?;
+        session.check_for(true).await.map_err(|_| unavailable())?;
+        let path =
+            S::preview_path(session.vm().ok_or_else(unavailable)?).ok_or_else(unavailable)?;
+        let link = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let socket = tokio::net::UnixStream::connect(path).await?;
+            hoot_sandbox_protocol::preview::Link::connect(socket, op, port).await
+        })
+        .await??;
+        let grant = super::preview::Grant::prepare(
+            &self.app,
+            job,
+            session.id(),
+            revision,
+            link,
+            self.timing.lifetime,
+        )
+        .await?;
+        session.check_for(true).await.map_err(|_| unavailable())?;
+        // No await between taking the VM and installing its new watchdog.
+        let session = guard.take().ok_or_else(unavailable)?;
+        self.open.lock().unwrap().remove(vm);
+        Ok(grant.publish(self.app.clone(), session))
     }
 
     async fn stop(&self, vm: &str) -> anyhow::Result<()> {

@@ -20,14 +20,14 @@ whatever is saved, and ordinary replies and reads keep working.
 
 ## Starting and stopping a workspace
 
-The model gets `sandbox_start`, `sandbox_diff` and `sandbox_stop`. They are offered only in a run a person started (not in
+The model gets `sandbox_start`, `sandbox_resume` when files are available, `sandbox_diff` and `sandbox_stop`. They are offered only in a run a person started (not in
 scheduled, watch or resumed runs), only while the channel's switch is on,
 and only on a worker whose host passed `hoot check` for sandboxes at
 startup. On such a host Hoot backs these tools with the QEMU supervisor
 (`src/sandbox/live.rs`); elsewhere it omits these tools.
 
-- `sandbox_start` with no arguments starts an empty, offline scratch
-  workspace at `/workspace` on a new disk. Its result names the shell
+- `sandbox_start` with no arguments opens an offline scratch workspace
+  at `/workspace`. Hoot restores eligible files automatically. Its result names the shell
   (`/bin/sh`) and the runtimes the guest image's manifest lists. A second
   start in the same request returns the same workspace. For a repository
   use `{"repository":"owner/name"}`. Supply `provider` if several providers
@@ -48,10 +48,24 @@ startup. On such a host Hoot backs these tools with the QEMU supervisor
   nothing calls it.
 - `sandbox_stop` stops the VM and discards disposable files. It can be called more
   than once. A stopped workspace is not started again in the same request.
-  When a request ends, however it ends, Hoot stops its workspace. A stop the
+  When a request ends Hoot stops its VM unless a live preview owns it. A stop the
   supervisor could not confirm is tried again then.
 
-## Sharing scratch files in a Slack thread
+## Continuing scratch work in a Slack thread
+
+With a host storage budget, Hoot saves scratch files for up to 24 hours
+from disk creation. For a follow-up from the same Slack requester in the same thread,
+Hoot offers `sandbox_resume()`. This tool takes no arguments and will never
+create an empty replacement for missing files. No workspace command is
+needed. The result reports whether Hoot reattached the disk. A separate
+check inside the guest reports `workspace.contents` as `present`, `empty`
+or `unverified`. It ignores the ext4 `lost+found` directory. The stop
+result reports availability and expiry. Capacity pressure can evict idle
+workspaces earlier. Use `[reset workspace]` to remove your scratch files and
+the thread's explicitly shared disk. Other requesters' personal disks remain
+separate. Disabling storage keeps ordinary scratch work disposable.
+
+### Explicit sharing
 
 Use this only for files that everyone authorized in the thread may see and edit.
 Hoot checks each participant's current access. Mention Hoot and put one of
@@ -62,7 +76,7 @@ these directives first in the message. The model cannot select a disk.
 | `@Hoot [share workspace] Build a chart from this CSV` | Create a shared disk. An existing disk must be resumed or reset first. |
 | `@Hoot [resume workspace] Change the chart labels` | Reopen the saved files in a fresh VM. A missing or incompatible disk causes a refusal. |
 | `@Hoot [reset workspace]` | Revoke access and queue deletion immediately, without asking the model to run a command. |
-| `@Hoot Calculate the mean` | Use a disposable disk, even in a thread with saved files. |
+| `@Hoot Calculate the mean` | Use the requester’s own scratch files when storage is enabled. |
 
 Only `/workspace` persists. Processes, home, temporary files and default
 browser profiles disappear on shutdown. Treat all saved files as untrusted.
@@ -71,7 +85,7 @@ its own disposable workspace. Repository work always uses a fresh disk.
 
 ### Host setup and recovery
 
-Apply migration 0020 and the runtime grants in [installation.md](installation.md).
+Apply migrations 0020 and 0026 and the runtime grants in [installation.md](installation.md).
 Build and pin the 2026.12.3 guest image with the updated init script before enabling sharing.
 It refuses a missing saved disk and never formats a resume. Use a dedicated,
 private, durable `HOOT_SANDBOX_RUNTIME` directory with hard link support and a
@@ -223,6 +237,65 @@ loopback port 3000 and checks the host listener table while the server is
 running. To also exercise lease loss with a disposable PostgreSQL database,
 set `DATABASE_URL` and the usual guest settings and run
 `HOOT_SANDBOX_QUALIFY=1 cargo test --locked -p hoot --lib a_lost_lease_stops_the_background_server -- --ignored`.
+
+### Live previews in Slack
+
+For example, ask Hoot to “Build a counter with a live total over WebSockets,
+test it, and give me a private live preview.” In the same thread, ask “Add a
+reset button and send a fresh preview.” Hoot can reuse the files when saved
+workspace storage is enabled. A follow-up that reopens the owner's workspace
+ends the old preview first. Each new preview gets a fresh URL.
+
+1. Apply migrations 0025 and 0026. Rebuild and pin the guest with the current
+   `hoot-guestd` binary. The host and guest use a second root-only virtio
+   port named `org.hoot.preview.0`. No VM listens on a host TCP port.
+2. Use a dedicated wildcard DNS record and wildcard TLS certificate on a
+   separate registrable domain. For a dashboard at `https://hoot.example.com`,
+   an example is `*.preview.example.net`. Set `HOOT_PREVIEW_DOMAIN=preview.example.net`
+   and `HOOT_PREVIEW_TLS=proxy` on the Hoot instance bound to loopback.
+   The latter asserts that the proxy terminates wildcard TLS. Hoot checks the
+   domains and forwarded protocol. Certificate provisioning and renewal are
+   the proxy's responsibility.
+3. Route the dashboard and preview hosts to the **same Hoot process**.
+   Reject unknown hosts and plaintext requests at the proxy. Preserve the
+   original Host, overwrite X-Forwarded-Proto with https, forward HTTP/1.1
+   WebSocket upgrades and disable caching. Disable access logging of query
+   strings, cookies, authorization, redirects and sign-in parameters at
+   every hop, including the Slack callback. Keep the existing Slack OIDC
+   callback on the dashboard. Never route preview hosts to an older instance.
+4. In Tools & access, enable both Sandbox and private live previews for the
+   channel. Revoking either or pausing the channel terminates the preview.
+
+The agent starts a background service on 127.0.0.1, checks it with shell,
+then calls `sandbox_preview_open(process_id, port)` last. Use a nonprivileged
+port. Hoot checks the running process group, UID and listener inode.
+The handoff ends editing and holds the VM for that service. Use a separate
+turn for file delivery or sealing a repository patch. Only a completed Slack
+reply containing the host-generated URL opens access. A stopped preview
+returns HTTP 410. Visiting it never boots or restores a machine.
+
+A viewer signs in through Slack with a one-time browser challenge. Access
+requires current team and channel membership for both requester and viewer.
+The preview's host-only cookie expires with the grant. Hoot checks policy
+on every request and upgrade and polls active sessions every two seconds.
+Positive Slack membership checks last 20 seconds. Allow up to 32 seconds
+including the polling interval and two five-second verification timeouts.
+Verification errors deny access. A restart discards all grants.
+
+The host enforces a five-minute maximum from handoff, capped by the VM and
+disk lifetimes. Two idle minutes stop the preview. Requests have 15 seconds,
+2 MiB input and 8 MiB output. A preview allows eight simultaneous streams.
+WebSockets have five seconds to upgrade, 30 seconds idle, 512 KiB per
+message and a 32 MiB transfer budget. Use same-origin routes. The proxy
+omits app cookies, credentials, redirects, cross-origin headers and
+WebSocket extensions. It does not support streaming HTTP responses.
+
+**Viewer safety.** Treat the app as untrusted code. It runs in the viewer's
+browser and may show deceptive UI, trigger navigation or attempt requests
+to the viewer's local network. The guest's offline isolation does not
+extend to that browser. Use an isolated browser profile and avoid entering
+secrets. Serve only the intended app directory. Every authorized channel
+member who has the link can use its endpoints and see anything they expose.
 
 ### Inspecting and sending workspace files
 

@@ -52,7 +52,19 @@ pub(super) async fn state(app: &App, channel: &str) -> Result<Value, ApiError> {
     let setting = policy::setting(&app.db, &app.config.team_id, app.config.generation, channel)
         .await?
         .unwrap_or_default();
-    Ok(dto(setting, host()))
+    let mut response = dto(setting, host());
+    response["previews"] =
+        json!(crate::sandbox::preview::enabled(app, channel, setting.revision).await?);
+    response["previewsAvailable"] = json!(app.previews.configured());
+    Ok(response)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Save {
+    enabled: bool,
+    revision: i64,
+    previews: Option<bool>,
 }
 
 /// Turn the channel's sandbox on or off against the revision the admin saw.
@@ -61,14 +73,14 @@ pub(super) async fn save(
     State(app): State<App>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    body: Result<Json<policy::Change>, JsonRejection>,
+    body: Result<Json<Save>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let (actor, admin) = member(&app, &headers, true).await?;
     let Json(change) = body.map_err(|_| ApiError::bad("Invalid sandbox request."))?;
     if admin {
         load_channel(&app, &id).await?.ok_or_else(forbidden)?;
     }
-    let saved = policy::change(
+    policy::change_with_previews(
         &app.db,
         &app.config.team_id,
         app.config.generation,
@@ -77,7 +89,11 @@ pub(super) async fn save(
             actor: &actor,
             admin,
         },
-        change,
+        policy::Change {
+            enabled: change.enabled,
+            revision: change.revision,
+        },
+        change.previews,
     )
     .await
     .map_err(|error| match error {
@@ -91,7 +107,7 @@ pub(super) async fn save(
         ),
         ChangeError::Db(error) => error.into(),
     })?;
-    Ok(Json(dto(saved, host())))
+    Ok(Json(state(&app, &id).await?))
 }
 
 #[cfg(test)]

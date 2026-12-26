@@ -1,5 +1,5 @@
-//! Opt-in, thread-shared scratch disks. Only the claimed Slack message can
-//! choose persistence. The VM, home and process table are always disposable.
+//! Thread scratch disks. Automatic reuse is private to the original
+//! requester. Only a claimed Slack message can select a shared disk. The VM, home and process table are always disposable.
 use super::policy::{self, Mode};
 use crate::{App, Job};
 use anyhow::{Result, ensure};
@@ -17,19 +17,99 @@ pub(crate) enum Request {
     Create,
     Resume,
     Reset,
+    OwnedCreate,
+    OwnedResume,
+}
+
+impl Request {
+    pub(super) fn resume(self) -> bool {
+        matches!(self, Self::OwnedResume | Self::Resume)
+    }
+    fn create(self) -> bool {
+        matches!(self, Self::OwnedCreate | Self::Create)
+    }
+    fn owned(self) -> bool {
+        matches!(self, Self::OwnedCreate | Self::OwnedResume)
+    }
 }
 
 pub(crate) fn request(job: &Job) -> Option<Request> {
-    if !job.mention
+    if !attended(job) || !job.mention {
+        return None;
+    }
+    parse(&job.text)
+}
+
+fn attended(job: &Job) -> bool {
+    !(job.actor.is_empty()
         || job.scheduled
         || job.watch_parent.is_some()
         || job.edit_of.is_some()
         || job.choice_resume.is_some()
-        || job.mcp_ticket.is_some()
-    {
-        return None;
+        || job.mcp_ticket.is_some())
+}
+
+/// A hint for the model. The supervisor repeats selection under the live
+/// lease and the store checks the owner again before attaching anything.
+pub(crate) async fn can_resume(app: &App, job: &Job) -> bool {
+    if !app.sandbox.as_ref().is_some_and(|qemu| qemu.saves_files()) {
+        return false;
     }
-    parse(&job.text)
+    match request(job) {
+        Some(action) => action.resume(),
+        None => matches!(
+            automatic(app, job, &super::lease::this_host()).await,
+            Ok(Some(Request::OwnedResume))
+        ),
+    }
+}
+
+pub(super) async fn automatic(app: &App, job: &Job, host: &str) -> Result<Option<Request>> {
+    if !attended(job) || !(job.mention || job.root != job.ts) {
+        return Ok(None);
+    }
+    let previous: Option<String> = sqlx::query_scalar(
+        "SELECT v.host FROM sandbox_current_volumes v JOIN sandbox_volumes d ON v.id=d.id
+         WHERE v.team_id=$1 AND v.generation=$2 AND v.channel=$3 AND v.root=$4
+           AND d.owner_actor=$5 AND v.state='ready'",
+    )
+    .bind(&job.team_id)
+    .bind(job.generation)
+    .bind(&job.channel)
+    .bind(&job.root)
+    .bind(&job.actor)
+    .fetch_optional(&app.db)
+    .await?;
+    Ok(Some(match previous {
+        Some(owner) => {
+            ensure!(owner == host, "workspace held by another host");
+            Request::OwnedResume
+        }
+        None => Request::OwnedCreate,
+    }))
+}
+
+/// Report what this attempt actually mounted, including after teardown.
+pub(crate) async fn status(app: &App, job: &Job) -> Option<serde_json::Value> {
+    let (shared, created, resumed): (bool, chrono::DateTime<chrono::Utc>, bool) = sqlx::query_as(
+        "SELECT d.owner_actor IS NULL,v.created_at,EXISTS(SELECT FROM sandbox_vms old
+           WHERE old.volume_id=v.id AND old.vm_id<>m.vm_id AND old.volume_opened AND old.started_at<m.started_at)
+         FROM sandbox_vms m JOIN sandbox_current_volumes v ON m.volume_id=v.id
+         JOIN sandbox_volumes d ON v.id=d.id
+         WHERE m.run_id=$1 AND m.token=$2 AND m.volume_opened AND v.state='ready'
+           AND (d.owner_actor IS NULL OR d.owner_actor=$3)")
+        .bind(job.id).bind(job.token).bind(&job.actor).fetch_optional(&app.db).await.ok()??;
+    let hint = if shared {
+        "Explicitly shared. A later [resume workspace] mention can reopen files."
+    } else {
+        "Call sandbox_resume with {} on a later turn for this requester in this thread. Restart processes."
+    };
+    Some(serde_json::json!({
+        "resumed": resumed,
+        "shared_in_thread": shared,
+        "expires_at": created + chrono::Duration::hours(24),
+        "resume": hint
+    }))
 }
 
 fn parse(text: &str) -> Option<Request> {
@@ -72,7 +152,7 @@ pub(crate) async fn reset(app: &App, job: &Job) -> Result<String> {
          WHERE r.id=$1 AND r.token=$2 AND r.stage='read' AND r.lease_until>clock_timestamp()
            AND r.expires_at>clock_timestamp() AND r.mention AND r.text=$3
            AND (v.team_id,v.generation,v.channel,v.root)=(r.team_id,r.generation,r.channel,r.root)
-           AND v.state<>'deleting' AND v.mode='scratch'",
+           AND v.state<>'deleting' AND v.mode='scratch' AND (v.owner_actor IS NULL OR v.owner_actor=r.actor)",
     )
     .bind(job.id)
     .bind(job.token)
@@ -80,9 +160,9 @@ pub(crate) async fn reset(app: &App, job: &Job) -> Result<String> {
     .execute(&app.db)
     .await?;
     Ok(if changed.rows_affected() == 0 {
-        "No shared scratch workspace was reset."
+        "No scratch workspace was reset."
     } else {
-        "I revoked access to this thread’s shared workspace. Hoot removes its files after the VM stops."
+        "I revoked access to your scratch workspace and any shared workspace in this thread. Hoot removes its files after the VM stops."
     }.into())
 }
 
@@ -142,32 +222,42 @@ impl Store {
         );
         let program = super::readiness::resolve(&self.qemu_img)
             .ok_or_else(|| anyhow::anyhow!("qemu-img is unavailable"))?;
-        if action == Request::Create {
+        if action.create() {
             self.sweep().await?;
         }
         let mut evicted = false;
         let (mut tx, id) = loop {
             let mut tx = self.lock().await?;
-            // Check the persisted user request before making room. An
+            // Check the persisted owner or sharing directive before making room. An
             // untrusted or stale caller cannot cause a different eviction.
-            let text: String = sqlx::query_scalar(
-                "SELECT r.text FROM sandbox_vms m JOIN queue_runs r ON m.run_id=r.id
+            let (text,actor): (String,String) = sqlx::query_as(
+                "SELECT r.text,r.actor FROM sandbox_vms m JOIN queue_runs r ON m.run_id=r.id
                  JOIN sandbox_runs s ON s.run_id=r.id
                  JOIN channel_settings c ON (c.team_id,c.generation,c.channel,c.scope_revision,c.sandbox_revision)=
                      (s.team_id,s.generation,s.channel,s.scope_revision,s.sandbox_revision)
                  JOIN workspace w ON (w.team_id,w.generation)=(c.team_id,c.generation)
                  WHERE m.vm_id=$1 AND m.host=$2 AND m.state='starting' AND m.volume_id IS NULL
-                   AND r.token=m.token AND r.mention AND r.stage='read' AND w.active AND c.active AND c.sandbox
+                   AND r.token=m.token AND r.actor=s.actor AND (r.mention OR ($3 AND r.root<>r.ts))
+                   AND NOT r.scheduled AND r.watch_parent IS NULL AND r.edit_of IS NULL
+                   AND r.stage='read' AND w.active AND c.active AND c.sandbox
                    AND r.lease_until>clock_timestamp() AND r.expires_at>clock_timestamp()")
-                .bind(vm).bind(&self.host).fetch_one(&mut *tx).await?;
-            ensure!(parse(&text) == Some(action), "workspace request mismatch");
+                .bind(vm).bind(&self.host).bind(action.owned()).fetch_one(&mut *tx).await?;
+            ensure!(
+                if action.owned() {
+                    parse(&text).is_none()
+                } else {
+                    parse(&text) == Some(action)
+                },
+                "workspace request mismatch"
+            );
+            let owner = action.owned().then_some(actor.as_str());
             let id: Uuid = match action {
-                Request::Create => {
+                Request::Create | Request::OwnedCreate => {
                     let exists: bool = sqlx::query_scalar(
                         "SELECT EXISTS(SELECT FROM sandbox_volumes v JOIN sandbox_vms m
                          USING(team_id,generation,channel,root,mode)
-                         WHERE m.vm_id=$1 AND v.state<>'deleting')")
-                        .bind(vm).fetch_one(&mut *tx).await?;
+                         WHERE m.vm_id=$1 AND v.state<>'deleting' AND v.owner_actor IS NOT DISTINCT FROM $2)")
+                        .bind(vm).bind(owner).fetch_one(&mut *tx).await?;
                     ensure!(!exists, "workspace already exists");
                     if self.make_room(&mut tx).await? {
                         ensure!(!evicted, "workspace storage full");
@@ -178,26 +268,27 @@ impl Store {
                     }
                     sqlx::query_scalar(
                         "INSERT INTO sandbox_volumes(id,host,team_id,generation,channel,root,mode,
-                            history_version,scope_revision,sandbox_revision,image_digest,reserved_bytes,state)
+                            history_version,scope_revision,sandbox_revision,image_digest,reserved_bytes,state,owner_actor)
                          SELECT gen_random_uuid(),m.host,m.team_id,m.generation,m.channel,m.root,m.mode,
-                            t.history_version,s.scope_revision,s.sandbox_revision,$3,$4,'creating'
+                            t.history_version,s.scope_revision,s.sandbox_revision,$3,$4,'creating',$5
                          FROM sandbox_vms m JOIN sandbox_runs s ON s.run_id=m.run_id
                          JOIN queue_threads t ON (t.team_id,t.generation,t.channel,t.root,t.scope_revision)=
                             (m.team_id,m.generation,m.channel,m.root,s.scope_revision)
                          WHERE m.vm_id=$1 AND m.host=$2 AND m.state='starting' AND m.mode='scratch'
                          RETURNING id")
-                        .bind(vm).bind(&self.host).bind(&self.image).bind(self.size)
+                        .bind(vm).bind(&self.host).bind(&self.image).bind(self.size).bind(owner)
                         .fetch_one(&mut *tx).await?
                 }
-                Request::Resume => {
+                Request::Resume | Request::OwnedResume => {
                     sqlx::query_scalar(
                         "SELECT v.id FROM sandbox_current_volumes v
                          JOIN sandbox_vms m USING(team_id,generation,channel,root,mode,host)
                          JOIN sandbox_runs s ON s.run_id=m.run_id
                          WHERE m.vm_id=$1 AND m.host=$2 AND m.state='starting' AND v.state='ready'
                            AND v.image_digest=$3 AND v.reserved_bytes=$4
+                           AND EXISTS(SELECT FROM sandbox_volumes d WHERE d.id=v.id AND d.owner_actor IS NOT DISTINCT FROM $5)
                            AND s.scope_revision=v.scope_revision AND s.sandbox_revision=v.sandbox_revision")
-                        .bind(vm).bind(&self.host).bind(&self.image).bind(self.size)
+                        .bind(vm).bind(&self.host).bind(&self.image).bind(self.size).bind(owner)
                         .fetch_one(&mut *tx).await?
                 }
                 Request::Reset => anyhow::bail!("reset cannot boot"),
@@ -207,7 +298,9 @@ impl Store {
         let updated = sqlx::query(
             "UPDATE sandbox_vms m SET volume_id=$2 FROM queue_runs r
              WHERE m.vm_id=$1 AND m.state='starting' AND m.volume_id IS NULL
-               AND r.id=m.run_id AND r.token=m.token AND r.mention AND r.stage='read'
+               AND r.id=m.run_id AND r.token=m.token AND r.stage='read'
+               AND EXISTS(SELECT FROM sandbox_volumes d WHERE d.id=$2 AND
+                    ((r.mention AND d.owner_actor IS NULL) OR d.owner_actor=r.actor))
                AND r.lease_until>clock_timestamp() AND r.expires_at>clock_timestamp()
                AND EXISTS(SELECT FROM sandbox_current_volumes WHERE id=$2)",
         )
@@ -219,7 +312,7 @@ impl Store {
         tx.commit().await?;
 
         let path = self.path(id);
-        if action == Request::Create {
+        if action.create() {
             // Reserve the name exclusively, never truncate an existing disk.
             fs::OpenOptions::new()
                 .create_new(true)

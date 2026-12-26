@@ -53,6 +53,8 @@ pub(crate) struct Operation {
     inner: Mutex<Inner>,
     changed: watch::Sender<u64>,
     cancel: watch::Sender<bool>,
+    pub(crate) pgid: std::sync::atomic::AtomicI32,
+    pub(crate) preview: watch::Sender<bool>,
 }
 
 impl Operation {
@@ -79,6 +81,8 @@ impl Operation {
             }),
             changed: watch::channel(0).0,
             cancel: watch::channel(false).0,
+            pgid: Default::default(),
+            preview: watch::channel(false).0,
         });
         tokio::spawn(run(operation.clone(), command, config.clone()));
         operation
@@ -304,6 +308,8 @@ async fn run(op: Arc<Operation>, command: CommandSpec, config: DaemonConfig) {
         }
     };
     let pgid = child.id().map_or(0, |pid| pid as i32);
+    op.pgid.store(pgid, std::sync::atomic::Ordering::Release);
+    let mut preview = op.preview.subscribe();
     let mut pumps = [
         tokio::spawn(pump(op.clone(), 0, child.stdout.take())),
         tokio::spawn(pump(op.clone(), 1, child.stderr.take())),
@@ -312,7 +318,14 @@ async fn run(op: Arc<Operation>, command: CommandSpec, config: DaemonConfig) {
     let mut cancel = op.cancel.subscribe();
     let stop = tokio::select! {
         status = child.wait() => Stop::Exited(status),
-        _ = sleep_until(deadline) => Stop::TimedOut,
+        _ = async {
+            tokio::select! {
+                _ = sleep_until(deadline) => (),
+                _ = async { let _=preview.wait_for(|active| *active).await; } => {
+                    tokio::time::sleep(hoot_sandbox_protocol::preview::LIFETIME).await;
+                }
+            }
+        } => Stop::TimedOut,
         _ = cancel.wait_for(|cancelled| *cancelled) => Stop::Cancelled,
     };
     let outcome = match stop {

@@ -222,6 +222,9 @@ impl Runtime {
     pub fn qmp(&self) -> PathBuf {
         self.dir.join("qmp.sock")
     }
+    pub fn preview(&self) -> PathBuf {
+        self.dir.join("preview.sock")
+    }
     pub fn guestd(&self) -> PathBuf {
         self.dir.join("guestd.sock")
     }
@@ -366,7 +369,7 @@ impl Launch {
             "-device".into(),
             "virtio-blk-device,drive=workspace".into(),
             "-device".into(),
-            "virtio-serial-device,max_ports=2".into(),
+            "virtio-serial-device,max_ports=3".into(),
             "-chardev".into(),
             format!("file,id=console,path={}", option_path(&console)?),
             "-device".into(),
@@ -378,6 +381,16 @@ impl Launch {
             ),
             "-device".into(),
             format!("virtserialport,chardev=guestd,name={GUESTD_PORT}"),
+            "-chardev".into(),
+            format!(
+                "socket,id=preview,path={},server=on,wait=off",
+                option_path(&runtime.preview())?
+            ),
+            "-device".into(),
+            format!(
+                "virtserialport,chardev=preview,name={}",
+                hoot_sandbox_protocol::preview::PORT
+            ),
             "-qmp".into(),
             format!("unix:{},server=on,wait=off", option_path(&qmp)?),
             "-sandbox".into(),
@@ -723,7 +736,7 @@ mod tests {
         assert!(line.contains(
             "-sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"
         ));
-        // Two virtio-mmio disks, one console and one named port; nothing else.
+        // Two virtio-mmio disks, one console and two named ports; nothing else.
         let devices: Vec<_> = args
             .windows(2)
             .filter(|w| w[0] == "-device")
@@ -736,6 +749,7 @@ mod tests {
                 "virtio-blk-device",
                 "virtio-serial-device",
                 "virtconsole",
+                "virtserialport",
                 "virtserialport"
             ]
         );
@@ -756,7 +770,13 @@ mod tests {
         }
         // Every socket and writable file is inside the private runtime.
         let dir = runtime.dir().to_str().unwrap();
-        for socket in ["qmp.sock", "guestd.sock", "console.log", "workspace.img"] {
+        for socket in [
+            "qmp.sock",
+            "guestd.sock",
+            "preview.sock",
+            "console.log",
+            "workspace.img",
+        ] {
             assert!(line.contains(&format!("{dir}/{socket}")));
         }
         assert!(line.contains(&format!("unix:{dir}/qmp.sock,server=on,wait=off")));

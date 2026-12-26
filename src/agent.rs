@@ -35,6 +35,7 @@ pub(crate) struct Notes {
     pub native_sources: Option<String>,
     pub gap: Option<Gap>,
     pub clarification: Option<String>,
+    pub preview_url: Option<String>,
     pub repository_notice: Option<String>,
     pub draft: Option<(crate::tools::Action, Value)>,
     /// Text files posted with the answer.
@@ -606,7 +607,8 @@ where
                     budget.cutoff(),
                     notes.clone(),
                     input.limits.vision,
-                );
+                )
+                .await;
             }
             if let Some(offered) = implementer::offered(&scope.0, &scope.1, interactive).await {
                 builder = implementer::register(builder, scope.clone(), offered);

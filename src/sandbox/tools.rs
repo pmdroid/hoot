@@ -106,6 +106,8 @@ pub struct Start {
     pub thread: String,
     pub target: Target,
     pub repository: Option<RepositoryArgs>,
+    /// A resume is never allowed to create an empty replacement.
+    pub require_saved: bool,
     /// Attempt-local disk handle. The supervisor resolves saved storage from the lease.
     pub disk: Uuid,
 }
@@ -138,6 +140,17 @@ pub trait Lifecycle: Send + Sync {
     /// Stop the VM and every process in it, and discard its runtime
     /// files. `Ok` means the guest is gone.
     async fn stop(&self, vm: &str) -> anyhow::Result<()>;
+
+    async fn preview(
+        &self,
+        _vm: &str,
+        _job: &Job,
+        _op: &OperationId,
+        _port: u16,
+        _revision: i64,
+    ) -> anyhow::Result<String> {
+        anyhow::bail!("preview unavailable")
+    }
 }
 
 /// The claimed job a start is for, for a supervisor that binds the VM to the
@@ -390,17 +403,18 @@ fn hint(reason: &str) -> &'static str {
         "unknown_argument" | "invalid_arguments" => "Call sandbox_start with no arguments.",
         "target_change" => "Keep using the current workspace. This request cannot switch targets.",
         "not_started" => "Call sandbox_start first.",
-        "stopped" => {
-            "The workspace for this request was stopped and its files were deleted. It cannot be started again in this request."
-        }
+        "stopped" => "This sandbox stopped. Saved files can be resumed in a later turn.",
         "start_failed" => {
             "The sandbox could not start. Say so and continue without it; do not claim anything ran."
         }
         "stop_failed" => {
             "The workspace can no longer be used. Hoot stops it again when this request ends."
         }
+        "no_saved_workspace" => {
+            "No saved scratch files are available for this requester in this thread. Use sandbox_start for new work."
+        }
         "workspace_unavailable" => {
-            "Shared workspace unavailable. No replacement was created. Resume needs the original host, image and current access. Ask before resetting shared files."
+            "Saved workspace unavailable. No replacement was created. Resume needs the original host, image and current access. Ask before resetting shared files."
         }
         "unavailable" => "Sandboxes are not available on this host. Continue without one.",
         IMPLEMENTER_HOLDS => {
@@ -554,6 +568,23 @@ impl Sandboxes {
             .cloned()
     }
 
+    /// Only a live chat policy can request a resume. No disk, VM,
+    /// requester or thread identifier comes from the model.
+    pub(crate) async fn resume(&self, policy: &JobPolicy<'_>) -> StartOutcome {
+        let job = policy.job;
+        self.open_workspace(
+            policy,
+            Key::of(job),
+            Thread {
+                channel: &job.channel,
+                root: &job.root,
+            },
+            &json!({}),
+            true,
+        )
+        .await
+    }
+
     /// Handle `sandbox_start` for the attempt `key` of a job in `thread`.
     pub async fn start(
         &self,
@@ -561,6 +592,17 @@ impl Sandboxes {
         key: Key,
         thread: Thread<'_>,
         args: &Value,
+    ) -> StartOutcome {
+        self.open_workspace(policy, key, thread, args, false).await
+    }
+
+    async fn open_workspace(
+        &self,
+        policy: &dyn Policy,
+        key: Key,
+        thread: Thread<'_>,
+        args: &Value,
+        require_saved: bool,
     ) -> StartOutcome {
         let (requested, repository) = match arguments(args) {
             Ok(target) => target,
@@ -630,6 +672,7 @@ impl Sandboxes {
             channel: thread.channel.to_owned(),
             thread: thread.root.to_owned(),
             target: requested,
+            require_saved,
             repository,
             disk: Uuid::new_v4(),
         };
@@ -683,6 +726,39 @@ impl Sandboxes {
             State::Empty => Err(Unavailable::NotStarted),
             State::Closed { .. } => Err(Unavailable::Stopped),
         }
+    }
+
+    pub(crate) async fn preview(
+        &self,
+        job: &Job,
+        id: &str,
+        port: u16,
+        revision: i64,
+    ) -> anyhow::Result<String> {
+        anyhow::ensure!(port >= 1024);
+        let slot = self
+            .existing(Key::of(job))
+            .ok_or_else(|| anyhow::anyhow!("no sandbox"))?;
+        let mut state = slot.lock().await;
+        let State::Open(open) = &*state else {
+            anyhow::bail!("closed")
+        };
+        let op = open
+            .processes
+            .running(&job.id.to_string(), id)
+            .ok_or_else(|| anyhow::anyhow!("no process"))?;
+        if let Some(repo) = &open.repository {
+            repo.check()
+                .await
+                .map_err(|_| anyhow::anyhow!("access changed"))?;
+        }
+        let backend = self
+            .backend
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("unavailable"))?;
+        let url = backend.preview(&open.vm, job, &op, port, revision).await?;
+        *state = State::Closed { pending: None };
+        Ok(url)
     }
 
     /// Handle `sandbox_stop`: stop the attempt's VM and discard its runtime.

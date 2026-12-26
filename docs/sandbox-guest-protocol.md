@@ -20,6 +20,16 @@ The image's `/usr/lib/hoot/run` starts it as `hoot-guestd --run-as 1000:1000 --w
 
 QEMU backs the port `org.hoot.guestd.0` with `guestd.sock` in the VM's private runtime directory, which only the Hoot worker can open (see [sandbox.md](sandbox.md) and `src/sandbox/qemu.rs`, whose `GUESTD_PORT` comes from this crate). QMP keeps its own socket and never carries this protocol.
 
+Private live previews use a separate root-only device named `org.hoot.preview.0`
+backed by `preview.sock`. Neither the control RPC nor QMP carries HTTP traffic.
+The host registers a big-endian 16-bit loopback port, a one-byte operation ID
+length and the operation ID. The daemon accepts only an unprivileged port whose
+listener belongs to that command's process group and workload UID. After a
+one-byte success response, Yamux multiplexes up to eight streams. Every stream
+targets that listener. The daemon rechecks its inode and sends GoAway when
+it disappears. The host terminates HTTP and WebSocket handshakes, checks
+membership and owns the deadline. See [Live previews in Slack](sandbox.md#live-previews-in-slack).
+
 Inside the guest the port is `/dev/virtio-ports/org.hoot.guestd.0`. The guest image must keep it owned by root with mode 0600. The daemon runs as root, refuses to start when anyone else could open the device, and runs every command as the unprivileged user given with `--run-as UID:GID`, with no supplementary groups and `no_new_privs` set. The device descriptor is close-on-exec, so commands never inherit it.
 
 ## Frames

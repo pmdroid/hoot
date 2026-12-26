@@ -11,6 +11,8 @@ export type SandboxState = {
   repository: boolean;
   host: "ready" | "missing" | "unusable";
   available: boolean;
+  previews?: boolean;
+  previewsAvailable?: boolean;
 };
 
 /**
@@ -35,7 +37,8 @@ export function Sandbox({
   const [enabled, setEnabled] = useState(state.enabled);
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<unknown>();
-  const dirty = enabled !== state.enabled;
+  const [previews, setPreviews] = useState(!!state.previews);
+  const dirty = enabled !== state.enabled || previews !== !!state.previews;
   useUnsavedChanges(dirty);
 
   async function save() {
@@ -45,7 +48,7 @@ export function Sandbox({
     try {
       await client(new AbortController().signal, csrf)<SandboxState>(
         "channels/" + encodeURIComponent(channel) + "/sandbox",
-        { revision: state.revision, enabled },
+        { revision: state.revision, enabled, previews: enabled && previews },
       );
       onChanged(
         enabled ? "The sandbox is on for this channel." : "The sandbox is off for this channel.",
@@ -68,10 +71,10 @@ export function Sandbox({
     >
       <p>
         Hoot can run shell commands and edit files in a disposable virtual machine when someone in
-        this channel asks for work that needs it. Each sandbox starts with an empty workspace and no
-        repository, and it is removed when the request is done. Commands run with general shell
-        access inside that machine, so turn this on only for channels whose members you trust with
-        it.
+        this channel asks for work that needs it. On hosts with saved storage, Hoot can reopen
+        scratch files for the same requester in this thread for up to 24 hours. Processes normally
+        stop when the request finishes. Commands run with general shell access inside that machine,
+        so turn this on only for channels whose members you trust with it.
       </p>
       <p className="muted">
         This is separate from repository access, image generation and app permissions. None of them
@@ -104,6 +107,23 @@ export function Sandbox({
             />
             <span>Allow the sandbox in this channel</span>
           </label>
+          {(state.previewsAvailable || state.previews) && (
+            <label className="row">
+              <input
+                type="checkbox"
+                checked={enabled && previews}
+                disabled={pending || !enabled || (!state.previewsAvailable && !previews)}
+                onChange={(event) => {
+                  setPreviews(event.target.checked);
+                  onEditing();
+                }}
+              />
+              <span>
+                Allow private live previews for channel members for up to five minutes. Preview code
+                runs in the viewer’s browser.
+              </span>
+            </label>
+          )}
           {!!failure && <Notice error={failure} />}
           <SaveBar
             dirty={dirty}
@@ -111,6 +131,7 @@ export function Sandbox({
             onSave={() => void save()}
             onDiscard={() => {
               setEnabled(state.enabled);
+              setPreviews(!!state.previews);
               setFailure(undefined);
             }}
             saveLabel="Save sandbox"
