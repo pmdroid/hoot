@@ -250,7 +250,7 @@ async fn client_hello(reader: &mut (impl AsyncRead + Unpin), url: &Url) -> io::R
 
 fn charge(remaining: &AtomicU64, bytes: usize) -> io::Result<()> {
     remaining
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
             n.checked_sub(bytes as u64)
         })
         .map(|_| ())
