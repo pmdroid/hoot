@@ -4,6 +4,7 @@
 //! installation and writes a new private environment file. Fresh databases only;
 //! upgrading Hoot never invokes this wizard.
 mod slack_setup;
+mod tailscale;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rand::RngCore;
@@ -229,6 +230,8 @@ pub struct Answers {
     pub public_url: String,
     pub database_url: String,
     pub tls: Option<(String, String)>,
+    /// This machine's Tailscale name, when live previews open on its ports.
+    pub preview_host: Option<String>,
     pub bot_token: String,
     pub app_token: String,
     pub client_id: String,
@@ -258,6 +261,10 @@ pub fn env_file(a: &Answers) -> Result<String> {
     if let Some((cert, key)) = &a.tls {
         lines.push(("HOOT_TLS_CERT", cert));
         lines.push(("HOOT_TLS_KEY", key));
+    }
+    if let Some(host) = &a.preview_host {
+        lines.push(("HOOT_PREVIEW_TLS", "tailscale"));
+        lines.push(("HOOT_PREVIEW_HOST", host));
     }
     lines.extend([
         ("HOOT_ENCRYPTION_KEY_ID", "v1"),
@@ -535,10 +542,21 @@ pub async fn run(options: Options) -> Result<()> {
         "Socket Mode needs no public events endpoint; automatic setup uses one temporary HTTPS OAuth callback.\n"
     );
 
+    // An answers file keeps its fixed order of lines, so it gets no extra questions.
+    let machine = match options.answers {
+        None => tailscale::detect().await,
+        Some(_) => None,
+    };
+    let suggested = machine.as_ref().map(|m| format!("https://{}", m.name));
+    if suggested.is_some() {
+        println!(
+            "This machine is on Tailscale. Press Enter to use its name, which only your tailnet can open.\n"
+        );
+    }
     let public_url = loop {
         let answer = p.ask(
             "Public HTTPS address, for example https://hoot.example.com",
-            None,
+            suggested.as_deref(),
         )?;
         match crate::config::origin(&answer) {
             Ok(url) => break url,
@@ -546,7 +564,10 @@ pub async fn run(options: Options) -> Result<()> {
             Err(e) => println!("  {e}"),
         }
     };
-    let tls = if p.yes("Does a reverse proxy or tunnel already serve HTTPS for this address?")? {
+    let on_tailscale = suggested.as_ref() == Some(&public_url);
+    let tls = if on_tailscale
+        || p.yes("Does a reverse proxy or tunnel already serve HTTPS for this address?")?
+    {
         None
     } else {
         println!("  Hoot will serve HTTPS itself on port 443.");
@@ -554,6 +575,28 @@ pub async fn run(options: Options) -> Result<()> {
         let key = p.ask("Path to its private key (PEM)", None)?;
         Some((cert, key))
     };
+    let mut preview_host = None;
+    if let Some(machine) = machine.filter(|_| tls.is_none()) {
+        let mut ports = Vec::new();
+        if let Ok(previews) = crate::sandbox::preview::tailnet_ports(&public_url, &machine.name) {
+            println!(
+                "\nHoot can open private live previews on ports of {}.",
+                machine.name
+            );
+            println!("Only your tailnet can open them. They also need the sandbox.");
+            if on_tailscale {
+                println!("They then share the dashboard's name. docs/sandbox.md has the risks.");
+            }
+            if p.yes("Use Tailscale for live previews?")? {
+                ports = previews;
+                preview_host = Some(machine.name.clone());
+            }
+        }
+        if on_tailscale {
+            ports.insert(0, 443);
+        }
+        print!("{}", machine.instructions(&ports));
+    }
 
     println!("\nPostgreSQL. One role that owns the database is enough for a small setup.");
     println!("Separate migration and service roles are described in docs/installation.md.");
@@ -653,6 +696,7 @@ pub async fn run(options: Options) -> Result<()> {
         public_url,
         database_url,
         tls,
+        preview_host,
         bot_token: installed.bot_token,
         app_token: installed.app_token,
         client_id: installed.client_id,
@@ -882,6 +926,7 @@ mod tests {
             public_url: "https://hoot.example.com".into(),
             database_url: "postgresql://hoot:p%40ss@localhost/hoot".into(),
             tls: None,
+            preview_host: None,
             bot_token: "xoxb-1".into(),
             app_token: "xapp-1".into(),
             client_id: "123.456".into(),
@@ -897,6 +942,7 @@ mod tests {
         };
         let text = env_file(&answers).unwrap();
         assert!(text.contains("HOOT_BIND='127.0.0.1:3000'\n"));
+        assert!(!text.contains("HOOT_PREVIEW"));
         assert!(!text.contains("HOOT_TLS_CERT"));
         assert!(!text.contains("MIGRATION_DATABASE_URL"));
         for name in [
@@ -915,6 +961,14 @@ mod tests {
         ] {
             assert!(text.contains(&format!("\n{name}='")), "{name}");
         }
+        let answers = Answers {
+            preview_host: Some("hoot.tail1234.ts.net".into()),
+            ..answers
+        };
+        let text = env_file(&answers).unwrap();
+        assert!(text.contains(
+            "\nHOOT_PREVIEW_TLS='tailscale'\nHOOT_PREVIEW_HOST='hoot.tail1234.ts.net'\n"
+        ));
         assert_eq!(STANDARD.decode(new_key()).unwrap().len(), 32);
         assert_ne!(new_key(), new_key());
         assert!(env_line("X", "it's").is_err());
