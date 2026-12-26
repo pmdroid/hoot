@@ -423,6 +423,37 @@ async fn private_previews_recheck_the_route_in_chat_and_background(db: PgPool) -
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn sandbox_length_retry_keeps_tools_and_discards_incomplete_text(db: PgPool) -> Result<()> {
+    let Setup { p, vms } = setup(db).await?;
+    let mut cut = answer("PLANTED-TRUNCATED <atem:invoke name=\"send_file\">");
+    cut["finish_reason"] = json!("length");
+    p.providers.choices.lock().unwrap().extend([
+        call("open", "sandbox_start", json!({})),
+        call(
+            "build",
+            "shell",
+            json!({"command":"printf once >> result.txt"}),
+        ),
+        cut,
+        call("send", "send_file", json!({"path":"result.txt"})),
+        answer("The result is ready."),
+    ]);
+    p.ask(1, "U2", "Build and send the result").await?;
+    let prompts = p.providers.prompts.lock().unwrap();
+    let retry = &prompts[3];
+    assert!(retry["tools"] == prompts[2]["tools"]);
+    assert_ne!(retry["tool_choice"], "none");
+    assert!(retry["max_tokens"].as_u64() > prompts[2]["max_tokens"].as_u64());
+    assert!(!retry.to_string().contains("PLANTED-TRUNCATED"));
+    assert_eq!(vms.running(), 0);
+    let shared = p.slack.shared.lock().unwrap();
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0].2, b"once");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn a_selected_snapshot_survives_teardown_but_not_revocation(db: PgPool) -> Result<()> {
     let Setup { p, vms } = setup(db).await?;
     let command = draw_sample()?;
