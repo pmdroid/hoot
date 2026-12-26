@@ -71,6 +71,7 @@ impl Lifecycle for Supervisor {
             guest: Arc::new(client),
             provisioned: Default::default(),
             outbound: false,
+            downloads: std::sync::Arc::new(1.into()),
             runtimes: BTreeMap::from([
                 ("python".to_owned(), "3.13.5-1".to_owned()),
                 ("node".to_owned(), "20.19.2+dfsg-1".to_owned()),
