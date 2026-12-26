@@ -544,8 +544,18 @@ scratch contention: 4 guests, boots [1.05477301s, 1.1803818s, 1.140221386s, 1.08
 scratch qualification: boot 1.070319994s, cancel 1.709483ms, orphans 0
 ```
 
-The one-guest and Implementer runs above still used 2026.12.0; repeat them
-on 2026.12.1.
+The one-guest run (`HOOT_SANDBOX_MAX_VMS=1`, `HOOT_SANDBOX_QUALIFY_VMS=1`)
+and the background Implementer run, with the same binary, also passed on
+2026.12.1: 2 passed and 1 passed. One guest booted in 911 ms and tore down
+in 51 ms, the scratch pass booted in 837 ms and cancelled in 2.9 ms, and the
+Implementer booted in 1.10 s with Stop press to VM gone in 67 ms, all with
+orphans 0.
+
+```text
+scratch contention: 1 guests, boots [911.304982ms], teardown of all 51.104911ms, orphans 0
+scratch qualification: boot 837.464262ms, cancel 2.875129ms, orphans 0
+implementer qualification (KVM): boot 1.10369873s (runner start to VM ready) and 1.282385808s (queued to VM ready), first command 57.727813ms, stop press to VM gone 67.077862ms, teardown 74.141952ms (last model turn to VM stopped), orphans: runtime directories and cgroups 0, unstopped VM rows 0
+```
 
 The suite also runs in every `cargo test`, against the fake QEMU from the
 manager's tests. There the commands run on the test host inside the same
