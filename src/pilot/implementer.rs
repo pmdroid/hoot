@@ -395,7 +395,9 @@ async fn private_previews_recheck_the_route_in_chat_and_background(db: PgPool) -
             }),
         ]);
         p.providers.choices.lock().unwrap().extend(choices);
-        p.ask(n, "U2", "Inspect the image privately").await?;
+        let run = p.ask(n, "U2", "Inspect the image privately").await?;
+        // Pilot::ask calls process directly, outside the worker lease wrapper.
+        assert_eq!(p.app.sandboxes.finish(run).await, 0);
         if background {
             claim_and_run(&p.app).await?;
         }
