@@ -227,7 +227,21 @@ impl Ledger {
         self.reads.extend(reads);
         self.effects.extend(effects);
         *batch = fresh;
+        self.repairs = 0;
         Ok(Decision::Dispatch)
+    }
+
+    pub fn explain(&mut self, id: &str, problems: &str) {
+        let Some(answer) = self.refused.get_mut(id) else {
+            return;
+        };
+        let Ok(mut data) = serde_json::from_str::<Value>(answer) else {
+            return;
+        };
+        if data["error"] == "invalid_arguments" {
+            data["problems"] = json!(problems);
+            *answer = data.to_string();
+        }
     }
 
     /// Keep the host's answers for Rig, and strip the arguments, so neither

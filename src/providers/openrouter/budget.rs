@@ -6,6 +6,36 @@ use tokio::time::{Instant, timeout_at};
 const LONGEST_RETRY_WAIT: Duration = Duration::from_secs(60);
 const REWRITE: &str = " Your previous reply was rejected and not shown to anyone. No tool can run now. Write only the answer, in plain sentences, with no tool-call syntax.";
 
+fn argument_problems(tools: &Value, name: &str, raw: &str) -> Option<(String, String)> {
+    let tool = tools
+        .as_array()?
+        .iter()
+        .find(|tool| tool["function"]["name"] == name)?;
+    let validator = jsonschema::options()
+        .with_pattern_options(
+            jsonschema::PatternOptions::regex()
+                .size_limit(256 * 1024)
+                .dfa_size_limit(64 * 1024),
+        )
+        .build(tool["function"].get("parameters")?)
+        .ok()?;
+    let value = serde_json::from_str::<Value>(raw).ok()?;
+    let rule = validator
+        .iter_errors(&value)
+        .next()?
+        .kind()
+        .keyword()
+        .to_owned();
+    let mut problems = validator
+        .iter_errors(&value)
+        .take(3)
+        .map(|e| format!("arguments{}: {}", e.instance_path(), e.masked()))
+        .collect::<Vec<_>>()
+        .join("; ");
+    problems.truncate(problems.floor_char_boundary(300));
+    Some((problems, rule))
+}
+
 fn reported_tokens(usage: &Value) -> u64 {
     usage["prompt_tokens"]
         .as_u64()
@@ -908,7 +938,31 @@ impl Budget {
                             call["function"]["name"] = json!(alias);
                         }
                     }
+                    let sent: Vec<[String; 3]> = batch
+                        .iter()
+                        .map(|call| {
+                            [
+                                &call["id"],
+                                &call["function"]["name"],
+                                &call["function"]["arguments"],
+                            ]
+                            .map(|v| v.as_str().unwrap_or_default().to_owned())
+                        })
+                        .collect();
                     let decision = state.ledger.prepare(batch, &offered, check, self.limits)?;
+                    if let repair::Decision::Refuse(Some(_)) = &decision {
+                        for [id, name, raw] in &sent {
+                            if let Some((problems, rule)) = argument_problems(&tools, name, raw) {
+                                tracing::warn!(
+                                    event = "tool.arguments",
+                                    tool = name.as_str(),
+                                    rule,
+                                    "told the model what was wrong"
+                                );
+                                state.ledger.explain(id, &problems);
+                            }
+                        }
+                    }
                     state.batches += 1;
                     if let repair::Decision::Refuse(rejection) = &decision {
                         for call in batch.iter() {

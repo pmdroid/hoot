@@ -1734,7 +1734,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_repairs_per_run_even_across_successful_reads() {
+    async fn a_successful_read_restores_the_two_repairs() {
         let bad = |id| {
             let mut reply = tool("null");
             reply["choices"][0]["message"]["tool_calls"][0]["id"] = json!(id);
@@ -1742,16 +1742,16 @@ mod tests {
         };
         let (calls, result) = exercise(
             input(true),
-            vec![bad("a"), reads(1, 1), bad("b"), bad("c"), text()],
+            vec![bad("a"), reads(1, 1), bad("b"), bad("c"), bad("d"), text()],
             Ok(evidence()),
         )
         .await;
         assert!(result.is_ok());
         assert_eq!(*calls.reads.lock().unwrap(), [1]);
         let requests = calls.requests.lock().unwrap();
-        assert_eq!(requests.len(), 5);
-        assert!(budget::tools_off(&requests[4]));
-        assert!(requests[4].to_string().contains("repair_limit"));
+        assert_eq!(requests.len(), 6);
+        assert!(budget::tools_off(&requests[5]));
+        assert!(requests[5].to_string().contains("repair_limit"));
     }
 
     #[tokio::test]
