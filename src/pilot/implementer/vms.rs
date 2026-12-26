@@ -474,7 +474,7 @@ async fn a_thread_has_one_vm_whether_a_job_or_a_chat_turn_holds_it(db: PgPool) -
     assert_eq!(vm_states(app, after).await?, ["stopped"]);
     let posted = results(&h.p.slack);
     assert!(
-        posted.last().unwrap().contains("echo after → exit 0"),
+        posted.last().unwrap().contains("Command 1 → exit 0"),
         "{posted:?}"
     );
     // The direction reached the model before its first turn.

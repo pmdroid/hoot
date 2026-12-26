@@ -684,10 +684,11 @@ async fn a_chat_turn_queues_a_job_that_runs_commands_and_posts_their_outcomes(
     let posted = results(&p.slack);
     assert_eq!(posted.len(), 1, "{posted:?}");
     let result = &posted[0];
+    assert!(!result.contains("printf") && !result.contains("grep -c"));
     for part in [
         "Background Implementer finished.",
-        "printf 'hello' > out.txt && cat out.txt → exit 0",
-        "grep -c one notes.txt; exit 3 → exit 3",
+        "Command 1 → exit 0",
+        "Command 2 → exit 3",
         "added notes.txt",
         "Used 3 of 200 tool calls.",
         "The workspace was deleted.",
@@ -912,7 +913,22 @@ async fn stop_mid_command_cancels_it_tears_down_and_refuses_stale_or_foreign_sto
         tool_calls(&p.app, id).await == 1
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until("a live checklist during the command", async || {
+        p.slack.updates.lock().unwrap().iter().any(|body| {
+            let plan = &body["blocks"][0];
+            body["ts"] == progress
+                && plan["type"] == "plan"
+                && plan["tasks"].as_array().is_some_and(|tasks| {
+                    tasks.iter().any(|task| task["status"] == "complete")
+                        && tasks.iter().any(|task| {
+                            task["status"] == "in_progress" && task["title"] == "Running a command"
+                        })
+                })
+                && body["blocks"][1]["elements"][0]["value"] == id.to_string()
+        })
+    })
+    .await;
+    assert!(!format!("{:?}", p.slack.updates.lock().unwrap()).contains("sleep 25"));
 
     // Someone else's click, and a click on another message, change nothing.
     assert_eq!(
@@ -974,7 +990,7 @@ async fn a_tool_outside_the_list_is_refused_at_dispatch(db: PgPool) -> Result<()
     assert_eq!(state(&p.app, id).await?, State::Succeeded);
     let posted = results(&p.slack);
     assert!(posted[0].contains("Refused 2 calls"), "{posted:?}");
-    assert!(posted[0].contains("true → exit 0"), "{posted:?}");
+    assert!(posted[0].contains("Command 1 → exit 0"), "{posted:?}");
     // Refused names never count as tool calls.
     assert_eq!(jobs::stored(&p.app, id).await?.unwrap().tool_calls, 1);
     Ok(())
@@ -1028,7 +1044,7 @@ async fn the_tool_call_and_spend_limits_stop_the_job(db: PgPool) -> Result<()> {
         posted[0].contains("used all of its tool calls"),
         "{posted:?}"
     );
-    assert!(posted[0].contains("echo one → exit 0"), "{posted:?}");
+    assert!(posted[0].contains("Command 1 → exit 0"), "{posted:?}");
     assert!(!posted[0].contains("echo two"), "{posted:?}");
     assert_eq!(vms.running(), 0);
     p.providers.choices.lock().unwrap().clear();

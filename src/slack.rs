@@ -802,6 +802,9 @@ impl Client {
 fn plain_plan(body: &Value) -> Value {
     let mut fallback = body.clone();
     let plan = &body["blocks"][0];
+    if plan["type"] != "plan" {
+        return fallback;
+    }
     let mut text = plan["title"].as_str().unwrap_or("Work progress").to_owned();
     for task in plan["tasks"].as_array().into_iter().flatten() {
         let state = match task["status"].as_str() {
@@ -814,8 +817,8 @@ fn plain_plan(body: &Value) -> Value {
             text.push_str(&format!("\n{state} {title}"));
         }
     }
-    fallback["blocks"] =
-        json!([{"type":"section","text":{"type":"plain_text","text":text,"emoji":false}}]);
+    fallback["blocks"][0] =
+        json!({"type":"section","text":{"type":"plain_text","text":text,"emoji":false}});
     fallback
 }
 
@@ -1393,14 +1396,18 @@ impl Slack for Client {
         if !body["thread_ts"].as_str().is_some_and(timestamp) {
             return Delivery::Rejected;
         }
-        for plain in [self.plain_plan_blocks.load(Ordering::Relaxed), true] {
+        let plan = body["blocks"][0]["type"] == "plan";
+        for plain in [plan && self.plain_plan_blocks.load(Ordering::Relaxed), true] {
             let fallback = plain.then(|| plain_plan(body));
             let req = self
                 .api_post("chat.postMessage")
                 .json(fallback.as_ref().unwrap_or(body));
             match request(req).await {
                 Ok((_, data))
-                    if !plain && data["ok"] == false && data["error"] == "invalid_blocks" =>
+                    if plan
+                        && !plain
+                        && data["ok"] == false
+                        && data["error"] == "invalid_blocks" =>
                 {
                     self.plain_plan_blocks.store(true, Ordering::Relaxed);
                 }

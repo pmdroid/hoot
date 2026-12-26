@@ -124,8 +124,8 @@ pub(crate) fn text(
         out.push_str("\nNo command ran.");
     } else {
         out.push_str("\nCommands run:");
-        for (command, state) in ledger.commands.iter().take(COMMANDS) {
-            out.push_str(&format!("\n• {command} → {state}"));
+        for (index, state) in ledger.commands.iter().take(COMMANDS).enumerate() {
+            out.push_str(&format!("\n• Command {} → {state}", index + 1));
         }
         if ledger.commands.len() > COMMANDS {
             out.push_str(&format!(
