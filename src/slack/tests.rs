@@ -1715,15 +1715,21 @@ async fn progress_plan_falls_back_to_plain_blocks_only_after_known_rejection() -
         {"id":"start","title":"Review the request","status":"complete"},
         {"id":"read","title":"Check available sources","status":"in_progress"}
     ]}))?;
-    let body = crate::plan::body("C1", ROOT, &snapshot, "active", None);
+    let mut body = crate::plan::body("C1", ROOT, &snapshot, "active", None);
+    let actions = json!({"type":"actions","block_id":"implementer:job:actions"});
+    body["blocks"].as_array_mut().unwrap().push(actions.clone());
     assert!(matches!(client.plan_post(&body).await, Delivery::Sent(_)));
     let edit = crate::plan::body("C1", ROOT, &snapshot, "done", Some("200.000001"));
     assert!(matches!(
         client.plan_update(&edit).await,
         EditDelivery::Applied(_)
     ));
+    let result = json!({"channel":"C1","thread_ts":ROOT,"blocks":[{"type":"section","text":{"type":"plain_text","text":"Done"}}]});
+    assert!(matches!(client.plan_post(&result).await, Delivery::Sent(_)));
     let payloads = captured.lock().unwrap();
-    assert_eq!(payloads.len(), 3);
+    assert_eq!(payloads.len(), 4);
+    assert_eq!(payloads[1]["blocks"][1], actions);
+    assert_eq!(payloads[3], result);
     assert_eq!(payloads[0]["blocks"][0]["type"], "plan");
     assert_eq!(payloads[1]["thread_ts"], ROOT);
     assert_eq!(

@@ -912,7 +912,22 @@ async fn stop_mid_command_cancels_it_tears_down_and_refuses_stale_or_foreign_sto
         tool_calls(&p.app, id).await == 1
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until("a live checklist during the command", async || {
+        p.slack.updates.lock().unwrap().iter().any(|body| {
+            let plan = &body["blocks"][0];
+            body["ts"] == progress
+                && plan["type"] == "plan"
+                && plan["tasks"].as_array().is_some_and(|tasks| {
+                    tasks.iter().any(|task| task["status"] == "complete")
+                        && tasks.iter().any(|task| {
+                            task["status"] == "in_progress" && task["title"] == "Running a command"
+                        })
+                })
+                && body["blocks"][1]["elements"][0]["value"] == id.to_string()
+        })
+    })
+    .await;
+    assert!(!format!("{:?}", p.slack.updates.lock().unwrap()).contains("sleep 25"));
 
     // Someone else's click, and a click on another message, change nothing.
     assert_eq!(
