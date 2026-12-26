@@ -6,10 +6,8 @@
 //! channel's sandbox permission on), and only once this process runs
 //! Implementer jobs ([`crate::implementer::run::Host::enabled`]).
 //!
-//! - `implementation_start` takes only a task. The job works in an empty
-//!   scratch workspace: a repository, a target or a VM in the arguments is
-//!   refused with the same fixed reasons `sandbox_start` gives, because
-//!   repository mode stays denied. The model is pinned with
+//! - `implementation_start` accepts a task and the same optional repository
+//!   arguments as `sandbox_start`. The repository and model are pinned with
 //!   [`crate::implementer::model::pin`] at admission and stored with the job,
 //!   with the scope and sandbox revisions this turn was offered the tools
 //!   under. Once the job is queued the tool answers at once and the turn
@@ -69,7 +67,7 @@ pub(super) struct SteerArgs {
     pub direction: String,
 }
 
-/// `implementation_start` takes any object, so that a repository, a target
+/// `implementation_start` takes any object, so that an invalid repository, a target
 /// or a VM choice is refused with its own reason rather than lost as a
 /// schema error. The other tools take only their own fields.
 pub(super) fn valid(name: &str, raw: &str) -> bool {
@@ -86,7 +84,7 @@ pub(super) fn valid(name: &str, raw: &str) -> bool {
 
 /// The task of an `implementation_start` call, or the fixed reason it is
 /// refused. Anything besides the task is read as `sandbox_start` reads its
-/// arguments: only an empty scratch workspace is accepted.
+/// arguments. Both tools default to scratch.
 pub(super) fn parse_start(args: &Value) -> Result<String, &'static str> {
     let Value::Object(fields) = args else {
         return Err("invalid_arguments");
@@ -96,11 +94,7 @@ pub(super) fn parse_start(args: &Value) -> Result<String, &'static str> {
         Some(Value::String(task)) if !task.trim().is_empty() => task,
         _ => return Err("missing_task"),
     };
-    match crate::sandbox::tools::parse(&Value::Object(rest)) {
-        Ok(crate::sandbox::tools::Target::Scratch) => {}
-        Ok(crate::sandbox::tools::Target::Repository) => return Err("repository_unavailable"),
-        Err(reason) => return Err(reason),
-    }
+    crate::sandbox::tools::parse(&Value::Object(rest))?;
     if task.len() > jobs::MAX_TASK_BYTES {
         return Err("task_too_long");
     }
@@ -118,8 +112,11 @@ pub(super) async fn offered(app: &App, job: &Job, interactive: bool) -> Option<i
 
 fn hint(reason: &str) -> &'static str {
     match reason {
-        "repository_unavailable" | "malformed_repository" | "repository_metadata" => {
-            "Repository jobs are not available. Start one with only a task; it works in an empty scratch workspace."
+        "repository_unavailable"
+        | "malformed_repository"
+        | "repository_metadata"
+        | "invalid_revision" => {
+            "Use an authorized repository as owner/name with an optional full commit SHA."
         }
         "vm_selection" | "unknown_argument" | "invalid_arguments" => {
             "Call implementation_start with only a task."
@@ -201,10 +198,16 @@ impl Host {
         else {
             return refused("model_unavailable");
         };
-        let pin = match model::pin(app, &key, &job.model, job.model_revision).await {
+        let mut pin = match model::pin(app, &key, &job.model, job.model_revision).await {
             Ok(pin) => pin,
             Err(refusal) => return refused(refusal.reason()),
         };
+        if args.get("repository").is_some() {
+            let Ok(source) = Box::pin(crate::results::Source::pin(app, job, &args)).await else {
+                return refused("repository_unavailable");
+            };
+            pin.repository = Some(source);
+        }
         let start = Start {
             channel: &job.channel,
             root: &job.root,
@@ -225,8 +228,9 @@ impl Host {
                 app.implementer.wake();
                 json!({
                     "status": "queued",
+                    "source":pin.repository.as_ref().map(crate::results::Source::args),
                     "job": status_json(&status),
-                    "hint": "The job runs in the background in its own empty scratch workspace and posts its result in this thread. Acknowledge it in one short sentence and end your answer now; do not wait for it or describe results it has not posted.",
+                    "hint": "The job runs in the background in its own offline workspace and posts its result in this thread. Acknowledge it in one short sentence and end your answer now; do not wait for it or describe results it has not posted.",
                 })
             }
             Ok(Started::Duplicate(status)) => json!({
@@ -248,9 +252,19 @@ impl Host {
             Ok(id) => id,
             Err(refusal) => return refusal,
         };
-        let app = &self.scope.0;
+        let (app, job) = &*self.scope;
         match jobs::implementation_status(app, &self.control(id)).await {
-            Ok(status) => json!({"status": "ok", "job": status_json(&status)}),
+            Ok(status) => {
+                let mut value = json!({"status":"ok","job":status_json(&status)});
+                if status.state.as_str() == "succeeded"
+                    && let Some(result) = crate::results::latest(app, job).await
+                    && let Ok(s) = Box::pin(crate::results::load(app, job, result)).await
+                    && s.job == status.id
+                {
+                    value["verified"] = crate::results::summary(&s);
+                }
+                value
+            }
             Err(error) => failure(error),
         }
     }
@@ -293,7 +307,7 @@ impl Host {
     }
 }
 
-const START_DESCRIPTION: &str = "Start a background Implementer job for a coding task that takes longer than this answer. It works alone in an empty, offline scratch workspace (no repository, network or credentials), runs commands and edits files there, and posts a summary in this thread when done. Give only the task. Only the person asking can steer or stop it. After it is queued, acknowledge it in one sentence and end your answer.";
+const START_DESCRIPTION: &str = "Start a background Implementer job for a coding task that takes longer than this answer. It works alone in an offline scratch workspace or the specified authorized repository at a pinned commit, without network or credentials, runs commands and edits files there, and posts a summary in this thread when done. Give a task and optionally the repository as owner/name. Only the person asking can steer or stop it. After it is queued, acknowledge it in one sentence and end your answer.";
 const STATUS_DESCRIPTION: &str = "Show the state of this thread's background Implementer job: queued, working, finished or stopped, with its tool calls used and directions waiting.";
 const STEER_DESCRIPTION: &str = "Send a direction from the requester to this thread's running background Implementer job. It applies the direction before its next step. A direction is text: it cannot change the model, the workspace or permissions.";
 const STOP_DESCRIPTION: &str = "Stop this thread's background Implementer job now, at the requester's request. Its running command is cancelled and its workspace is deleted.";
@@ -333,10 +347,12 @@ impl Tool for StartTool {
         START_DESCRIPTION.to_owned()
     }
     fn parameters(&self) -> Value {
-        json!({"type":"object","properties":{"task":{"type":"string","minLength":1,"maxLength":16000,
-            "description":"What to do, in plain words."}},"required":["task"],
-            "additionalProperties":false,
-            "examples":[{"task":"Write a Python function that parses ISO dates, with tests, and run them."}]})
+        let mut schema = super::sandbox::start_parameters();
+        schema["properties"]["task"] =
+            json!({"type":"string","minLength":1,"maxLength":jobs::MAX_TASK_BYTES});
+        schema["required"] = json!(["task"]);
+        schema["examples"] = json!([{"task":"Write and test a parser."}]);
+        schema
     }
     async fn call(&self, _: &mut ToolContext, args: Value) -> Result<ToolOutput, Failure> {
         Ok(ToolOutput::text(self.0.start(args).await.to_string()))

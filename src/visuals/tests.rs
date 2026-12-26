@@ -34,6 +34,7 @@ pub(crate) fn job(text: &str, mention: bool, ts: &str) -> Job {
         paused: Default::default(),
         engaged: Default::default(),
         acted: Default::default(),
+        repository_job: None,
         claim_ms: 0,
         delay_ms: 0,
         claimed: None,

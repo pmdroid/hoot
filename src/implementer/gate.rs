@@ -10,8 +10,7 @@
 //! turned off (or off and on again) refuses the next operation. Every
 //! decision is audited like a chat run's sandbox decision, with the job's id.
 //!
-//! A repository is always denied: [`policy::decide`] denies it before
-//! anything else is read.
+//! Only a live, broker-authorized seed can bind a repository to the job.
 //!
 //! [`deliverable`] runs after the VM is gone and the job is closed. A closed
 //! job holds no lease, so only a job its worker closed (succeeded, failed or
@@ -65,6 +64,7 @@ impl Holder {
         mode: Mode,
     ) -> Request<'a> {
         Request {
+            repository: None,
             team_id: team,
             generation,
             channel: &self.channel,

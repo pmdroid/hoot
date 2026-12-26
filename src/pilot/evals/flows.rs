@@ -897,6 +897,7 @@ const TOOL_COVERAGE: &[(&str, &str)] = &[
     ("ask_council", "work"),
     ("list_repositories", "repository"),
     ("clone_repo", "repository"),
+    ("sandbox_propose_pr", "repository"),
     ("grep", "repository"),
     ("list_dir", "repository"),
     ("read_file", "repository"),

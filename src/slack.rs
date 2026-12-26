@@ -340,6 +340,17 @@ fn reply(
     }))
 }
 
+/// A verified publication receipt may link only to a canonical GitHub PR.
+fn pull_request_link(link: &str) -> Option<String> {
+    let (repository, number) = link
+        .strip_prefix("https://github.com/")?
+        .split_once("/pull/")?;
+    (crate::repositories::valid_repository(repository)
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && number.parse::<u64>().is_ok_and(|n| n > 0))
+    .then(|| format!("<{link}|PR #{number}>"))
+}
+
 pub(crate) fn proposal_update(
     job: &Job,
     ts: &str,
@@ -390,7 +401,11 @@ pub(crate) fn proposal_update(
             title = approved.as_deref();
             let mut result = format!("✅ {label}");
             if let Some(url) = link
-                && let Some(citation) = citation(url, job.pinned_grants())
+                && let Some(citation) = if label == "Pull request opened" {
+                    pull_request_link(url)
+                } else {
+                    citation(url, job.pinned_grants())
+                }
             {
                 result.push(' ');
                 if let Some(id) = identifier
@@ -438,6 +453,7 @@ pub(crate) fn append_result(body: &mut Value, text: &str, job: &Job) {
 
 fn add_controls(body: &mut Value, id: Uuid, proposal: &Value) {
     let label = match &proposal["action"] {
+        a if a.get("ProposePr").is_some() => "Open pull request",
         a if a.get("Create").is_some() => "Create issue",
         a if a.get("Comment").is_some() => "Post comment",
         a if a.get("Status").is_some() => "Update status",
@@ -1566,7 +1582,15 @@ impl Slack for Client {
                 let truncated = data["response_metadata"]["warnings"]
                     .as_array()
                     .is_some_and(|warnings| warnings.iter().any(|w| w == "message_truncated"));
-                let delivery = if ephemeral {
+                let delivery = if truncated
+                    && job
+                        .proposal
+                        .as_ref()
+                        .is_some_and(|p| p["action"].get("ProposePr").is_some())
+                {
+                    // A partial review must never become an approvable receipt.
+                    Delivery::Rejected
+                } else if ephemeral {
                     private_delivery(status, &data, &job.channel)
                 } else {
                     delivery(status, &data, &job.channel)

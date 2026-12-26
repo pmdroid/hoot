@@ -58,6 +58,9 @@ pub(crate) struct Pinned {
     pub(crate) price_nanos: Option<[u64; 2]>,
     #[serde(default)]
     pub(crate) vision: bool,
+    /// Admission fixes the source alongside the model. Steering changes neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) repository: Option<crate::results::Source>,
 }
 
 /// The workspace's choice. `None` inherits the chat model.
@@ -113,6 +116,7 @@ pub(crate) fn decide(
         context: budget.context,
         output: budget.output,
         price_nanos: budget.price_nanos,
+        repository: None,
         vision: budget.vision && budget.price_nanos.is_some(),
     })
 }

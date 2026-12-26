@@ -14,7 +14,7 @@
 //!
 //! Scratch authorization needs no repository provider, token exchange or
 //! repository content: it reads PostgreSQL and nothing else. A request for a
-//! repository is denied until that path ships, and never falls back to scratch.
+//! repository also needs an independent authorization from the guarded broker.
 //!
 //! Opening a sandbox records the scope and sandbox revisions in
 //! `sandbox_runs`. Later actions and delivery compare that record, not the
@@ -36,7 +36,7 @@ use uuid::Uuid;
 pub enum Mode {
     /// An empty workspace with no repository.
     Scratch,
-    /// A named repository. Always denied for now.
+    /// A named repository. Requires a separate host-authorized target.
     Repository,
 }
 
@@ -141,6 +141,8 @@ pub struct Request<'a> {
     pub scope_revision: i64,
     pub action: Action,
     pub mode: Mode,
+    /// Present only after a successful broker check. Never supplied by a tool.
+    pub(crate) repository: Option<&'a super::seed::Target>,
     /// For [`Action::Open`], the sandbox revision the run was offered the
     /// sandbox under. Later actions use the revision recorded at open.
     pub offered: i64,
@@ -160,6 +162,7 @@ impl<'a> Request<'a> {
             scope_revision: job.scope_revision,
             action,
             mode,
+            repository: None,
             offered,
         }
     }
@@ -217,7 +220,7 @@ pub fn decide(team: &str, generation: i64, live: &Live, r: &Request<'_>) -> Deci
     {
         return Decision::deny("audience");
     }
-    if r.mode == Mode::Repository {
+    if (r.mode == Mode::Repository) != r.repository.is_some() {
         return Decision::deny("repository_unavailable");
     }
     if live.sandbox != Some(true) {
@@ -239,7 +242,7 @@ pub fn decide(team: &str, generation: i64, live: &Live, r: &Request<'_>) -> Deci
     }
     Decision {
         allowed: true,
-        reason: "scratch",
+        reason: r.mode.as_str(),
     }
 }
 
@@ -507,12 +510,13 @@ async fn decide_and_record(
         // what was recorded, so it can never move a run to a newer policy.
         let recorded = sqlx::query(
             "INSERT INTO sandbox_runs(run_id,team_id,generation,channel,root,actor,mode,
-                scope_revision,sandbox_revision)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                scope_revision,sandbox_revision,repository_target)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
              ON CONFLICT (run_id) DO UPDATE SET run_id=excluded.run_id
              WHERE sandbox_runs.scope_revision=excluded.scope_revision
                AND sandbox_runs.sandbox_revision=excluded.sandbox_revision
-               AND sandbox_runs.mode=excluded.mode",
+               AND sandbox_runs.mode=excluded.mode
+               AND sandbox_runs.repository_target IS NOT DISTINCT FROM excluded.repository_target",
         )
         .bind(request.run_id)
         .bind(request.team_id)
@@ -523,6 +527,7 @@ async fn decide_and_record(
         .bind(request.mode.as_str())
         .bind(request.scope_revision)
         .bind(request.offered)
+        .bind(request.repository.map(sqlx::types::Json))
         .execute(&mut *tx)
         .await?;
         if recorded.rows_affected() == 0 {
@@ -595,11 +600,63 @@ pub async fn open(app: &App, job: &Job, mode: Mode, offered: i64) -> Decision {
     check(app, &Request::job(job, Action::Open, mode, offered)).await
 }
 
+/// A broker refusal cannot create a sandbox_runs row, even if the
+/// channel's sandbox permission is enabled.
+pub(super) async fn deny_repository(
+    app: &App,
+    request: &Request<'_>,
+    reason: &'static str,
+) -> Decision {
+    let denial = Decision::deny(reason);
+    if let Ok(mut db) = app.db.acquire().await {
+        let _ = audit(
+            &mut db,
+            &app.config.team_id,
+            request,
+            denial,
+            Some(request.offered),
+        )
+        .await;
+    }
+    denial
+}
+
+/// The authorized repository survives teardown. Scratch has no target.
+pub async fn repository_target(
+    db: &sqlx::PgPool,
+    run: Uuid,
+) -> sqlx::Result<Option<super::seed::Target>> {
+    let target: Option<sqlx::types::Json<super::seed::Target>> = sqlx::query_scalar(
+        "SELECT repository_target FROM sandbox_runs WHERE run_id=$1 AND mode='repository'",
+    )
+    .bind(run)
+    .fetch_optional(db)
+    .await?;
+    Ok(target.map(|json| json.0))
+}
+
 /// Check a later action or a delivery for a claimed run against the
 /// revisions recorded when its sandbox opened.
 pub async fn recheck(app: &App, job: &Job, action: Action) -> Decision {
     debug_assert!(action != Action::Open, "use open");
-    check(app, &Request::job(job, action, Mode::Scratch, 0)).await
+    use super::seed::Provider;
+    let Ok(target) = repository_target(&app.db, job.id).await else {
+        return Decision::deny("unavailable");
+    };
+    let mut request = Request::job(job, action, Mode::Scratch, 0);
+    if let Some(target) = &target {
+        request.mode = Mode::Repository;
+        request.repository = Some(target);
+        if action == Action::Deliver {
+            let Some(provider) = crate::repositories::SeedProvider::new(app, job).await else {
+                return deny_repository(app, &request, "repository_access_changed").await;
+            };
+            if provider.check(target).await.is_err() {
+                return deny_repository(app, &request, "repository_access_changed").await;
+            }
+        }
+    }
+    check(app, &request).await
 }
 
 #[cfg(test)]

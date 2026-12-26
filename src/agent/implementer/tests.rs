@@ -2,16 +2,16 @@
 use super::*;
 
 #[test]
-fn start_takes_a_task_and_refuses_any_target() {
+fn start_takes_a_task_and_only_supported_repository_arguments() {
     assert_eq!(
         parse_start(&json!({"task":"Write a parser"})).unwrap(),
         "Write a parser"
     );
+    assert_eq!(
+        parse_start(&json!({"task":"x","repository":"acme/api"})).unwrap(),
+        "x"
+    );
     for (args, reason) in [
-        (
-            json!({"task":"x","repository":"acme/api"}),
-            "repository_unavailable",
-        ),
         (
             json!({"task":"x","repository":"not a repo"}),
             "malformed_repository",

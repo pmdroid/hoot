@@ -605,7 +605,7 @@ pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
     let mut w = sqlx::query_as::<_, Workspace>(
         "SELECT w.* FROM channel_workspace w
          JOIN queue_runs r USING (team_id, generation, channel, scope_revision)
-         WHERE w.active AND w.team_id=$1 AND w.generation=$2 AND r.id=$3 AND r.token=$4
+         WHERE w.active AND w.team_id=$1 AND w.generation=$2 AND r.id=$3
             AND (NOT r.scheduled OR EXISTS (SELECT FROM queue_threads t
                 WHERE (t.team_id,t.generation,t.channel,t.root,t.scope_revision)=(r.team_id,r.generation,r.channel,r.root,r.scope_revision)
                 AND NOT t.muted AND r.cutoff>t.forgotten_through))
@@ -614,10 +614,22 @@ pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
                  SELECT FROM queue_threads t WHERE t.evidence_epoch=r.evidence_epoch
                  AND (t.team_id,t.generation,t.channel,t.root,t.scope_revision)=
                      (r.team_id,r.generation,r.channel,r.root,r.scope_revision))))
-            AND r.stage=$5 AND r.channel=$6 AND r.scope_revision=$7
+            AND r.channel=$6 AND r.scope_revision=$7
             AND r.actor=$8 AND r.root=$9 AND r.grants=$10
             AND (r.org,r.project,r.project_id,r.environment)=($11,$12,$13,$14)
-            AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()",
+            AND r.expires_at > clock_timestamp()
+            AND (($15::uuid IS NULL AND r.token=$4 AND r.stage=$5 AND r.lease_until>clock_timestamp())
+              OR ($15 IS NOT NULL AND $5='sent' AND NOT r.scheduled AND r.watch_parent IS NULL
+                AND r.stage IN ('read','send','reconcile','sent') AND EXISTS (
+                  SELECT FROM implementer_jobs j
+                  JOIN channel_settings c USING (team_id,generation,channel)
+                  WHERE j.id=$15 AND j.origin=r.ts AND j.model_pin->'repository'->>'parent'=r.id::text
+                    AND (j.team_id,j.generation,j.channel,j.root,j.actor,j.scope_revision)=
+                        (r.team_id,r.generation,r.channel,r.root,r.actor,r.scope_revision)
+                    AND c.sandbox AND c.sandbox_revision=j.sandbox_revision
+                    AND ((j.state IN ('working','blocked') AND j.token=$4
+                          AND j.lease_until>clock_timestamp() AND j.deadline>clock_timestamp())
+                      OR (j.state='succeeded' AND j.finished_at>clock_timestamp()-interval '1 minute')))))",
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
@@ -635,6 +647,7 @@ pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
     .bind(&job.project)
     .bind(&job.project_id)
     .bind(&job.environment)
+    .bind(job.repository_job)
     .fetch_one(&app.db)
     .await?;
     let active: Vec<String> = sqlx::query_scalar(
@@ -831,10 +844,20 @@ pub(crate) async fn dispatch(
 
 /// Post the answer. A proposal goes to the requester alone, in the thread.
 pub(crate) async fn dispatch_reply(app: &App, job: &Job, text: &str) -> Result<crate::Delivery> {
+    let Ok(card) = crate::proposals::preview(app, job).await else {
+        // A revoked or superseded result must never fall back to a card
+        // with working controls but no diff.
+        return Ok(crate::Delivery::Rejected);
+    };
     if job.proposal.is_some() {
         crate::waiting::announce(app, job).await?;
     }
-    dispatch(app, job, app.slack.post(job, text)).await
+    dispatch(
+        app,
+        job,
+        app.slack.post(job, card.as_deref().unwrap_or(text)),
+    )
+    .await
 }
 
 pub async fn confirm(app: &App, job: &Job, reply_ts: &str) -> Result<()> {
@@ -1032,6 +1055,13 @@ pub(crate) async fn audience_limited(app: &App, job: &Job) -> Result<()> {
 
 pub async fn cancel(app: &App, job: &Job) -> Result<()> {
     release(app, job, "cancelled").await?;
+    if job
+        .proposal
+        .as_ref()
+        .is_some_and(|p| p["action"].get("ProposePr").is_some())
+    {
+        crate::proposals::discard(app, job.id).await?;
+    }
     if job.edit_of.is_none()
         && !job.scheduled
         && job.watch_parent.is_none()
@@ -1161,6 +1191,11 @@ pub(crate) async fn claim_exhausted(app: &App) -> Result<Option<Job>> {
 
 /// Conversation content has a shorter lifetime than delivery deduplication.
 pub async fn cleanup(app: &App) -> Result<()> {
+    crate::proposals::cleanup(app).await?;
+    sqlx::query("DELETE FROM sandbox_results WHERE team_id=$1 AND expires_at<=clock_timestamp()")
+        .bind(&app.config.team_id)
+        .execute(&app.db)
+        .await?;
     sqlx::query("UPDATE queue_runs SET mcp_sealed=NULL WHERE team_id=$1 AND generation=$2 AND mcp_until<=now() AND mcp_sealed IS NOT NULL")
         .bind(&app.config.team_id).bind(app.config.generation).execute(&app.db).await?;
     // Enqueue each due watch under a row lock, without holding it while polling the provider.

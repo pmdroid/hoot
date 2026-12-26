@@ -14,8 +14,7 @@
 //! guest's baseline commit is reported for the workspace's own Git, but
 //! verification always compares against the host's manifest.
 //!
-//! The sandbox policy is the caller's to check before it calls [`send`]; it
-//! still refuses repository sandboxes.
+//! The caller checks sandbox and repository access before each guest step.
 use super::{Refusal, Seeded, tree::Node};
 use crate::sandbox::ops::{EDIT_HELPER, GUEST_WORKSPACE, Guest};
 use base64::Engine as _;

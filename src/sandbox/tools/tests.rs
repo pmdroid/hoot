@@ -66,6 +66,7 @@ impl Lifecycle for Supervisor {
         let vm = format!("vm-{}", start.disk);
         self.running.lock().unwrap().insert(vm.clone(), workspace);
         Ok(Started {
+            repository: None,
             vm,
             guest: Arc::new(client),
             runtimes: BTreeMap::from([
@@ -281,7 +282,7 @@ async fn a_repository_is_refused_and_audited_as_a_repository_request() {
         (json!({"repository": "acme/api"}), "repository_unavailable"),
         (
             json!({"repository": "acme/api", "revision": "4f2a9c1"}),
-            "repository_unavailable",
+            "invalid_revision",
         ),
         (json!({"repository": "../../etc"}), "malformed_repository"),
         (json!({"repository": 7}), "malformed_repository"),
@@ -1049,4 +1050,20 @@ async fn scratch_checks_report_bad_input_timeouts_large_output_and_cancellation(
     // The sandbox keeps serving after all of that.
     assert_eq!(stdout(&check(&open, &policy, "echo ok", 10).await), "ok");
     sandboxes.stop(key).await;
+}
+
+#[test]
+fn repository_start_accepts_only_an_explicit_approved_target_shape() {
+    let args =
+        json!({"repository":"owner/project", "provider":"github", "revision":"a".repeat(40)});
+    assert_eq!(parse(&args), Ok(Target::Repository));
+    for args in [
+        json!({"repository":"owner/project", "branch":"main"}),
+        json!({"repository":"owner/project", "revision":"main"}),
+        json!({"repository":"owner/project", "provider":"https://example.test"}),
+        json!({"repository":"owner/project", "token":"token"}),
+        json!({"revision":"a".repeat(40)}),
+    ] {
+        assert!(parse(&args).is_err());
+    }
 }

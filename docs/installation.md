@@ -96,11 +96,14 @@ GRANT SELECT, INSERT ON plugin_provenance, plugin_notices, plugin_versions,
 GRANT SELECT, INSERT, UPDATE ON plugin_checks, plugin_installations TO hoot_app;
 -- The policy a run opened its sandbox under. Deleted with its queue run.
 GRANT SELECT, INSERT, UPDATE ON sandbox_runs TO hoot_app;
+GRANT SELECT, INSERT, DELETE ON sandbox_results TO hoot_app;
 -- Which VM owns a thread, and the operations dispatched to it. Stopped VMs
 -- are pruned after a week by the host that ran them.
+GRANT SELECT, INSERT, DELETE ON pr_reviews TO hoot_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON sandbox_vms, sandbox_volumes TO hoot_app;
 GRANT SELECT ON sandbox_current_volumes TO hoot_app;
 GRANT SELECT, INSERT, UPDATE ON sandbox_operations TO hoot_app;
+GRANT SELECT, INSERT, UPDATE (commit_sha, pr_number) ON sandbox_publications TO hoot_app;
 -- Background Implementer jobs and the directions sent to them.
 GRANT SELECT, INSERT, UPDATE ON implementer_jobs, implementer_directions TO hoot_app;
 GRANT SELECT, INSERT, DELETE ON plugin_reviews TO hoot_app;
@@ -940,6 +943,19 @@ Open **Connections → GitHub Code** and choose a **Connection method**. GitHub 
 On the **GitHub Code** page, choose a Slack channel under **Repositories**. Select **Only selected repositories**, choose the repositories to share, and save. Admins can also edit the policy under **Channels → Tools & access → Repository cache**. **Any accessible repository** is the default, so share only repositories you intend unrestricted channels to access. If a channel restricts outbound traffic, allow `https://api.github.com` and `https://codeload.github.com`. Admin OAuth also uses `https://github.com` to refresh its token.
 
 Hoot offers `clone_repo`, `grep`, `list_dir`, and `read_file` when a repository provider is configured. With GitHub Code, `list_repositories` lists repository names allowed by the channel and returns the next page when available. Installed repository plugins use their channel read grant and connection. Workers share in-memory snapshots within a process and verify access before serving each read. Results identify the provider, repository and commit.
+
+## Optional GitHub pull requests from sandboxes
+
+Publishing is off by default. Keep the GitHub Code connection read-only. To enable publication, apply the migrations and runtime grants above, then set both variables on every Hoot worker and restart the service.
+
+- Store a **separate** fine-grained GitHub token in `HOOT_GITHUB_WRITE_TOKEN` through your service's secret manager. Limit it to the selected repositories with **Contents** and **Pull requests** read and write permissions. Leave **Workflows** disabled.
+- Set `HOOT_GITHUB_WRITE_GRANTS` to a JSON object such as `{"C012345":["owner/project"]}`. Each key is an exact Slack channel ID. Every authorized requester in that channel can approve their own verified changes to the listed repositories. Wildcards are refused. Channel sandbox access, repository read access and outbound network policy still apply.
+
+**To disable writes**, remove both variables and restart every worker. Revoke the token in GitHub for an immediate stop. Existing sandbox and repository read settings are independent. Changing the token or grants invalidates outstanding approvals.
+
+Only a reviewed text patch against the current default branch can publish. The host checks the GitHub repository ID and head commit and creates a fresh `hoot/<proposal UUID without hyphens>` branch. It never force-pushes, updates a branch, merges a PR or deletes a ref. The review excludes binary files, symlinks, `.github`, CI definitions, Git hooks and other protected paths. **Branch creation alone can trigger CI.** Restrict access to the channel and review your repository's workflows, secret exposure and branch rules before enabling writes. Changes to ordinary code or build scripts can affect CI too.
+
+If a response is lost, Hoot checks the exact commit, branch and PR before retrying a missing operation during the same approval. A differing head, closed PR or changed target stops publication. If the worker exits or publication remains uncertain, inspect `sandbox_publications` by proposal ID. It records only identifiers, digests, timestamps and the verified PR number when available. Compare `repository_id`, `base_sha` and `commit_sha` with GitHub and look for the proposal ID in the commit message and PR body. A missing PR number alone does not prove the PR was never created. Resolve partial results in GitHub before requesting a fresh review. A consumed approval cannot be replayed.
 
 ## Paws notifications
 

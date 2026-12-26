@@ -10,9 +10,9 @@
 //! - `sandbox_start` with no arguments starts a scratch workspace with
 //!   no repository, network or credential. A repeated start in the same
 //!   attempt returns the same workspace. A start that asks for another target
-//!   is refused, and a repository, pinned or not, is refused until it has its
-//!   own grant. Arguments that pick a VM, a disk or a host are refused.
-//! - Each start asks [`Policy::open`], and every later operation asks the
+//!   is refused. A repository needs its own grant and is pinned before boot.
+//!   Arguments that pick a VM, a disk or a host are refused.
+//! - Each start checks the sandbox policy, and every later operation asks the
 //!   [`Gate`] again through [`super::ops::Session`], so a lost lease, a paused
 //!   channel or a sandbox turned off stops the next call.
 //! - `sandbox_stop` stops the VM and discards its runtime. It is idempotent.
@@ -36,6 +36,7 @@ use uuid::Uuid;
 use super::ops::{GUEST_WORKSPACE, Gate, Guest, GuestRun, Session};
 use super::policy::{self, Action, Decision, Mode};
 use super::shell::Processes;
+use super::{repository::Repository, seed, verify};
 use crate::{App, Job};
 
 /// The tool that starts the workspace.
@@ -70,12 +71,12 @@ impl Key {
     }
 }
 
-/// What a sandbox works on. Only scratch can be started for now.
+/// What a sandbox works on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Target {
     /// A writable workspace without a repository.
     Scratch,
-    /// A repository. Refused until repository sandboxes have their own grant.
+    /// A repository authorized by the broker.
     Repository,
 }
 
@@ -88,6 +89,14 @@ impl Target {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryArgs {
+    pub repository: String,
+    pub revision: Option<String>,
+    pub provider: Option<String>,
+}
+
 /// What the supervisor is asked to start.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Start {
@@ -96,12 +105,14 @@ pub struct Start {
     pub channel: String,
     pub thread: String,
     pub target: Target,
+    pub repository: Option<RepositoryArgs>,
     /// Attempt-local disk handle. The supervisor resolves saved storage from the lease.
     pub disk: Uuid,
 }
 
 /// A started VM.
 pub struct Started {
+    pub repository: Option<Arc<Repository>>,
     /// The supervisor's ID for the VM. Never shown to the model.
     pub vm: String,
     /// The guest daemon, connected.
@@ -115,7 +126,12 @@ pub struct Started {
 /// meant to implement this.
 #[async_trait]
 pub trait Lifecycle: Send + Sync {
-    /// Boot a VM for `start` with no repository, host
+    /// A capable supervisor checks the lease and broker before it seeds.
+    fn repositories(&self) -> bool {
+        false
+    }
+
+    /// Boot a VM for `start` with no host
     /// share, credential or network card, and connect to its daemon. `owner`
     /// is the claimed job the start is for, when the policy has one.
     async fn start(&self, start: &Start, owner: Option<Owner<'_>>) -> anyhow::Result<Started>;
@@ -253,6 +269,8 @@ impl Guest for Shared {
 /// [`Sandboxes::finish`] close before the VM stops.
 pub struct Open {
     pub target: Target,
+    pub binding: Option<Arc<seed::Binding>>,
+    repository: Option<Arc<Repository>>,
     /// Operations in the guest, one at a time, each checked by the gate.
     pub session: Session<Shared>,
     /// Commands `shell` started, with their process IDs.
@@ -313,10 +331,11 @@ impl StartOutcome {
             Self::Started { open, already } => json!({
                 "status": "started",
                 "already_started": already,
-                "workspace": {"mode": match open.target {
-                    Target::Scratch => "scratch",
-                    Target::Repository => "repository",
-                }},
+                "workspace": match &open.binding {
+                    Some(binding) => json!({"mode": "repository", "repository": binding.target.repository,
+                        "provider": binding.target.provider, "revision": binding.commit}),
+                    None => json!({"mode": "scratch"}),
+                },
                 "cwd": GUEST_WORKSPACE,
                 "shell": SHELL,
                 "utilities": open.runtimes,
@@ -359,16 +378,17 @@ impl StopOutcome {
 /// A short instruction for each fixed reason.
 fn hint(reason: &str) -> &'static str {
     match reason {
-        "repository_unavailable" | "malformed_repository" | "repository_metadata" => {
-            "Repository sandboxes are not available. Call sandbox_start with no arguments for an empty scratch workspace."
+        "repository_unavailable"
+        | "malformed_repository"
+        | "repository_metadata"
+        | "invalid_revision" => {
+            "Name an approved repository as owner/name. Optional revision must be a full commit SHA."
         }
         "vm_selection" => {
             "The host picks the sandbox for this request. Call sandbox_start with no arguments."
         }
         "unknown_argument" | "invalid_arguments" => "Call sandbox_start with no arguments.",
-        "target_change" => {
-            "This request already has a scratch workspace. Keep using it; a request has one workspace."
-        }
+        "target_change" => "Keep using the current workspace. This request cannot switch targets.",
         "not_started" => "Call sandbox_start first.",
         "stopped" => {
             "The workspace for this request was stopped and its files were deleted. It cannot be started again in this request."
@@ -432,19 +452,32 @@ const REPOSITORY_FIELDS: &[&str] = &[
 
 /// Reads `sandbox_start` arguments. No arguments, or `{}`, is scratch.
 pub fn parse(args: &Value) -> Result<Target, &'static str> {
+    arguments(args).map(|(target, _)| target)
+}
+
+fn arguments(args: &Value) -> Result<(Target, Option<RepositoryArgs>), &'static str> {
     let fields = match args {
-        Value::Null => return Ok(Target::Scratch),
+        Value::Null => return Ok((Target::Scratch, None)),
         Value::Object(fields) => fields,
         _ => return Err("invalid_arguments"),
     };
     if fields.keys().any(|key| VM_FIELDS.contains(&key.as_str())) {
         return Err("vm_selection");
     }
-    if let Some(repository) = fields.get("repository") {
-        return match repository.as_str() {
-            Some(name) if well_formed(name) => Ok(Target::Repository),
-            _ => Err("malformed_repository"),
-        };
+    if fields.contains_key("repository") {
+        let repo: RepositoryArgs =
+            serde_json::from_value(args.clone()).map_err(|_| "malformed_repository")?;
+        if !crate::repositories::valid_target(&repo.repository, repo.provider.as_deref()) {
+            return Err("malformed_repository");
+        }
+        if repo
+            .revision
+            .as_deref()
+            .is_some_and(|sha| !seed::valid_revision(sha))
+        {
+            return Err("invalid_revision");
+        }
+        return Ok((Target::Repository, Some(repo)));
     }
     if fields
         .keys()
@@ -455,24 +488,7 @@ pub fn parse(args: &Value) -> Result<Target, &'static str> {
     if !fields.is_empty() {
         return Err("unknown_argument");
     }
-    Ok(Target::Scratch)
-}
-
-/// `owner/name`, each part 1 to 100 of `A-Z a-z 0-9 - _ .`, and neither `.`
-/// nor `..`.
-fn well_formed(name: &str) -> bool {
-    let mut parts = name.split('/');
-    let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    [owner, repo].iter().all(|part| {
-        (1..=100).contains(&part.len())
-            && *part != "."
-            && *part != ".."
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    })
+    Ok((Target::Scratch, None))
 }
 
 #[derive(Default)]
@@ -546,9 +562,9 @@ impl Sandboxes {
         thread: Thread<'_>,
         args: &Value,
     ) -> StartOutcome {
-        let requested = match parse(args) {
+        let (requested, repository) = match arguments(args) {
             Ok(target) => target,
-            Err(reason @ ("malformed_repository" | "repository_metadata")) => {
+            Err(reason @ ("malformed_repository" | "repository_metadata" | "invalid_revision")) => {
                 // Audited as a repository request. A denial for the lease,
                 // a pause or the audience says so; otherwise the argument's
                 // own reason does.
@@ -569,19 +585,41 @@ impl Sandboxes {
             }
             State::Open(_) | State::Empty => {}
         }
-        let decision = policy.open(requested.mode()).await;
-        if !decision.allowed {
-            return StartOutcome::Refused(decision.reason);
+        // A name alone cannot authorize a repository. Live checks the sandbox
+        // permission and binds the broker's target before it opens the VM.
+        if requested == Target::Scratch || !self.backend.get().is_some_and(|b| b.repositories()) {
+            let decision = policy.open(requested.mode()).await;
+            if !decision.allowed {
+                return StartOutcome::Refused(decision.reason);
+            }
+            if requested == Target::Repository {
+                return StartOutcome::Refused("repository_unavailable");
+            }
         }
         if let State::Open(open) = &*state {
+            if let Some(repo) = &repository {
+                let Some(bound) = &open.repository else {
+                    return StartOutcome::Refused("repository_unavailable");
+                };
+                if bound
+                    .binding
+                    .follow_up(
+                        Some(&repo.repository),
+                        repo.provider.as_deref(),
+                        repo.revision.as_deref(),
+                    )
+                    .is_err()
+                {
+                    return StartOutcome::Refused("target_change");
+                }
+                if !policy.allow(Action::Read).await.allowed || bound.check().await.is_err() {
+                    return StartOutcome::Refused("repository_access_changed");
+                }
+            }
             return StartOutcome::Started {
                 open: open.clone(),
                 already: true,
             };
-        }
-        // Policy denies a repository today. Never start one regardless.
-        if requested != Target::Scratch {
-            return StartOutcome::Refused("repository_unavailable");
         }
         let Some(backend) = self.backend.get() else {
             return StartOutcome::Refused("unavailable");
@@ -592,12 +630,15 @@ impl Sandboxes {
             channel: thread.channel.to_owned(),
             thread: thread.root.to_owned(),
             target: requested,
+            repository,
             disk: Uuid::new_v4(),
         };
         match backend.start(&start, policy.owner()).await {
             Ok(started) => {
                 let open = Arc::new(Open {
                     target: requested,
+                    binding: started.repository.as_ref().map(|r| r.binding.clone()),
+                    repository: started.repository,
                     session: Session::new(Shared(started.guest)),
                     processes: Processes::new(),
                     runtimes: started.runtimes,
@@ -618,6 +659,17 @@ impl Sandboxes {
                 }
             },
         }
+    }
+
+    /// Verify while the lease is live. A preview or late instruction may
+    /// continue using the shell, so only stop and finish close its processes.
+    pub async fn seal(&self, key: Key) -> Result<verify::Sealed, &'static str> {
+        let open = self.sandbox(key).await.map_err(Unavailable::reason)?;
+        let repo = open
+            .repository
+            .as_ref()
+            .ok_or(verify::Refusal::Scratch.reason())?;
+        repo.seal(&open.session).await
     }
 
     /// The attempt's open sandbox, for the tools that work in it. The tools

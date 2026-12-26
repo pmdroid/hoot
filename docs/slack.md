@@ -270,6 +270,14 @@ Both channels must be active public channels in this workspace. The requester an
 
 Hoot posts once under the destination root and sends the requester a private receipt in the original thread. Continuing makes the approved summary available to subsequent questions there under that channel’s permissions. Mention Hoot in the destination to follow up. Neither mode subscribes the threads to each other or transfers private notes, proposals or approvals.
 
+## Reviewing a sandbox pull request
+
+When an operator enables GitHub writes for the channel and repository, ask Hoot to propose a pull request for a completed repository sandbox or background Implementer job. Scratch workspaces cannot publish changes. The Implementer can prepare a result but cannot approve it.
+
+Hoot shows the requester a private card in the original thread. Check the source commit, target and proposed branches, title, file list, line counts and complete diff. The card includes the patch digest. Hoot refuses changes that cannot fit the full review into one card, binary files, symbolic links and protected automation paths. Opening a pull request or pushing its branch may trigger CI.
+
+Only the requester can use **Open pull request** or **Cancel**. Approval expires after ten minutes or when the result expires, whichever comes first. Changes to the base, result or permissions require a fresh review. Hoot deletes the encrypted review and patch after cancellation or expiry.
+
 ## Channel write approvals
 
 Each channel has one **Writes** setting in its access settings. It covers installed plugins and hosted MCP servers:

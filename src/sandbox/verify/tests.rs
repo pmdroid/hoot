@@ -1115,3 +1115,81 @@ fn generated_paths_follow_the_fixed_rule() {
         assert!(!generated(path), "{path}");
     }
 }
+
+/// The production collector, using a real daemon connected over a duplex
+/// stream. The guest's Git directory and ignore rules are never consulted.
+#[tokio::test]
+async fn repository_collection_verifies_guest_edits_and_refuses_links_outside() {
+    use crate::sandbox::{
+        ops::{Gate, Session},
+        policy::{Action, Decision},
+        repository::collect,
+        testing::Dir,
+    };
+    use hoot_guestd::{Daemon, DaemonConfig};
+    use hoot_sandbox_protocol::{
+        JobId,
+        client::{ClientConfig, GuestClient},
+    };
+    use std::fs;
+
+    struct Allow;
+    #[async_trait::async_trait]
+    impl Gate for Allow {
+        async fn allow(&self, action: Action) -> Decision {
+            assert_eq!(action, Action::Read);
+            Decision {
+                allowed: true,
+                reason: "repository",
+            }
+        }
+    }
+
+    let (binding, tree) = seeded().await;
+    let independent = baseline(Mode::Repository, Some(&binding), &Fake::of(&tree))
+        .await
+        .unwrap();
+    let tmp = Dir::new("collect");
+    let dir = tmp.0.join("workspace");
+    tree.extract_into(&dir).unwrap();
+    let daemon = Daemon::new(DaemonConfig {
+        workspace: dir.clone(),
+        ..Default::default()
+    });
+    let (host, end) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move { daemon.serve(end).await });
+    let client = GuestClient::connect(host, JobId::new("repo").unwrap(), ClientConfig::default())
+        .await
+        .unwrap();
+    let session = Session::new(client);
+
+    fs::create_dir(dir.join(".git")).unwrap();
+    fs::write(dir.join(".git/index"), "ignore this fake baseline").unwrap();
+    fs::create_dir(dir.join("target")).unwrap();
+    fs::write(dir.join("target/build"), b"build output").unwrap();
+    assert_eq!(
+        collect(&session, &Allow, &binding, &independent).await,
+        Err(Refusal::NoChanges)
+    );
+    fs::write(dir.join("assets/logo.bin"), [0, 0xff, 1]).unwrap();
+    fs::write(dir.join("build/keep.log"), "tracked output changed").unwrap();
+    fs::write(dir.join("src/new.rs"), "fn answer() {}").unwrap();
+    fs::remove_file(dir.join("README.md")).unwrap();
+    let verified = collect(&session, &Allow, &binding, &independent)
+        .await
+        .unwrap();
+    assert_eq!(
+        verified.changed,
+        [
+            "README.md",
+            "assets/logo.bin",
+            "build/keep.log",
+            "src/new.rs"
+        ]
+    );
+    std::os::unix::fs::symlink("../outside", dir.join("link")).unwrap();
+    assert_eq!(
+        collect(&session, &Allow, &binding, &independent).await,
+        Err(Refusal::Unsupported)
+    );
+}

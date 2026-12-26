@@ -225,6 +225,9 @@ impl Stage {
 }
 #[derive(Clone, sqlx::FromRow)]
 pub struct Job {
+    /// Only populated by the host for repository reads on a child lease.
+    #[sqlx(skip)]
+    pub(crate) repository_job: Option<uuid::Uuid>,
     #[sqlx(default)]
     pub(crate) claim_ms: i64,
     #[sqlx(default)]
