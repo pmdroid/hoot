@@ -5,6 +5,7 @@ pub(crate) mod images;
 mod queue;
 pub(crate) mod repositories;
 mod sandbox;
+mod sandboxes;
 use crate::{ApiError, App, Job, audit, auth};
 use axum::{
     Json, Router,
@@ -32,6 +33,7 @@ pub(crate) fn routes() -> Router<App> {
         )
         .route("/api/channels/{id}/budget", post(costs::save_channel))
         .route("/api/workspace/queue", get(queue::overview))
+        .route("/api/workspace/sandboxes", get(sandboxes::overview))
         .route(
             "/api/channels/workspace-guidance",
             get(get_workspace_guidance).post(update_workspace_guidance),
@@ -1780,8 +1782,8 @@ pub(crate) async fn slack_plan(
     job: &Job,
     mode: &crate::tools::Mode,
 ) -> Result<Value, String> {
-    if job.scheduled || job.watch_parent.is_some() {
-        return Err("Scheduled or watched requests cannot change channel behavior.".into());
+    if job.unattended() {
+        return Err("Only a person's own message can change channel behavior.".into());
     }
     if !crate::actions::is_admin(app, job).await.unwrap_or(false) {
         return Err("Only a Hoot admin can change settings from Slack.".into());

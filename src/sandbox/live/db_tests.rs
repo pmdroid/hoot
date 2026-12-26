@@ -206,6 +206,81 @@ async fn sandbox_start_runs_commands_in_a_lease_bound_guest(db: sqlx::PgPool) ->
     Ok(())
 }
 
+/// A shared workspace stops after three idle minutes. A command still running
+/// in it is work, even while nothing reads its output.
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL and qemu-utils"]
+async fn a_running_command_keeps_a_quiet_workspace_up(db: sqlx::PgPool) -> Result<()> {
+    let Some(fixture) = fixture("ok") else {
+        return Ok(());
+    };
+    let app = enabled(db).await?;
+    let disks = crate::sandbox::testing::Dir::new("disks");
+    let store = crate::sandbox::volumes::Store {
+        base: disks.0.clone(),
+        qemu_img: "qemu-img".into(),
+        image: "image-a".into(),
+        size: 4 << 20,
+        budget: 4 << 20,
+        host: lease::this_host(),
+        db: app.db.clone(),
+    };
+    let (qemu, _) = Qemu::with_store(&app, manager(&fixture), Some(store)).await?;
+    let sandboxes = Sandboxes::with(Arc::new(Live::new(
+        app.clone(),
+        qemu,
+        TIMING,
+        BTreeMap::new(),
+    )));
+    let mut job = claimed(&app, "964.000001").await?;
+    job.text = "[share workspace] build it".into();
+    sqlx::query("UPDATE queue_runs SET text=$2 WHERE id=$1")
+        .bind(job.id)
+        .bind(&job.text)
+        .execute(&app.db)
+        .await?;
+    let gate = JobPolicy {
+        app: &app,
+        job: &job,
+        offered: revision(&app).await?,
+    };
+    let thread = Thread {
+        channel: &job.channel,
+        root: &job.root,
+    };
+    let open = match sandboxes
+        .start(&gate, Key::of(&job), thread, &json!({}))
+        .await
+    {
+        StartOutcome::Started { open, .. } => open,
+        other => panic!("not started: {}", other.to_json()),
+    };
+    let vm = open_vm(&sandboxes, &app).await?;
+    let started = shell(&open, &gate, &job, "sleep 30", true).await;
+    assert_eq!(started["state"], "running", "{started}");
+    let quiet = "UPDATE sandbox_volumes SET last_activity=clock_timestamp()-interval '178 seconds'";
+    sqlx::query(quiet).execute(&app.db).await?;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(vm_state(&app, &vm).await?, "running");
+
+    let stop = crate::sandbox::shell::ShellStopArgs {
+        process_id: started["process_id"].as_str().unwrap().into(),
+    };
+    open.processes
+        .stop(&open.session, &gate, &job.id.to_string(), &stop)
+        .await;
+    sqlx::query(quiet).execute(&app.db).await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while vm_state(&app, &vm).await? != "stopped" {
+            tokio::time::sleep(TIMING.tick).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    sandboxes.finish(job.id).await;
+    Ok(())
+}
+
 /// Losing the lease must tear down a background command even when no more
 /// tools are called. The fake QEMU cannot bind TCP under Landlock. On a
 /// qualification host, wait for a real server to bind before losing the lease.

@@ -42,8 +42,7 @@ pub(crate) fn request(job: &Job) -> Option<Request> {
 
 fn attended(job: &Job) -> bool {
     !(job.actor.is_empty()
-        || job.scheduled
-        || job.watch_parent.is_some()
+        || job.unattended()
         || job.edit_of.is_some()
         || job.choice_resume.is_some()
         || job.mcp_ticket.is_some())

@@ -936,6 +936,7 @@ pub fn job(root: &str) -> Job {
         choice_resume: None,
         paused: Default::default(),
         engaged: Default::default(),
+        quiet: Default::default(),
         acted: Default::default(),
         repository_job: None,
         claim_ms: 0,

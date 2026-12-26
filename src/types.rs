@@ -205,6 +205,16 @@ pub struct Event {
     pub text: String,
     pub mention: bool,
 }
+impl Event {
+    /// Posted by another app. See [`Job::automated`].
+    pub(crate) fn automated(&self) -> bool {
+        app_id(&self.actor)
+    }
+}
+/// Slack gives apps bot IDs. People are always U or W.
+pub(crate) fn app_id(actor: &str) -> bool {
+    actor.starts_with('B')
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(type_name = "text", rename_all = "lowercase")]
 pub enum Stage {
@@ -212,6 +222,8 @@ pub enum Stage {
     Send,
     Reconcile,
     Sent,
+    /// Only leased to learn from a message that Hoot left unanswered.
+    Cancelled,
 }
 impl Stage {
     pub fn as_str(self) -> &'static str {
@@ -220,6 +232,7 @@ impl Stage {
             Self::Send => "send",
             Self::Reconcile => "reconcile",
             Self::Sent => "sent",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -248,6 +261,10 @@ pub struct Job {
     /// the worker after triage, never from tool or model data.
     #[sqlx(skip)]
     pub(crate) engaged: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Smart mode picked up a message nobody addressed to Hoot. The run shows
+    /// nothing in Slack until it has something to say, and can end silently.
+    #[sqlx(skip)]
+    pub(crate) quiet: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Set once this attempt has dispatched a tool or plugin call. The queue
     /// never repeats such an attempt on its own, because a second run could
     /// repeat a write, a prompt or a saved note.
@@ -293,6 +310,15 @@ pub struct Job {
     pub grants: Option<sqlx::types::Json<Vec<Grant>>>,
 }
 impl Job {
+    /// Another app posted the message, such as an alert. Nobody asked for
+    /// this run, so it may look things up and never change anything.
+    pub(crate) fn automated(&self) -> bool {
+        app_id(&self.actor)
+    }
+    /// No person is behind this run who could be asked or could approve.
+    pub(crate) fn unattended(&self) -> bool {
+        self.scheduled || self.watch_parent.is_some() || self.automated()
+    }
     pub(crate) fn pinned_grants(&self) -> &[Grant] {
         self.grants
             .as_ref()

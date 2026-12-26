@@ -697,6 +697,7 @@ mod tests {
             public_url: "https://hoot.example.com".into(),
             database_url: "postgresql://localhost/test".into(),
             tls: None,
+            preview_host: None,
             bot_token: installed.bot_token,
             app_token: installed.app_token,
             client_id: installed.client_id,

@@ -364,7 +364,7 @@ pub(super) async fn learn(p: &Pilot, updates: Value) -> Result<()> {
     Ok(())
 }
 
-async fn document(p: &Pilot) -> Result<crate::notes::Document> {
+pub(super) async fn document(p: &Pilot) -> Result<crate::notes::Document> {
     let mut db = p.app.db.acquire().await?;
     Ok(crate::notes::Scope::channel(&p.app, "C1")
         .unwrap()

@@ -13,6 +13,7 @@ export type Page =
   | "costs"
   | "administrators"
   | "security"
+  | "sandboxes"
   | "advanced"
   | Provider
   | AppPage;

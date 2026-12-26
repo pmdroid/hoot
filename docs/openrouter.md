@@ -9,9 +9,9 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 3. Under **Key limit**, set a **Credit limit** in USD and choose a reset interval, or leave the interval unset for a lifetime cap. If using your own provider credentials, turn on **Include BYOK usage in limit**. [Workspace-owned keys](https://openrouter.ai/docs/guides/best-practices/capping-shared-agent-keys) need their own limits because individual member budgets do not apply.
 4. Review [privacy settings](https://openrouter.ai/settings/privacy) and apply any required [model, provider and retention restrictions](https://openrouter.ai/docs/guides/features/guardrails) to the key or workspace. Create the key and copy it directly into Hoot over HTTPS. Keep any backup in a secret manager.
 
-**Smart mode** uses the selected model to evaluate eligible unmentioned human messages, including messages Hoot ignores. It sends the current post and up to three recent confirmed turns from the same thread, without tools. This separate decision allows up to 1,024 output tokens, including reasoning, or the model's own completion limit if that is lower, and has a 12-second total timeout including up to two transient retries. It can incur charges even if Hoot stays silent. A Hoot admin can say `stop reading this channel` to require mentions. Other members get an admin-only answer.
+**Smart mode** uses the selected model to evaluate eligible unmentioned messages from people and other apps, including messages Hoot ignores. It sends the current post, up to eight recent confirmed turns from the same thread, the channel’s memory and, for a new post, the channel’s recent messages, without tools. If the model wants to look into it, a normal answer run follows, which can also end without a reply. This separate decision allows up to 1,024 output tokens, including reasoning, or the model's own completion limit if that is lower, and has a 12-second total timeout including up to two transient retries. It can incur charges even if Hoot stays silent. A Hoot admin can say `stop reading this channel` to require mentions. Other members get an admin-only answer.
 
-Automatic memory is on by default. After a minute of quiet in a thread, Hoot can send the current channel document and new human messages to the configured chat model to extract durable facts, preferences and decisions. This background request uses the workspace key and counts toward channel costs.
+Automatic memory is on by default. After a minute of quiet in a thread, also one where Smart mode only decided to remember something, Hoot can send the current channel document and new human messages to the configured chat model to extract durable facts, preferences and decisions. This background request uses the workspace key and counts toward channel costs.
 
 Hoot sends dated notes and `memory_search` queries to OpenRouter’s `openai/text-embedding-3-small` for semantic matching. These embedding requests count toward channel costs. Hoot encrypts each vector with its note. Keyword search works when an embedding request fails.
 
@@ -69,8 +69,9 @@ Hoot works on a question until it is done or reaches a limit. Then it answers wi
 
 | Setting | Default | Choices |
 | --- | ---: | --- |
-| Budget per question | $5 | $1 to $100 |
-| Time per question | 15 minutes | 5 to 30 minutes |
+| Budget per question | No limit | $1 to $100 |
+| Time per question | No limit | 5 to 30 minutes |
+| Turns per question | No limit | 25 to 1,000 |
 | Monthly budget per channel | No limit | $10 to $5,000 |
 
 A channel can have its own budget per question and month. An admin sets both on the channel's page. When a channel reaches its monthly budget, Hoot tells whoever mentions it and does no paid work there until the next month, or until an admin raises the budget. It stays silent for messages that did not mention it. Several questions that run at the same time can go slightly over the monthly budget. Months follow UTC.
@@ -85,7 +86,7 @@ Before each request Hoot plans its price: one token for every two serialized byt
 
 Hoot always keeps back a tenth of the budget, or more for a small budget, and between 13 and 60 seconds for a last answer without new tool calls. That answer continues the same conversation, so it sees the thread, the question and every tool result. Hoot keeps the definitions of the tools already used and sends `tool_choice: "none"` if the model supports it. A tool call in this turn never runs.
 
-After an approval the run keeps what it already spent and gets its full time again. The approval and sign-in tickets have separate expiry deadlines. As a stop for a run that goes in circles, one question can make at most 200 tool calls.
+After an approval the run keeps what it already spent and gets its full time again. The approval and sign-in tickets have separate expiry deadlines. Without a time limit, a run can last until its stored request expires, 24 hours after it arrived. With no limit set, a run that goes in circles keeps spending until someone presses Stop or a monthly channel budget runs out.
 
 ### Startup settings
 

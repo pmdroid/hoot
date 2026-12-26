@@ -31,6 +31,7 @@ type Api = {
   role: LoginSession["role"];
   settings: Settings;
   queue: object;
+  sandboxes: object;
   extraAdmin?: boolean;
   serveModelCatalog?: boolean;
   reverifyChannel?: boolean;
@@ -67,6 +68,7 @@ const test = base.extend<{ api: Api }>({
         runs: [],
         truncated: false,
       },
+      sandboxes: { sandboxes: [], truncated: false },
       expectPost(path, body, response, status = response === null ? 204 : 200) {
         writes.push({ path: "/api/" + path, body, response, status });
       },
@@ -179,12 +181,14 @@ const test = base.extend<{ api: Api }>({
               revision: 0,
               question_micros: 5_000_000,
               question_secs: 900,
+              question_turns: null,
               channel_month_micros: null,
             },
             channels: [],
           },
         });
       if (path === "/api/workspace/queue") return route.fulfill({ json: api.queue });
+      if (path === "/api/workspace/sandboxes") return route.fulfill({ json: api.sandboxes });
       if (path === "/api/apps/mcp-oauth-apps")
         return route.fulfill({ status: 404, json: { error: "Unavailable" } });
       if (path === "/api/apps/mcp-connections") return route.fulfill({ json: { connections: [] } });
@@ -585,6 +589,7 @@ test("all settings sections are addressable deep links", async ({ page, api }) =
     ["intelligence", "Intelligence", /^OpenRouter$/],
     ["administrators", "Administrators", /Workspace roles/],
     ["security", "Security", /Tool permissions/],
+    ["sandboxes", "Sandboxes", /Running sandboxes/],
     ["advanced", "Advanced", /Data and diagnostics/],
   ];
   for (const [id, label, heading] of sections) {
@@ -832,6 +837,95 @@ test("advanced settings list the queue without message content", async ({ page, 
   await expect(queue.getByRole("button", { name: "Refresh" })).toBeEnabled();
 });
 
+test("sandbox settings show each running VM and what it uses", async ({ page, api }) => {
+  api.settings = live;
+  const gib = 2 ** 30;
+  const vm = {
+    host: "sandbox-1",
+    channel: "C1",
+    channel_name: "incidents",
+    mode: "scratch",
+    state: "running",
+    reporting: true,
+    idle_left_ms: null,
+    vcpus: 2,
+    memory_limit_bytes: 2.25 * gib,
+    disk_limit_bytes: 8 * gib,
+  };
+  api.sandboxes = {
+    sandboxes: [
+      {
+        ...vm,
+        id: "0190b000-0000-4000-8000-000000000001",
+        actor: "U2",
+        kind: "implementer",
+        age_ms: 25 * 60_000,
+        left_ms: 95 * 60_000,
+        cpu_percent: 63.4,
+        memory_bytes: 1.5 * gib,
+        disk_bytes: 700 * 2 ** 20,
+      },
+      {
+        ...vm,
+        id: "0190c000-0000-4000-8000-000000000002",
+        actor: "U3",
+        kind: "preview",
+        age_ms: 12 * 60_000,
+        left_ms: 48 * 60_000,
+        idle_left_ms: 29 * 60_000,
+        cpu_percent: null,
+        memory_bytes: 0.5 * gib,
+        disk_bytes: null,
+      },
+      {
+        ...vm,
+        id: "0190d000-0000-4000-8000-000000000003",
+        host: "sandbox-2",
+        channel: "C9",
+        channel_name: null,
+        actor: null,
+        kind: "chat",
+        reporting: false,
+        age_ms: 7 * 60_000,
+        left_ms: null,
+        vcpus: null,
+        cpu_percent: null,
+        memory_bytes: null,
+        memory_limit_bytes: null,
+        disk_bytes: null,
+        disk_limit_bytes: null,
+      },
+    ],
+    truncated: false,
+  };
+  await page.goto("/?settings=sandboxes");
+  const section = page.getByRole("region", { name: "Running sandboxes" });
+  const table = section.getByRole("table", { name: "Sandbox VMs" });
+  const job = table.getByRole("row", { name: /0190b000/ });
+  for (const text of [
+    "Background job",
+    "#incidents",
+    "25 min",
+    "1 h 35 min",
+    "63% of 2 CPUs",
+    "1.5 GiB of 2.3 GiB",
+    "700 MiB of 8 GiB",
+    "sandbox-1",
+  ])
+    await expect(job).toContainText(text);
+  const preview = table.getByRole("row", { name: /0190c000/ });
+  await expect(preview).toContainText("Preview link");
+  await expect(preview).toContainText("48 min (29 min if not visited)");
+  const silent = table.getByRole("row", { name: /0190d000/ });
+  await expect(silent).toContainText("Not reporting");
+  await expect(silent).toContainText("C9");
+  await expect(section.getByText(/its host stopped or lost the database/)).toBeVisible();
+
+  api.sandboxes = { sandboxes: [], truncated: false };
+  await section.getByRole("button", { name: "Refresh" }).click();
+  await expect(section.getByText("No sandbox is running.")).toBeVisible();
+});
+
 test("managed security fields cannot be submitted", async ({ page, api }) => {
   api.settings = {
     ...live,
@@ -868,6 +962,7 @@ test("historical workspace links refresh to a safe page", async ({ page, api }) 
     ["/?settings=intelligence", /^OpenRouter$/],
     ["/?settings=administrators", /Workspace roles/],
     ["/?settings=security", /Tool permissions/],
+    ["/?settings=sandboxes", /Running sandboxes/],
     ["/?settings=advanced", /Data and diagnostics/],
     ["/?activation", /Team replies/],
   ];
@@ -919,6 +1014,7 @@ test("costs show each channel and save the workspace budget", async ({ page, api
     revision: 0,
     question_micros: 5_000_000,
     question_secs: 900,
+    question_turns: null,
     channel_month_micros: null as number | null,
   };
   await page.route("**/api/workspace/costs", async (route) => {
@@ -995,6 +1091,7 @@ test("desktop shell stays plain across Connections and Workspace Settings", asyn
     ["Costs", "costs"],
     ["Administrators", "administrators"],
     ["Security", "security"],
+    ["Sandboxes", "sandboxes"],
     ["Advanced", "advanced"],
   ] as const) {
     if (slug === "intelligence") api.expectPost("models", {}, { models: [] });

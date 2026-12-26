@@ -186,7 +186,8 @@ UPDATE sandbox_operations o SET state='sealed', result='{}', finished_at=now()
     FROM sandbox_vms v, queue_runs r WHERE false AND v.vm_id=o.vm_id AND r.id=v.run_id;
 UPDATE sandbox_operations SET state='interrupted', finished_at=now() WHERE false;
 UPDATE sandbox_vms SET state='stopped', stopped_at=now() WHERE false;
-SELECT vm_id FROM sandbox_vms WHERE false;
+UPDATE sandbox_vms SET stats='{}', stats_at=now() WHERE false;
+SELECT vm_id, stats, stats_at FROM sandbox_vms WHERE false;
 DELETE FROM sandbox_vms WHERE false;
 SELECT id FROM sandbox_current_volumes WHERE false;
 SELECT count(*) FROM pr_reviews;

@@ -49,6 +49,7 @@ function content(page: Page) {
     case "costs":
     case "administrators":
     case "security":
+    case "sandboxes":
     case "advanced":
       return <SettingsPage section={page} />;
     default:
@@ -90,6 +91,7 @@ export function Dashboard({
     "costs",
     "administrators",
     "security",
+    "sandboxes",
     "advanced",
   ].includes(page);
   const { active } = settings;
@@ -113,6 +115,7 @@ export function Dashboard({
     costs: ["Costs", session.team + " · Spending and budgets"],
     administrators: ["Administrators", session.team + " · Dashboard roles"],
     security: ["Security", session.team + " · Approvals and retention"],
+    sandboxes: ["Sandboxes", session.team + " · Running VMs"],
     advanced: ["Advanced", session.team + " · Operational controls"],
     openrouter: ["OpenRouter", session.team + " · Chat model"],
   };

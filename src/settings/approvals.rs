@@ -122,7 +122,22 @@ pub(super) async fn configure(
 }
 
 fn eligible(j: &Job) -> bool {
-    !(j.scheduled || j.watch_parent.is_some() || j.edit_of.is_some() || j.ts.starts_with("button:"))
+    !(j.unattended() || j.edit_of.is_some() || j.ts.starts_with("button:"))
+}
+
+/// Whether this person called Hoot by name in this thread. Hoot also reads
+/// messages nobody addressed to it, and may offer a change there. Such a
+/// change always waits for the person, whatever the channel or tool allows.
+async fn called(db: &mut sqlx::PgConnection, j: &Job) -> anyhow::Result<bool> {
+    Ok(j.mention
+        || sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM queue_runs r JOIN queue_runs p
+               USING(team_id,generation,channel,root,actor)
+             WHERE r.id=$1 AND p.mention AND p.watch_parent IS NULL AND p.cutoff<r.cutoff)",
+        )
+        .bind(j.id)
+        .fetch_one(db)
+        .await?)
 }
 
 /// A receipt lets the write run in the same turn. `None` asks the requester.
@@ -205,7 +220,7 @@ async fn permitted(
     let writes = current(db, app, &j.channel)
         .await
         .map_err(|_| anyhow!("channel unavailable"))?;
-    Ok(runs(writes, rule))
+    Ok(runs(writes, rule) && called(db, j).await?)
 }
 
 /// The run's reservation makes the write at most one attempt.

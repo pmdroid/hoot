@@ -227,7 +227,21 @@ impl Ledger {
         self.reads.extend(reads);
         self.effects.extend(effects);
         *batch = fresh;
+        self.repairs = 0;
         Ok(Decision::Dispatch)
+    }
+
+    pub fn explain(&mut self, id: &str, problems: &str) {
+        let Some(answer) = self.refused.get_mut(id) else {
+            return;
+        };
+        let Ok(mut data) = serde_json::from_str::<Value>(answer) else {
+            return;
+        };
+        if data["error"] == "invalid_arguments" {
+            data["problems"] = json!(problems);
+            *answer = data.to_string();
+        }
     }
 
     /// Keep the host's answers for Rig, and strip the arguments, so neither
@@ -285,6 +299,22 @@ mod tests {
         assert!(answers[1].contains("invalid_arguments"));
         assert!(ledger.refusal("a").is_none());
         assert_eq!(ledger.dispatched(), 0);
+    }
+
+    #[test]
+    fn a_dispatched_batch_restores_the_repair_budget() {
+        let mut ledger = Ledger::default();
+        let limits = crate::limits::Policy::default().run();
+        let check = |name: &str, raw: &str| (name == "read" && raw != "{}").then_some(Effect::Read);
+        for (id, args) in ["{}", "{}", r#"{"n":1}"#, "{}", "{}"].iter().enumerate() {
+            let mut batch = vec![json!({"id":format!("call-{id}"),"type":"function",
+                "function":{"name":"read","arguments":args}})];
+            assert!(
+                ledger
+                    .prepare(&mut batch, &["read"], &check, limits)
+                    .is_ok()
+            );
+        }
     }
 
     #[test]

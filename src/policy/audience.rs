@@ -112,12 +112,17 @@ pub(crate) async fn verify_audience(app: &App, job: &Job) -> anyhow::Result<()> 
         .unwrap_or_default();
     let end = Instant::now() + remaining.saturating_sub(Duration::from_secs(2));
     let check = async {
-        let actor = app.slack.member(&job.actor).await?;
-        anyhow::ensure!(
-            actor.eligible && actor.team_id == job.team_id && actor.id == job.actor,
-            "unverified audience"
-        );
-        let channel = app.slack.channel(&job.channel, Some(&job.actor)).await?;
+        // An app has no membership to look up. What it posted is already in
+        // the channel, and its run answers there and nowhere else.
+        let person = (!job.automated()).then_some(job.actor.as_str());
+        if let Some(id) = person {
+            let actor = app.slack.member(id).await?;
+            anyhow::ensure!(
+                actor.eligible && actor.team_id == job.team_id && actor.id == id,
+                "unverified audience"
+            );
+        }
+        let channel = app.slack.channel(&job.channel, person).await?;
         anyhow::ensure!(channel.id == job.channel, "unverified audience");
         Ok::<_, anyhow::Error>(())
     };
