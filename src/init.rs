@@ -585,7 +585,9 @@ pub async fn run(options: Options) -> Result<()> {
             );
             println!("Only your tailnet can open them. They also need the sandbox.");
             if on_tailscale {
-                println!("They then share the dashboard's name. docs/sandbox.md has the risks.");
+                println!(
+                    "They then share the dashboard's name, so a hostile preview could sign you out."
+                );
             }
             if p.yes("Use Tailscale for live previews?")? {
                 ports = previews;
