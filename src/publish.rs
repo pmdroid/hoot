@@ -103,11 +103,12 @@ pub(crate) fn enabled(app: &App, channel: &str) -> bool {
 
 pub(crate) fn grant(app: &App, channel: &str, provider: &str, repository: &str) -> Option<String> {
     let connection = app.config.github_writes.as_ref()?;
-    (matches!(
-        provider,
-        "github_code" | "github_code_app" | "github_code_oauth"
-    ) && connection.allows(channel, repository))
-    .then(|| connection.revision.clone())
+    // Only a bundled repository reader for this same GitHub host can
+    // supply a base. An installed plugin cannot opt itself into publishing.
+    let registry = crate::broker::Registry::bundled();
+    let reader = registry.get(provider).ok()?.repository.as_ref()?;
+    (reader.origin == github::ORIGIN && connection.allows(channel, repository))
+        .then(|| connection.revision.clone())
 }
 
 pub(crate) fn branch(id: Uuid) -> String {

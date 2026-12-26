@@ -30,6 +30,8 @@ pub(super) struct Review<'a> {
     pub title: &'a str,
 }
 
+pub(super) const ORIGIN: &str = "https://api.github.com";
+
 fn sha(value: &Value) -> Result<&str> {
     value["sha"]
         .as_str()
@@ -66,7 +68,7 @@ impl<'a> Client<'a> {
             connection.revision == grant && connection.allows(&job.channel, repository),
             "GitHub write grant changed"
         );
-        let origin = "https://api.github.com";
+        let origin = ORIGIN;
         #[cfg(test)]
         let origin = app.broker_endpoint.as_deref().unwrap_or(origin);
         Ok(Self {
@@ -92,7 +94,7 @@ impl<'a> Client<'a> {
             &job.team_id,
             job.generation,
             &job.channel,
-            "https://api.github.com",
+            ORIGIN,
         )
         .await?
         {
