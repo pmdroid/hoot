@@ -17,7 +17,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::FromRow;
+use sqlx::{FromRow, Row};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -1246,7 +1246,7 @@ async fn access(
     });
     let repository_cache = repositories::state(&app, &id).await?;
     let image_generation = images::state(&app, &id).await?;
-    let sandbox = sandbox::state(&app, &id).await?;
+    let sandbox = sandbox::state(&app, &id, &network).await?;
     let mut body = json!({
         "channel": id,
         "behavior_revision": channel.behavior_revision,
@@ -2456,15 +2456,43 @@ impl NetworkMode {
     }
 }
 
-struct ChannelNetworkSnapshot {
+pub(crate) struct ChannelNetworkSnapshot {
     workspace_revision: i64,
     workspace_origins: BTreeSet<String>,
     channel_revision: i64,
     channel_origins: BTreeSet<String>,
     block_all: bool,
+    active: bool,
+    sandbox: crate::sandbox::policy::Setting,
+    outbound: bool,
 }
 
 impl ChannelNetworkSnapshot {
+    fn outbound_origins(&self) -> Option<BTreeSet<String>> {
+        if !self.block_all && self.workspace_origins.is_empty() && self.channel_origins.is_empty() {
+            return None;
+        }
+        let mut origins = self
+            .mode()
+            .effective(&self.channel_origins, &self.available(BTreeSet::new()));
+        origins.retain(|origin| {
+            canonical_network_origin(origin).as_ref() == Some(origin)
+                && url::Url::parse(origin)
+                    .is_ok_and(|url| url.port().is_none() && crate::egress::admit(&url).is_ok())
+        });
+        Some(origins)
+    }
+
+    pub(crate) fn outbound_enabled(&self, revision: i64) -> bool {
+        self.active
+            && self.sandbox.enabled
+            && self.sandbox.revision == revision
+            && self.outbound
+            && self
+                .outbound_origins()
+                .is_none_or(|origins| !origins.is_empty())
+    }
+
     fn available(&self, mut declared: BTreeSet<String>) -> BTreeSet<String> {
         if self.workspace_origins.is_empty() {
             declared.extend(self.channel_origins.iter().cloned());
@@ -2483,20 +2511,21 @@ async fn channel_network_snapshot(
     app: &App,
     channel: &str,
 ) -> Result<ChannelNetworkSnapshot, ApiError> {
-    let (workspace_revision, workspace_origins, channel_revision, channel_origins, block_all): (
-        i64,
-        Vec<String>,
-        i64,
-        Vec<String>,
-        bool,
-    ) = sqlx::query_as(
-        "SELECT w.network_revision,
+    network_snapshot(app, channel).await?.ok_or_else(forbidden)
+}
+
+pub(crate) async fn network_snapshot(
+    app: &App,
+    channel: &str,
+) -> sqlx::Result<Option<ChannelNetworkSnapshot>> {
+    let row = sqlx::query(
+        "SELECT w.network_revision AS workspace_revision,
                 ARRAY(SELECT r.origin FROM workspace_network_rules r
-                      WHERE r.team_id=w.team_id AND r.generation=w.generation),
-                c.network_revision,
+                      WHERE r.team_id=w.team_id AND r.generation=w.generation) AS workspace_origins,
+                c.network_revision AS channel_revision,
                 ARRAY(SELECT r.origin FROM channel_network_rules r
-                      WHERE r.team_id=c.team_id AND r.generation=c.generation AND r.channel=c.channel),
-                c.network_block_all
+                      WHERE r.team_id=c.team_id AND r.generation=c.generation AND r.channel=c.channel) AS channel_origins,
+                c.network_block_all, w.active AND c.active AS active, c.sandbox, c.sandbox_revision, c.sandbox_outbound
          FROM workspace w JOIN channel_settings c USING(team_id,generation)
          WHERE w.team_id=$1 AND w.generation=$2 AND c.channel=$3",
     )
@@ -2504,15 +2533,27 @@ async fn channel_network_snapshot(
     .bind(app.config.generation)
     .bind(channel)
     .fetch_optional(&app.db)
-    .await?
-    .ok_or_else(forbidden)?;
-    Ok(ChannelNetworkSnapshot {
-        workspace_revision,
-        workspace_origins: workspace_origins.into_iter().collect(),
-        channel_revision,
-        channel_origins: channel_origins.into_iter().collect(),
-        block_all,
-    })
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    Ok(Some(ChannelNetworkSnapshot {
+        workspace_revision: row.try_get("workspace_revision")?,
+        workspace_origins: row
+            .try_get::<Vec<String>, _>("workspace_origins")?
+            .into_iter()
+            .collect(),
+        channel_revision: row.try_get("channel_revision")?,
+        channel_origins: row
+            .try_get::<Vec<String>, _>("channel_origins")?
+            .into_iter()
+            .collect(),
+        block_all: row.try_get("network_block_all")?,
+        active: row.try_get("active")?,
+        sandbox: crate::sandbox::policy::Setting {
+            enabled: row.try_get("sandbox")?,
+            revision: row.try_get("sandbox_revision")?,
+        },
+        outbound: row.try_get("sandbox_outbound")?,
+    }))
 }
 
 async fn channel_names(
