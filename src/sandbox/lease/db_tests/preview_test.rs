@@ -373,3 +373,6 @@ async fn the_requesters_next_sandbox_replaces_their_preview(db: sqlx::PgPool) ->
     }
     Ok(())
 }
+
+#[path = "preview_tailnet_test.rs"]
+mod tailnet;
