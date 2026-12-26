@@ -532,9 +532,20 @@ to be measured.
 Image `hoot-guest 2026.12.1`, built from main after PRs 408 and 409 (manifest
 sha256 `c75fc6c952480beb254bf80446a0157a340bd8f169e45b8eb0ec80b144bc77f2`),
 passed `images/guest/boot-smoke.sh` on 2026-12-25, run by the operator: all
-11 checks ok, exit 0, the guest done in 3 s. Only the smoke test has run on
-it. The four-guest, one-guest and Implementer runs above used 2026.12.0, so
-repeat them on 2026.12.1 with a test binary rebuilt from current main.
+11 checks ok, exit 0, the guest done in 3 s. The same day the operator ran
+the scratch workflow with four guests (`HOOT_SANDBOX_QUALIFY_VMS=4`) on it,
+with a test binary built from main at `fb029a58`: 2 passed. Boots 1.05 to
+1.18 s, teardown of all four 200 ms, the single-guest pass booted in 1.07 s
+and cancelled in 1.7 ms, orphans 0, and no runtime directory was left
+behind.
+
+```text
+scratch contention: 4 guests, boots [1.05477301s, 1.1803818s, 1.140221386s, 1.083710262s], teardown of all 199.561344ms, orphans 0
+scratch qualification: boot 1.070319994s, cancel 1.709483ms, orphans 0
+```
+
+The one-guest and Implementer runs above still used 2026.12.0; repeat them
+on 2026.12.1.
 
 The suite also runs in every `cargo test`, against the fake QEMU from the
 manager's tests. There the commands run on the test host inside the same
