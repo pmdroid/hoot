@@ -23,6 +23,8 @@ y
 
 These are, in order: HTTPS origin; whether an existing reverse proxy handles HTTPS (if no, insert two additional lines containing the certificate and key paths); the database URL; confirmation of fresh initialization; confirmation to create an app using the Manifest API. For a real database password, use the operator's local secret manager to prepare this file without exposing the contents. Do not commit the file.
 
+With an answers file the wizard asks nothing about Tailscale. If the operator wants live previews on the machine's Tailscale name, follow [Previews over Tailscale](docs/sandbox.md#previews-over-tailscale) after setup. The operator runs the `tailscale serve` commands.
+
 Run `hoot init --answers /secure/hoot-answers --team T123...` in the operator's local terminal. The temporary Slack configuration access token is read separately from standard input, either via a hidden terminal prompt or through a secure pipe from the secrets manager; it is not stored in the answers file. Slack installation still needs the operator's approval in the browser. This command is not a bypass for app approval policies.
 
 If a configuration token is unavailable, use the manual path instead of trying to automate Slack's undocumented browser interfaces.

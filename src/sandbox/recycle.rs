@@ -11,7 +11,10 @@
 //! The list covers this process only. VMs of an earlier process are reaped
 //! by [`super::lease::reconcile`], and another process on the same machine
 //! looks after its own.
-use super::lease::{Supervisor, mark_stopped};
+use super::{
+    lease::{Supervisor, mark_stopped},
+    stats::Sampler,
+};
 use crate::App;
 use std::{
     collections::HashMap,
@@ -52,6 +55,16 @@ impl Vms {
         }
     }
 
+    /// When each VM still listed must stop.
+    pub(super) fn deadlines(&self) -> HashMap<Uuid, Instant> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(vm, e)| (*vm, e.deadline))
+            .collect()
+    }
+
     fn due(&self, grace: Duration) -> Vec<(Uuid, bool)> {
         let now = Instant::now();
         self.0
@@ -86,7 +99,8 @@ impl Drop for Owned {
     }
 }
 
-/// Stop what this process left behind, for as long as `supervisor` exists.
+/// Stop what this process left behind, and record what its VMs use, for as
+/// long as `supervisor` exists.
 pub(super) fn keep<S: Supervisor>(
     app: &App,
     supervisor: &Arc<S>,
@@ -95,12 +109,14 @@ pub(super) fn keep<S: Supervisor>(
 ) {
     let (app, supervisor) = (app.clone(), Arc::downgrade(supervisor));
     tokio::spawn(async move {
+        let mut sampler = Sampler::default();
         loop {
             tokio::time::sleep(every).await;
             let Some(supervisor) = supervisor.upgrade() else {
                 break;
             };
             sweep(&app, &*supervisor, grace).await;
+            sampler.publish(&app, &*supervisor).await;
         }
     });
 }

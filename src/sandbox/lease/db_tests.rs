@@ -21,6 +21,8 @@ struct Fake {
     unprovable: AtomicBool,
     /// A boot never finishes, and its guest stays behind when it is dropped.
     hangs: AtomicBool,
+    /// What every VM uses.
+    measured: Mutex<Option<crate::sandbox::stats::Measured>>,
 }
 
 impl Fake {
@@ -60,6 +62,10 @@ impl Supervisor for Fake {
         );
         self.held.lock().unwrap().remove(&vm);
         Ok(())
+    }
+
+    fn measure(&self, _vm: Uuid) -> Option<crate::sandbox::stats::Measured> {
+        *self.measured.lock().unwrap()
     }
 }
 
@@ -963,4 +969,5 @@ async fn a_scratch_turn_runs_from_queue_to_delivery_in_a_guest(db: sqlx::PgPool)
 
 mod preview_test;
 mod recycle_test;
+mod stats_test;
 mod volumes_test;

@@ -2,7 +2,8 @@
 //! Losing this table loses every URL. Only a claimed chat run can publish.
 mod login;
 mod proxy;
-use super::{lease, seed, volumes};
+mod tailnet;
+use super::{lease, seed, stats, volumes};
 use crate::{App, Config, Job};
 use anyhow::{Result, ensure};
 use axum::{
@@ -25,16 +26,46 @@ use uuid::Uuid;
 
 const REFRESH: Duration = Duration::from_secs(20);
 const CHECK: Duration = Duration::from_secs(5);
-const IDLE: Duration = Duration::from_secs(120);
+/// How long a preview stays up with no visit.
+const IDLE: Duration = Duration::from_secs(30 * 60);
+
+/// Where previews get their browser origins.
+enum Site {
+    /// One hostname per preview below a dedicated wildcard domain.
+    Wildcard(String),
+    /// One port per preview on the machine's Tailscale name.
+    Tailnet(tailnet::Tailnet),
+}
 
 #[derive(Default)]
 pub(crate) struct Manager {
-    domain: Option<String>,
+    site: Option<Site>,
     grants: Mutex<HashMap<String, Arc<Grant>>>,
+}
+
+/// The ports to publish for previews on this Tailscale name, when it can serve
+/// them beside this dashboard.
+pub(crate) fn tailnet_ports(dashboard: &str, host: &str) -> Result<Vec<u16>> {
+    Ok(tailnet::Tailnet::new(dashboard, Some(host), None)?.ports())
 }
 
 impl Manager {
     pub(crate) fn from_env(cfg: &Config) -> Result<Self> {
+        if std::env::var("HOOT_PREVIEW_TLS").as_deref() == Ok("tailscale") {
+            ensure!(
+                std::env::var_os("HOOT_PREVIEW_DOMAIN").is_none(),
+                "Unset HOOT_PREVIEW_DOMAIN when HOOT_PREVIEW_TLS=tailscale"
+            );
+            if !cfg.bind.ip().is_loopback() {
+                tracing::warn!(
+                    "Private previews disabled. Bind Hoot to loopback behind tailscale serve."
+                );
+                return Ok(Self::default());
+            }
+            let var = |name| std::env::var(name).ok();
+            let (host, ports) = (var("HOOT_PREVIEW_HOST"), var("HOOT_PREVIEW_PORTS"));
+            return Self::tailnet(&cfg.public_url, host.as_deref(), ports.as_deref());
+        }
         let Ok(domain) = std::env::var("HOOT_PREVIEW_DOMAIN") else {
             return Ok(Self::default());
         };
@@ -69,13 +100,31 @@ impl Manager {
             "Use a dedicated preview domain on a separate registrable domain"
         );
         Ok(Self {
-            domain: Some(domain),
+            site: Some(Site::Wildcard(domain)),
             ..Self::default()
         })
     }
-    /// A verified follow-up can reclaim its own workspace. Never boot
-    /// from a browser request or let another requester interrupt the writer.
-    pub(super) async fn release(&self, job: &Job) -> Result<()> {
+    pub(super) fn tailnet(
+        dashboard: &str,
+        host: Option<&str>,
+        ports: Option<&str>,
+    ) -> Result<Self> {
+        let tailnet = tailnet::Tailnet::new(dashboard, host, ports)?;
+        if tailnet.shares_dashboard {
+            tracing::warn!(
+                "Previews share the dashboard's hostname. A hostile preview can disturb dashboard cookies and sign you out. Use a dashboard on another domain to avoid this."
+            );
+        }
+        Ok(Self {
+            site: Some(Site::Tailnet(tailnet)),
+            ..Self::default()
+        })
+    }
+    /// End the preview this requester left in this thread, so the sandbox
+    /// they are starting now can take its place. Never boot from a browser
+    /// request or let another requester end it. A preview of the same run
+    /// stays: its link is not even delivered yet.
+    pub(super) async fn release(&self, next: &lease::Binding) -> Result<()> {
         let current = self
             .grants
             .lock()
@@ -83,14 +132,13 @@ impl Manager {
             .values()
             .find(|g| {
                 let owner = &g.job;
-                owner.id != job.id
-                    && owner.team_id == job.team_id
-                    && owner.generation == job.generation
-                    && owner.channel == job.channel
-                    && owner.root == job.root
-                    && owner.actor == job.actor
-                    && owner.scope_revision == job.scope_revision
-                    && g.target.is_none()
+                owner.id != next.run_id
+                    && owner.team_id == next.team_id
+                    && owner.generation == next.generation
+                    && owner.channel == next.channel
+                    && owner.root == next.root
+                    && owner.actor == next.actor
+                    && owner.scope_revision == next.scope_revision
             })
             .cloned();
         if let Some(grant) = current {
@@ -100,11 +148,43 @@ impl Manager {
         }
         Ok(())
     }
+    /// The VMs that a published preview holds, and when each preview ends.
+    pub(super) fn held(&self) -> HashMap<Uuid, stats::Preview> {
+        let grants = self.grants.lock().unwrap();
+        grants
+            .values()
+            .map(|grant| {
+                let last = *grant.last.lock().unwrap();
+                let preview = stats::Preview {
+                    ends_at: stats::wall(grant.deadline),
+                    idle_ends_at: stats::wall(last + IDLE),
+                };
+                (grant.vm, preview)
+            })
+            .collect()
+    }
     pub(crate) fn configured(&self) -> bool {
-        self.domain.is_some()
+        self.site.is_some()
+    }
+    /// Whether every Tailscale port holds a preview.
+    pub(crate) fn full(&self) -> bool {
+        matches!(&self.site, Some(Site::Tailnet(tailnet)) if tailnet.full())
+    }
+    /// What a viewer needs, for the reply that carries the link.
+    pub(crate) fn access(&self) -> &'static str {
+        match self.site {
+            Some(Site::Tailnet(_)) => "Tailscale and Slack sign-in required",
+            _ => "Slack sign-in required",
+        }
     }
     fn get(&self, id: &str) -> Option<Arc<Grant>> {
         self.grants.lock().unwrap().get(id).cloned()
+    }
+    fn on(&self, port: u16) -> Option<Arc<Grant>> {
+        let grants = self.grants.lock().unwrap();
+        let mut held = grants.values();
+        held.find(|g| g.slot.as_ref().is_some_and(|s| s.port == port))
+            .cloned()
     }
 }
 
@@ -124,6 +204,10 @@ pub(crate) async fn enabled(app: &App, channel: &str, revision: i64) -> sqlx::Re
 pub(super) struct Grant {
     id: String,
     origin: String,
+    /// The exact link in the Slack reply.
+    url: String,
+    /// Set for a preview on a Tailscale port, which other previews reuse.
+    slot: Option<tailnet::Slot>,
     vm: Uuid,
     job: Job,
     revision: i64,
@@ -147,12 +231,22 @@ impl Grant {
         link: Link,
         lifetime: Duration,
     ) -> Result<Self> {
-        let domain = app
-            .previews
-            .domain
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("disabled"))?;
         let id = Uuid::new_v4().simple().to_string();
+        let (origin, url, slot) = match &app.previews.site {
+            None => anyhow::bail!("disabled"),
+            Some(Site::Wildcard(domain)) => {
+                let origin = format!("https://{id}.{domain}");
+                (origin.clone(), format!("{origin}/"), None)
+            }
+            Some(Site::Tailnet(tailnet)) => {
+                let slot = tailnet
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("no free preview port"))?;
+                let origin = tailnet.origin(&slot);
+                let url = format!("{origin}{}{id}", login::OPEN);
+                (origin, url, Some(slot))
+            }
+        };
         let now = Instant::now();
         let (started,created):(chrono::DateTime<chrono::Utc>,Option<chrono::DateTime<chrono::Utc>>)=sqlx::query_as(
             "SELECT m.started_at,v.created_at FROM sandbox_vms m LEFT JOIN sandbox_current_volumes v ON m.volume_id=v.id
@@ -165,7 +259,9 @@ impl Grant {
             ttl = ttl.min(left(created, Duration::from_secs(86400)))
         }
         let grant = Self {
-            origin: format!("https://{id}.{domain}"),
+            origin,
+            url,
+            slot,
             id,
             vm,
             job: job.clone(),
@@ -189,7 +285,7 @@ impl Grant {
         app: App,
         session: lease::Session<S>,
     ) -> String {
-        let url = format!("{}/", self.origin);
+        let url = self.url.clone();
         let grant = Arc::new(self);
         app.previews
             .grants
@@ -272,11 +368,13 @@ impl Grant {
                AND ((r.stage='read' AND r.token=m.token AND r.lease_until>clock_timestamp())
                     OR (r.stage IN ('send','reconcile','sent') AND strpos(r.answer,$11)>0))")
             .bind(self.vm).bind(j.token).bind(j.id).bind(&j.team_id).bind(j.generation).bind(&j.channel)
-            .bind(&j.root).bind(&j.actor).bind(j.scope_revision).bind(self.revision).bind(format!("{}/",self.origin))
+            .bind(&j.root).bind(&j.actor).bind(j.scope_revision).bind(self.revision).bind(&self.url)
             .bind(self.target.as_ref().map(sqlx::types::Json)).fetch_one(&app.db).await?;
         ensure!(!visit || stage == "sent");
         if saved {
-            ensure!(volumes::current(&app.db, self.vm, active).await)
+            // The preview has its own idle limit, checked above. It counts as
+            // activity, so the shorter one of saved disks does not end it.
+            ensure!(volumes::current(&app.db, self.vm, true).await)
         }
         if let Some(target) = &self.target {
             crate::repositories::SeedProvider::check_preview(app, j, target).await?;
@@ -304,7 +402,7 @@ fn stopped() -> Response {
 }
 
 pub(crate) async fn route(State(app): State<App>, req: Request, next: Next) -> Response {
-    let Some(domain) = &app.previews.domain else {
+    let Some(site) = &app.previews.site else {
         return next.run(req).await;
     };
     let headers = req.headers();
@@ -317,12 +415,22 @@ pub(crate) async fn route(State(app): State<App>, req: Request, next: Next) -> R
         return StatusCode::BAD_REQUEST.into_response();
     }
     if app.config.public_url.strip_prefix("https://") == Some(name) {
-        // A preview is an untrusted application on another site. Never
+        // A preview is an untrusted application on another origin. Never
         // expose dashboard APIs to its browser origin, even for GETs.
         if req.uri().path().starts_with("/api/")
             && headers.contains_key(header::ORIGIN)
             && headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
                 != Some(&app.config.public_url)
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        // A preview on another port of this hostname sends the dashboard's
+        // cookies, also with requests that carry no Origin.
+        if matches!(site, Site::Tailnet(_))
+            && req.uri().path().starts_with("/api/")
+            && headers
+                .get("sec-fetch-site")
+                .is_some_and(|v| v == "same-site")
         {
             return StatusCode::FORBIDDEN.into_response();
         }
@@ -335,14 +443,22 @@ pub(crate) async fn route(State(app): State<App>, req: Request, next: Next) -> R
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(id) = name
-        .strip_suffix(domain)
-        .and_then(|s| s.strip_suffix('.'))
-        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-    else {
+    let grant = match site {
+        Site::Wildcard(domain) => name
+            .strip_suffix(domain)
+            .and_then(|s| s.strip_suffix('.'))
+            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|id| app.previews.get(id)),
+        // Only the tailnet may reach these ports, never Tailscale Funnel.
+        Site::Tailnet(_) if headers.contains_key(tailnet::FUNNEL) => {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        Site::Tailnet(tailnet) => tailnet.port(name).map(|port| app.previews.on(port)),
+    };
+    let Some(grant) = grant else {
         return StatusCode::MISDIRECTED_REQUEST.into_response();
     };
-    let Some(grant) = app.previews.get(id) else {
+    let Some(grant) = grant else {
         return stopped();
     };
     let websocket = format!("wss://{name}");
@@ -374,6 +490,12 @@ pub(crate) async fn route(State(app): State<App>, req: Request, next: Next) -> R
 
 #[cfg(test)]
 impl Manager {
+    /// As if every preview was last visited `quiet` before the idle limit.
+    pub(super) fn quiet_until(&self, quiet: Duration) {
+        for grant in self.grants.lock().unwrap().values() {
+            *grant.last.lock().unwrap() = Instant::now() - (IDLE - quiet);
+        }
+    }
     pub(super) fn expire_members(&self) {
         for grant in self.grants.lock().unwrap().values() {
             grant.members.try_lock().unwrap().clear()

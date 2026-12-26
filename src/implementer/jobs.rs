@@ -229,9 +229,9 @@ pub(crate) struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            tool_calls: 200,
+            tool_calls: 400,
             spend_micros: 5_000_000,
-            run_time: Duration::from_secs(60 * 60),
+            run_time: Duration::from_secs(2 * 60 * 60),
         }
     }
 }

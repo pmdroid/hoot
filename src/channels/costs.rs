@@ -4,6 +4,7 @@ use super::*;
 const QUESTION: std::ops::RangeInclusive<i64> = 1_000_000..=100_000_000;
 const MONTH: std::ops::RangeInclusive<i64> = 1_000_000..=100_000_000_000;
 const SECONDS: std::ops::RangeInclusive<i32> = 60..=1800;
+const TURNS: std::ops::RangeInclusive<i32> = 1..=10_000;
 
 async fn admin(app: &App, headers: &HeaderMap, write: bool) -> Result<(), ApiError> {
     if !member(app, headers, write).await?.1 {
@@ -30,8 +31,9 @@ struct Row {
 }
 
 async fn view(app: &App) -> Result<Value, ApiError> {
-    let (revision, question, seconds, month): (i64, i64, i32, Option<i64>) = sqlx::query_as(
-        "SELECT budget_revision,question_micros,question_secs,channel_month_micros
+    type Stored = (i64, Option<i64>, Option<i32>, Option<i32>, Option<i64>);
+    let (revision, question, seconds, turns, month): Stored = sqlx::query_as(
+        "SELECT budget_revision,question_micros,question_secs,question_turns,channel_month_micros
          FROM workspace WHERE team_id=$1 AND generation=$2",
     )
     .bind(&app.config.team_id)
@@ -71,6 +73,7 @@ async fn view(app: &App) -> Result<Value, ApiError> {
             "revision": revision,
             "question_micros": question,
             "question_secs": seconds,
+            "question_turns": turns,
             "channel_month_micros": month,
         },
         "channels": channels,
@@ -89,8 +92,9 @@ pub(super) async fn overview(
 #[serde(deny_unknown_fields)]
 pub(super) struct Workspace {
     revision: i64,
-    question_micros: i64,
-    question_secs: i32,
+    question_micros: Option<i64>,
+    question_secs: Option<i32>,
+    question_turns: Option<i32>,
     channel_month_micros: Option<i64>,
 }
 
@@ -101,8 +105,11 @@ pub(super) async fn save_workspace(
 ) -> Result<Json<Value>, ApiError> {
     admin(&app, &headers, true).await?;
     let Json(change) = body.map_err(|_| ApiError::bad("Invalid budget."))?;
-    if !QUESTION.contains(&change.question_micros)
-        || !SECONDS.contains(&change.question_secs)
+    if change
+        .question_micros
+        .is_some_and(|n| !QUESTION.contains(&n))
+        || change.question_secs.is_some_and(|n| !SECONDS.contains(&n))
+        || change.question_turns.is_some_and(|n| !TURNS.contains(&n))
         || change
             .channel_month_micros
             .is_some_and(|n| !MONTH.contains(&n))
@@ -111,7 +118,7 @@ pub(super) async fn save_workspace(
     }
     let saved = sqlx::query(
         "UPDATE workspace SET question_micros=$3,question_secs=$4,channel_month_micros=$5,
-            budget_revision=budget_revision+1
+            question_turns=$7,budget_revision=budget_revision+1
          WHERE team_id=$1 AND generation=$2 AND budget_revision=$6",
     )
     .bind(&app.config.team_id)
@@ -120,6 +127,7 @@ pub(super) async fn save_workspace(
     .bind(change.question_secs)
     .bind(change.channel_month_micros)
     .bind(change.revision)
+    .bind(change.question_turns)
     .execute(&app.db)
     .await?;
     if saved.rows_affected() == 0 {
