@@ -92,7 +92,7 @@ its own disposable workspace. Repository work always uses a fresh disk.
 ### Host setup and recovery
 
 Apply migrations 0020 and 0026 and the runtime grants in [installation.md](installation.md).
-Build and pin the 2026.12.5 guest image with the updated init script before enabling sharing.
+Build and pin the 2026.12.6 guest image with the updated init script before enabling sharing.
 It refuses a missing saved disk and never formats a resume. Use a dedicated,
 private, durable `HOOT_SANDBOX_RUNTIME` directory with hard link support and a
 stable, unique `HOOT_INSTANCE`. Set `HOOT_SANDBOX_VOLUME_BUDGET_GIB` to a
@@ -311,7 +311,7 @@ member who has the link can use its endpoints and see anything they expose.
 
 ### Inspecting and sending workspace files
 
-Rebuild and pin guest image `2026.12.5` before using these tools. For private
+Rebuild and pin guest image `2026.12.6` before using these tools. For private
 previews the guest helper opens a bounded regular file under the workspace, rejects symlinks,
 and decodes PNG or JPEG under the guest command deadline. It applies
 orientation and scales down to fit 1600 pixels per side. Hoot accepts only

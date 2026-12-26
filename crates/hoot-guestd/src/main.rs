@@ -12,6 +12,8 @@ use std::time::Duration;
 use hoot_guestd::{Daemon, DaemonConfig, SessionEnd, device};
 use hoot_sandbox_protocol::PORT_NAME;
 
+mod outbound;
+
 const USAGE: &str =
     "usage: hoot-guestd --run-as UID:GID [--device PATH] [--workspace DIR] [--home DIR]
                    [--max-output-bytes N] [--max-timeout-secs N] [--max-concurrent N]
@@ -194,6 +196,7 @@ async fn daemon(args: impl Iterator<Item = String>) -> ExitCode {
         }
     };
     let daemon = Daemon::new(options.config);
+    outbound::start().await;
     let preview = daemon.clone();
     tokio::spawn(async move {
         let path = PathBuf::from(format!(
