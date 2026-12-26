@@ -684,10 +684,11 @@ async fn a_chat_turn_queues_a_job_that_runs_commands_and_posts_their_outcomes(
     let posted = results(&p.slack);
     assert_eq!(posted.len(), 1, "{posted:?}");
     let result = &posted[0];
+    assert!(!result.contains("printf") && !result.contains("grep -c"));
     for part in [
         "Background Implementer finished.",
-        "printf 'hello' > out.txt && cat out.txt → exit 0",
-        "grep -c one notes.txt; exit 3 → exit 3",
+        "Command 1 → exit 0",
+        "Command 2 → exit 3",
         "added notes.txt",
         "Used 3 of 200 tool calls.",
         "The workspace was deleted.",
@@ -989,7 +990,7 @@ async fn a_tool_outside_the_list_is_refused_at_dispatch(db: PgPool) -> Result<()
     assert_eq!(state(&p.app, id).await?, State::Succeeded);
     let posted = results(&p.slack);
     assert!(posted[0].contains("Refused 2 calls"), "{posted:?}");
-    assert!(posted[0].contains("true → exit 0"), "{posted:?}");
+    assert!(posted[0].contains("Command 1 → exit 0"), "{posted:?}");
     // Refused names never count as tool calls.
     assert_eq!(jobs::stored(&p.app, id).await?.unwrap().tool_calls, 1);
     Ok(())
@@ -1043,7 +1044,7 @@ async fn the_tool_call_and_spend_limits_stop_the_job(db: PgPool) -> Result<()> {
         posted[0].contains("used all of its tool calls"),
         "{posted:?}"
     );
-    assert!(posted[0].contains("echo one → exit 0"), "{posted:?}");
+    assert!(posted[0].contains("Command 1 → exit 0"), "{posted:?}");
     assert!(!posted[0].contains("echo two"), "{posted:?}");
     assert_eq!(vms.running(), 0);
     p.providers.choices.lock().unwrap().clear();

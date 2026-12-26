@@ -311,10 +311,12 @@ async fn implementer_runs_steers_and_stops_in_a_guest(db: PgPool) -> Result<()> 
     let posted = results_in(&p.slack, ROOT);
     assert_eq!(posted.len(), 1, "{posted:?}");
     let summary = &posted[0];
+    let last_command = if b.kvm { 3 } else { 4 };
+    assert!(!summary.contains(TEST));
     let mut parts = vec![
         "Background Implementer finished.".to_owned(),
-        format!("{TEST} → exit 1"),
-        format!("{TEST} → exit 0"),
+        "Command 2 → exit 1".to_owned(),
+        format!("Command {last_command} → exit 0"),
         "Applied 1 direction from the requester.".into(),
         "Used 4 of 200 tool calls.".into(),
         "The workspace was deleted.".into(),
@@ -322,13 +324,14 @@ async fn implementer_runs_steers_and_stops_in_a_guest(db: PgPool) -> Result<()> 
     if b.kvm {
         parts.push("changed revenue.py".into());
     } else {
-        parts.push("sed -i 's/units + price/units * price/' revenue.py → exit 0".into());
+        parts.push("Command 3 → exit 0".into());
     }
     for part in &parts {
         assert!(summary.contains(part.as_str()), "{part}: {summary}");
     }
     assert!(
-        summary.find(&format!("{TEST} → exit 1")) < summary.find(&format!("{TEST} → exit 0")),
+        summary.find("Command 2 → exit 1")
+            < summary.find(&format!("Command {last_command} → exit 0")),
         "{summary}"
     );
 

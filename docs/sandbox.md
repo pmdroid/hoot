@@ -1010,8 +1010,10 @@ been run on a KVM host (see "What is left" below).
   person who started the job. It stops the job directly, never through the
   chat queue, so it works while the queue is full and while a chat turn runs
   in the same thread. Anyone else, or a click on a job that already ended,
-  is told so privately and nothing changes. The message is updated as the
-  job starts and ends, and loses its button once the job ends.
+  is told so privately and nothing changes. The same message shows the current activity and up to three recent
+  steps as a checklist. Hoot groups rapid updates and marks failed steps.
+  It uses fixed labels to keep commands, output and file contents private.
+  The Stop button disappears when the job ends.
 - **The run.** A worker claims one queued job at a time under the job's own
   lease, renewed every ten seconds, and its absolute deadline. It starts the
   job's own VM and runs a Rig agent with workspace tools only.
@@ -1067,7 +1069,7 @@ been run on a KVM host (see "What is left" below).
   and ends the run before the next model turn. However the run ends, the VM
   is stopped and its disk deleted before anything is posted.
 - **The result.** Hoot posts a short plain-text summary in the thread: how
-  the job ended, each command with the exit status the guest reported, the
+  the job ended, numbered command outcomes reported by the guest, the
   files the edits touched, the model's own closing words (marked as not
   verified) and any directions that came too late. Before posting, after the
   VM is gone, it checks again that the channel and Hoot are not paused, the
