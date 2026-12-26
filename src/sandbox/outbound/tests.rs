@@ -120,3 +120,15 @@ async fn traffic_in_both_directions_shares_one_job_budget_and_idle_timeout() {
     assert_eq!(budget.load(Ordering::Relaxed), 2);
     assert!(charge(&AtomicU64::new(10), 3).is_ok());
 }
+
+#[test]
+fn a_connection_dropped_at_the_download_limit_is_logged_with_what_is_left() {
+    let (log, _guard) = crate::telemetry::capture::Capture::start();
+    let budget = AtomicU64::new(5);
+    let error = charge(&budget, 6).unwrap_err();
+    dropped(cause(&error), &budget);
+    let event = &log.named("sandbox.tunnel")[0];
+    assert_eq!(event["reason"], "download_limit");
+    assert_eq!(event["bytes_left"], "5");
+    log.assert_safe(&[]);
+}
