@@ -926,14 +926,23 @@ fn validate_priced(
             return Err(unfinished(choice));
         }
         let text = message["content"].as_str().unwrap_or_default();
-        ensure(
-            !text.trim().is_empty()
-                && text.len() <= crate::limits::ANSWER_BYTES
-                && !text.contains('\0')
-                && !text.contains("<|start|>assistant to=")
-                && !(text.contains("atem:function_calls") && text.contains("<atem:invoke")),
-            "invalid_text",
-        )?;
+        let reason = if text.trim().is_empty() {
+            Some("empty")
+        } else if text.len() > crate::limits::ANSWER_BYTES {
+            Some("oversized")
+        } else if text.contains('\0') {
+            Some("nul")
+        } else if text.contains("<|start|>assistant to=")
+            || (text.contains("atem:function_calls") && text.contains("<atem:invoke"))
+        {
+            Some("tool_markup")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            tracing::warn!(event = "model.invalid_text", reason, "Rejected model text");
+            return Err(refuse("invalid_text"));
+        }
         // A string never authorizes an operation, even if it contains JSON.
         return Ok(micros);
     }

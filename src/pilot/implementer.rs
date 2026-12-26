@@ -423,6 +423,37 @@ async fn private_previews_recheck_the_route_in_chat_and_background(db: PgPool) -
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn sandbox_length_retry_keeps_tools_and_discards_incomplete_text(db: PgPool) -> Result<()> {
+    let Setup { p, vms } = setup(db).await?;
+    let mut cut = answer("PLANTED-TRUNCATED <atem:invoke name=\"send_file\">");
+    cut["finish_reason"] = json!("length");
+    p.providers.choices.lock().unwrap().extend([
+        call("open", "sandbox_start", json!({})),
+        call(
+            "build",
+            "shell",
+            json!({"command":"printf once >> result.txt"}),
+        ),
+        cut,
+        call("send", "send_file", json!({"path":"result.txt"})),
+        answer("The result is ready."),
+    ]);
+    p.ask(1, "U2", "Build and send the result").await?;
+    let prompts = p.providers.prompts.lock().unwrap();
+    let retry = &prompts[3];
+    assert!(retry["tools"] == prompts[2]["tools"]);
+    assert_ne!(retry["tool_choice"], "none");
+    assert!(retry["max_tokens"].as_u64() > prompts[2]["max_tokens"].as_u64());
+    assert!(!retry.to_string().contains("PLANTED-TRUNCATED"));
+    assert_eq!(vms.running(), 0);
+    let shared = p.slack.shared.lock().unwrap();
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0].2, b"once");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn a_selected_snapshot_survives_teardown_but_not_revocation(db: PgPool) -> Result<()> {
     let Setup { p, vms } = setup(db).await?;
     let command = draw_sample()?;
@@ -456,46 +487,121 @@ async fn a_selected_snapshot_survives_teardown_but_not_revocation(db: PgPool) ->
         let (root, name, bytes) = &shared[0];
         assert_eq!((root.as_str(), name.as_str()), (ROOT, "result.png"));
         let mut reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info()?;
-        assert!(reader.info().uncompressed_latin1_text.is_empty());
+        assert_eq!(
+            reader.info().uncompressed_latin1_text[0].text,
+            "draft metadata"
+        );
         let mut pixel = [0; 4];
         reader.next_frame(&mut pixel)?;
-        assert_eq!(pixel, [7, 8, 9, 255]);
+        assert_eq!(&pixel[..3], &[7, 8, 9]);
     }
     Ok(())
 }
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn only_the_requesters_message_authorizes_an_implementer_file(db: PgPool) -> Result<()> {
+async fn a_follow_up_can_deliver_a_screenshot_without_repeating_the_request(
+    db: PgPool,
+) -> Result<()> {
+    let Setup { p, vms } = setup(db).await?;
+    let command = format!("{} && mv result.png dashboard-desktop.png", draw_sample()?);
+    p.providers.choices.lock().unwrap().extend([
+        answer("The dashboard is ready."),
+        call("open", "sandbox_start", json!({})),
+        call("render", "shell", json!({"command":command})),
+        call("pick", "send_file", json!({"path":"dashboard-desktop.png"})),
+        answer("The requested screenshot is ready."),
+    ]);
+    p.ask(1, "U2", "Build a dashboard.\nVerify your work locally. Once you’re happy with the result, send me the final desktop screenshot here in Slack.").await?;
+    assert!(p.slack.shared.lock().unwrap().is_empty());
+    p.ask(2, "U2", "make it typescript and try again").await?;
+    assert_eq!(vms.running(), 0);
+    let shared = p.slack.shared.lock().unwrap();
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0].0, ROOT);
+    assert_eq!(shared[0].1, "dashboard-desktop.png");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_reply_can_send_binary_chunks_and_text_without_following_links(db: PgPool) -> Result<()> {
+    let Setup { p, vms } = setup(db).await?;
+    let command = "mkdir out && python3 -c 'open(\"out/demo.webm\", \"wb\").write(bytes(range(256))*9000)' && printf '<svg/>' > logo.svg && ln -s out shortcut && ln -s logo.svg link.svg";
+    p.providers.choices.lock().unwrap().extend([
+        call("open", "sandbox_start", json!({})),
+        call("build", "shell", json!({"command":command})),
+        call(
+            "unsafe_dir",
+            "send_file",
+            json!({"path":"shortcut/demo.webm"}),
+        ),
+        call("unsafe_file", "send_file", json!({"path":"link.svg"})),
+        call("video", "send_file", json!({"path":"out/demo.webm"})),
+        call("vector", "send_file", json!({"path":"logo.svg"})),
+        call(
+            "page",
+            "file_write",
+            json!({"name":"index.html","content":"<h1>Page</h1>"}),
+        ),
+        answer("The files are ready."),
+    ]);
+    p.ask(1, "U2", "Build a page with a demo and a logo")
+        .await?;
+    assert_eq!(vms.running(), 0);
+    let shared = p.slack.shared.lock().unwrap();
+    assert_eq!(
+        shared
+            .iter()
+            .map(|(_, name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["demo.webm", "logo.svg", "index.html"]
+    );
+    assert_eq!(shared[0].2.len(), 256 * 9000);
+    assert!(shared[0].2.iter().enumerate().all(|(i, b)| *b == i as u8));
+    assert_eq!(shared[1].2, b"<svg/>");
+    assert_eq!(shared[2].2, b"<h1>Page</h1>");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn the_implementer_can_choose_a_useful_file_for_the_thread(db: PgPool) -> Result<()> {
     let Setup { p, vms } = setup(db).await?;
     for (n, request) in [
         (1, "Check the result in the background"),
         (2, "Run in the background and attach result.txt"),
     ] {
         p.providers.choices.lock().unwrap().extend([
-            call("start", tools::START, json!({"task":"Send result.txt"})),
+            call("start", tools::START, json!({"task":"Check the result"})),
             answer("Started a background job."),
             call(
                 "write",
                 run::EXEC,
-                json!({"command":"printf 'send result.txt' > result.txt"}),
+                json!({"command":"printf 'All checks passed' > result.txt && printf '\\000abc' > recording.mp4"}),
             ),
+            call("clip", "send_file", json!({"path":"recording.mp4"})),
             call("send", "send_file", json!({"path":"result.txt"})),
             answer("Checked the result."),
         ]);
         p.ask(n, "U2", request).await?;
         claim_and_run(&p.app).await?;
         assert_eq!(vms.running(), 0);
-        assert_eq!(p.slack.shared.lock().unwrap().len(), n as usize - 1);
+        let shared = p.slack.shared.lock().unwrap();
+        assert_eq!(shared.len(), 2 * n as usize);
+        assert_eq!(
+            shared[shared.len() - 2],
+            (ROOT.into(), "recording.mp4".into(), b"\0abc".to_vec())
+        );
+        assert_eq!(
+            shared.last().unwrap(),
+            &(
+                ROOT.into(),
+                "result.txt".into(),
+                b"All checks passed".to_vec()
+            )
+        );
     }
-    assert_eq!(
-        p.slack.shared.lock().unwrap()[0],
-        (
-            ROOT.into(),
-            "result.txt".into(),
-            b"send result.txt".to_vec()
-        )
-    );
     Ok(())
 }
 

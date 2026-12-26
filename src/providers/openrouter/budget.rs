@@ -55,6 +55,11 @@ fn output_guidance(limits: Limits, cap: u64, retry: Option<LengthRetry>) -> Stri
         words(answer),
         words(cap)
     );
+    if matches!(retry, Some(LengthRetry::Planning(_))) {
+        notice.push_str(
+            " The previous response was cut off and discarded. Continue from the completed tool results. Use structured tool calls for remaining work. Split long file writes into smaller steps. Do not repeat completed actions or print tool calls in the answer.",
+        );
+    }
     if matches!(retry, Some(LengthRetry::Answer(_))) {
         notice.push_str(
             " The previous answer was cut off and discarded. Write a new, complete answer within this cap. Use the supplied conversation and tool results; do not call tools or repeat actions.",
@@ -197,6 +202,8 @@ struct State {
     spent_micros: u64,
     results: Vec<(String, String)>,
     failed_reads: Vec<String>,
+    #[serde(skip)]
+    sandbox_open: bool,
     planning_retry_used: bool,
     answer_retry_used: bool,
     empty: bool,
@@ -314,6 +321,11 @@ impl Budget {
             // Plain-text notices (including drafts) are not observations.
             return;
         };
+        match name {
+            crate::sandbox::tools::START => state.sandbox_open = data["status"] == "started",
+            crate::sandbox::tools::STOP => state.sandbox_open = false,
+            _ => {}
+        }
         if name == "wait"
             && data["waited_seconds"]
                 .as_u64()
@@ -979,14 +991,19 @@ impl Budget {
                         }
                         if r.reason == "truncated_reply" {
                             let calls = &data["choices"][0]["message"]["tool_calls"];
-                            let text_answer =
-                                calls.is_null() || calls.as_array().is_some_and(Vec::is_empty);
+                            let mut state = self.state.lock().unwrap();
+                            let continue_sandbox = state.sandbox_open
+                                && !offered.is_empty()
+                                && !state.planning_retry_used
+                                && grant.left > 1
+                                && grant.output < self.limits.model_output.min(ANSWER_OUTPUT);
+                            let text_answer = !continue_sandbox
+                                && (calls.is_null() || calls.as_array().is_some_and(Vec::is_empty));
                             let kind = if text_answer {
                                 LengthRetry::Answer(grant.output)
                             } else {
                                 LengthRetry::Planning(grant.output)
                             };
-                            let mut state = self.state.lock().unwrap();
                             let used = if text_answer {
                                 &mut state.answer_retry_used
                             } else {

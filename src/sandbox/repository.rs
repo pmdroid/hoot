@@ -12,6 +12,7 @@ use chrono::{TimeDelta, Utc};
 use hoot_sandbox_protocol::{CommandSpec, OperationId};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::files::{FS_TIMEOUT, HelperRun};
@@ -109,6 +110,53 @@ async fn helper<G: Guest>(
         HelperRun::Refused(_) => Err(Refusal::Revoked),
         _ => Err(Refusal::Unsupported),
     }
+}
+
+pub(crate) async fn attachment<G: Guest>(
+    session: &Session<G>,
+    gate: &dyn Gate,
+    path: &str,
+    limit: usize,
+) -> Result<Vec<u8>, &'static str> {
+    const HEADER: usize = 8 + 32;
+    let output = MAX_RETAINED_OUTPUT.min(session.guest().limits().max_output_limit);
+    if output as usize <= HEADER || limit == 0 {
+        return Err("file_limit");
+    }
+    let chunk = output as usize - HEADER;
+    let fetch = |offset: usize| {
+        let request = json!({"path":path, "limit":limit, "offset":offset, "chunk":chunk});
+        helper(session, gate, request, output)
+    };
+    let first = fetch(0).await.map_err(|reason| match reason {
+        Refusal::Revoked => "workspace access expired",
+        _ => "missing, empty, unsafe or oversized file",
+    })?;
+    let (header, bytes) = first.split_at_checked(HEADER).ok_or("incomplete file")?;
+    let size = u64::from_be_bytes(header[..8].try_into().unwrap());
+    if size == 0 || size > limit as u64 {
+        return Err("file_limit");
+    }
+    let size = size as usize;
+    if bytes.len() != size.min(chunk) {
+        return Err("incomplete file");
+    }
+    let mut content = Vec::with_capacity(size);
+    content.extend_from_slice(bytes);
+    while content.len() < size {
+        let bytes = fetch(content.len()).await.map_err(|_| "incomplete file")?;
+        if bytes.len() != (size - content.len()).min(chunk) {
+            return Err("incomplete file");
+        }
+        content.extend_from_slice(&bytes);
+    }
+    if Sha256::digest(&content)[..] != header[8..] {
+        return Err("file changed during transfer");
+    }
+    if !gate.allow(Action::Read).await.allowed {
+        return Err("workspace access expired");
+    }
+    Ok(content)
 }
 
 #[derive(Deserialize, PartialEq, Eq)]

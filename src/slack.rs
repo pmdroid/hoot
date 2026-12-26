@@ -691,7 +691,7 @@ impl Client {
             .http
             .post(url)
             .header("Content-Type", "application/octet-stream")
-            .timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(20 + 2 * (data.len() as u64 >> 20)))
             .body(data)
             .send()
             .await

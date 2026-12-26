@@ -108,7 +108,7 @@ Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare trace
 | Threads | `update_plan`, `schedule_thread` |
 | Tool discovery | `tool_search` for connected app tools, also accepted as `find_tools`. Matches become callable on the next turn |
 | Skills | `load_skill` for plugin guides, `load_imported_skill` for imported MCP skills |
-| Files and reactions | `file_write` posts text files such as CSV or Markdown with the answer, `slack_react` adds an emoji to a message in the thread |
+| Files and reactions | `file_write` posts text files such as CSV or Markdown with the answer, `send_file` attaches sandbox files of any type, `slack_react` adds an emoji to a message in the thread |
 | Visuals | `image_generate` where a Hoot admin picked an image model and turned image generation on for the channel |
 | Building | `wait` |
 | Feedback | `ask_council` asks the [council](docs/openrouter.md#council) for feedback on a draft plan or research |

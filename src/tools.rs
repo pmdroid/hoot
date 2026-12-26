@@ -204,7 +204,7 @@ args!(React {
 });
 args!(File {
     /// File name with its ending, such as report.csv or notes.md.
-    #[schemars(length(min = 1, max = 80))]
+    #[schemars(length(min = 1, max = 255))]
     name: String,
     /// The complete text of the file.
     content: String
