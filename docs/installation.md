@@ -98,7 +98,8 @@ GRANT SELECT, INSERT, UPDATE ON plugin_checks, plugin_installations TO hoot_app;
 GRANT SELECT, INSERT, UPDATE ON sandbox_runs TO hoot_app;
 -- Which VM owns a thread, and the operations dispatched to it. Stopped VMs
 -- are pruned after a week by the host that ran them.
-GRANT SELECT, INSERT, UPDATE, DELETE ON sandbox_vms TO hoot_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON sandbox_vms, sandbox_volumes TO hoot_app;
+GRANT SELECT ON sandbox_current_volumes TO hoot_app;
 GRANT SELECT, INSERT, UPDATE ON sandbox_operations TO hoot_app;
 -- Background Implementer jobs and the directions sent to them.
 GRANT SELECT, INSERT, UPDATE ON implementer_jobs, implementer_directions TO hoot_app;

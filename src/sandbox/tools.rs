@@ -7,7 +7,7 @@
 //! [`Sandboxes::sandbox`] with the host's own [`Key`], so a call cannot name
 //! another run's VM, an earlier attempt's VM or a VM by ID.
 //!
-//! - `sandbox_start` with no arguments starts an empty scratch workspace with
+//! - `sandbox_start` with no arguments starts a scratch workspace with
 //!   no repository, network or credential. A repeated start in the same
 //!   attempt returns the same workspace. A start that asks for another target
 //!   is refused, and a repository, pinned or not, is refused until it has its
@@ -15,12 +15,12 @@
 //! - Each start asks [`Policy::open`], and every later operation asks the
 //!   [`Gate`] again through [`super::ops::Session`], so a lost lease, a paused
 //!   channel or a sandbox turned off stops the next call.
-//! - `sandbox_stop` stops the VM and deletes its disk. It is idempotent.
+//! - `sandbox_stop` stops the VM and discards its runtime. It is idempotent.
 //!   [`Sandboxes::finish`] does the same for every sandbox of a run when its
 //!   attempt ends, however it ends: completed, cancelled, revoked or expired.
 //!   A stop that fails is tried again when the run finishes.
 //! - Nothing here runs a command on the host. The [`Lifecycle`] is the VM
-//!   supervisor's narrow side: start one VM on a fresh disk, and stop it.
+//!   supervisor's narrow side: start one VM, and stop it.
 //!
 //! Until a supervisor installs a [`Lifecycle`] with [`Sandboxes::install`],
 //! the tools are not offered at all.
@@ -73,7 +73,7 @@ impl Key {
 /// What a sandbox works on. Only scratch can be started for now.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Target {
-    /// An empty, writable workspace on a disk made for one attempt.
+    /// A writable workspace without a repository.
     Scratch,
     /// A repository. Refused until repository sandboxes have their own grant.
     Repository,
@@ -96,8 +96,7 @@ pub struct Start {
     pub channel: String,
     pub thread: String,
     pub target: Target,
-    /// A new ID for the workspace disk. The supervisor makes a new, empty disk
-    /// under it and refuses an ID that already exists.
+    /// Attempt-local disk handle. The supervisor resolves saved storage from the lease.
     pub disk: Uuid,
 }
 
@@ -116,11 +115,11 @@ pub struct Started {
 /// meant to implement this.
 #[async_trait]
 pub trait Lifecycle: Send + Sync {
-    /// Boot a VM for `start` on a new, empty disk with no repository, host
+    /// Boot a VM for `start` with no repository, host
     /// share, credential or network card, and connect to its daemon. `owner`
     /// is the claimed job the start is for, when the policy has one.
     async fn start(&self, start: &Start, owner: Option<Owner<'_>>) -> anyhow::Result<Started>;
-    /// Stop the VM and every process in it, and delete its disk and runtime
+    /// Stop the VM and every process in it, and discard its runtime
     /// files. `Ok` means the guest is gone.
     async fn stop(&self, vm: &str) -> anyhow::Result<()>;
 }
@@ -265,7 +264,7 @@ pub struct Open {
 }
 
 impl Open {
-    /// The workspace disk's ID. Every start gets a new one.
+    /// The attempt's disk handle. Every start gets a new one.
     pub fn disk(&self) -> Uuid {
         self.disk
     }
@@ -379,6 +378,9 @@ fn hint(reason: &str) -> &'static str {
         }
         "stop_failed" => {
             "The workspace can no longer be used. Hoot stops it again when this request ends."
+        }
+        "workspace_unavailable" => {
+            "Shared workspace unavailable. No replacement was created. Resume needs the original host, image and current access. Ask before resetting shared files."
         }
         "unavailable" => "Sandboxes are not available on this host. Continue without one.",
         IMPLEMENTER_HOLDS => {
@@ -631,7 +633,7 @@ impl Sandboxes {
         }
     }
 
-    /// Handle `sandbox_stop`: stop the attempt's VM and delete its disk.
+    /// Handle `sandbox_stop`: stop the attempt's VM and discard its runtime.
     pub async fn stop(&self, key: Key) -> StopOutcome {
         let Some(slot) = self.existing(key) else {
             return StopOutcome::NotStarted;

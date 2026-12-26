@@ -1,10 +1,8 @@
-# Disposable sandboxes
+# Sandbox workspaces
 
-Hoot is gaining an offline scratch sandbox: one unprivileged QEMU microVM
-per sandbox job, booted with KVM from an immutable image, with an empty
-disposable workspace and no network card. This page covers the foundation
-that exists so far, the KVM smoke test, and the one supported deployment.
-Nothing here runs from a Slack turn yet, and every sandbox setting is off.
+Hoot boots one unprivileged QEMU microVM per sandbox job with KVM, an
+immutable image and no network card. Sandbox execution and workspace
+sharing are off by default.
 
 ## Turning the sandbox on for a channel
 
@@ -18,9 +16,7 @@ revision, which stops sandbox work that has not been delivered yet.
 
 The panel also says whether this host can start a sandbox. On a host without
 `/dev/kvm`, or where the service account cannot open it, no sandbox starts
-whatever is saved, and ordinary replies and reads keep working. Sandboxes
-only ever get an empty scratch workspace for now; a request for a repository
-is refused.
+whatever is saved, and ordinary replies and reads keep working. Only scratch is available. Repository requests are refused.
 
 ## Starting and stopping a workspace
 
@@ -31,7 +27,7 @@ and only on a worker whose host passed `hoot check` for sandboxes at
 startup. On such a host Hoot backs both tools with the QEMU supervisor
 (`src/sandbox/live.rs`); elsewhere it offers neither tool.
 
-- `sandbox_start` takes no arguments and starts an empty, offline scratch
+- `sandbox_start` takes no arguments and by default starts an empty, offline scratch
   workspace at `/workspace` on a new disk. Its result names the shell
   (`/bin/sh`) and the runtimes the guest image's manifest lists. A second
   start in the same request returns the same workspace. A repository, pinned
@@ -47,10 +43,66 @@ startup. On such a host Hoot backs both tools with the QEMU supervisor
   so a lost lease, a paused or revoked channel, a turned-off switch, a
   cancelled run or the VM's 30-minute lifetime stops the guest even when
   nothing calls it.
-- `sandbox_stop` stops the VM and deletes its disk, and can be called more
+- `sandbox_stop` stops the VM and discards disposable files. It can be called more
   than once. A stopped workspace is not started again in the same request.
   When a request ends, however it ends, Hoot stops its workspace. A stop the
   supervisor could not confirm is tried again then.
+
+## Sharing scratch files in a Slack thread
+
+Use this only for files that everyone authorized in the thread may see and edit.
+Hoot checks each participant's current access. Mention Hoot and put one of
+these directives first in the message. The model cannot select a disk.
+
+| Slack message | Effect when the sandbox starts |
+| --- | --- |
+| `@Hoot [share workspace] Build a chart from this CSV` | Create a shared disk. An existing disk must be resumed or reset first. |
+| `@Hoot [resume workspace] Change the chart labels` | Reopen the saved files in a fresh VM. A missing or incompatible disk causes a refusal. |
+| `@Hoot [reset workspace]` | Revoke access and queue deletion immediately, without asking the model to run a command. |
+| `@Hoot Calculate the mean` | Use a disposable disk, even in a thread with saved files. |
+
+Only `/workspace` persists. Processes, home, temporary files and default
+browser profiles disappear on shutdown. Treat all saved files as untrusted.
+A Slack answer includes a sharing notice. The background Implementer keeps
+its own disposable scratch workspace. Repository mode remains unavailable.
+
+### Host setup and recovery
+
+Apply migration 0020 and the runtime grants in [installation.md](installation.md).
+Build and pin the 2026.12.2 guest image with the updated init script before enabling sharing.
+It refuses a missing saved disk and never formats a resume. Use a dedicated,
+private, durable `HOOT_SANDBOX_RUNTIME` directory with hard link support and a
+stable, unique `HOOT_INSTANCE`. Set `HOOT_SANDBOX_VOLUME_BUDGET_GIB` to a
+positive whole number to enable sharing. For example, 32 reserves room for
+four default 8 GiB volumes. Budget additional space for QCOW2 metadata,
+disposable VMs and their runtime files. An unset or zero budget disables
+creation and resume. Leave the host running to clean up existing volumes.
+
+The host uses the checked `qemu-img` to create standalone QCOW2 files.
+Only the attached disk is linked into a VM's private directory. The image,
+disk size, thread history version, installation generation, scope and
+sandbox policy revisions must match on resume. After an image upgrade,
+restore the pinned image or explicitly reset the workspace. A host loss
+does not automatically move files or release an unproven writer.
+
+The watchdog stops an idle shared VM after three minutes without a tool
+operation. The job lease and VM deadline still apply. Files last at most
+24 hours from creation. Under pressure Hoot evicts the least recently used
+unattached disks first. A thread history reset, permission change or expiry
+prevents reuse. The startup reconciler stops abandoned guests before the
+storage sweep. The sweep retries every 30 seconds and logs allocated,
+reserved and pending deletion bytes under `sandbox.storage`. Failed stops
+keep the writer lock. Recover the owning host and restart the worker to
+reconcile it. Never manually detach or delete disks from a running worker.
+
+The PostgreSQL suite needs `qemu-img` and `qemu-io` from `qemu-utils`.
+Run `cargo test --locked -p hoot --lib volumes_test -- --include-ignored`
+with a disposable PostgreSQL server in `DATABASE_URL`. On an isolated KVM
+test host, set `HOOT_SANDBOX_QUALIFY=1` and use a dedicated, empty runtime
+directory. The session test then boots the pinned image twice and verifies
+the file contents after restarting. Before enabling
+sharing on a new host, run the Slack examples above, check that a second
+participant can resume the chart, and confirm reset prevents another resume.
 
 ## What the launch looks like
 
@@ -63,7 +115,7 @@ ever passed, and no part of it comes from a guest, a model or a user.
 | Firmware | `-bios qboot.rom` | QEMU's microVM firmware. With SeaBIOS, which some distributions load by default, a 2 GiB guest's initrd overwrites the ACPI tables and the kernel hangs. |
 | Boot | `-kernel` with `console=hvc0 root=/dev/vda ro rootfstype=ext4 panic=-1` | Direct kernel boot. A guest panic ends QEMU (`-no-reboot`). |
 | Root | `virtio-blk-device` on a raw image opened `readonly=on` | The trusted root cannot change. |
-| Workspace | a second `virtio-blk-device` on a sparse raw file in the runtime directory | Empty for every guest and deleted at teardown. |
+| Workspace | a second `virtio-blk-device` on a sparse raw file or private QCOW2 link | Disposable by default. A shared workspace retains only its QCOW2 file. |
 | Console | `virtconsole` written to `console.log` in the runtime directory | Guest output is a file the host reads. |
 | Guest daemon | one `virtserialport` named `org.hoot.guestd.0`, backed by `guestd.sock` | The only channel between host and guest. |
 | QMP | `-qmp unix:…/qmp.sock` | Host only. No guest device connects to it. |
@@ -80,7 +132,7 @@ read-write and checks the KVM API version. When KVM is missing or the
 account cannot open it, the launch stops with that reason. Production code
 cannot ask for software emulation.
 
-Teardown has three steps, each bounded:
+For shared disks, Hoot first requests a bounded guest sync. A failed sync or host crash can lose recent writes. Teardown then has three bounded steps.
 
 1. Wait for QEMU to exit on its own, such as after the guest powers off.
 2. Send QMP `quit` and wait up to 5 seconds.
@@ -967,9 +1019,9 @@ its lease in `implementer_jobs`.
   against the revisions recorded when the sandbox opened. If access was
   revoked in between, the reply, files and visuals are all withheld.
 
-Persistent disks and moving a thread to another host are not handled yet.
+Shared files stay on their original host. There is no cross-host migration.
 
-## Scratch workspaces
+## Disposable scratch workspaces
 
 `sandbox_open` with no arguments opens a scratch sandbox: a VM on a new,
 empty disk made for that run alone, mounted at `/workspace`. It needs no

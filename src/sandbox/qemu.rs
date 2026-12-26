@@ -1,7 +1,7 @@
 //! The fixed QEMU launch for one disposable microVM, the KVM preflight and
 //! teardown.
 //!
-//! A guest gets direct kernel boot, a read-only root, its own empty workspace
+//! A guest gets direct kernel boot, a read-only root, its own writable workspace
 //! disk, a virtio console written to a host file, one named virtio-serial
 //! port for the guest daemon and no network card. The QMP socket stays on
 //! the host: no guest device is connected to it. Every path QEMU sees lives
@@ -156,12 +156,22 @@ fn valid_id(id: &str) -> bool {
 #[derive(Debug)]
 pub struct Runtime {
     dir: PathBuf,
+    saved: bool,
 }
 
 impl Runtime {
     /// Creates `base/id` with mode 0700 and an empty, sparse workspace disk.
     /// `base` must already exist, belong to this account and be private.
     pub fn create(base: &Path, id: &str, workspace_bytes: u64) -> Result<Self> {
+        Self::with_disk(base, id, workspace_bytes, None)
+    }
+
+    pub(super) fn with_disk(
+        base: &Path,
+        id: &str,
+        workspace_bytes: u64,
+        saved: Option<&Path>,
+    ) -> Result<Self> {
         ensure!(valid_id(id), "invalid sandbox runtime id");
         option_path(base)?;
         let meta = fs::symlink_metadata(base)
@@ -182,7 +192,14 @@ impl Runtime {
             .mode(0o700)
             .create(&dir)
             .with_context(|| format!("cannot create {}", dir.display()))?;
-        let runtime = Self { dir };
+        let runtime = Self {
+            dir,
+            saved: saved.is_some(),
+        };
+        if let Some(path) = saved {
+            fs::hard_link(path, runtime.workspace())?;
+            return Ok(runtime);
+        }
         let disk = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -367,6 +384,20 @@ impl Launch {
             "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny".into(),
         ];
         let mut args = args;
+        if runtime.saved {
+            // Pin the file driver and forbid a backing chain. Only this
+            // VM's private link is in the QEMU process's Landlock rules.
+            let drive = args
+                .iter()
+                .position(|a| a.starts_with("id=workspace,"))
+                .unwrap();
+            args[drive - 1] = "-blockdev".into();
+            args[drive] = serde_json::json!({
+                "driver":"qcow2", "node-name":"workspace", "backing":null,
+                "discard":"unmap", "file":{"driver":"file","filename":option_path(&workspace)?}
+            })
+            .to_string();
+        }
         if let Some(runtimes) = &self.runtimes {
             let at = args
                 .iter()
@@ -781,6 +812,27 @@ mod tests {
             image.image.cmdline = Some(bad.into());
             assert!(image.args(Accel::Kvm, &runtime).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn saved_disk_uses_only_the_private_link_with_no_backing_chain() {
+        let dir = base();
+        let path = dir.0.join("saved.qcow2");
+        fs::write(&path, b"disk").unwrap();
+        let runtime = Runtime::with_disk(&dir.0, "vm-saved", 0, Some(&path)).unwrap();
+        let args = launch().args(Accel::Kvm, &runtime).unwrap();
+        let disk = args.windows(2).find(|a| a[0] == "-blockdev").unwrap();
+        let disk: serde_json::Value = serde_json::from_str(disk[1].to_str().unwrap()).unwrap();
+        assert_eq!(disk["driver"], "qcow2");
+        assert_eq!(disk.get("backing"), Some(&serde_json::Value::Null));
+        assert_eq!(
+            disk["file"]["filename"],
+            runtime.workspace().to_str().unwrap()
+        );
+        assert!(!joined(&args).contains("saved.qcow2"));
+        assert!(joined(&args).contains("readonly=on"));
+        runtime.remove().unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"disk");
     }
 
     #[test]

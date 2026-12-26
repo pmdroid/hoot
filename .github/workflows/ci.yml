@@ -309,5 +309,7 @@ jobs:
       - name: Allow unprivileged user namespaces for plugin workers
         # Each plugin worker asks for its own user and network namespace.
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Install QCOW2 utilities for thread workspace tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-utils
       - name: Run offline ignored Rust tests against PostgreSQL (make test-db)
         run: make test-db

@@ -2,8 +2,8 @@
 //!
 //! This is the foundation of the offline scratch sandbox. It builds the fixed
 //! QEMU launch for one guest, refuses to start without KVM, and stops and
-//! removes a guest's private files. Nothing here is reachable from a Slack
-//! turn yet: leases and the Slack tools come in later changes.
+//! removes a guest's private files. The workspace disk can be explicitly shared
+//! across authorized Slack turns through `volumes`.
 //!
 //! - [`cache`] keeps the verified runtime archives and npm packages that
 //!   sandboxes may use, checked again on every use.
@@ -62,6 +62,7 @@ pub mod shell;
 pub mod tools;
 pub mod toolset;
 pub mod verify;
+pub(crate) mod volumes;
 pub mod workspace;
 
 #[cfg(test)]

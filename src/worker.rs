@@ -404,6 +404,12 @@ async fn investigate_with_context(
     initial: &Arc<Initial>,
     limits: crate::limits::Limits,
 ) -> Result<Read> {
+    if crate::sandbox::volumes::request(job) == Some(crate::sandbox::volumes::Request::Reset) {
+        authorized(app, job, &[]).await?;
+        return Ok(Read::notice(
+            crate::sandbox::volumes::reset(app, job).await?,
+        ));
+    }
     if let Some(reply) = crate::actions::handle(app, job).await? {
         return Ok(Read::notice(reply));
     }
@@ -1179,6 +1185,7 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                     eligible,
                     incomplete,
                 }) => {
+                    let answer = crate::sandbox::volumes::notice(&app.db, job, answer).await?;
                     // Host setup links and partial-answer references are appended
                     // after model validation. Keep them inside the persisted envelope.
                     let (answer, eligible, incomplete) = if answer.len()
