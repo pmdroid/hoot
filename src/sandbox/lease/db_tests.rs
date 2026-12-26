@@ -19,6 +19,8 @@ struct Fake {
     held: Mutex<BTreeSet<Uuid>>,
     /// Stop and reap fail, as for a guest that cannot be proven gone.
     unprovable: AtomicBool,
+    /// A boot never finishes, and its guest stays behind when it is dropped.
+    hangs: AtomicBool,
 }
 
 impl Fake {
@@ -37,6 +39,9 @@ impl Supervisor for Fake {
 
     async fn start(&self, spec: &Spec) -> anyhow::Result<Uuid> {
         self.held.lock().unwrap().insert(spec.vm);
+        if self.hangs.load(Ordering::Relaxed) {
+            std::future::pending::<()>().await;
+        }
         Ok(spec.vm)
     }
 
@@ -957,4 +962,5 @@ async fn a_scratch_turn_runs_from_queue_to_delivery_in_a_guest(db: sqlx::PgPool)
 }
 
 mod preview_test;
+mod recycle_test;
 mod volumes_test;
