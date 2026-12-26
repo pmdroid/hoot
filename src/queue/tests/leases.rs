@@ -51,8 +51,11 @@ async fn flipping_workspace_gate_alone_revives_old_lease(pool: PgPool) -> Result
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn renew_for_thirty_minutes_without_extending_the_deadline(pool: PgPool) -> Result<()> {
+async fn renewal_stops_at_the_runs_expiry(pool: PgPool) -> Result<()> {
     let app = controlled(pool).await?;
+    sqlx::query("UPDATE queue_runs SET expires_at=clock_timestamp()+interval '1800 seconds'")
+        .execute(&app.db)
+        .await?;
     let read = next(&app, Stage::Read).await?;
     let ticks = std::cell::Cell::new(0);
     let work = std::future::pending::<()>();
@@ -74,8 +77,7 @@ async fn renew_for_thirty_minutes_without_extending_the_deadline(pool: PgPool) -
     assert!(result.is_err());
     assert_eq!(ticks.get(), 180);
     assert!(complete(&app, &read, "late").await.is_err());
-    let current = next(&app, Stage::Read).await?;
-    assert_eq!(current.attempts, 2);
+    assert!(claim(&app).await?.is_none());
     Ok(())
 }
 

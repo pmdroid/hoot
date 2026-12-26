@@ -75,8 +75,6 @@ pub(crate) const TOOLS: [&str; 5] = [EXEC, POLL, EDIT, crate::files::SEND, visio
 /// How often the lease is renewed. It lasts 30 seconds.
 const RENEW: Duration = Duration::from_secs(10);
 /// The longest a job waits for a chat turn in its thread to stop its VM.
-/// A chat turn lasts at most the workspace's question time, 15 minutes by
-/// default.
 const THREAD_WAIT: Duration = Duration::from_secs(15 * 60);
 /// How often a waiting job looks whether its thread's VM is gone.
 const THREAD_POLL: Duration = Duration::from_secs(1);
