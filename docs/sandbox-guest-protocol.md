@@ -1,6 +1,6 @@
 # Sandbox guest daemon and protocol
 
-Hoot talks to `hoot-guestd`, the daemon inside each sandbox VM, over a private virtio-serial port. The guest has no model client, network service or agent of its own. Interactive scratch work and the later Rig Implementer use the same protocol.
+Hoot talks to `hoot-guestd`, the daemon inside each sandbox VM, over a private virtio-serial port. Interactive work and background Implementer jobs use the same protocol. The model client stays on the host.
 
 - `crates/hoot-sandbox-protocol` holds the message types, the framing and the host client (`client::GuestClient`).
 - `crates/hoot-guestd` holds the daemon. The guest image builds and installs only this crate.
@@ -19,6 +19,12 @@ The image's `/usr/lib/hoot/run` starts it as `hoot-guestd --run-as 1000:1000 --w
 ## Transport
 
 QEMU backs the port `org.hoot.guestd.0` with `guestd.sock` in the VM's private runtime directory, which only the Hoot worker can open (see [sandbox.md](sandbox.md) and `src/sandbox/qemu.rs`, whose `GUESTD_PORT` comes from this crate). QMP keeps its own socket and never carries this protocol.
+
+[Approved outbound HTTPS](sandbox.md#optional-outbound-https) uses the
+root-only device `org.hoot.outbound.0` backed by `outbound.sock`. The host
+sends byte `0x01` and the guest echoes it to signal readiness. The guest
+opens one yamux stream per CONNECT request to its loopback proxy. Ending
+the job or handing off to a live preview closes all outbound streams.
 
 Private live previews use a separate root-only device named `org.hoot.preview.0`
 backed by `preview.sock`. Neither the control RPC nor QMP carries HTTP traffic.
@@ -112,7 +118,7 @@ The model learns that a background command ended without asking for it, before i
 - A `wait` in a run with an open sandbox ends early when a background command ends, so the run can carry on within the lease and budget it already has. The early wake is still charged as the whole wait. Without a sandbox, `wait` is unchanged.
 - A stopped or finished sandbox reports nothing. Its process table is closed, so a command that ends after teardown never reaches the run, and no notice starts or extends a run.
 - A process that left its process group (with `setsid`, say) is not reached by `shell_stop` or `close_all`; the VM's teardown ends it with the guest.
-- The guest has no network card, so a server a command starts listens only on the guest's own loopback, reachable from other commands in the same guest and from nothing on the host or beyond.
+- The guest has only loopback. Other commands in that guest can reach local servers. A private preview can forward requests to its registered port.
 
 ## Workspace file tools
 

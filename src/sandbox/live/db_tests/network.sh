@@ -38,10 +38,8 @@ const { chromium } = require('/opt/hoot/playwright/node_modules/playwright-core'
 const http = require('node:http')
 const assert = require('node:assert/strict')
 async function test() {
-    const proxy = process.env.HTTPS_PROXY
     const browser = await chromium.launch({
         executablePath: '/usr/bin/chromium',
-        proxy: proxy ? {server: proxy} : undefined,
         args: ['--disable-dev-shm-usage']
     })
     const server = http.createServer((_, res) => res.end('guest localhost'))
@@ -51,7 +49,7 @@ async function test() {
         page.setDefaultTimeout(10000)
         await page.goto('http://127.0.0.1:' + server.address().port)
         assert.equal(await page.textContent('body'), 'guest localhost')
-        if (proxy) {
+        if (process.env.HTTPS_PROXY) {
             const response = await page.goto('https://registry.npmjs.org/cookie/1.1.1')
             assert.equal(response.status(), 200)
             assert.equal((await response.json()).version, '1.1.1')

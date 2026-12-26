@@ -46,9 +46,9 @@ approved runtimes and locked npm packages before boot. See
   `npm ci --offline` when Hoot staged the packages. For an online install
   with a separate writable cache, use `npm ci --offline=false --cache /tmp/guest-npm`.
   Guest downloads stay separate from Hoot's verified cache.
-- The guest's `/usr/bin/chromium` uses the proxy for HTTPS. With Playwright,
-  set the launch option `proxy: { server: process.env.HTTPS_PROXY }` when
-  the variable is present. Local development servers work in both modes.
+- The guest's `/usr/bin/chromium` uses the proxy for HTTPS. Launch this
+  executable directly from Playwright so Chromium keeps its built-in
+  loopback bypass. Local development servers work in both modes.
 
 The guest has loopback only. Clients reach remote sites using HTTP CONNECT
 to port 443. Hoot checks the destination before DNS, rejects private,
@@ -728,6 +728,15 @@ active connection, and an offline repository install from the host cache.
 It checks that teardown releases the guests and their resource reservations.
 
 ### Qualification results
+
+On 2026-12-26 the HTTPS qualification passed on KVM in 146 seconds.
+The test image used the verified `2026.12.3` base with the `2026.12.4`
+daemon, image ID and Chromium proxy configuration. Its manifest SHA-256 was
+`70f0264231d54aa5b0691897e9d5ddb4b4aa0b103c89428918dc265d97f0ff8f`.
+Python, Chromium and a cold npm install reached the public npm registry.
+Chromium also reached guest localhost. Blocking the channel closed an open
+tunnel. The offline repository then installed `cookie@1.1.1` from the
+verified cache. Teardown released all VM reservations.
 
 On 2026-12-25, on the KVM host in the smoke test's "Results so far" (Ubuntu
 kernel 7.0.0-38, QEMU 10.2.1, the qboot firmware), with the real guest image
