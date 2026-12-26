@@ -44,7 +44,7 @@ startup. On such a host Hoot backs these tools with the QEMU supervisor
   (`sandbox_vms`, one per thread). Before every call to its guest, and every
   two seconds while it is idle, Hoot checks that lease and the policy again,
   so a lost lease, a paused or revoked channel, a turned-off switch, a
-  cancelled run or the VM's 30-minute lifetime stops the guest even when
+  cancelled run or the VM's two-hour lifetime stops the guest even when
   nothing calls it.
 - `sandbox_stop` stops the VM and discards disposable files. It can be called more
   than once. A stopped workspace is not started again in the same request.
@@ -92,7 +92,7 @@ its own disposable workspace. Repository work always uses a fresh disk.
 ### Host setup and recovery
 
 Apply migrations 0020 and 0026 and the runtime grants in [installation.md](installation.md).
-Build and pin the 2026.12.3 guest image with the updated init script before enabling sharing.
+Build and pin the 2026.12.5 guest image with the updated init script before enabling sharing.
 It refuses a missing saved disk and never formats a resume. Use a dedicated,
 private, durable `HOOT_SANDBOX_RUNTIME` directory with hard link support and a
 stable, unique `HOOT_INSTANCE`. Set `HOOT_SANDBOX_VOLUME_BUDGET_GIB` to a
@@ -109,7 +109,8 @@ restore the pinned image or explicitly reset the workspace. A host loss
 does not automatically move files or release an unproven writer.
 
 The watchdog stops an idle shared VM after three minutes without a tool
-operation. The job lease and VM deadline still apply. Files last at most
+operation. A command still running in it, and a live preview, count as
+activity. The job lease and VM deadline still apply. Files last at most
 24 hours from creation. Under pressure Hoot evicts the least recently used
 unattached disks first. A thread history reset, permission change or expiry
 prevents reuse. The startup reconciler stops abandoned guests before the
@@ -288,8 +289,13 @@ Positive Slack membership checks last 20 seconds. Allow up to 32 seconds
 including the polling interval and two five-second verification timeouts.
 Verification errors deny access. A restart discards all grants.
 
-The host enforces a five-minute maximum from handoff, capped by the VM and
-disk lifetimes. Two idle minutes stop the preview. Requests have 15 seconds,
+The host enforces a one-hour maximum from handoff, capped by the VM and
+disk lifetimes. Thirty minutes without a visit stop the preview. Until then it
+holds its thread's only VM and one of the host's places for guests. When the
+same requester starts another sandbox in the thread, that ends their preview.
+Anyone else's start there is refused as busy. The guest daemon stops the server
+after the same hour, so an image older than `2026.12.5` still ends every
+preview after five minutes. Requests have 15 seconds,
 2 MiB input and 8 MiB output. A preview allows eight simultaneous streams.
 WebSockets have five seconds to upgrade, 30 seconds idle, 512 KiB per
 message and a 32 MiB transfer budget. Use same-origin routes. The proxy
@@ -305,7 +311,7 @@ member who has the link can use its endpoints and see anything they expose.
 
 ### Inspecting and sending workspace files
 
-Rebuild and pin guest image `2026.12.3` before using these tools. For private
+Rebuild and pin guest image `2026.12.5` before using these tools. For private
 previews the guest helper opens a bounded regular file under the workspace, rejects symlinks,
 and decodes PNG or JPEG under the guest command deadline. It applies
 orientation and scales down to fit 1600 pixels per side. Hoot accepts only
@@ -989,8 +995,9 @@ been run on a KVM host (see "What is left" below).
   job often still holds its own sandbox: its status note says "Waiting for
   this thread's sandbox", and status, steering and Stop keep working while it
   waits. It waits at most 15 minutes (the longest a chat turn runs by
-  default) and never past its deadline: then it ends as `thread_sandbox_busy`
-  or expires. While a job waits, the runner in that process runs no other
+  default) and never past its deadline: then it tries once more, which ends a
+  live preview its requester left there, and otherwise ends as
+  `thread_sandbox_busy` or expires. While a job waits, the runner in that process runs no other
   job.
 - **Ending.** When the model answers, the job closes, unless directions
   arrived meanwhile: then it goes on with them. Directions that arrive when

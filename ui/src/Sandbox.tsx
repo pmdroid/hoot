@@ -119,7 +119,7 @@ export function Sandbox({
                 }}
               />
               <span>
-                Allow private live previews for channel members for up to five minutes. Preview code
+                Allow private live previews for channel members for up to one hour. Preview code
                 runs in the viewer’s browser.
               </span>
             </label>

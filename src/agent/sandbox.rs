@@ -461,7 +461,7 @@ impl Tool for PreviewTool {
     type Output = ToolOutput;
     type Error = Failure;
     fn description(&self) -> String {
-        "Only when asked for a live preview, hand off one verified running background shell server on 127.0.0.1 (port 1024-65535) to channel members for up to five minutes. This ends editing and does not save a repository patch. Call last, without send_file. Hoot attaches the private link.".into()
+        "Only when asked for a live preview, hand off one verified running background shell server on 127.0.0.1 (port 1024-65535) to channel members for up to one hour, or until nobody has visited it for 30 minutes. This ends editing and does not save a repository patch. Call last, without send_file. Hoot attaches the private link.".into()
     }
     fn parameters(&self) -> Value {
         parameters::<Self::Args>(json!({"process_id":"p1","port":3000}))
