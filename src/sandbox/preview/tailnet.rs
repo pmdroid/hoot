@@ -84,6 +84,10 @@ impl Tailnet {
         })
     }
 
+    pub(super) fn ports(&self) -> Vec<u16> {
+        self.ports.iter().copied().collect()
+    }
+
     pub(super) fn take(&self) -> Option<Slot> {
         let port = self.free.lock().unwrap().pop_front()?;
         Some(Slot {

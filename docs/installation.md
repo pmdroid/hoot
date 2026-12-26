@@ -18,6 +18,8 @@ hoot serve
 3. Open the printed Slack authorization link, verify the workspace, then approve the installation. If Slack requires an admin's approval, that user must grant it. Hoot receives a one-time code on the temporary callback, exchanges it for the bot token, and checks app, bot, workspace and granted scopes before using it. No app configuration token or refresh token is saved.
 4. The wizard initializes the fresh database and atomically publishes a private `hoot.env` (mode 0600) with just the runtime credentials and installation key. Back up `HOOT_ENCRYPTION_KEY` and its key ID separately from database backups. Then start Hoot as shown above and sign in to claim the workspace.
 
+If the machine is on Tailscale, the wizard offers its Tailscale name as the dashboard address and offers [live previews](https://github.com/pmdroid/hoot/blob/main/docs/sandbox.md#previews-over-tailscale) on its ports. It prints the `tailscale serve` commands for you to run and writes the preview settings. It never changes Tailscale itself. With an answers file it asks nothing about Tailscale.
+
 For stricter workspace selection, supply `--team T123...` with the exact Slack workspace ID. If omitted, the non-distributed app is created in the configuration token's workspace and you confirm the workspace on Slack's authorization screen. When installed, Hoot checks the returned bot token belongs to the created app and that installation's exact workspace.
 
 If you cannot generate a configuration token, answer **no** to automatic app creation. The wizard prints a link with the same manifest prefilled in Slack. Create/install the app there and supply its bot token, app-level token, client ID and client secret using the hidden local prompts. The resulting runtime is identical.

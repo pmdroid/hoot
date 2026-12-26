@@ -43,6 +43,12 @@ pub(crate) struct Manager {
     grants: Mutex<HashMap<String, Arc<Grant>>>,
 }
 
+/// The ports to publish for previews on this Tailscale name, when it can serve
+/// them beside this dashboard.
+pub(crate) fn tailnet_ports(dashboard: &str, host: &str) -> Result<Vec<u16>> {
+    Ok(tailnet::Tailnet::new(dashboard, Some(host), None)?.ports())
+}
+
 impl Manager {
     pub(crate) fn from_env(cfg: &Config) -> Result<Self> {
         if std::env::var("HOOT_PREVIEW_TLS").as_deref() == Ok("tailscale") {

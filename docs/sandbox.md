@@ -317,7 +317,8 @@ member who has the link can use its endpoints and see anything they expose.
 Hoot can serve each preview on its own HTTPS port of the machine's Tailscale
 name, such as `https://hoot.tail1234.ts.net:8443`. Only devices that can reach
 the machine in your tailnet open these links, and viewers still sign in with
-Slack. Hoot never runs Tailscale commands.
+Slack. Hoot never changes your Tailscale setup. On a fresh installation,
+`hoot init` prints the commands below and writes the settings.
 
 1. In the Tailscale admin console, turn on MagicDNS and HTTPS certificates.
    Install Tailscale on the machine that runs Hoot and on each viewer's
