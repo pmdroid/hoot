@@ -76,7 +76,7 @@ impl Gap {
             ),
             Self::Incomplete => (
                 "incomplete_reply",
-                "I received an incomplete answer. Please try a shorter question.",
+                "I received an incomplete answer from the model.",
             ),
             Self::Unfinished => (
                 "answer_unfinished",
