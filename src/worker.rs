@@ -556,7 +556,8 @@ async fn investigate_with_context(
                 && let Some(url) = notes.preview_url
             {
                 text.push_str(&format!(
-                    "\n\nPrivate preview (up to one hour, Slack sign-in required): <{url}>"
+                    "\n\nPrivate preview (up to one hour, {}): <{url}>",
+                    app.previews.access()
                 ));
             }
             if notes.gap.is_none() {

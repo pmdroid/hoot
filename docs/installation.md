@@ -365,6 +365,7 @@ The repository's `.env.example` lists every variable that configures the `hoot` 
 | `HOOT_AUDIT_RETENTION_DAYS` | Optional. Default `180`. Keep audit rows for 30–3650 days. Only an explicit `0` keeps them indefinitely. See Audit retention below. |
 | `HOOT_ENCRYPTION_PREVIOUS_KEYS` | Optional. Only while you rotate the encryption key: the keys that came before the current one, as comma-separated `ID:KEY` pairs. See **Rotate the encryption key**. |
 | `HOOT_ENCRYPTION_INDEX_KEY` | Optional. One `ID:KEY` pair: the key this installation started with. Required once you have rotated, and kept for good. See **Rotate the encryption key**. |
+| `HOOT_PREVIEW_TLS`, `HOOT_PREVIEW_DOMAIN`, `HOOT_PREVIEW_HOST` and `HOOT_PREVIEW_PORTS` | Optional. Where private live previews open: `proxy` with a wildcard domain, or `tailscale` with ports on this machine's Tailscale name. See [Live previews in Slack](https://github.com/pmdroid/hoot/blob/main/docs/sandbox.md#live-previews-in-slack). |
 | `HOOT_LOG` | Optional. Default `info`. See section 6, Read the logs. |
 | `HOOT_INSTANCE` | Optional replica name shown in every log line. Default `<hostname>-<pid>`. |
 | `HOOT_PLUGIN_SIGNATURES` | Optional JSON with the public keys trusted to sign plugin archives, per publisher. See the section Require signed plugin archives. An invalid value stops startup. |
