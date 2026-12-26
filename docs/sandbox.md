@@ -994,8 +994,7 @@ been run on a KVM host (see "What is left" below).
   waits for it rather than failing, because the chat turn that started the
   job often still holds its own sandbox: its status note says "Waiting for
   this thread's sandbox", and status, steering and Stop keep working while it
-  waits. It waits at most 15 minutes (the longest a chat turn runs by
-  default) and never past its deadline: then it tries once more, which ends a
+  waits. It waits at most 15 minutes and never past its deadline: then it tries once more, which ends a
   live preview its requester left there, and otherwise ends as
   `thread_sandbox_busy` or expires. While a job waits, the runner in that process runs no other
   job.
