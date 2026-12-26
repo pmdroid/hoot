@@ -36,11 +36,6 @@ const PREVIEW: &str = "sandbox_preview_open";
 const DIFF: &str = "sandbox_diff";
 const SHELL_TOOLS: [&str; 3] = [SHELL, SHELL_OUTPUT, SHELL_STOP];
 
-/// Calls of each workspace tool one run may make. `shell_output` polls, so
-/// it may be called more often.
-pub(super) const WORK_CALLS: usize = 60;
-pub(super) const POLL_CALLS: usize = 120;
-
 fn work(name: &str) -> bool {
     FILE_TOOLS.contains(&name)
         || SHELL_TOOLS.contains(&name)
@@ -55,10 +50,9 @@ pub(super) fn owned(name: &str) -> bool {
 pub(super) fn max_calls(name: &str) -> usize {
     match name {
         START | RESUME | STOP | PREVIEW => MAX_CALLS,
-        SHELL_OUTPUT => POLL_CALLS,
         vision::VIEW => vision::MAX_VIEWS,
         crate::files::SEND => crate::files::MAX_WRITES,
-        _ => WORK_CALLS,
+        _ => crate::limits::CALLS,
     }
 }
 
@@ -779,8 +773,8 @@ mod tests {
         assert!(!owned("grep") && !owned("read_file") && !owned("list_dir"));
         assert!(!owned("sandbox_exec") && !owned("sandbox_edit"));
         assert_eq!(max_calls(START), MAX_CALLS);
-        assert_eq!(max_calls(SHELL), WORK_CALLS);
-        assert_eq!(max_calls(SHELL_OUTPUT), POLL_CALLS);
+        assert_eq!(max_calls(SHELL), crate::limits::CALLS);
+        assert_eq!(max_calls(SHELL_OUTPUT), crate::limits::CALLS);
     }
 
     #[test]

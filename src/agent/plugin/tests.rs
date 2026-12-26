@@ -857,9 +857,13 @@ fn sandbox_start_and_stop_use_a_small_per_run_budget() {
     let work = |name: &str, raw: &str, limit: usize| {
         offer.validate(name, raw) == Some(Effect::BoundedLocal(limit))
     };
-    assert!(work("read", r#"{"path":"a.py"}"#, 60));
-    assert!(work("shell", r#"{"command":"ls"}"#, 60));
-    assert!(work("shell_output", r#"{"process_id":"proc_1"}"#, 120));
+    assert!(work("read", r#"{"path":"a.py"}"#, crate::limits::CALLS));
+    assert!(work("shell", r#"{"command":"ls"}"#, crate::limits::CALLS));
+    assert!(work(
+        "shell_output",
+        r#"{"process_id":"proc_1"}"#,
+        crate::limits::CALLS
+    ));
     assert!(
         offer
             .validate("shell", r#"{"command":"ls","vm":"vm-1"}"#)

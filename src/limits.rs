@@ -11,7 +11,7 @@ pub(crate) const QUESTION_SECS: u64 = 900;
 /// the same horizon for its deadline.
 pub(crate) const LONGEST: Duration = Duration::from_secs(1800);
 /// Not a budget: only a stop for a run that goes in circles.
-const CALLS: usize = 200;
+pub(crate) const CALLS: usize = 200;
 
 /// What the operator fixes for the installation.
 #[derive(Clone, Copy)]
