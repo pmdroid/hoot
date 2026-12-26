@@ -382,6 +382,8 @@ fn triage_request(model: &str, max_completion: Option<u64>, input: Value) -> Val
 #[derive(Debug, PartialEq)]
 pub(crate) enum Engagement {
     Answer,
+    /// Stay silent, and learn what people just said.
+    Remember,
     Silent,
 }
 
@@ -401,6 +403,8 @@ fn triage_result(data: &Value, request: &Value) -> Result<(Engagement, u64), Rej
         .unwrap_or_default();
     if is_label(raw, "ANSWER") {
         Ok((Engagement::Answer, cost))
+    } else if is_label(raw, "REMEMBER") {
+        Ok((Engagement::Remember, cost))
     } else if is_label(raw, "SILENT") {
         Ok((Engagement::Silent, cost))
     } else {
@@ -1197,6 +1201,7 @@ mod tests {
         for (label, expected) in [
             ("ANSWER.", Engagement::Answer),
             ("**Answer**", Engagement::Answer),
+            ("Remember.", Engagement::Remember),
             ("silent", Engagement::Silent),
             (" **SILENT.** ", Engagement::Silent),
         ] {
@@ -1205,6 +1210,7 @@ mod tests {
         }
         for invalid in [
             "ANSWER or SILENT",
+            "REMEMBER: green",
             "ANSWER because",
             "not ANSWER",
             "CLARIFY",
