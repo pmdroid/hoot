@@ -1366,18 +1366,15 @@ async fn sandbox_requires_the_agents_own_plan_before_booting(db: PgPool) -> Resu
         call("start", "sandbox_start", json!({})),
         answer("Ready."),
     ]);
-    p.ask(1, "U2", "Run this in a sandbox").await?;
+    let run = p.ask(1, "U2", "Run this in a sandbox").await?;
+    p.app.sandboxes.finish(run).await;
     let prompts = p.providers.prompts.lock().unwrap();
     let reply = prompts[1]["messages"].as_array().unwrap().last().unwrap();
     assert!(reply.to_string().contains("plan_required"), "{reply}");
     assert!(reply.to_string().contains("update_plan"));
     assert_eq!(vms.starts(), 1);
     assert_eq!(vms.stops(), 1);
-    let posts = p.slack.plan_posts.lock().unwrap();
-    assert_eq!(posts.len(), 1);
-    assert_eq!(
-        posts[0]["blocks"][0]["title"],
-        "Build and verify the result"
-    );
+    let ack = prompts[2]["messages"].as_array().unwrap().last().unwrap();
+    assert!(ack.to_string().contains("accepted"), "{ack}");
     Ok(())
 }
