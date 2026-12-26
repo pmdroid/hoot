@@ -1006,12 +1006,10 @@ test("block all is explicit, can be undone, and never grants a workspace-blocked
 }) => {
   await page.goto("/?channel=C123&tab=access&test-mode=admin");
   const rules = page.getByRole("region", { name: "Network policy" });
-  await rules.getByRole("radio", { name: /Block all app requests/ }).check();
+  await rules.getByRole("radio", { name: /Block all requests/ }).check();
   await rules.getByRole("button", { name: "Review changes" }).click();
   await rules.getByRole("button", { name: "Save network rules" }).click();
-  await expect(
-    rules.getByText("Current rules: Block all app requests", { exact: true }),
-  ).toBeVisible();
+  await expect(rules.getByText("Current rules: Block all requests", { exact: true })).toBeVisible();
   await expect(rules.getByText("0 allowed · 3 blocked")).toBeVisible();
   expect(writes).toContainEqual({
     network: { revision: 1, workspace_revision: 7, mode: "block_all", origins: [] },
@@ -1036,7 +1034,7 @@ test("network conflict cannot save without refreshing the current workspace rule
   );
   await page.goto("/?channel=C123&tab=access&test-mode=admin");
   const rules = page.getByRole("region", { name: "Network policy" });
-  await rules.getByRole("radio", { name: /Block all app requests/ }).check();
+  await rules.getByRole("radio", { name: /Block all requests/ }).check();
   await rules.getByRole("button", { name: "Review changes" }).click();
   await rules.getByRole("button", { name: "Save network rules" }).click();
   await expect(rules.getByRole("alert")).toContainText("These rules changed elsewhere");
@@ -1658,6 +1656,68 @@ test("an admin turns the sandbox on for one channel", async ({ page }) => {
   expect(saves[2]).toEqual({ revision: 2, enabled: false, previews: false });
   expect(state.enabled).toBe(true);
   expect(state.previews).toBe(true);
+});
+
+test("sandbox HTTPS requires a separate opt-in for the reviewed network scope", async ({
+  page,
+}) => {
+  const network = { workspace: 4, channel: 2 };
+  let origins: string[] | null = null;
+  const saves: unknown[] = [];
+  await page.route("**/api/channels/C123/access", (route) =>
+    route.fulfill({
+      json: {
+        admin: true,
+        policy: {
+          workspace: { revision: network.workspace },
+          channel: { revision: network.channel },
+        },
+        sandbox: {
+          revision: 6,
+          enabled: true,
+          previews: true,
+          previewsAvailable: true,
+          outbound: false,
+          outboundOrigins: origins,
+          network,
+          host: "ready",
+          available: true,
+        },
+      },
+    }),
+  );
+  await page.route("**/api/channels/C123/sandbox", (route) => {
+    saves.push(route.request().postDataJSON());
+    return route.fulfill({
+      status: 409,
+      json: { error: "The sandbox setting changed. Reload and try again." },
+    });
+  });
+  await page.goto("/?channel=C123&tab=access&test-mode=admin");
+  const sandbox = page.getByRole("region", { name: "Sandbox", exact: true });
+  const https = sandbox.getByRole("checkbox", { name: "Allow outbound HTTPS from the sandbox" });
+  await expect(https).not.toBeChecked();
+  await expect(sandbox.getByText(/all public HTTPS destinations/)).toBeVisible();
+  await expect(sandbox.getByText(/writes as well as reads/)).toBeVisible();
+  await sandbox.getByRole("link", { name: "Edit network rules" }).click();
+  await expect(page.getByRole("region", { name: "Network policy" })).toBeInViewport();
+  await https.check();
+  await sandbox.getByRole("button", { name: "Save sandbox" }).click();
+  await expect(sandbox.getByRole("alert")).toContainText("The sandbox setting changed.");
+  expect(saves).toEqual([{ revision: 6, enabled: true, previews: true, outbound: true, network }]);
+  await sandbox.getByRole("button", { name: "Discard", exact: true }).click();
+  await expect(https).not.toBeChecked();
+  origins = ["https://registry.npmjs.org"];
+  await page.reload();
+  await expect(sandbox.getByText(/registry.npmjs.org/)).toBeVisible();
+  await expect(sandbox.getByText(/all public HTTPS destinations/)).toHaveCount(0);
+  await sandbox.getByRole("checkbox", { name: "Allow the sandbox in this channel" }).uncheck();
+  await expect(https).toBeDisabled();
+  await sandbox.getByRole("button", { name: "Discard", exact: true }).click();
+  origins = [];
+  await page.reload();
+  await expect(sandbox.getByText(/block all sandbox destinations/)).toBeVisible();
+  await expect(https).toBeDisabled();
 });
 
 test("a member sees the sandbox state without a switch and is refused a save", async ({ page }) => {

@@ -13,6 +13,9 @@ export type SandboxState = {
   available: boolean;
   previews?: boolean;
   previewsAvailable?: boolean;
+  outbound?: boolean;
+  outboundOrigins?: string[] | null;
+  network?: { workspace: number; channel: number };
 };
 
 /**
@@ -38,7 +41,11 @@ export function Sandbox({
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<unknown>();
   const [previews, setPreviews] = useState(!!state.previews);
-  const dirty = enabled !== state.enabled || previews !== !!state.previews;
+  const [outbound, setOutbound] = useState(!!state.outbound);
+  const origins = state.outboundOrigins;
+  const blocked = origins?.length === 0;
+  const dirty =
+    enabled !== state.enabled || previews !== !!state.previews || outbound !== !!state.outbound;
   useUnsavedChanges(dirty);
 
   async function save() {
@@ -48,7 +55,12 @@ export function Sandbox({
     try {
       await client(new AbortController().signal, csrf)<SandboxState>(
         "channels/" + encodeURIComponent(channel) + "/sandbox",
-        { revision: state.revision, enabled, previews: enabled && previews },
+        {
+          revision: state.revision,
+          enabled,
+          previews: enabled && previews,
+          ...(state.network && { outbound: enabled && outbound, network: state.network }),
+        },
       );
       onChanged(
         enabled ? "The sandbox is on for this channel." : "The sandbox is off for this channel.",
@@ -124,6 +136,41 @@ export function Sandbox({
               </span>
             </label>
           )}
+          {state.network && origins !== undefined && (
+            <div className="tight">
+              <label className="row">
+                <input
+                  type="checkbox"
+                  checked={enabled && outbound}
+                  disabled={pending || !enabled || (blocked && !outbound)}
+                  onChange={(event) => {
+                    setOutbound(event.target.checked);
+                    onEditing();
+                  }}
+                />
+                <span>Allow outbound HTTPS from the sandbox</span>
+              </label>
+              <p>
+                {origins === null ? (
+                  <strong>Enabling this allows all public HTTPS destinations on port 443.</strong>
+                ) : blocked ? (
+                  <strong>Current network rules block all sandbox destinations.</strong>
+                ) : (
+                  <>
+                    Enabling this allows HTTPS on port 443 only to{" "}
+                    <strong>{origins.map((origin) => new URL(origin).hostname).join(", ")}</strong>.
+                  </>
+                )}{" "}
+                <a className="link" href="#channel-network">
+                  Edit network rules
+                </a>
+              </p>
+              <p className="muted">
+                Code, dependencies and browser pages can send workspace data to allowed sites. HTTPS
+                allows writes as well as reads. Hoot’s runtime downloads are managed separately.
+              </p>
+            </div>
+          )}
           {!!failure && <Notice error={failure} />}
           <SaveBar
             dirty={dirty}
@@ -132,13 +179,19 @@ export function Sandbox({
             onDiscard={() => {
               setEnabled(state.enabled);
               setPreviews(!!state.previews);
+              setOutbound(!!state.outbound);
               setFailure(undefined);
             }}
             saveLabel="Save sandbox"
           />
         </>
       ) : (
-        <p className="muted">Only a Hoot admin can change this.</p>
+        <>
+          {state.outbound && !blocked && (
+            <p>The sandbox can send HTTPS requests under this channel’s network rules.</p>
+          )}
+          <p className="muted">Only a Hoot admin can change this.</p>
+        </>
       )}
     </Section>
   );
