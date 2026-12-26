@@ -64,6 +64,7 @@ pub struct Live<S: Client> {
     timing: Timing,
     /// The runtimes the verified image lists, read once at startup.
     runtimes: BTreeMap<String, String>,
+    provisioning: Option<super::provision::Host>,
     open: Mutex<HashMap<String, Held<S>>>,
     disks: seed::ClaimedDisks,
 }
@@ -80,6 +81,7 @@ impl<S: Client> Live<S> {
             supervisor,
             timing,
             runtimes,
+            provisioning: None,
             open: Mutex::default(),
             disks: seed::ClaimedDisks::default(),
         }
@@ -233,12 +235,21 @@ impl<S: Client> Lifecycle for Live<S> {
                 }
             }
         }
-        let opened = lease::Session::open(
+        let opened = lease::Session::open_with(
             &self.app,
             self.supervisor.clone(),
             binding.clone(),
             offered,
             self.timing,
+            self.provisioning
+                .as_ref()
+                .map(|host| super::provision::Request {
+                    host,
+                    repository: seeded
+                        .as_ref()
+                        .map(|(seed, provider)| (seed, provider.as_ref())),
+                    tools: &start.tools,
+                }),
         )
         .await;
         let session = match opened {
@@ -254,6 +265,26 @@ impl<S: Client> Lifecycle for Live<S> {
             Some(running) => S::client(running).info().limits,
             None => anyhow::bail!("the VM stopped before it could be used"),
         };
+        let mut provisioned = session.provisioned.inventory.clone();
+        if self.provisioning.is_none() {
+            for (name, _) in &start.tools {
+                provisioned.missing.push(super::toolset::Missing {
+                    tool: name.clone(),
+                    version: None,
+                    reason: "downloads_disabled",
+                });
+            }
+        }
+        let env = session
+            .provisioned
+            .disk
+            .as_ref()
+            .map(|disk| disk.env())
+            .unwrap_or_default();
+        let mut runtimes = self.runtimes.clone();
+        for runtime in &provisioned.runtimes {
+            runtimes.insert(runtime.tool.clone(), runtime.version.clone());
+        }
         let held: Held<S> = Arc::new(AsyncMutex::new(Some(session)));
         let repository = seeded.as_ref().map(|(seed, provider)| {
             Arc::new(Repository {
@@ -265,6 +296,7 @@ impl<S: Client> Lifecycle for Live<S> {
         });
         let guest = Arc::new(Leased {
             held: held.clone(),
+            env,
             limits,
             repository: repository.clone(),
         });
@@ -287,7 +319,8 @@ impl<S: Client> Lifecycle for Live<S> {
             vm,
             repository,
             guest,
-            runtimes: self.runtimes.clone(),
+            runtimes,
+            provisioned,
         })
     }
 
@@ -409,11 +442,23 @@ async fn watch<S: Client>(
 /// The guest daemon of one lease-bound VM, as the tools use it.
 pub struct Leased<S: Client> {
     held: Held<S>,
+    env: Vec<(String, String)>,
     limits: GuestLimits,
     repository: Option<Arc<Repository>>,
 }
 
 impl<S: Client> Leased<S> {
+    fn configured(&self, mut command: CommandSpec) -> CommandSpec {
+        for (name, value) in &self.env {
+            command.env.retain(|var| var.name != *name);
+            command.env.push(hoot_sandbox_protocol::EnvVar {
+                name: name.clone(),
+                value: value.clone(),
+            });
+        }
+        command
+    }
+
     /// Recheck the lease and the policy, then make one call to the guest
     /// daemon. A failed check stops the VM, and nothing reaches the guest.
     async fn call<T>(
@@ -459,6 +504,7 @@ impl<S: Client> Guest for Leased<S> {
     ) -> Result<Box<dyn GuestRun>, ClientError> {
         // The handle owns its channel, so the stream outlives this call and
         // the lock; the next call checks the lease again.
+        let command = self.configured(command);
         self.call(|client| {
             Box::pin(async move {
                 let handle = match rerun_of {
@@ -481,6 +527,7 @@ impl<S: Client> Guest for Leased<S> {
         rerun_of: Option<OperationId>,
         command: CommandSpec,
     ) -> Result<bool, ClientError> {
+        let command = self.configured(command);
         self.call(|client| {
             Box::pin(async move {
                 match rerun_of {
@@ -525,15 +572,21 @@ pub async fn install(app: &App) -> bool {
         return false;
     };
     let settings = super::readiness::Settings::from_env(|name| std::env::var_os(name));
+    let provisioning = match super::provision::Host::from_env(&settings, |name| {
+        std::env::var_os(name)
+    }) {
+        Ok(host) => host,
+        Err(error) => {
+            tracing::error!(event="sandbox.provision",%error,"Invalid sandbox provisioning settings");
+            return false;
+        }
+    };
     let runtimes = tokio::task::spawn_blocking(move || super::readiness::runtimes(&settings))
         .await
         .unwrap_or_default();
-    let installed = app.sandboxes.install(Arc::new(Live::new(
-        without_sandboxes(app),
-        qemu,
-        Timing::default(),
-        runtimes,
-    )));
+    let mut live = Live::new(without_sandboxes(app), qemu, Timing::default(), runtimes);
+    live.provisioning = provisioning;
+    let installed = app.sandboxes.install(Arc::new(live));
     if installed {
         // Implementer jobs bind their VMs to their own lease through the same
         // supervisor, so the runner starts only with it.

@@ -165,6 +165,7 @@ impl Lifecycle for Supervisor {
                 client,
                 dir: workspace,
             }),
+            provisioned: Default::default(),
             runtimes: BTreeMap::new(),
         })
     }

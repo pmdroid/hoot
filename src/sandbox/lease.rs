@@ -73,7 +73,7 @@ pub struct Binding {
     pub(super) repository: Option<super::seed::Target>,
     pub(super) volume: Option<volumes::Request>,
     deadline: chrono::DateTime<chrono::Utc>,
-    cancelled: Arc<AtomicBool>,
+    pub(super) cancelled: Arc<AtomicBool>,
 }
 
 /// A claimed Implementer job's lease, as its worker holds it, with what the
@@ -282,6 +282,7 @@ pub struct Spec {
     pub vm: Uuid,
     pub run: Uuid,
     pub mode: Mode,
+    runtimes: Option<std::path::PathBuf>,
     volume: Option<volumes::Request>,
 }
 
@@ -412,6 +413,7 @@ pub struct Session<S: Supervisor> {
     /// A watchdog may finish teardown before the worker calls close.
     /// A consumed VM handle alone does not prove that it stopped.
     stop_recorded: bool,
+    pub(super) provisioned: super::provision::Prepared,
 }
 
 impl<S: Supervisor> Session<S> {
@@ -423,6 +425,17 @@ impl<S: Supervisor> Session<S> {
         binding: Binding,
         offered: i64,
         timing: Timing,
+    ) -> Result<Self, Refused> {
+        Self::open_with(app, supervisor, binding, offered, timing, None).await
+    }
+
+    pub(super) async fn open_with(
+        app: &App,
+        supervisor: Arc<S>,
+        binding: Binding,
+        offered: i64,
+        timing: Timing,
+        request: Option<super::provision::Request<'_>>,
     ) -> Result<Self, Refused> {
         if binding.host != supervisor.host() {
             return Err(Refused::Invalid(Invalid::Identity));
@@ -436,6 +449,12 @@ impl<S: Supervisor> Session<S> {
         if !decision.allowed {
             return Err(Refused::Denied(decision.reason));
         }
+        let provisioned = match request {
+            Some(request) => tokio::time::timeout_at(deadline, request.prepare(app, &binding))
+                .await
+                .map_err(|_| Refused::Boot)??,
+            None => Default::default(),
+        };
         let vm_id = Uuid::new_v4();
         match claim(app, &binding, vm_id).await {
             Ok(true) => {}
@@ -453,6 +472,10 @@ impl<S: Supervisor> Session<S> {
             run: binding.run_id,
             mode: binding.mode,
             volume: binding.volume,
+            runtimes: provisioned
+                .disk
+                .as_ref()
+                .map(|disk| disk.image().to_owned()),
         };
         let vm = match tokio::time::timeout_at(deadline, supervisor.start(&spec)).await {
             Ok(Ok(vm)) => vm,
@@ -473,6 +496,7 @@ impl<S: Supervisor> Session<S> {
             timing,
             ended: None,
             stop_recorded: false,
+            provisioned,
         };
         let running = sqlx::query(leased!(
             session.binding.lessee,
@@ -1056,7 +1080,7 @@ impl Supervisor for Qemu {
                 reservation,
                 &guest_id(spec.vm),
                 job,
-                None,
+                spec.runtimes.as_deref(),
                 saved
                     .as_deref()
                     .map(|path| (path, spec.volume.is_some_and(volumes::Request::resume))),

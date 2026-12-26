@@ -108,6 +108,7 @@ pub struct Start {
     pub repository: Option<RepositoryArgs>,
     /// A resume is never allowed to create an empty replacement.
     pub require_saved: bool,
+    pub tools: Vec<(String, String)>,
     /// Attempt-local disk handle. The supervisor resolves saved storage from the lease.
     pub disk: Uuid,
 }
@@ -121,6 +122,7 @@ pub struct Started {
     pub guest: Arc<dyn Guest>,
     /// The runtimes the booted image's manifest lists, name to version.
     pub runtimes: BTreeMap<String, String>,
+    pub provisioned: super::toolset::Inventory,
 }
 
 /// The VM supervisor, as far as starting and stopping a workspace needs it.
@@ -290,6 +292,7 @@ pub struct Open {
     pub processes: Processes,
     /// Runtimes in the image, as its manifest lists them.
     pub runtimes: BTreeMap<String, String>,
+    pub provisioned: super::toolset::Inventory,
     vm: String,
     disk: Uuid,
 }
@@ -352,6 +355,15 @@ impl StartOutcome {
                 "cwd": GUEST_WORKSPACE,
                 "shell": SHELL,
                 "utilities": open.runtimes,
+                "provisioned": {
+                    "runtimes": open.provisioned.runtimes,
+                    "missing": open.provisioned.missing,
+                    "npm": open.provisioned.npm.as_ref().map(|npm| json!({
+                        "packages": npm.packages,
+                        "missing": npm.missing.len(),
+                        "refused": npm.refused,
+                    })),
+                },
                 "offline": true,
             }),
             Self::Refused(reason) => {
@@ -400,7 +412,9 @@ fn hint(reason: &str) -> &'static str {
         "vm_selection" => {
             "The host picks the sandbox for this request. Call sandbox_start with no arguments."
         }
-        "unknown_argument" | "invalid_arguments" => "Call sandbox_start with no arguments.",
+        "unknown_argument" | "invalid_arguments" => {
+            "Use no arguments for scratch, or pass tools with node, bun or rust version strings."
+        }
         "target_change" => "Keep using the current workspace. This request cannot switch targets.",
         "not_started" => "Call sandbox_start first.",
         "stopped" => "This sandbox stopped. Saved files can be resumed in a later turn.",
@@ -466,12 +480,23 @@ const REPOSITORY_FIELDS: &[&str] = &[
 
 /// Reads `sandbox_start` arguments. No arguments, or `{}`, is scratch.
 pub fn parse(args: &Value) -> Result<Target, &'static str> {
-    arguments(args).map(|(target, _)| target)
+    arguments(args).map(|a| a.target)
 }
 
-fn arguments(args: &Value) -> Result<(Target, Option<RepositoryArgs>), &'static str> {
+struct Arguments {
+    target: Target,
+    repository: Option<RepositoryArgs>,
+    tools: Vec<(String, String)>,
+}
+
+fn arguments(args: &Value) -> Result<Arguments, &'static str> {
+    let mut scratch = Arguments {
+        target: Target::Scratch,
+        repository: None,
+        tools: Vec::new(),
+    };
     let fields = match args {
-        Value::Null => return Ok((Target::Scratch, None)),
+        Value::Null => return Ok(scratch),
         Value::Object(fields) => fields,
         _ => return Err("invalid_arguments"),
     };
@@ -491,7 +516,11 @@ fn arguments(args: &Value) -> Result<(Target, Option<RepositoryArgs>), &'static 
         {
             return Err("invalid_revision");
         }
-        return Ok((Target::Repository, Some(repo)));
+        return Ok(Arguments {
+            target: Target::Repository,
+            repository: Some(repo),
+            tools: Vec::new(),
+        });
     }
     if fields
         .keys()
@@ -499,10 +528,19 @@ fn arguments(args: &Value) -> Result<(Target, Option<RepositoryArgs>), &'static 
     {
         return Err("repository_metadata");
     }
-    if !fields.is_empty() {
+    if fields.keys().any(|key| key != "tools") {
         return Err("unknown_argument");
     }
-    Ok((Target::Scratch, None))
+    if let Some(tools) = fields.get("tools") {
+        for (name, value) in tools.as_object().ok_or("invalid_arguments")? {
+            let version = value.as_str().ok_or("invalid_arguments")?;
+            if super::runtimes::Tool::from_name(name).is_none() || version.len() > 64 {
+                return Err("invalid_arguments");
+            }
+            scratch.tools.push((name.clone(), version.to_owned()));
+        }
+    }
+    Ok(scratch)
 }
 
 #[derive(Default)]
@@ -604,7 +642,11 @@ impl Sandboxes {
         args: &Value,
         require_saved: bool,
     ) -> StartOutcome {
-        let (requested, repository) = match arguments(args) {
+        let Arguments {
+            target: requested,
+            repository,
+            tools,
+        } = match arguments(args) {
             Ok(target) => target,
             Err(reason @ ("malformed_repository" | "repository_metadata" | "invalid_revision")) => {
                 // Audited as a repository request. A denial for the lease,
@@ -673,6 +715,7 @@ impl Sandboxes {
             thread: thread.root.to_owned(),
             target: requested,
             require_saved,
+            tools,
             repository,
             disk: Uuid::new_v4(),
         };
@@ -685,6 +728,7 @@ impl Sandboxes {
                     session: Session::new(Shared(started.guest)),
                     processes: Processes::new(),
                     runtimes: started.runtimes,
+                    provisioned: started.provisioned,
                     vm: started.vm,
                     disk: start.disk,
                 });

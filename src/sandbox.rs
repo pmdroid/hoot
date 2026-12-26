@@ -57,6 +57,7 @@ pub mod npm;
 pub mod ops;
 pub mod policy;
 pub(crate) mod preview;
+mod provision;
 pub mod qemu;
 pub mod qmp;
 pub mod readiness;
