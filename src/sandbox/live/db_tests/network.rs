@@ -47,6 +47,7 @@ async fn scratch(
 async fn run(open: &Open, gate: &JobPolicy<'_>, command: &str) {
     let answer = shell(open, gate, gate.job, command, false).await;
     assert_eq!(answer["state"], "completed", "{answer}");
+    assert_eq!(answer["exit_code"], 0, "{answer}");
 }
 
 fn cached_entries(runtime: &Path) -> Result<BTreeSet<std::ffi::OsString>> {
@@ -198,7 +199,7 @@ async fn network_isolation_and_offline_provisioning(db: sqlx::PgPool) -> Result<
     let settings = readiness::Settings::from_env(|key| std::env::var_os(key));
     live.provisioning = provision::Host::from_env(&settings, |key| match key {
         "HOOT_SANDBOX_TOOL_SOURCES" => Some("node,bun".into()),
-        "HOOT_SANDBOX_TOOLS_START" => Some("node@26.9.0".into()),
+        "HOOT_SANDBOX_TOOLS_START" => Some("node@26.9.0 bun@1.4.4".into()),
         "HOOT_SANDBOX_NPM_LOCKS" => Some("repository".into()),
         _ => None,
     })?;
@@ -215,7 +216,7 @@ async fn network_isolation_and_offline_provisioning(db: sqlx::PgPool) -> Result<
         job: &job,
         offered: revision(&app).await?,
     };
-    let open = scratch(&sandboxes, &gate, json!({"tools":{"bun":"1.4.4"}}), true).await;
+    let open = scratch(&sandboxes, &gate, json!({"tools":{"bun":"1.4.3"}}), true).await;
     assert_eq!(open.provisioned.missing[0].reason, "not_allowlisted");
     run(&open, &gate, &format!("mode=offline\n{CHECKS}")).await;
     assert_eq!(sandboxes.stop(Key::of(&job)).await, StopOutcome::Stopped);
@@ -227,11 +228,42 @@ async fn network_isolation_and_offline_provisioning(db: sqlx::PgPool) -> Result<
         job: &job,
         offered: revision(&app).await?,
     };
-    let open = scratch(&sandboxes, &gate, json!({"tools":{"node":"26.9.0"}}), false).await;
+    let open = scratch(
+        &sandboxes,
+        &gate,
+        json!({"tools":{"node":"26.9.0","bun":"1.4.4"}}),
+        false,
+    )
+    .await;
     assert_eq!(qualify::host_listeners(18080), listeners);
     assert_eq!(open.runtimes["node"], "26.9.0");
     let runtime = settings.runtime.as_ref().unwrap();
     let before = cached_entries(runtime)?;
+    assert_eq!(open.runtimes["bun"], "1.4.4");
+    run(
+        &open,
+        &gate,
+        r#"set -eu
+mkdir sample
+cd sample
+echo '{"dependencies":{"react":"19.3.0","react-dom":"19.3.0","drizzle-orm":"0.45.4","@electric-sql/pglite":"0.5.15","@slack/web-api":"7.8.0","express":"4.21.2","typescript":"5.7.2"}}' > package.json
+bun install --ignore-scripts --no-progress
+test -f node_modules/react/package.json
+test -f node_modules/drizzle-orm/package.json
+test -f node_modules/@electric-sql/pglite/package.json"#,
+    )
+    .await;
+    run(
+        &open,
+        &gate,
+        r#"set -eu
+mkdir second
+cp sample/package.json second/
+cd second
+npm install --cache /tmp/second-npm --ignore-scripts --no-fund --no-audit --fetch-retries=0
+test -f node_modules/express/package.json"#,
+    )
+    .await;
     run(&open, &gate, &format!("mode=online\n{CHECKS}")).await;
     run(
         &open,
