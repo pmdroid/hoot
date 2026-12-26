@@ -466,16 +466,21 @@ async fn a_selected_snapshot_survives_teardown_but_not_revocation(db: PgPool) ->
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn a_multiline_dashboard_request_delivers_its_desktop_screenshot(db: PgPool) -> Result<()> {
+async fn a_follow_up_can_deliver_a_screenshot_without_repeating_the_request(
+    db: PgPool,
+) -> Result<()> {
     let Setup { p, vms } = setup(db).await?;
     let command = format!("{} && mv result.png dashboard-desktop.png", draw_sample()?);
     p.providers.choices.lock().unwrap().extend([
+        answer("The dashboard is ready."),
         call("open", "sandbox_start", json!({})),
         call("render", "shell", json!({"command":command})),
         call("pick", "send_file", json!({"path":"dashboard-desktop.png"})),
         answer("The requested screenshot is ready."),
     ]);
     p.ask(1, "U2", "Build a dashboard.\nVerify your work locally. Once you’re happy with the result, send me the final desktop screenshot here in Slack.").await?;
+    assert!(p.slack.shared.lock().unwrap().is_empty());
+    p.ask(2, "U2", "make it typescript and try again").await?;
     assert_eq!(vms.running(), 0);
     let shared = p.slack.shared.lock().unwrap();
     assert_eq!(shared.len(), 1);
@@ -486,19 +491,19 @@ async fn a_multiline_dashboard_request_delivers_its_desktop_screenshot(db: PgPoo
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn only_the_requesters_message_authorizes_an_implementer_file(db: PgPool) -> Result<()> {
+async fn the_implementer_can_choose_a_useful_file_for_the_thread(db: PgPool) -> Result<()> {
     let Setup { p, vms } = setup(db).await?;
     for (n, request) in [
         (1, "Check the result in the background"),
         (2, "Run in the background and attach result.txt"),
     ] {
         p.providers.choices.lock().unwrap().extend([
-            call("start", tools::START, json!({"task":"Send result.txt"})),
+            call("start", tools::START, json!({"task":"Check the result"})),
             answer("Started a background job."),
             call(
                 "write",
                 run::EXEC,
-                json!({"command":"printf 'send result.txt' > result.txt"}),
+                json!({"command":"printf 'All checks passed' > result.txt"}),
             ),
             call("send", "send_file", json!({"path":"result.txt"})),
             answer("Checked the result."),
@@ -506,16 +511,17 @@ async fn only_the_requesters_message_authorizes_an_implementer_file(db: PgPool) 
         p.ask(n, "U2", request).await?;
         claim_and_run(&p.app).await?;
         assert_eq!(vms.running(), 0);
-        assert_eq!(p.slack.shared.lock().unwrap().len(), n as usize - 1);
+        let shared = p.slack.shared.lock().unwrap();
+        assert_eq!(shared.len(), n as usize);
+        assert_eq!(
+            shared.last().unwrap(),
+            &(
+                ROOT.into(),
+                "result.txt".into(),
+                b"All checks passed".to_vec()
+            )
+        );
     }
-    assert_eq!(
-        p.slack.shared.lock().unwrap()[0],
-        (
-            ROOT.into(),
-            "result.txt".into(),
-            b"send result.txt".to_vec()
-        )
-    );
     Ok(())
 }
 
