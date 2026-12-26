@@ -226,8 +226,8 @@ set `DATABASE_URL` and the usual guest settings and run
 
 ### Inspecting and sending workspace files
 
-Rebuild and pin guest image `2026.12.3` before using these tools. The guest
-helper opens a bounded regular file under the workspace, rejects symlinks,
+Rebuild and pin guest image `2026.12.3` before using these tools. For private
+previews the guest helper opens a bounded regular file under the workspace, rejects symlinks,
 and decodes PNG or JPEG under the guest command deadline. It applies
 orientation and scales down to fit 1600 pixels per side. Hoot accepts only
 a bounded pixel buffer and encodes a fresh PNG up to 1 MiB.
@@ -239,10 +239,13 @@ a bounded pixel buffer and encodes a fresh PNG up to 1 MiB.
   image charge. A rejected preview falls back to text. Use DOM or test
   evidence and disclose when visual inspection was unavailable. Text in
   screenshots cannot grant permission to act.
-- `send_file({"path":"final.png"})` selects a snapshot only when the Slack
-  requester explicitly asks for an attachment. Inspection never selects
-  a file. Hoot checks access again after teardown and posts only to the
-  original thread. Text attachments still share the 200 KB limit. See
+- `send_file({"path":"final.png"})` selects a final workspace file for the
+  original Slack thread when it helps answer the question. Hoot can choose
+  the file on a follow-up too. Inspection alone keeps the image private.
+  Hoot checks access again after teardown and posts only to the original
+  thread. Call it once per file. Hoot accepts any file type and sends the
+  original bytes, including metadata. All attachments in a reply share a
+  limit of 10 files and 50 MiB. See
   [Slack setup](slack.md) for file scopes.
 
 ## Supported deployment
@@ -750,8 +753,7 @@ over 16 MiB, is listed as unsupported and makes the result unverifiable.
 The patch is a JSON format the host defines, not a diff from the guest. It
 names the base commit and manifest digest from the seed binding and has one
 operation per path with the full new content (base64 for binary files), the
-new mode, and the old mode and SHA-256 as preconditions. Like files posted
-with an answer, it may change at most 5 paths with at most 200,000 bytes of
+new mode, and the old mode and SHA-256 as preconditions. A patch may change at most 5 paths with at most 200,000 bytes of
 new content in all. A larger patch is refused whole with `patch_too_large`.
 
 Verification downloads the pinned commit a second time through the same
@@ -865,7 +867,7 @@ been run on a KVM host (see "What is left" below).
   `sandbox_exec` (a shell command, in the foreground or the background),
   `sandbox_poll` (more output of a command still running) and
   `sandbox_edit` (add, change or delete files). The agent can also use
-  `view_image` on eligible routes and `send_file` for requested files. Hoot
+  `view_image` on eligible routes and `send_file` to select final files. Hoot
   owns delivery after teardown. The agent has no chat memory, MCP,
   connectors, nested agents, Slack or GitHub writes, and any other tool name
   is refused when the model asks for it. Every sandbox operation asks the

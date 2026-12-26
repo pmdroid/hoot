@@ -47,10 +47,10 @@ mod tests;
 pub const FORMAT: u32 = 1;
 /// Changed paths one patch may carry, as for files posted with an answer.
 /// A rename counts once.
-pub const MAX_FILES: usize = crate::files::MAX_FILES;
+pub const MAX_FILES: usize = 5;
 /// Combined bytes of new content (text, binary and link targets) one patch
 /// may carry, as for files posted with an answer.
-pub const MAX_BYTES: usize = crate::files::MAX_BYTES;
+pub const MAX_BYTES: usize = 200_000;
 /// The largest stored patch [`Patch::from_json`] reads. JSON escapes and
 /// base64 make it larger than its content.
 const JSON_BYTES: usize = MAX_BYTES * 6 + 64 * 1024;
