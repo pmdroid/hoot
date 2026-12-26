@@ -229,9 +229,9 @@ Only the person who asked can use the buttons. Each click rechecks their channel
 
 Ask for a file, such as “send me the open tickets as a CSV”, or let Hoot decide when a table is too long for Slack. Hoot writes text files, such as CSV, Markdown, JSON, SQL, scripts and patches, and posts them in the thread with its answer. Everyone in the thread can open them.
 
-One answer can carry five files with a combined 200 KB of text. HTML and office formats are unsupported. Hoot remembers a short file it wrote, up to about 12 KB, so you can ask for a change in the same thread. Files need the `files:write` scope. If Slack refuses a file, only the person who asked sees a note.
+One answer can carry up to 10 files totaling 50 MiB. Hoot remembers a short file it wrote, up to about 12 KB, so you can ask for a change in the same thread. Files need the `files:write` scope. If Slack refuses a file, only the person who asked sees a note.
 
-Hoot can choose one final sandbox file to share in the original thread, such as a test report or a screenshot. It can do this on follow-ups without asking you to repeat the request. You can also ask for a specific file. Hoot can attach text files and sanitized PNGs made from PNG or JPEG images. Image inspection alone stays private. The background Implementer can select a file for delivery after teardown. New directions clear its previous selection.
+Hoot can share multiple sandbox files in the original thread, such as desktop and mobile screenshots or a demo video. It can do this on follow-ups without asking you to repeat the request. You can also ask for a specific file. Hoot accepts any file type, including WebM, MP4, HTML, SVG, Markdown and source code. Attachments keep their original bytes and metadata. Image inspection alone stays private. The background Implementer can select files for delivery after teardown. New directions clear its previous selection.
 
 Hoot checks channel access before sharing the file. If Slack’s response is uncertain, Hoot looks up the file ID and thread when `files:read` is available. If the upload stays unconfirmed, check the thread before requesting another copy.
 

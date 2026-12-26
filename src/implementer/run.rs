@@ -711,16 +711,19 @@ async fn close(
         text.push_str("\n\n");
         text.push_str(notice);
     }
-    if early.is_none()
-        && status.state == jobs::State::Succeeded
-        && let Some(file) = ledger.files.first()
-    {
-        match crate::files::handoff(app, holder, file).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => text.push_str("\nI couldn’t confirm the file upload. Check this thread before requesting another copy."),
-            Err(_) => return,
+    if early.is_none() && status.state == jobs::State::Succeeded {
+        let mut failed = false;
+        for file in &ledger.files {
+            match crate::files::handoff(app, holder, file).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => failed = true,
+                Err(_) => return,
+            }
         }
-        if !gate::deliverable(app, holder).await.allowed {
+        if failed {
+            text.push_str("\nI couldn’t confirm every file upload. Check this thread before requesting another copy.");
+        }
+        if !ledger.files.is_empty() && !gate::deliverable(app, holder).await.allowed {
             return;
         }
     }
@@ -1122,10 +1125,12 @@ impl Tool for SendTool {
                 json!({"status":"not_staged","reason":"request_unavailable"}).to_string(),
             ));
         }
+        let remaining =
+            crate::files::remaining(&job.ledger.lock().unwrap_or_else(|e| e.into_inner()).files);
         let selection = crate::files::select(
             &tools.open.session,
             &tools.gate(),
-            Tools::op(Self::NAME),
+            remaining,
             &args,
             job.budget(),
         )

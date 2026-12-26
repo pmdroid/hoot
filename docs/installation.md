@@ -277,7 +277,7 @@ Each version of a generated image is stored in `visual_artifacts`, with the requ
 
 ### Files
 
-A file Hoot writes or selects in a sandbox for a chat answer waits in `run_files`, encrypted under the installation key, and is deleted just before it is sent to Slack. A file that is never sent expires with its queue run after 24 hours. Files need the `files:write` scope. The optional `files:read` scope lets Hoot reconcile an uncertain Slack upload by file ID and thread. The background Implementer holds a selected file in memory through teardown and hands it to Hoot for delivery once the job succeeds.
+A file Hoot writes or selects in a sandbox for a chat answer waits in `run_files`, encrypted under the installation key, and is deleted just before it is sent to Slack. A file that is never sent expires with its queue run after 24 hours. Files need the `files:write` scope. The optional `files:read` scope lets Hoot reconcile an uncertain Slack upload by file ID and thread. The background Implementer holds selected files in memory through teardown and hands them to Hoot for delivery once the job succeeds.
 
 ### Image generation
 

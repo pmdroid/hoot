@@ -21,14 +21,28 @@ def regular(directory, name, limit):
         return data, bool(info.st_mode & stat.S_IXUSR)
 
 
-def read(path, limit):
+def read(path, limit, offset=None, chunk=None):
     *parents, name = path.split("/")
     directory = os.open(".", DIRECTORY)
     for parent in parents:
         child = os.open(parent, DIRECTORY, dir_fd=directory)
         os.close(directory)
         directory = child
-    return regular(directory, name, limit)[0]
+    if offset is None:
+        return regular(directory, name, limit)[0]
+    if not stat.S_ISREG(os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode):
+        raise ValueError("unsupported file")
+    with os.fdopen(os.open(name, FILE, dir_fd=directory), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or not 0 <= offset < info.st_size <= limit:
+            raise ValueError("invalid attachment")
+        if offset:
+            stream.seek(offset)
+            return stream.read(chunk)
+        data = stream.read(info.st_size)
+        if len(data) != info.st_size:
+            raise ValueError("file changed")
+        return len(data).to_bytes(8, "big") + hashlib.sha256(data).digest() + data[:chunk]
 
 
 def index(skip):
@@ -70,4 +84,4 @@ request = json.loads(sys.argv[1])
 if "skip" in request:
     sys.stdout.buffer.write(index(request["skip"]))
 else:
-    sys.stdout.buffer.write(read(request["path"], request["limit"]))
+    sys.stdout.buffer.write(read(**request))

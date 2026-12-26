@@ -399,10 +399,11 @@ impl Tool for SendTool {
             Ok(open) => open,
             Err(refusal) => return Ok(refusal),
         };
+        let remaining = crate::files::remaining(&host.notes.lock().unwrap().files);
         let selected = crate::files::select(
             &open.session,
             &host.policy(),
-            Host::op(Self::NAME),
+            remaining,
             &args,
             host.budget(),
         )
