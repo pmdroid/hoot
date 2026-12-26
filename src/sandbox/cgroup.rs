@@ -30,6 +30,13 @@ pub struct Tree {
     fake: bool,
 }
 
+/// What one guest's group uses now, as far as the kernel reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Used {
+    pub cpu_usec: Option<u64>,
+    pub memory_bytes: Option<u64>,
+}
+
 /// The limits of one guest's group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupLimits {
@@ -134,6 +141,25 @@ impl Tree {
             }
         }
         Ok(ids)
+    }
+
+    /// What the guest's group uses now.
+    pub fn usage(&self, id: &str) -> Used {
+        if !valid_id(id) {
+            return Used::default();
+        }
+        let dir = self.sandbox.join(format!("vm-{id}"));
+        let read = |file: &str| fs::read_to_string(dir.join(file)).ok();
+        Used {
+            cpu_usec: read("cpu.stat").and_then(|text| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix("usage_usec "))?
+                    .trim()
+                    .parse()
+                    .ok()
+            }),
+            memory_bytes: read("memory.current").and_then(|text| text.trim().parse().ok()),
+        }
     }
 
     /// Kills everything in the guest's group, if it exists, and removes it.

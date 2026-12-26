@@ -79,7 +79,25 @@ async fn a_channel_pays_for_its_questions_until_its_month_is_used_up(db: PgPool)
     let free = json!({"question_micros":null,"month_micros":0});
     assert_eq!(admin_post(&p, &path, free).await?, StatusCode::OK);
     let own = crate::costs::allowance(&p.app, &job).await?;
-    assert_eq!((own.question, own.left), (5_000_000, None));
+    assert_eq!((own.question, own.left), (u64::MAX, None));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_question_has_no_limit_until_an_admin_sets_one(db: PgPool) -> Result<()> {
+    let p = Pilot::fresh(db).await?;
+    let budget = costs(&p).await?["budget"].clone();
+    for key in ["question_micros", "question_secs", "question_turns"] {
+        assert!(budget[key].is_null(), "{key}");
+    }
+    let set = json!({"revision":0,"question_micros":null,"question_secs":null,
+        "question_turns":50,"channel_month_micros":null});
+    assert_eq!(
+        admin_post(&p, "/api/workspace/costs", set).await?,
+        StatusCode::OK
+    );
+    assert_eq!(costs(&p).await?["budget"]["question_turns"], 50);
     Ok(())
 }
 

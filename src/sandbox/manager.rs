@@ -12,7 +12,7 @@
 use std::{
     ffi::OsString,
     fmt,
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -438,6 +438,28 @@ impl Manager {
             ids.extend(tree.held()?);
         }
         Ok(ids.into_iter().collect())
+    }
+
+    /// What guest `id` uses now, from its cgroup and its workspace file.
+    pub fn measure(&self, id: &str) -> super::stats::Measured {
+        let limits = self.config.limits;
+        let used = self
+            .cgroups
+            .as_ref()
+            .map(|tree| tree.usage(id))
+            .unwrap_or_default();
+        let workspace = self.config.runtime.join(id).join(qemu::WORKSPACE);
+        super::stats::Measured {
+            vcpus: limits.vcpus,
+            cpu_usec: used.cpu_usec,
+            memory_bytes: used.memory_bytes,
+            memory_limit_bytes: (u64::from(limits.memory_mib) + cgroup::QEMU_OVERHEAD_MIB) << 20,
+            // The file is sparse: count the blocks it takes, not its length.
+            disk_bytes: std::fs::symlink_metadata(workspace)
+                .ok()
+                .map(|file| file.blocks() * 512),
+            disk_limit_bytes: limits.workspace_bytes,
+        }
     }
 
     /// Kills whatever runs in guest `id`'s cgroup and deletes its cgroup and

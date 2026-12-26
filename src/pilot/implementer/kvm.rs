@@ -316,7 +316,7 @@ async fn implementer_runs_steers_and_stops_in_a_guest(db: PgPool) -> Result<()> 
         format!("{TEST} → exit 1"),
         format!("{TEST} → exit 0"),
         "Applied 1 direction from the requester.".into(),
-        "Used 4 of 200 tool calls.".into(),
+        "Used 4 of 400 tool calls.".into(),
         "The workspace was deleted.".into(),
     ];
     if b.kvm {

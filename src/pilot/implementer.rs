@@ -689,7 +689,7 @@ async fn a_chat_turn_queues_a_job_that_runs_commands_and_posts_their_outcomes(
         "printf 'hello' > out.txt && cat out.txt → exit 0",
         "grep -c one notes.txt; exit 3 → exit 3",
         "added notes.txt",
-        "Used 3 of 200 tool calls.",
+        "Used 3 of 400 tool calls.",
         "The workspace was deleted.",
     ] {
         assert!(result.contains(part), "{part}: {result}");

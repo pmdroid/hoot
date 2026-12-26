@@ -5,8 +5,9 @@ import { Notice, useDashboard } from "./shared";
 
 type Budget = {
   revision: number;
-  question_micros: number;
-  question_secs: number;
+  question_micros: number | null;
+  question_secs: number | null;
+  question_turns: number | null;
   channel_month_micros: number | null;
 };
 type ChannelCost = {
@@ -26,6 +27,7 @@ const endpoint = "workspace/costs";
 const DOLLAR = 1_000_000;
 const questionChoices = [1, 2, 5, 10, 20, 50, 100].map((n) => n * DOLLAR);
 const monthChoices = [10, 25, 50, 100, 250, 500, 1000, 5000].map((n) => n * DOLLAR);
+const turnChoices = [25, 50, 100, 200, 500, 1000];
 const minuteChoices = [5, 10, 15, 20, 30].map((n) => n * 60);
 
 function dollars(micros: number) {
@@ -101,17 +103,34 @@ export function Costs() {
           <SelectRow
             label="Budget per question"
             help="The most one question may cost."
-            value={String(budget.question_micros)}
-            options={choices(questionChoices, budget.question_micros, whole)}
+            value={String(budget.question_micros ?? "")}
+            options={[
+              { value: "", label: "No limit" },
+              ...choices(questionChoices, budget.question_micros, whole),
+            ]}
             disabled={saving}
-            onChange={(value) => change({ question_micros: Number(value) })}
+            onChange={(value) => change({ question_micros: value ? Number(value) : null })}
           />
           <SelectRow
             label="Time per question"
-            value={String(budget.question_secs)}
-            options={choices(minuteChoices, budget.question_secs, minutes)}
+            value={String(budget.question_secs ?? "")}
+            options={[
+              { value: "", label: "No limit" },
+              ...choices(minuteChoices, budget.question_secs, minutes),
+            ]}
             disabled={saving}
-            onChange={(value) => change({ question_secs: Number(value) })}
+            onChange={(value) => change({ question_secs: value ? Number(value) : null })}
+          />
+          <SelectRow
+            label="Turns per question"
+            help="How often the model may be asked before it has to answer."
+            value={String(budget.question_turns ?? "")}
+            options={[
+              { value: "", label: "No limit" },
+              ...choices(turnChoices, budget.question_turns, String),
+            ]}
+            disabled={saving}
+            onChange={(value) => change({ question_turns: value ? Number(value) : null })}
           />
           <SelectRow
             label="Monthly budget per channel"
@@ -214,7 +233,7 @@ export function ChannelCosts({ csrf, channel }: { csrf: string; channel: string 
             options={[
               {
                 value: "",
-                label: "Workspace default (" + whole(view.budget.question_micros) + ")",
+                label: "Workspace default (" + limit(view.budget.question_micros) + ")",
               },
               ...choices(questionChoices, row.question_budget, whole),
             ]}

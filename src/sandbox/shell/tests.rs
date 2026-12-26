@@ -258,7 +258,7 @@ async fn a_foreground_command_succeeds() {
     assert_eq!(report.stdout.text, "hello\n");
     assert_eq!(report.stderr.text, "oops\n");
     assert_eq!(report.process_id, None);
-    assert_eq!(report.timeout_ms, MAX_COMMAND_SECS * 1000);
+    assert_eq!(report.timeout_ms, DEFAULT_TIMEOUT_SECS * 1000);
     assert!(!report.replay && !report.background);
     let json = report.to_json();
     assert_eq!(json["untrusted"], true);
@@ -295,6 +295,23 @@ async fn a_non_zero_exit_is_a_failure_with_its_code() {
     );
     assert_eq!(report.stderr.text, "failing\n");
     assert_eq!(report.to_json()["exit_code"], 3);
+}
+
+/// Real work may take long: a call can ask for up to an hour, and a command
+/// without a timeout still ends after two minutes.
+#[tokio::test]
+async fn a_long_command_needs_its_own_timeout() {
+    let guest_allows = 60 * 60 * 1000;
+    let limits = GuestLimits {
+        max_timeout_ms: guest_allows,
+        ..sandbox().await.guest().limits()
+    };
+    let hours = |n: u64| Duration::from_secs(n * 60 * 60);
+    let run = |timeout, budget| command_timeout(timeout, budget, &limits);
+    assert_eq!(run(None, hours(2)), 120_000);
+    assert_eq!(run(Some(3000), hours(2)), 3_000_000);
+    assert_eq!(run(Some(9000), hours(2)), guest_allows);
+    assert_eq!(run(Some(3000), Duration::from_secs(90)), 90_000);
 }
 
 #[tokio::test]

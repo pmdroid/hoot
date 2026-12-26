@@ -438,7 +438,7 @@ fn hint(reason: &str) -> &'static str {
             "A background Implementer job in this thread is using the thread's sandbox, and a thread has one sandbox at a time. Continue without a sandbox. The job's status, steer and stop tools still work."
         }
         THREAD_BUSY => {
-            "Another sandbox in this thread is still running, and a thread has one sandbox at a time. Continue without one."
+            "Another sandbox in this thread is still running, and a thread has one sandbox at a time. Say so and continue without one; do not claim anything ran. The user can ask again once it has stopped."
         }
         "sandbox_off" => "The sandbox is turned off for this channel. Continue without it.",
         _ => "The sandbox is not available for this request. Continue without it.",
