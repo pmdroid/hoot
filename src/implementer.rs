@@ -5,5 +5,6 @@ pub(crate) mod controls;
 pub(crate) mod gate;
 pub(crate) mod jobs;
 pub(crate) mod model;
+pub(crate) mod progress;
 pub(crate) mod run;
 pub(crate) mod summary;

@@ -253,6 +253,7 @@ struct Job {
     deadline: tokio::time::Instant,
     end: OnceLock<End>,
     ledger: Mutex<Ledger>,
+    progress: super::progress::Progress,
     /// Directions taken so far, in order, shown to the model every turn.
     directions: Mutex<Vec<String>>,
 }
@@ -411,6 +412,7 @@ pub(crate) async fn run(app: &App, lease: Lease) {
         deadline,
         end: OnceLock::new(),
         ledger: Mutex::default(),
+        progress: super::progress::Progress::new(),
         directions: Mutex::default(),
     });
     let watcher = tokio::spawn(watch_lease(job.clone(), halt_tx));
@@ -551,6 +553,15 @@ async fn work(job: &Arc<Job>) -> (String, Ending) {
         "Working in the sandbox",
     )
     .await;
+    tokio::select! {
+        result = run_agent(job, open, key) => result,
+        never = job.progress.follow(app, &job.lease) => never,
+    }
+}
+
+async fn run_agent(job: &Arc<Job>, open: Arc<Open>, key: Key) -> (String, Ending) {
+    let app = &job.app;
+    let ended = |end: End| (String::new(), Ending::Ended(end));
     let mut history: Vec<rig_agent::completion::Message> = Vec::new();
     match (&job.pin.repository, &open.binding) {
         (None, None) => {}
@@ -827,7 +838,18 @@ impl AgentHook for Steer {
             return DispatchAction::stop(End::Stopped.reason());
         }
         match jobs::tool_call(&job.app, &job.lease).await {
-            Ok(_) => DispatchAction::proceed(),
+            Ok(usage) => {
+                let title = match name {
+                    EXEC => "Running a command",
+                    POLL => "Checking a background command",
+                    EDIT => "Editing workspace files",
+                    vision::VIEW => "Inspecting an image",
+                    crate::files::SEND => "Preparing an attachment",
+                    _ => return DispatchAction::skip(REFUSED),
+                };
+                job.progress.start(usage.tool_calls, title);
+                DispatchAction::proceed()
+            }
             Err(error) => {
                 let end = End::of(&error);
                 job.end(end);
@@ -1085,9 +1107,11 @@ impl vision::Preview for Tools {
         if !self.job.pin.vision
             || self.job.views.fetch_add(1, Ordering::Relaxed) >= vision::MAX_VIEWS
         {
+            self.job.progress.finish("Image unavailable", false);
             return None;
         }
-        self.open
+        let image = self
+            .open
             .session
             .image(
                 &self.gate(),
@@ -1096,7 +1120,16 @@ impl vision::Preview for Tools {
                 self.job.budget(),
             )
             .await
-            .ok()
+            .ok();
+        self.job.progress.finish(
+            if image.is_some() {
+                "Image loaded"
+            } else {
+                "Image unavailable"
+            },
+            image.is_some(),
+        );
+        image
     }
 }
 
@@ -1134,6 +1167,7 @@ impl Tool for SendTool {
                   ORDER BY d.seq DESC LIMIT 1), 'turn:' || j.origin))",
         ).bind(job.lease.id).bind(job.lease.token).fetch_one(&job.app.db).await.unwrap_or(false);
         if !active {
+            job.progress.finish("Attachment unavailable", false);
             return Ok(ToolOutput::text(
                 json!({"status":"not_staged","reason":"request_unavailable"}).to_string(),
             ));
@@ -1150,6 +1184,15 @@ impl Tool for SendTool {
         .await;
         let mut ledger = job.ledger.lock().unwrap_or_else(|e| e.into_inner());
         let reply = crate::files::stage(&mut ledger.files, selection);
+        let staged = reply["status"] == "staged";
+        job.progress.finish(
+            if staged {
+                "Attachment prepared"
+            } else {
+                "Attachment unavailable"
+            },
+            staged,
+        );
         Ok(ToolOutput::text(reply.to_string()))
     }
 }
@@ -1190,6 +1233,7 @@ impl Tool for ExecTool {
                 tools.job.cancelled(),
             )
             .await;
+        tools.job.progress.command(&report.state);
         let mut state = summary::shell_state(&report.state);
         if let Some(process) = report
             .process_id
@@ -1246,6 +1290,7 @@ impl Tool for PollTool {
             )
             .await;
         tools.settle(&args.process_id, &report.state);
+        tools.job.progress.command(&report.state);
         Ok(ToolOutput::text(report.to_json().to_string()))
     }
 }
@@ -1281,6 +1326,15 @@ impl Tool for EditTool {
         {
             let mut ledger = tools.job.ledger.lock().unwrap_or_else(|e| e.into_inner());
             ledger.edits.push(summary::edit_state(&report.state));
+            let applied = matches!(report.state, crate::sandbox::ops::EditState::Applied { .. });
+            tools.job.progress.finish(
+                if applied {
+                    "File edits applied"
+                } else {
+                    "Edits unconfirmed"
+                },
+                applied,
+            );
         }
         Ok(ToolOutput::text(report.to_json().to_string()))
     }

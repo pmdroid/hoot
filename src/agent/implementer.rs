@@ -146,7 +146,7 @@ pub(super) fn status_json(status: &Status) -> Value {
         "tool_calls": status.tool_calls,
         "max_tool_calls": status.max_tool_calls,
         "pending_directions": status.pending,
-        "note": status.note,
+        "note": crate::implementer::progress::note(status),
         "deadline": status.deadline.to_rfc3339(),
     })
 }
