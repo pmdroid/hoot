@@ -30,6 +30,7 @@ mod frame;
 pub mod fs;
 mod ids;
 mod message;
+pub mod outbound;
 pub mod preview;
 pub mod seed;
 
