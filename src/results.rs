@@ -141,10 +141,7 @@ pub(crate) async fn save(app: &App, job: &Job, revision: i64, sealed: &Sealed) -
 
 /// Only the requester in the same thread and still under the same grants.
 pub(crate) async fn load(app: &App, job: &Job, id: Uuid) -> Result<Sealed> {
-    ensure!(
-        !job.scheduled && job.watch_parent.is_none(),
-        "interactive only"
-    );
+    ensure!(!job.unattended(), "interactive only");
     let (key, data, source, revision): (String, Vec<u8>, Uuid, i64) = sqlx::query_as(
         "SELECT s.key_id,s.sealed,coalesce(s.implementer_id,s.run_id),s.sandbox_revision FROM sandbox_results s
          JOIN channel_settings c USING(team_id,generation,channel,scope_revision,sandbox_revision)

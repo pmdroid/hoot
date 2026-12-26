@@ -490,7 +490,8 @@ pub(crate) async fn should_engage(
         json!({
             "recent_thread": [], "untrusted_slack_thread": null, "current": job.text, "current_speaker":job.actor,
             "connected_plugins": connected,
-            "can_open_pull_requests": job.tools && crate::proposals::offered(app, job).await
+            "can_open_pull_requests": job.tools && crate::proposals::possible(app, job).await,
+            "posted_by_app": job.automated()
         }),
     );
     let cap = triage_cap(*limits);

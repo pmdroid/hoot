@@ -53,6 +53,9 @@ pub(super) fn parse(payload: &Value, team: &str, app_id: &str, bot: &str) -> Opt
     }
     let event = &payload["event"];
     let kind = event["type"].as_str()?;
+    if let Some(post) = app_post(payload, team, app_id, bot) {
+        return Some(Incoming::Human(post));
+    }
     let actor = event["user"].as_str()?;
     let channel = event["channel"].as_str()?;
     if matches!(kind, "member_joined_channel" | "member_left_channel") {
@@ -189,6 +192,58 @@ pub(super) fn parse(payload: &Value, team: &str, app_id: &str, bot: &str) -> Opt
         Incoming::Personal(event)
     } else {
         Incoming::Human(event)
+    })
+}
+
+/// A channel message another app posted, such as an alert. It never counts as
+/// a mention, and nothing Hoot itself posted comes back this way.
+fn app_post(payload: &Value, team: &str, app_id: &str, bot: &str) -> Option<Event> {
+    let event = &payload["event"];
+    let text = |key: &str| event[key].as_str();
+    let (channel, ts) = (text("channel")?, text("ts")?);
+    let author = text("bot_id").filter(|id| valid_id(id, "B"))?;
+    let root = match event.get("thread_ts") {
+        Some(thread) => thread.as_str()?,
+        None => ts,
+    };
+    let ours = event["user"] == bot
+        || event["app_id"] == app_id
+        || event["bot_profile"]["app_id"] == app_id
+        || event["blocks"][0]["block_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("hoot:"));
+    let event_id = payload["event_id"].as_str()?;
+    if ours
+        || event["type"] != "message"
+        || !(event["subtype"].is_null() || event["subtype"] == "bot_message")
+        || event["user"] == "USLACKBOT"
+        || !valid_id(channel, "C")
+        || !timestamp(ts)
+        || !timestamp(root)
+        || super::private_message(event)
+        || event["hidden"] == true
+        || !event["edited"].is_null()
+        || !event["message"].is_null()
+        || ["team", "source_team", "user_team"]
+            .iter()
+            .any(|key| event.get(*key).is_some_and(|t| t != team))
+        || event_id.is_empty()
+        || event_id.len() > 128
+        || !event_id.bytes().all(|c| c.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    // Alerts often carry their text in blocks or attachments only.
+    let text = super::thread::root_text(event);
+    (!text.is_empty()).then(|| Event {
+        event_id: event_id.into(),
+        team_id: team.into(),
+        actor: author.into(),
+        channel: channel.into(),
+        root: root.into(),
+        ts: ts.into(),
+        text,
+        mention: false,
     })
 }
 

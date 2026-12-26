@@ -70,9 +70,13 @@ impl std::ops::Deref for Approved {
 }
 
 pub(crate) async fn offered(app: &App, job: &Job) -> bool {
-    !job.scheduled
-        && job.watch_parent.is_none()
-        && job.edit_of.is_none()
+    !job.unattended() && possible(app, job).await
+}
+
+/// Whether a person could get a pull request in this channel. An app's post
+/// never does, but Hoot may offer one in its answer.
+pub(crate) async fn possible(app: &App, job: &Job) -> bool {
+    job.edit_of.is_none()
         && publish::enabled(app, &job.channel)
         && crate::sandbox::policy::setting(&app.db, &job.team_id, job.generation, &job.channel)
             .await

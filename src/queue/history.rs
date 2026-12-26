@@ -311,7 +311,7 @@ pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result
         "WITH eligible AS (
             UPDATE thread_turns h SET recall_eligible=true
             FROM queue_runs r JOIN channel_settings c USING(team_id,generation,channel,scope_revision)
-            WHERE r.id=$1 AND h.run_id=r.id AND NOT r.scheduled AND r.edit_of IS NULL
+            WHERE r.id=$1 AND h.run_id=r.id AND NOT r.scheduled AND r.actor NOT LIKE 'B%' AND r.edit_of IS NULL
               AND r.ts NOT LIKE 'button:%' AND r.proposal IS NULL
               AND r.watch_parent IS NULL AND c.active AND c.conversation_recall
             RETURNING h.team_id,h.generation,h.channel,h.root,h.scope_revision,h.seq)

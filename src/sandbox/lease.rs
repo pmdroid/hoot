@@ -131,7 +131,7 @@ impl Binding {
         if job.stage != Stage::Read {
             return Err(Invalid::Stage);
         }
-        if job.scheduled || job.watch_parent.is_some() {
+        if job.unattended() {
             return Err(Invalid::Unattended);
         }
         if !valid_host(host)

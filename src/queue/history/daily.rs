@@ -173,10 +173,7 @@ fn similarity(a: &[f32], b: &[f32]) -> f32 {
 
 pub(crate) async fn search(app: &App, job: &Job, query: &str) -> Result<Value> {
     ensure!(
-        !job.scheduled
-            && job.watch_parent.is_none()
-            && job.edit_of.is_none()
-            && job.mcp_ticket.is_none(),
+        !job.unattended() && job.edit_of.is_none() && job.mcp_ticket.is_none(),
         "interactive only"
     );
     let ops = [Operation::History, Operation::ModelInput];

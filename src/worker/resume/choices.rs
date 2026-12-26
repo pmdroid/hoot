@@ -228,11 +228,7 @@ pub(in crate::worker) async fn offer_choices(
         let Some((question, rows)) = clarification(input) else {
             return Ok(false);
         };
-        if job.scheduled
-            || job.watch_parent.is_some()
-            || job.edit_of.is_some()
-            || !super::super::choice_source(app, call)
-        {
+        if job.unattended() || job.edit_of.is_some() || !super::super::choice_source(app, call) {
             // Clarifications must never be forwarded into a background or shared audience.
             return Err(anyhow::anyhow!("choice not available for this run"));
         }

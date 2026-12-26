@@ -83,6 +83,11 @@ fn readable(m: &Value, limit: usize) -> (String, bool) {
     (text, clipped)
 }
 
+/// The text of a message as Hoot reads a thread's first post.
+pub(super) fn root_text(m: &Value) -> String {
+    readable(m, ROOT_BYTES).0
+}
+
 fn has_more(page: &Value) -> bool {
     page["has_more"] == true
         || page["response_metadata"]["next_cursor"]
@@ -140,7 +145,6 @@ impl Thread {
                 || m.get("app_id").is_some()
                 || m["subtype"] == "bot_message";
             if super::private_message(m)
-                || (automated && !root)
                 || m["blocks"][0]["block_id"]
                     .as_str()
                     .is_some_and(|id| id.starts_with("hoot:"))
