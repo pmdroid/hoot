@@ -466,6 +466,26 @@ async fn a_selected_snapshot_survives_teardown_but_not_revocation(db: PgPool) ->
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn a_multiline_dashboard_request_delivers_its_desktop_screenshot(db: PgPool) -> Result<()> {
+    let Setup { p, vms } = setup(db).await?;
+    let command = format!("{} && mv result.png dashboard-desktop.png", draw_sample()?);
+    p.providers.choices.lock().unwrap().extend([
+        call("open", "sandbox_start", json!({})),
+        call("render", "shell", json!({"command":command})),
+        call("pick", "send_file", json!({"path":"dashboard-desktop.png"})),
+        answer("The requested screenshot is ready."),
+    ]);
+    p.ask(1, "U2", "Build a dashboard.\nVerify your work locally. Once you’re happy with the result, send me the final desktop screenshot here in Slack.").await?;
+    assert_eq!(vms.running(), 0);
+    let shared = p.slack.shared.lock().unwrap();
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0].0, ROOT);
+    assert_eq!(shared[0].1, "dashboard-desktop.png");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn only_the_requesters_message_authorizes_an_implementer_file(db: PgPool) -> Result<()> {
     let Setup { p, vms } = setup(db).await?;
     for (n, request) in [

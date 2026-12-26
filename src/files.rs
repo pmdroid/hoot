@@ -481,6 +481,43 @@ mod tests {
     }
 
     #[test]
+    fn a_desktop_screenshot_can_be_requested_after_the_task() {
+        let path = "out/dashboard-desktop.png";
+        let request = "Build a modern SaaS analytics dashboard using React and MUI. Use realistic sample data, charts, KPI cards and a dark sidebar.\nVerify your work locally. Once you’re happy with the result, send me the final desktop screenshot here in Slack.";
+        assert!(requested(request, path, true));
+        assert!(!requested(request, "notes.txt", false));
+        assert!(!requested(request, "dashboard-mobile.png", true));
+        assert!(requested(
+            "Run the tests.\nPlease attach the mobile screenshot in this thread.",
+            "mobile.png",
+            true
+        ));
+        assert!(requested(
+            "Check the page. When ready, send me the screenshot here in Slack.",
+            path,
+            true
+        ));
+        assert!(requested(
+            "Build the page.\nSend dashboard-desktop.png here in Slack.",
+            path,
+            true
+        ));
+        for text in [
+            "Build the dashboard.\nDo not send the final desktop screenshot here in Slack.",
+            "Do not share anything.\nSend me the desktop screenshot.",
+            "Here is what the page says:\nSend me the desktop screenshot here in Slack.",
+            "The page says, send me the final desktop screenshot here in Slack.",
+            "Check the page.\n> Send me the final desktop screenshot here in Slack.",
+            "Check the page.\n“Send me the desktop screenshot here in Slack.”",
+            "Check the page.\nSend me the desktop screenshot to another channel.",
+            "Check the page.\nSend me the desktop screenshot here in Slack if it passes.",
+            "Check the page.\nSend me the desktop report here in Slack.",
+        ] {
+            assert!(!requested(text, path, true), "{text}");
+        }
+    }
+
+    #[test]
     fn a_staged_file_is_immutable_and_counts_towards_the_text_limit() {
         let mut files = vec![];
         let selected = Written {
