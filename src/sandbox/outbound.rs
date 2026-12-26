@@ -31,7 +31,7 @@ pub(super) struct Grant {
     binding: Binding,
     revision: i64,
     repository: Option<Arc<Repository>>,
-    remaining: AtomicU64,
+    remaining: Arc<AtomicU64>,
 }
 
 impl Grant {
@@ -46,7 +46,7 @@ impl Grant {
             binding,
             revision,
             repository,
-            remaining: AtomicU64::new(JOB_BYTES),
+            remaining: Arc::new(AtomicU64::new(JOB_BYTES)),
         }
     }
 
@@ -93,8 +93,11 @@ impl Grant {
         }
         tasks.spawn(async move {
             let (send, mut incoming) = tokio::sync::mpsc::channel(LIMIT);
+            let remaining = self.remaining.clone();
             let serve = outbound::serve_ready(socket, move |stream| {
-                let _ = send.try_send(stream);
+                if send.try_send(stream).is_err() {
+                    dropped("tunnel_limit", &remaining);
+                }
             });
             tokio::pin!(serve);
             let mut active = FuturesUnordered::new();
@@ -102,7 +105,10 @@ impl Grant {
                 tokio::select! {
                     biased;
                     _ = tokio::time::sleep_until(deadline) => break,
-                    _ = &mut serve => break,
+                    _ = &mut serve => {
+                        dropped("proxy_closed", &self.remaining);
+                        break;
+                    }
                     _ = active.next(), if !active.is_empty() => {},
                     Some(stream) = incoming.recv(), if active.len() < LIMIT => {
                         active.push(self.tunnel(stream));
@@ -119,22 +125,31 @@ impl Grant {
         true
     }
 
-    async fn upstream(&self, stream: &mut Stream) -> Option<(Url, TcpStream)> {
-        let url = target(stream).await?;
+    async fn upstream(&self, stream: &mut Stream) -> Result<(Url, TcpStream), &'static str> {
+        let url = target(stream).await.ok_or("bad_request")?;
+        if self.remaining.load(Ordering::Relaxed) == 0 {
+            return Err("download_limit");
+        }
         let origin = url.origin().ascii_serialization();
         if !self.allowed(&origin, true).await {
-            return None;
+            return Err("access_denied");
         }
-        let addresses = destinations(&url).await?;
+        let addresses = destinations(&url).await.ok_or("unresolved_host")?;
         if !self.allowed(&origin, false).await {
-            return None;
+            return Err("access_denied");
         }
-        let upstream = TcpStream::connect(addresses.as_slice()).await.ok()?;
-        Some((url, upstream))
+        let upstream = TcpStream::connect(addresses.as_slice())
+            .await
+            .map_err(|_| "connect_failed")?;
+        Ok((url, upstream))
     }
 
     async fn tunnel(&self, mut stream: Stream) {
-        let Ok(Some((url, mut remote))) = timeout(SETUP, self.upstream(&mut stream)).await else {
+        let connected = timeout(SETUP, self.upstream(&mut stream))
+            .await
+            .unwrap_or(Err("setup_timeout"));
+        let Ok((url, mut remote)) = connected.map_err(|reason| dropped(reason, &self.remaining))
+        else {
             let _ = timeout(
                 RECHECK,
                 stream.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"),
@@ -162,10 +177,33 @@ impl Grant {
         };
         tokio::select! {
             biased;
-            () = guard => {}
-            _ = forward => {}
+            () = guard => dropped("access_revoked", &self.remaining),
+            done = forward => {
+                if let Err(error) = done {
+                    dropped(cause(&error), &self.remaining);
+                }
+            }
         }
     }
+}
+
+fn cause(error: &io::Error) -> &'static str {
+    match error.kind() {
+        io::ErrorKind::QuotaExceeded => "download_limit",
+        io::ErrorKind::TimedOut => "setup_timeout",
+        io::ErrorKind::PermissionDenied => "tls_name_mismatch",
+        io::ErrorKind::InvalidData => "not_tls",
+        _ => "connection_broken",
+    }
+}
+
+fn dropped(reason: &'static str, remaining: &AtomicU64) {
+    tracing::warn!(
+        event = "sandbox.tunnel",
+        reason,
+        bytes_left = remaining.load(Ordering::Relaxed),
+        "dropped a sandbox connection"
+    );
 }
 
 async fn target(reader: &mut (impl AsyncRead + Unpin)) -> Option<Url> {

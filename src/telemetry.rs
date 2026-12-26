@@ -41,6 +41,7 @@ pub const FIELDS: &[&str] = &[
     "mention",
     "chars",
     "bytes",
+    "bytes_left",
     "before",
     "after",
     "clipped",
