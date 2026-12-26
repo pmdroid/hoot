@@ -13,7 +13,9 @@ use reqwest::{RequestBuilder, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{Channel, Config, Delivery, EditDelivery, FileError, Job, Member, Slack, VisualPost};
+use crate::{
+    Channel, Config, Delivery, EditDelivery, FileError, FileTarget, Job, Member, Slack, VisualPost,
+};
 
 pub mod handoff;
 mod markdown;
@@ -647,6 +649,12 @@ impl Client {
         data: Vec<u8>,
         target: Option<(&str, Option<&str>)>,
     ) -> Result<String, FileError> {
+        let id = self.upload_bytes(name, data).await?;
+        self.complete_upload(&id, title, target).await?;
+        Ok(id)
+    }
+
+    async fn upload_bytes(&self, name: &str, data: Vec<u8>) -> Result<String, FileError> {
         let ticket = self
             .files_call(
                 self.api_post("files.getUploadURLExternal")
@@ -678,6 +686,15 @@ impl Client {
         if !sent.status().is_success() {
             return Err(FileError::Failed);
         }
+        Ok(id)
+    }
+
+    async fn complete_upload(
+        &self,
+        id: &str,
+        title: &str,
+        target: Option<(&str, Option<&str>)>,
+    ) -> Result<(), FileError> {
         let mut body = json!({"files":[{"id":id,"title":title}]});
         if let Some((channel, thread)) = target {
             body["channel_id"] = json!(channel);
@@ -685,20 +702,32 @@ impl Client {
                 body["thread_ts"] = json!(thread);
             }
         }
-        let complete = || request(self.api_post("files.completeUploadExternal").json(&body));
-        let (mut status, mut reply) = complete().await.map_err(|_| FileError::Failed)?;
-        if status.is_server_error() {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            (status, reply) = complete().await.map_err(|_| FileError::Failed)?;
-            if !status.is_success() {
-                return Err(FileError::Failed);
+        // A timeout, malformed success or 5xx may hide a successful share.
+        // Never repeat completion. Check the original ticket in its thread.
+        if let Ok((status, reply)) =
+            request(self.api_post("files.completeUploadExternal").json(&body)).await
+        {
+            if status == StatusCode::TOO_MANY_REQUESTS
+                || (status.is_success() && reply["ok"] == false)
+            {
+                return file_result(status, reply).map(|_| ());
+            }
+            if status.is_success() && reply["ok"] == true && reply["files"][0]["id"] == id {
+                return Ok(());
             }
         }
-        let done = file_result(status, reply)?;
-        if done["files"][0]["id"] != id.as_str() {
-            return Err(FileError::Failed);
+        if let Some((channel, Some(root))) = target
+            && let Ok(info) = self
+                .files_call(self.get("files.info").query(&[("file", id)]))
+                .await
+            && info["file"]["id"] == id
+            && info["file"]["shares"]["public"][channel]
+                .as_array()
+                .is_some_and(|shares| shares.iter().any(|share| share["thread_ts"] == root))
+        {
+            return Ok(());
         }
-        Ok(id)
+        Err(FileError::Failed)
     }
 
     fn get(&self, method: &str) -> RequestBuilder {
@@ -1078,17 +1107,25 @@ impl Slack for Client {
             .await?;
         Ok(())
     }
-    async fn share_file(&self, job: &Job, name: &str, data: Vec<u8>) -> Result<(), FileError> {
-        if job.team_id != self.config.team_id
-            || job.generation != self.config.generation
-            || !valid_id(&job.channel, "C")
-            || !timestamp(&job.root)
+    async fn stage_file(&self, name: &str, data: Vec<u8>) -> Result<String, FileError> {
+        self.upload_bytes(name, data).await
+    }
+    async fn share_file(
+        &self,
+        target: FileTarget<'_>,
+        name: &str,
+        id: &str,
+    ) -> Result<(), FileError> {
+        if target.team_id != self.config.team_id
+            || target.generation != self.config.generation
+            || !valid_id(target.channel, "C")
+            || !timestamp(target.root)
+            || !valid_id(id, "F")
         {
             return Err(FileError::Failed);
         }
-        self.put_file(name, name, data, Some((&job.channel, Some(&job.root))))
-            .await?;
-        Ok(())
+        self.complete_upload(id, name, Some((target.channel, Some(target.root))))
+            .await
     }
     async fn post_visual(&self, job: &Job, visual: &VisualPost) -> Delivery {
         if job.team_id != self.config.team_id || job.generation != self.config.generation {

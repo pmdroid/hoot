@@ -75,6 +75,7 @@ pub struct FakeSlack {
     pub reactions: Mutex<Vec<(String, String)>>,
     /// Files posted in a thread: root, name and bytes.
     pub shared: Mutex<Vec<(String, String, Vec<u8>)>>,
+    pub pending_files: Mutex<std::collections::HashMap<String, Vec<u8>>>,
     pub retry_share: AtomicBool,
     pub reject_reaction: AtomicBool,
     pub rate_limit: AtomicBool,
@@ -177,17 +178,33 @@ impl Slack for FakeSlack {
             .push((user.into(), name.into(), data));
         Ok(())
     }
-    async fn share_file(&self, j: &Job, name: &str, data: Vec<u8>) -> Result<(), FileError> {
-        if self.retry_share.swap(false, Ordering::Relaxed) {
-            return Err(FileError::Retry);
-        }
+    async fn stage_file(&self, _: &str, data: Vec<u8>) -> Result<String, FileError> {
         if self.missing_files_scope.load(Ordering::Relaxed) {
             return Err(FileError::MissingScope);
         }
+        let id = format!("F{}", uuid::Uuid::new_v4().simple());
+        self.pending_files.lock().unwrap().insert(id.clone(), data);
+        Ok(id)
+    }
+    async fn share_file(
+        &self,
+        target: crate::FileTarget<'_>,
+        name: &str,
+        id: &str,
+    ) -> Result<(), FileError> {
+        if self.retry_share.swap(false, Ordering::Relaxed) {
+            return Err(FileError::Retry);
+        }
+        let data = self
+            .pending_files
+            .lock()
+            .unwrap()
+            .remove(id)
+            .ok_or(FileError::Failed)?;
         self.shared
             .lock()
             .unwrap()
-            .push((j.root.clone(), name.into(), data));
+            .push((target.root.into(), name.into(), data));
         Ok(())
     }
     async fn post_visual(&self, j: &Job, v: &VisualPost) -> Delivery {
@@ -474,6 +491,8 @@ impl Slack for FakeSlack {
 
 #[derive(Default)]
 pub struct FakeProviders {
+    pub revoke_vision: AtomicBool,
+    pub offer_vision: AtomicBool,
     pub slow_chat: AtomicBool,
     pub chat_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub next_cost: Mutex<Option<f64>>,
@@ -610,16 +629,36 @@ impl Providers for FakeProviders {
             link: String::new(),
         })
     }
+    async fn model_budget(&self, _: &str, model: &str) -> Result<crate::ModelBudget> {
+        let vision = model == "openai/gpt-4o";
+        Ok(crate::ModelBudget {
+            context: vision.then_some(128000),
+            output: None,
+            price_nanos: vision.then_some([10000, 40000]),
+            tool_choice: true,
+            vision,
+        })
+    }
+
+    async fn vision_allowed(&self, _: &str, model: &str, _: [u64; 2]) -> bool {
+        model == "openai/gpt-4o" && !self.revoke_vision.load(Ordering::Relaxed)
+    }
+
     async fn models(&self, key: &str) -> Result<Vec<Model>> {
         ensure!(key != "bad", "invalid key");
         Ok(["google/flash", "other/chat", "bad/model"]
             .into_iter()
+            .chain(
+                self.offer_vision
+                    .load(Ordering::Relaxed)
+                    .then_some("openai/gpt-4o"),
+            )
             .map(|id| Model {
                 context_length: None,
                 max_completion: None,
                 id: id.into(),
                 name: id.into(),
-                tools: id == "google/flash",
+                tools: matches!(id, "google/flash" | "openai/gpt-4o"),
                 chat: id != "bad/model",
             })
             .collect())

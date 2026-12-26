@@ -1308,4 +1308,6 @@ fn take(result: &PollResult, offsets: &mut [u64; 2], mut sink: impl FnMut(usize,
 }
 
 #[cfg(test)]
+pub(super) use tests::check_loopback;
+#[cfg(test)]
 mod tests;

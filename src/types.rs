@@ -145,6 +145,26 @@ pub struct VisualPost {
     #[serde(default)]
     pub generated: bool,
 }
+/// Hoot binds the attachment to the worker's installation and thread.
+#[derive(Clone, Copy)]
+pub struct FileTarget<'a> {
+    pub team_id: &'a str,
+    pub generation: i64,
+    pub channel: &'a str,
+    pub root: &'a str,
+}
+
+impl<'a> From<&'a Job> for FileTarget<'a> {
+    fn from(job: &'a Job) -> Self {
+        Self {
+            team_id: &job.team_id,
+            generation: job.generation,
+            channel: &job.channel,
+            root: &job.root,
+        }
+    }
+}
+
 /// Why a Slack file call failed, without any Slack response body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileError {
@@ -353,8 +373,15 @@ pub trait Slack: Send + Sync {
     ) -> Result<String, FileError>;
     /// Send a file to the user's direct message with the bot.
     async fn send_private(&self, user: &str, name: &str, data: Vec<u8>) -> Result<(), FileError>;
-    /// Post a file in the job's thread.
-    async fn share_file(&self, job: &Job, name: &str, data: Vec<u8>) -> Result<(), FileError>;
+    /// Upload bytes without completing or sharing the file.
+    async fn stage_file(&self, name: &str, data: Vec<u8>) -> Result<String, FileError>;
+    /// Complete an upload once, after rechecking the thread's audience.
+    async fn share_file(
+        &self,
+        target: FileTarget<'_>,
+        name: &str,
+        id: &str,
+    ) -> Result<(), FileError>;
     async fn post_visual(&self, job: &Job, visual: &VisualPost) -> Delivery;
     async fn login_prompt(&self, job: &Job, text: &str, _ticket: uuid::Uuid) -> anyhow::Result<()> {
         self.ephemeral(&job.channel, &job.actor, Some(&job.root), text)
@@ -439,6 +466,7 @@ pub struct ModelBudget {
     pub price_nanos: Option<[u64; 2]>,
     /// The model accepts `tool_choice`, so a request can forbid its tools.
     pub tool_choice: bool,
+    pub vision: bool,
 }
 
 /// An image model an admin may pick: it declares PNG output and a square
@@ -499,7 +527,12 @@ pub trait Providers: Send + Sync {
             output,
             price_nanos: None,
             tool_choice: true,
+            vision: false,
         })
+    }
+    /// Fresh authorization for private image input on this exact route.
+    async fn vision_allowed(&self, _key: &str, _model: &str, _prices: [u64; 2]) -> bool {
+        false
     }
     async fn models(&self, key: &str) -> anyhow::Result<Vec<Model>>;
     async fn test_smart(&self, key: &str, model: &Model) -> anyhow::Result<()>;

@@ -2,7 +2,7 @@
 use super::*;
 
 #[test]
-fn only_the_three_sandbox_tools_may_be_dispatched() {
+fn only_the_sandbox_tools_may_be_dispatched() {
     for name in TOOLS {
         assert!(allowed(name), "{name}");
     }

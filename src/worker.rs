@@ -439,6 +439,7 @@ async fn investigate_with_context(
             limits.model_output = model.output.unwrap_or(u64::MAX);
             limits.price_nanos = model.price_nanos;
             limits.tool_choice = model.tool_choice;
+            limits.vision = model.vision && model.price_nanos.is_some();
         }
         Err(e) => {
             const TEXT: &str =
@@ -479,6 +480,23 @@ async fn investigate_with_context(
                 authorized(app, job, &[Operation::ModelInput])
                     .await
                     .map_err(policy::audience::failure)?;
+                if crate::providers::openrouter::vision::has_image(&request) {
+                    let prices = limits.price_nanos.ok_or(Failure::Model)?;
+                    if !app.providers.vision_allowed(&key, &job.model, prices).await
+                        || !crate::sandbox::policy::recheck(
+                            app,
+                            job,
+                            crate::sandbox::policy::Action::Read,
+                        )
+                        .await
+                        .allowed
+                    {
+                        return Err(Failure::Model);
+                    }
+                    authorized(app, job, &[Operation::ModelInput])
+                        .await
+                        .map_err(policy::audience::failure)?;
+                }
                 crate::costs::chat(app, job, &key, &request)
                     .await
                     .map_err(Failure::model_error)
@@ -1185,6 +1203,21 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                     eligible,
                     incomplete,
                 }) => {
+                    // A different worker can claim delivery as soon as we
+                    // enqueue it. Stop this attempt before exposing its snapshot.
+                    if files.iter().any(crate::files::Written::is_workspace_file) {
+                        use crate::sandbox::tools::{Key, StopOutcome};
+                        let stopped = app.sandboxes.stop(Key::of(job)).await;
+                        if !matches!(stopped, StopOutcome::Stopped | StopOutcome::AlreadyStopped) {
+                            return queue::complete_turn(
+                                app,
+                                job,
+                                "I couldn’t confirm sandbox teardown, so I withheld the file.",
+                                false,
+                            )
+                            .await;
+                        }
+                    }
                     let answer = crate::sandbox::volumes::notice(&app.db, job, answer).await?;
                     // Host setup links and partial-answer references are appended
                     // after model validation. Keep them inside the persisted envelope.

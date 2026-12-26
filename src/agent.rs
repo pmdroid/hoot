@@ -271,7 +271,12 @@ impl AgentHook for Guard {
             _ => return OutcomeAction::stop("Tool unavailable"),
         };
         if !guide(name) {
-            self.budget.record(name, result.output().render());
+            let text = if name == openrouter::vision::VIEW {
+                openrouter::vision::OMITTED.to_owned()
+            } else {
+                result.output().render()
+            };
+            self.budget.record(name, text);
         }
         OutcomeAction::proceed()
     }
@@ -592,7 +597,14 @@ where
                 None
             };
             if let Some(offered) = sandbox::offered(&scope.0, &scope.1, interactive).await {
-                builder = sandbox::register(builder, scope.clone(), offered, budget.cutoff());
+                builder = sandbox::register(
+                    builder,
+                    scope.clone(),
+                    offered,
+                    budget.cutoff(),
+                    notes.clone(),
+                    input.limits.vision,
+                );
             }
             if let Some(offered) = implementer::offered(&scope.0, &scope.1, interactive).await {
                 builder = implementer::register(builder, scope.clone(), offered);

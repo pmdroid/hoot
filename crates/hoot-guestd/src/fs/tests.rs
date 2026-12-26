@@ -530,3 +530,48 @@ fn write_creates_or_overwrites_a_whole_file() {
     ));
     assert_eq!(fs::read_to_string(outside.join("secret")).unwrap(), "s\n");
 }
+
+#[test]
+fn image_export_normalizes_jpeg_exif_and_downsizes_png() {
+    use hoot_sandbox_protocol::fs::{ExportRequest, MAX_IMAGE_SIDE};
+    use image::{DynamicImage, ImageEncoder, codecs::jpeg::JpegEncoder};
+
+    let dir = workspace("pixels");
+    let load = |path: &str| {
+        let request = ExportRequest::Image { path: path.into() };
+        export(&dir, &serde_json::to_string(&request).unwrap())
+    };
+    let mut jpeg = Vec::new();
+    let mut encoder = JpegEncoder::new(&mut jpeg);
+    // Little-endian TIFF, orientation tag 6 (90 degrees clockwise).
+    encoder
+        .set_exif_metadata(vec![
+            73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+        ])
+        .unwrap();
+    encoder
+        .encode(&[42; 18], 3, 2, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    fs::write(dir.join("photo.JPEG"), &jpeg).unwrap();
+    assert_eq!(&load("photo.JPEG").unwrap()[..8], &[0, 0, 0, 2, 0, 0, 0, 3]);
+    fs::write(dir.join("fake.png"), &jpeg).unwrap();
+    assert!(load("fake.png").is_none());
+
+    DynamicImage::new_rgb8(MAX_IMAGE_SIDE * 2, 80)
+        .save(dir.join("screen.png"))
+        .unwrap();
+    let screen = load("screen.png").unwrap();
+    assert_eq!(screen[..4], MAX_IMAGE_SIDE.to_be_bytes());
+    assert_eq!(screen[4..8], 40u32.to_be_bytes());
+    DynamicImage::new_rgb8(8193, 1)
+        .save(dir.join("wide.png"))
+        .unwrap();
+    assert!(load("wide.png").is_none());
+    assert!(load("missing.png").is_none());
+    std::os::unix::fs::symlink("screen.png", dir.join("link.png")).unwrap();
+    assert!(load("link.png").is_none());
+    let oversized = fs::File::create(dir.join("too-large.png")).unwrap();
+    oversized.set_len(MAX_READ_FILE_BYTES + 1).unwrap();
+    assert!(load("too-large.png").is_none());
+    fs::remove_dir_all(dir).unwrap();
+}

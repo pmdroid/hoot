@@ -30,6 +30,7 @@ hmac = "0.12"
 jsonwebtoken = { version = "10.3", features = ["aws_lc_rs"] }
 jsonschema = { version = "0.58.3", default-features = false }
 libc = "0.2"
+png = "0.18"
 pulldown-cmark = { version = "0.13", default-features = false }
 rand = "0.8"
 regex = "1"

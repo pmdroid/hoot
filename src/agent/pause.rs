@@ -156,6 +156,19 @@ pub(super) fn seal(
     let (action, _) = notes.draft.as_ref()?;
     // The names this run used may belong to other tools when it continues.
     let mut messages = std::mem::take(&mut notes.stopped);
+    for message in &mut messages {
+        if let Message::User { content } = message {
+            for part in content {
+                if let UserContent::ToolResult(result) = part {
+                    for item in &mut result.content {
+                        if matches!(item, ToolResultContent::Image(_)) {
+                            *item = ToolResultContent::text(openrouter::vision::OMITTED);
+                        }
+                    }
+                }
+            }
+        }
+    }
     exchange::rename(&mut messages, &|name| offer.stored_name(name));
     let saved = Saved {
         call: notes.pending.take()?,

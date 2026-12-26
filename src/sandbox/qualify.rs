@@ -36,7 +36,7 @@ use std::{
 
 use async_trait::async_trait;
 use hoot_sandbox_protocol::{
-    CommandSpec, GuestLimits, JobId, OperationId,
+    CommandSpec, GuestLimits, JobId, OperationId, PORT_NAME, PollResult,
     client::{ClientError, GuestClient},
     edit::{EditChange, EditPatch, Hunk},
 };
@@ -81,6 +81,23 @@ impl ops::Guest for Client<'_> {
     }
     async fn cancel(&self, op: OperationId) -> Result<bool, ClientError> {
         ops::Guest::cancel(self.0, op).await
+    }
+    async fn start_detached(
+        &self,
+        op: OperationId,
+        rerun_of: Option<OperationId>,
+        command: CommandSpec,
+    ) -> Result<bool, ClientError> {
+        ops::Guest::start_detached(self.0, op, rerun_of, command).await
+    }
+    async fn poll(
+        &self,
+        op: OperationId,
+        stdout_offset: u64,
+        stderr_offset: u64,
+        max_bytes: u32,
+    ) -> Result<PollResult, ClientError> {
+        ops::Guest::poll(self.0, op, stdout_offset, stderr_offset, max_bytes).await
     }
 }
 
@@ -188,6 +205,25 @@ struct Measured {
     cancel: Duration,
 }
 
+/// Compare listening socket inodes without opening the port or contacting
+/// any unrelated development server that might already be using it.
+fn host_listeners(port: u16) -> std::collections::BTreeSet<String> {
+    let suffix = format!(":{port:04X}");
+    let mut listeners = std::collections::BTreeSet::new();
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        if path.ends_with('6') && !Path::new(path).exists() {
+            continue;
+        }
+        for line in std::fs::read_to_string(path).unwrap().lines().skip(1) {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            if fields[3] == "0A" && fields[1].ends_with(&suffix) {
+                listeners.insert(fields[9].to_owned());
+            }
+        }
+    }
+    listeners
+}
+
 async fn scenario(host: &Host, guest: &Guest) -> Measured {
     let session = ops::Session::new(Client(guest.client()));
     let gate = Allow;
@@ -205,6 +241,27 @@ async fn scenario(host: &Host, guest: &Guest) -> Measured {
         .await;
     assert_eq!(exited(&listing), 0);
     assert_eq!(listing.stdout.text.trim(), "", "the workspace is not empty");
+
+    // The fake runs on the host under Landlock, which denies all TCP.
+    // A real VM has its own loopback, with control over root-only serial.
+    if host.kvm() {
+        let check = exec(&format!(
+            r#"test "$(ls /sys/class/net)" = lo || exit 1
+test -c /dev/virtio-ports/{PORT_NAME} || exit 1
+for p in /dev/virtio-ports/*; do
+    test ! -r "$p" && test ! -w "$p" || exit 1
+done"#
+        ));
+        let isolation = session
+            .exec(&gate, op("isolation"), &check, BUDGET, never())
+            .await;
+        assert_eq!(exited(&isolation), 0, "{isolation:?}");
+        let before = host_listeners(3000);
+        super::shell::check_loopback(&session, 3000, || {
+            assert_eq!(host_listeners(3000), before, "server leaked onto host");
+        })
+        .await;
+    }
 
     // Inline data becomes a CSV, Python totals it, JavaScript checks it.
     let write = session

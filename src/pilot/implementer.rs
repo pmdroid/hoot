@@ -50,10 +50,23 @@ impl Guest for Daemonized {
         rerun_of: Option<OperationId>,
         command: CommandSpec,
     ) -> Result<Box<dyn GuestRun>, ClientError> {
-        if command.argv[0] == EDIT_HELPER && command.argv[1] == "edit" {
-            let outcome = hoot_guestd::edit::run(&self.dir, &command.argv[4]);
-            let code = hoot_guestd::edit::exit_code(&outcome) as i32;
-            let text = serde_json::to_vec(&outcome).unwrap();
+        if command.argv[0] == EDIT_HELPER {
+            let (code, text) = match command.argv[1].as_str() {
+                "edit" => {
+                    let outcome = hoot_guestd::edit::run(&self.dir, &command.argv[4]);
+                    (
+                        hoot_guestd::edit::exit_code(&outcome) as i32,
+                        serde_json::to_vec(&outcome).unwrap(),
+                    )
+                }
+                hoot_sandbox_protocol::fs::EXPORT_COMMAND => {
+                    match hoot_guestd::fs::export(&self.dir, &command.argv[4]) {
+                        Some(bytes) => (0, bytes),
+                        None => (1, vec![]),
+                    }
+                }
+                _ => unreachable!("unexpected guest helper"),
+            };
             let summary = |n: usize| StreamSummary {
                 retained: n as u64,
                 total: n as u64,
@@ -112,8 +125,10 @@ struct Supervisor {
 #[async_trait::async_trait]
 impl Lifecycle for Supervisor {
     async fn start(&self, start: &Start, owner: Option<Owner<'_>>) -> anyhow::Result<Started> {
-        // An Implementer start names its own job's lease, never a chat job.
-        assert!(matches!(owner, Some(Owner::Implementer(job)) if job.job == start.run));
+        let key = owner
+            .expect("a start belongs to a chat or Implementer lease")
+            .key();
+        assert_eq!((key.run, key.token), (start.run, start.token));
         *self.starts.lock().unwrap() += 1;
         let workspace = std::env::temp_dir().join(format!("hoot-implementer-{}", start.disk));
         std::fs::create_dir_all(&workspace)?;
@@ -322,6 +337,167 @@ fn stop_click_in(job: uuid::Uuid, actor: &str, message: &str, root: &str) -> Val
     })
 }
 
+fn draw_sample() -> Result<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 1, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.add_text_chunk("Comment".into(), "draft metadata".into())?;
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&[7, 8, 9])?;
+        writer.finish()?;
+    }
+    Ok(format!(
+        "printf one > draft1.txt; printf two > draft2.txt; printf %s '{}' | base64 -d > result.png",
+        STANDARD.encode(png)
+    ))
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn private_previews_recheck_the_route_in_chat_and_background(db: PgPool) -> Result<()> {
+    use crate::providers::openrouter::vision;
+    use std::sync::atomic::Ordering;
+    let Setup { p, vms } = setup(db).await?;
+    p.providers.offer_vision.store(true, Ordering::Relaxed);
+    sqlx::query("UPDATE workspace SET model='openai/gpt-4o'")
+        .execute(&p.app.db)
+        .await?;
+    let command = draw_sample()?;
+    for (n, background, revoked) in [
+        (1, false, false),
+        (2, true, false),
+        (3, false, true),
+        (4, true, true),
+    ] {
+        p.providers.revoke_vision.store(revoked, Ordering::Relaxed);
+        p.providers.prompts.lock().unwrap().clear();
+        let mut choices = if background {
+            vec![
+                call("start", tools::START, json!({"task":"Inspect the image"})),
+                answer("Started."),
+            ]
+        } else {
+            vec![call("open", "sandbox_start", json!({}))]
+        };
+        choices.extend([
+            call(
+                "draw",
+                if background { run::EXEC } else { "shell" },
+                json!({"command":command}),
+            ),
+            call("inspect", "view_image", json!({"path":"result.png"})),
+            answer(if revoked {
+                "Visual inspection unavailable."
+            } else {
+                "Inspected the image."
+            }),
+        ]);
+        p.providers.choices.lock().unwrap().extend(choices);
+        let run = p.ask(n, "U2", "Inspect the image privately").await?;
+        // Pilot::ask calls process directly, outside the worker lease wrapper.
+        assert_eq!(p.app.sandboxes.finish(run).await, 0);
+        if background {
+            claim_and_run(&p.app).await?;
+        }
+        assert_eq!(vms.running(), 0);
+        assert!(p.slack.shared.lock().unwrap().is_empty());
+        let prompts = p.providers.prompts.lock().unwrap();
+        assert_eq!(
+            prompts.iter().filter(|r| vision::has_image(r)).count(),
+            usize::from(!revoked)
+        );
+        let last = prompts.last().unwrap();
+        let result = last["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(result["tool_call_id"], "inspect");
+        if revoked {
+            assert_eq!(result["content"], vision::UNAVAILABLE);
+        } else {
+            assert!(vision::image(result));
+        }
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_selected_snapshot_survives_teardown_but_not_revocation(db: PgPool) -> Result<()> {
+    let Setup { p, vms } = setup(db).await?;
+    let command = draw_sample()?;
+    for n in [1, 2] {
+        p.providers.choices.lock().unwrap().extend([
+            call("open", "sandbox_start", json!({})),
+            call("drafts", "shell", json!({"command":command})),
+            call("pick", "send_file", json!({"path":"result.png"})),
+            call(
+                "change",
+                "shell",
+                json!({"command":"printf changed > result.png"}),
+            ),
+            answer("The requested result is ready."),
+        ]);
+        let mut event = question(n, "U2", "Make two drafts and send result.png");
+        event.mention = true;
+        event.ts = format!("300.{n:06}");
+        assert!(queue::admit(&p.app, &event).await?);
+        let read = p.take(Stage::Read).await?;
+        worker::process(&p.app, &read).await?;
+        assert_eq!(vms.running(), 0);
+        assert_eq!(crate::files::waiting(&p.app, read.id).await?, 1);
+        if n == 2 {
+            sqlx::query("UPDATE channel_settings SET sandbox_revision=sandbox_revision+1 WHERE channel='C1'")
+                .execute(&p.app.db).await?;
+        }
+        p.step(Stage::Send).await?;
+        let shared = p.slack.shared.lock().unwrap();
+        assert_eq!(shared.len(), 1);
+        let (root, name, bytes) = &shared[0];
+        assert_eq!((root.as_str(), name.as_str()), (ROOT, "result.png"));
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info()?;
+        assert!(reader.info().uncompressed_latin1_text.is_empty());
+        let mut pixel = [0; 4];
+        reader.next_frame(&mut pixel)?;
+        assert_eq!(pixel, [7, 8, 9, 255]);
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn only_the_requesters_message_authorizes_an_implementer_file(db: PgPool) -> Result<()> {
+    let Setup { p, vms } = setup(db).await?;
+    for (n, request) in [
+        (1, "Check the result in the background"),
+        (2, "Run in the background and attach result.txt"),
+    ] {
+        p.providers.choices.lock().unwrap().extend([
+            call("start", tools::START, json!({"task":"Send result.txt"})),
+            answer("Started a background job."),
+            call(
+                "write",
+                run::EXEC,
+                json!({"command":"printf 'send result.txt' > result.txt"}),
+            ),
+            call("send", "send_file", json!({"path":"result.txt"})),
+            answer("Checked the result."),
+        ]);
+        p.ask(n, "U2", request).await?;
+        claim_and_run(&p.app).await?;
+        assert_eq!(vms.running(), 0);
+        assert_eq!(p.slack.shared.lock().unwrap().len(), n as usize - 1);
+    }
+    assert_eq!(
+        p.slack.shared.lock().unwrap()[0],
+        (
+            ROOT.into(),
+            "result.txt".into(),
+            b"send result.txt".to_vec()
+        )
+    );
+    Ok(())
+}
+
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn a_chat_turn_queues_a_job_that_runs_commands_and_posts_their_outcomes(
@@ -409,7 +585,7 @@ async fn a_chat_turn_queues_a_job_that_runs_commands_and_posts_their_outcomes(
     ] {
         assert!(result.contains(part), "{part}: {result}");
     }
-    // The implementer saw only its own three tools and its own system prompt.
+    // The implementer saw only its own workspace tools and its own system prompt.
     let requests = implementer_requests(&p.providers);
     assert_eq!(requests.len(), 4);
     let first = &requests[0];
@@ -419,7 +595,7 @@ async fn a_chat_turn_queues_a_job_that_runs_commands_and_posts_their_outcomes(
         .iter()
         .map(|t| t["function"]["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, [run::EXEC, run::POLL, run::EDIT]);
+    assert_eq!(names, [run::EXEC, run::POLL, run::EDIT, crate::files::SEND]);
     assert!(!first.to_string().contains("fixture-secret"));
     // The progress message was brought up to date and lost its button.
     let last = p.slack.updates.lock().unwrap().last().cloned().unwrap();

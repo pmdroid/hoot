@@ -436,6 +436,7 @@ async fn running_work_stops_on_stop_pause_revocation_lost_lease_and_deadline(
             Err(OpError::Ended(e)) if e == expected
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(session.close().await, "{trigger:?}");
         restore(&app).await?;
     }
     Ok(())
@@ -517,6 +518,7 @@ async fn a_database_outage_stops_the_vm_and_the_restart_records_it(db: sqlx::PgP
     );
     // The guest is stopped even though the stop could not be recorded.
     assert!(!fake.holds(vm));
+    assert!(!session.close().await);
 
     let mut restarted = app.clone();
     restarted.db = sqlx::postgres::PgPoolOptions::new()
