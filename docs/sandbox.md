@@ -18,6 +18,49 @@ The panel also says whether this host can start a sandbox. On a host without
 `/dev/kvm`, or where the service account cannot open it, no sandbox starts
 whatever is saved, and ordinary replies and reads keep working.
 
+## Optional outbound HTTPS
+
+Sandbox jobs start offline by default. Host provisioning can still fetch
+approved runtimes and locked npm packages before boot. See
+[Runtime cache and locked npm packages](#runtime-cache-and-locked-npm-packages).
+
+1. Apply migration 0027, build and pin guest image `2026.12.4`, then
+   [verify HTTPS on KVM](#verify-https-on-kvm) before enabling a pilot channel.
+2. In **Channels → Tools & access → Sandbox**, review the destinations.
+   Workspace and channel network rules must both allow a destination.
+   Unrestricted rules allow every public HTTPS site on port 443.
+   **Code, dependencies and browser pages can send workspace data and make
+   writes to allowed sites.** Restrict the list to trusted domains first.
+3. As a Hoot admin, enable the sandbox, check **Allow outbound HTTPS from
+   the sandbox** and save. This applies to scratch, repository and background
+   Implementer jobs in this channel. To return to offline operation, uncheck
+   it and save. The revision change stops current jobs. Hoot checks current
+   permissions on resume and closes outbound tunnels before preview handoff.
+
+`sandbox_start` and `sandbox_resume` report `network` as `offline` or
+`https_proxy`. In proxy mode the guest exports `HTTPS_PROXY` and
+`https_proxy` as `http://127.0.0.1:18080`. The loopback addresses
+`localhost,127.0.0.1,::1` bypass the proxy through `NO_PROXY` and `no_proxy`.
+
+- Python's `urllib.request` and npm use the proxy environment. Prefer
+  `npm ci --offline` when Hoot staged the packages. For an online install
+  with a separate writable cache, use `npm ci --offline=false --cache /tmp/guest-npm`.
+  Guest downloads stay separate from Hoot's verified cache.
+- The guest's `/usr/bin/chromium` uses the proxy for HTTPS. With Playwright,
+  set the launch option `proxy: { server: process.env.HTTPS_PROXY }` when
+  the variable is present. Local development servers work in both modes.
+
+The guest has loopback only. Clients reach remote sites using HTTP CONNECT
+to port 443. Hoot checks the destination before DNS, rejects private,
+mixed or host-local answers and checks the TLS server name against the
+requested host. TLS stays between client and server. The policy covers
+destinations, including new connections after redirects. It cannot filter
+encrypted paths or methods.
+
+Each job has eight simultaneous tunnels and 512 MiB of combined traffic.
+Connection and TLS setup each have 15 seconds. Hoot closes idle tunnels
+after 60 seconds and rechecks active permissions every two seconds.
+
 ## Starting and stopping a workspace
 
 The model gets `sandbox_start`, `sandbox_resume` when files are available, `sandbox_diff` and `sandbox_stop`. They are offered only in a run a person started (not in
@@ -26,9 +69,9 @@ and only on a worker whose host passed `hoot check` for sandboxes at
 startup. On such a host Hoot backs these tools with the QEMU supervisor
 (`src/sandbox/live.rs`); elsewhere it omits these tools.
 
-- `sandbox_start` with no arguments opens an offline scratch workspace
+- `sandbox_start` with no arguments opens a scratch workspace
   at `/workspace`. Hoot restores eligible files automatically. Its result names the shell
-  (`/bin/sh`) and the runtimes the guest image's manifest lists. A second
+  (`/bin/sh`) and the available runtime versions. A second
   start in the same request returns the same workspace. For a repository
   use `{"repository":"owner/name"}`. Supply `provider` if several providers
   are connected, and optionally `revision` for a full commit SHA. Hoot pins
@@ -86,7 +129,7 @@ its own disposable workspace. Repository work always uses a fresh disk.
 ### Host setup and recovery
 
 Apply migrations 0020 and 0026 and the runtime grants in [installation.md](installation.md).
-Build and pin the 2026.12.3 guest image with the updated init script before enabling sharing.
+Build and pin the 2026.12.4 guest image with the updated init script before enabling sharing.
 It refuses a missing saved disk and never formats a resume. Use a dedicated,
 private, durable `HOOT_SANDBOX_RUNTIME` directory with hard link support and a
 stable, unique `HOOT_INSTANCE`. Set `HOOT_SANDBOX_VOLUME_BUDGET_GIB` to a
@@ -134,14 +177,16 @@ ever passed, and no part of it comes from a guest, a model or a user.
 | Root | `virtio-blk-device` on a raw image opened `readonly=on` | The trusted root cannot change. |
 | Workspace | a second `virtio-blk-device` on a sparse raw file or private QCOW2 link | Disposable by default. A shared workspace retains only its QCOW2 file. |
 | Console | `virtconsole` written to `console.log` in the runtime directory | Guest output is a file the host reads. |
-| Guest daemon | one `virtserialport` named `org.hoot.guestd.0`, backed by `guestd.sock` | The only channel between host and guest. |
+| Guest daemon | one `virtserialport` named `org.hoot.guestd.0`, backed by `guestd.sock` | Runs guest commands and file operations. |
+| Preview | `org.hoot.preview.0`, backed by `preview.sock` | Connects to the selected local app for private previews. |
+| Outbound HTTPS | `org.hoot.outbound.0`, backed by `outbound.sock` when enabled | Connects the guest proxy to Hoot without a host TCP listener. |
 | QMP | `-qmp unix:…/qmp.sock` | Host only. No guest device connects to it. |
 | Network | `-nic none` and `-nodefaults` | The guest has loopback and nothing else. |
 | QEMU itself | `-sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny`, empty environment, standard streams closed | QEMU's seccomp filter, and nothing inherited from Hoot. |
 
 Each guest gets a private runtime directory, mode 0700, under a base
 directory that must belong to the service account and be private. It holds
-the workspace disk, the console log, both sockets and QEMU's error output.
+the workspace disk, the console log, the sockets and QEMU's error output.
 Teardown removes the whole directory and checks that it is gone.
 
 There is no TCG fallback. Before every launch Hoot opens `/dev/kvm`
@@ -188,7 +233,7 @@ and checks that:
   cannot reach an outside address,
 - its only virtio devices are the two disks and the serial bus, so it has no
   network card, 9p, virtio-fs or vsock device,
-- its only named serial port is the guest daemon's, so it has no path to QMP,
+- it has no serial port for outbound traffic or QMP,
 - its root is read-only and its workspace is writable and the size the host
   chose.
 
@@ -299,7 +344,7 @@ member who has the link can use its endpoints and see anything they expose.
 
 ### Inspecting and sending workspace files
 
-Rebuild and pin guest image `2026.12.3` before using these tools. For private
+Rebuild and pin guest image `2026.12.4` before using these tools. For private
 previews the guest helper opens a bounded regular file under the workspace, rejects symlinks,
 and decodes PNG or JPEG under the guest command deadline. It applies
 orientation and scales down to fit 1600 pixels per side. Hoot accepts only
@@ -661,6 +706,26 @@ service account and with the service's own permissions.
 
 Keep each step's output with the host's qualification record. Steps 1 to 3
 must pass on every host before a channel there is turned on.
+
+### Verify HTTPS on KVM
+
+Use a disposable PostgreSQL server in `DATABASE_URL`, a fresh private
+`HOOT_SANDBOX_RUNTIME`, the pinned `HOOT_SANDBOX_IMAGE` and
+`HOOT_SANDBOX_IMAGE_SHA256`, and the same delegated cgroup permissions as
+the scratch qualification. This opt-in test contacts `nodejs.org` and
+`registry.npmjs.org` for fixed versions and a synthetic repository.
+
+```sh
+HOOT_SANDBOX_QUALIFY=1 HOOT_SANDBOX_QUALIFY_HTTPS=1 RUST_MIN_STACK=16777216 \
+  cargo test --locked -p hoot --lib network_isolation_and_offline_provisioning \
+  -- --ignored --nocapture --test-threads=1
+```
+
+Keep the printed KVM verification line with the host's qualification record.
+The test checks offline isolation, localhost in Chromium, HTTPS from Python
+and Chromium, a cold npm install, a denied domain, revocation during an
+active connection, and an offline repository install from the host cache.
+It checks that teardown releases the guests and their resource reservations.
 
 ### Qualification results
 
