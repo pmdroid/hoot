@@ -29,7 +29,7 @@ fn status(state: State) -> Status {
         progress_ts: None,
         deadline: Utc::now(),
         tool_calls: 0,
-        max_tool_calls: 200,
+        max_tool_calls: 400,
         spend_micros: 0,
         max_spend_micros: 5_000_000,
         attempts: 0,

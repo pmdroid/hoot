@@ -323,7 +323,7 @@ impl Default for Timing {
     fn default() -> Self {
         Self {
             tick: Duration::from_secs(2),
-            lifetime: Duration::from_secs(30 * 60),
+            lifetime: Duration::from_secs(2 * 60 * 60),
         }
     }
 }
