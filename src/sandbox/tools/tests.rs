@@ -70,6 +70,7 @@ impl Lifecycle for Supervisor {
             vm,
             guest: Arc::new(client),
             provisioned: Default::default(),
+            outbound: false,
             runtimes: BTreeMap::from([
                 ("python".to_owned(), "3.13.5-1".to_owned()),
                 ("node".to_owned(), "20.19.2+dfsg-1".to_owned()),

@@ -283,6 +283,7 @@ pub struct Spec {
     pub run: Uuid,
     pub mode: Mode,
     runtimes: Option<std::path::PathBuf>,
+    outbound: bool,
     volume: Option<volumes::Request>,
 }
 
@@ -407,12 +408,13 @@ pub struct Session<S: Supervisor> {
     binding: Binding,
     vm_id: Uuid,
     vm: Option<S::Vm>,
-    deadline: Instant,
+    pub(super) deadline: Instant,
     timing: Timing,
     ended: Option<Ended>,
     /// A watchdog may finish teardown before the worker calls close.
     /// A consumed VM handle alone does not prove that it stopped.
     stop_recorded: bool,
+    pub(super) tunnels: tokio::task::JoinSet<()>,
     pub(super) provisioned: super::provision::Prepared,
 }
 
@@ -455,6 +457,9 @@ impl<S: Supervisor> Session<S> {
                 .map_err(|_| Refused::Boot)??,
             None => Default::default(),
         };
+        let outbound = policy::outbound_enabled(app, &binding.channel, offered)
+            .await
+            .unwrap_or(false);
         let vm_id = Uuid::new_v4();
         match claim(app, &binding, vm_id).await {
             Ok(true) => {}
@@ -472,6 +477,7 @@ impl<S: Supervisor> Session<S> {
             run: binding.run_id,
             mode: binding.mode,
             volume: binding.volume,
+            outbound,
             runtimes: provisioned
                 .disk
                 .as_ref()
@@ -497,6 +503,7 @@ impl<S: Supervisor> Session<S> {
             ended: None,
             stop_recorded: false,
             provisioned,
+            tunnels: tokio::task::JoinSet::new(),
         };
         let running = sqlx::query(leased!(
             session.binding.lessee,
@@ -716,6 +723,7 @@ impl<S: Supervisor> Session<S> {
 
     pub(super) async fn end(&mut self, ended: Ended) -> bool {
         self.ended.get_or_insert(ended);
+        self.tunnels.shutdown().await;
         if let Some(vm) = self.vm.take() {
             self.stop_recorded = stop(&self.app, &*self.supervisor, self.vm_id, vm).await;
         }
@@ -1084,6 +1092,7 @@ impl Supervisor for Qemu {
                 saved
                     .as_deref()
                     .map(|path| (path, spec.volume.is_some_and(volumes::Request::resume))),
+                spec.outbound,
             )
             .await
     }

@@ -127,10 +127,28 @@ async fn publish(
     lifetime: Duration,
 ) -> Result<(Job, Uuid, String)> {
     let job = claim(app, root).await?;
-    let session = open(app, fake, &job).await.unwrap();
+    let mut session = open(app, fake, &job).await.unwrap();
     let vm = session.id();
-    let grant =
-        Grant::prepare(app, &job, vm, revision(app).await?, demo().await?, lifetime).await?;
+    let (mut tunnel, mut closed) = tokio::sync::oneshot::channel::<()>();
+    session.tunnels.spawn(async move { tunnel.closed().await });
+    assert_eq!(
+        closed.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
+    let grant = Grant::prepare(
+        app,
+        &job,
+        &mut session,
+        revision(app).await?,
+        demo().await?,
+        lifetime,
+    )
+    .await?;
+    assert_eq!(
+        closed.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    );
+    assert!(session.tunnels.is_empty());
     let url = grant.publish(app.clone(), session);
     sqlx::query(
         "UPDATE queue_runs SET stage='sent',answer=$2,reply_seq=2,reply_ts='500.000002',
