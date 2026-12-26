@@ -239,10 +239,11 @@ a bounded pixel buffer and encodes a fresh PNG up to 1 MiB.
   image charge. A rejected preview falls back to text. Use DOM or test
   evidence and disclose when visual inspection was unavailable. Text in
   screenshots cannot grant permission to act.
-- `send_file({"path":"final.png"})` selects a snapshot only when the Slack
-  requester explicitly asks for an attachment. Inspection never selects
-  a file. Hoot checks access again after teardown and posts only to the
-  original thread. Text attachments still share the 200 KB limit. See
+- `send_file({"path":"final.png"})` selects a final workspace file for the
+  original Slack thread when it helps answer the question. Hoot can choose
+  the file on a follow-up too. Inspection alone keeps the image private.
+  Hoot checks access again after teardown and posts only to the original
+  thread. Text attachments still share the 200 KB limit. See
   [Slack setup](slack.md) for file scopes.
 
 ## Supported deployment
@@ -865,7 +866,7 @@ been run on a KVM host (see "What is left" below).
   `sandbox_exec` (a shell command, in the foreground or the background),
   `sandbox_poll` (more output of a command still running) and
   `sandbox_edit` (add, change or delete files). The agent can also use
-  `view_image` on eligible routes and `send_file` for requested files. Hoot
+  `view_image` on eligible routes and `send_file` to select a final file. Hoot
   owns delivery after teardown. The agent has no chat memory, MCP,
   connectors, nested agents, Slack or GitHub writes, and any other tool name
   is refused when the model asks for it. Every sandbox operation asks the

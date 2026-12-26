@@ -32,7 +32,7 @@ Follow the [installation guide](installation.md) to migrate PostgreSQL and set t
 | `chat:write` | Show progress and post replies in the original thread. |
 | `reactions:write` | Mark accepted messages with 🦉, let Hoot react with other emoji and show fallback working status. |
 | `assistant:write` | Optional App Agent scope. Add it if Slack asks for it for your installation’s native assistant status. |
-| `files:write` | Optional. Post written files, requested sandbox files and generated images. |
+| `files:write` | Optional. Post written files, sandbox files and generated images. |
 | `files:read` | Optional. Check an uncertain attachment by its Slack file ID. |
 | `im:history` | Optional. Receive `message.im` events for private DM memory. |
 | `im:write` | Send **Download HTML** files in direct messages. |
@@ -231,7 +231,7 @@ Ask for a file, such as “send me the open tickets as a CSV”, or let Hoot dec
 
 One answer can carry five files with a combined 200 KB of text. HTML and office formats are unsupported. Hoot remembers a short file it wrote, up to about 12 KB, so you can ask for a change in the same thread. Files need the `files:write` scope. If Slack refuses a file, only the person who asked sees a note.
 
-In a sandbox, ask explicitly for one final file. For example, try “Run the checks and attach report.csv” or “Build the page and send the final screenshot”. Hoot can attach a text file or a sanitized PNG from a PNG or JPEG. Inspecting an image keeps it private. The background Implementer can select a file for Hoot to deliver after teardown. New directions clear its selection, so repeat the attachment request when steering.
+Hoot can choose one final sandbox file to share in the original thread, such as a test report or a screenshot. It can do this on follow-ups without asking you to repeat the request. You can also ask for a specific file. Hoot can attach text files and sanitized PNGs made from PNG or JPEG images. Image inspection alone stays private. The background Implementer can select a file for delivery after teardown. New directions clear its previous selection.
 
 Hoot checks channel access before sharing the file. If Slack’s response is uncertain, Hoot looks up the file ID and thread when `files:read` is available. If the upload stays unconfirmed, check the thread before requesting another copy.
 

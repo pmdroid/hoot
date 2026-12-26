@@ -405,7 +405,6 @@ impl Tool for SendTool {
             Host::op(Self::NAME),
             &args,
             host.budget(),
-            &host.scope.1.text,
         )
         .await;
         Ok(ToolOutput::text(
