@@ -880,6 +880,8 @@ Workers share capacity instead of serving strictly oldest first. Answers that ar
 
 Workspace admins can read the current queue at `GET /api/workspace/queue` and under Settings, Advanced in the dashboard. It lists each open request with its channel, the member who asked, stage, state, kind, attempts and age, together with per-channel counts and how many messages were refused in the last hour. It never includes message text or answers.
 
+Workspace admins can also see every running sandbox VM at `GET /api/workspace/sandboxes` and under Settings, Sandboxes. `docs/sandbox.md` in the repository says what each figure means.
+
 ## OAuth client registration
 
 `plugin_oauth_clients` retains encrypted registration responses and unresolved attempts across disconnects. All replicas need the same encryption key and public URL.

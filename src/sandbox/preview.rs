@@ -2,7 +2,7 @@
 //! Losing this table loses every URL. Only a claimed chat run can publish.
 mod login;
 mod proxy;
-use super::{lease, seed, volumes};
+use super::{lease, seed, stats, volumes};
 use crate::{App, Config, Job};
 use anyhow::{Result, ensure};
 use axum::{
@@ -25,7 +25,8 @@ use uuid::Uuid;
 
 const REFRESH: Duration = Duration::from_secs(20);
 const CHECK: Duration = Duration::from_secs(5);
-const IDLE: Duration = Duration::from_secs(120);
+/// How long a preview stays up with no visit.
+const IDLE: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Default)]
 pub(crate) struct Manager {
@@ -73,9 +74,11 @@ impl Manager {
             ..Self::default()
         })
     }
-    /// A verified follow-up can reclaim its own workspace. Never boot
-    /// from a browser request or let another requester interrupt the writer.
-    pub(super) async fn release(&self, job: &Job) -> Result<()> {
+    /// End the preview this requester left in this thread, so the sandbox
+    /// they are starting now can take its place. Never boot from a browser
+    /// request or let another requester end it. A preview of the same run
+    /// stays: its link is not even delivered yet.
+    pub(super) async fn release(&self, next: &lease::Binding) -> Result<()> {
         let current = self
             .grants
             .lock()
@@ -83,14 +86,13 @@ impl Manager {
             .values()
             .find(|g| {
                 let owner = &g.job;
-                owner.id != job.id
-                    && owner.team_id == job.team_id
-                    && owner.generation == job.generation
-                    && owner.channel == job.channel
-                    && owner.root == job.root
-                    && owner.actor == job.actor
-                    && owner.scope_revision == job.scope_revision
-                    && g.target.is_none()
+                owner.id != next.run_id
+                    && owner.team_id == next.team_id
+                    && owner.generation == next.generation
+                    && owner.channel == next.channel
+                    && owner.root == next.root
+                    && owner.actor == next.actor
+                    && owner.scope_revision == next.scope_revision
             })
             .cloned();
         if let Some(grant) = current {
@@ -99,6 +101,21 @@ impl Manager {
             let _ = timeout(Duration::from_secs(10), closed.wait_for(|done| *done)).await??;
         }
         Ok(())
+    }
+    /// The VMs that a published preview holds, and when each preview ends.
+    pub(super) fn held(&self) -> HashMap<Uuid, stats::Preview> {
+        let grants = self.grants.lock().unwrap();
+        grants
+            .values()
+            .map(|grant| {
+                let last = *grant.last.lock().unwrap();
+                let preview = stats::Preview {
+                    ends_at: stats::wall(grant.deadline),
+                    idle_ends_at: stats::wall(last + IDLE),
+                };
+                (grant.vm, preview)
+            })
+            .collect()
     }
     pub(crate) fn configured(&self) -> bool {
         self.domain.is_some()
@@ -276,7 +293,9 @@ impl Grant {
             .bind(self.target.as_ref().map(sqlx::types::Json)).fetch_one(&app.db).await?;
         ensure!(!visit || stage == "sent");
         if saved {
-            ensure!(volumes::current(&app.db, self.vm, active).await)
+            // The preview has its own idle limit, checked above. It counts as
+            // activity, so the shorter one of saved disks does not end it.
+            ensure!(volumes::current(&app.db, self.vm, true).await)
         }
         if let Some(target) = &self.target {
             crate::repositories::SeedProvider::check_preview(app, j, target).await?;
@@ -374,6 +393,12 @@ pub(crate) async fn route(State(app): State<App>, req: Request, next: Next) -> R
 
 #[cfg(test)]
 impl Manager {
+    /// As if every preview was last visited `quiet` before the idle limit.
+    pub(super) fn quiet_until(&self, quiet: Duration) {
+        for grant in self.grants.lock().unwrap().values() {
+            *grant.last.lock().unwrap() = Instant::now() - (IDLE - quiet);
+        }
+    }
     pub(super) fn expire_members(&self) {
         for grant in self.grants.lock().unwrap().values() {
             grant.members.try_lock().unwrap().clear()

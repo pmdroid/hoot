@@ -5,6 +5,7 @@ import { WorkspaceGuidance } from "./Channels";
 import { WorkspaceNetwork } from "./WorkspaceNetwork";
 import { OpenRouter } from "./OpenRouter";
 import { Queue } from "./Queue";
+import { Sandboxes } from "./Sandboxes";
 import { SaveBar, SelectRow, StatusPill, useDraft } from "./controls";
 import { type Writes, writeHelp, writeOptions } from "./ChannelActions";
 import { Heading, Notice, useDashboard } from "./shared";
@@ -16,6 +17,7 @@ export type SettingsSection =
   | "costs"
   | "administrators"
   | "security"
+  | "sandboxes"
   | "advanced";
 
 const sections: [SettingsSection, string][] = [
@@ -24,6 +26,7 @@ const sections: [SettingsSection, string][] = [
   ["costs", "Costs"],
   ["administrators", "Administrators"],
   ["security", "Security"],
+  ["sandboxes", "Sandboxes"],
   ["advanced", "Advanced"],
 ];
 
@@ -68,6 +71,7 @@ export function SettingsPage({ section }: { section: SettingsSection }) {
           </section>
         ))}
       {section === "security" && <SecuritySettings />}
+      {section === "sandboxes" && <Sandboxes />}
       {section === "advanced" && <AdvancedSettings />}
     </div>
   );

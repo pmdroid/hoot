@@ -63,13 +63,23 @@ tokio::task_local! {
 pub async fn wait(
     operation: &'static str,
     attempt: usize,
+    after: Temporary,
+    reason: &'static str,
+) -> bool {
+    wait_within(operation, attempt, after, reason, Duration::from_secs(5)).await
+}
+
+pub(crate) async fn wait_within(
+    operation: &'static str,
+    attempt: usize,
     Temporary(minimum): Temporary,
     reason: &'static str,
+    longest: Duration,
 ) -> bool {
     let (provider, operation) = crate::diag::split(operation);
     let limit = if attempt >= 3 {
         Some("attempts")
-    } else if minimum > Duration::from_secs(5) {
+    } else if minimum > longest {
         Some("retry_after")
     } else {
         None
@@ -83,6 +93,7 @@ pub async fn wait(
             decision = "give_up",
             reason,
             limit,
+            delay_ms = u64::try_from(minimum.as_millis()).unwrap_or(u64::MAX),
             "giving up on temporary provider failure"
         );
         return false;

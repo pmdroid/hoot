@@ -3,6 +3,39 @@ use agent::Gap;
 use std::{sync::Mutex, time::Duration};
 use tokio::time::{Instant, timeout_at};
 
+const LONGEST_RETRY_WAIT: Duration = Duration::from_secs(60);
+const REWRITE: &str = " Your previous reply was rejected and not shown to anyone. No tool can run now. Write only the answer, in plain sentences, with no tool-call syntax.";
+
+fn argument_problems(tools: &Value, name: &str, raw: &str) -> Option<(String, String)> {
+    let tool = tools
+        .as_array()?
+        .iter()
+        .find(|tool| tool["function"]["name"] == name)?;
+    let validator = jsonschema::options()
+        .with_pattern_options(
+            jsonschema::PatternOptions::regex()
+                .size_limit(256 * 1024)
+                .dfa_size_limit(64 * 1024),
+        )
+        .build(tool["function"].get("parameters")?)
+        .ok()?;
+    let value = serde_json::from_str::<Value>(raw).ok()?;
+    let rule = validator
+        .iter_errors(&value)
+        .next()?
+        .kind()
+        .keyword()
+        .to_owned();
+    let mut problems = validator
+        .iter_errors(&value)
+        .take(3)
+        .map(|e| format!("arguments{}: {}", e.instance_path(), e.masked()))
+        .collect::<Vec<_>>()
+        .join("; ");
+    problems.truncate(problems.floor_char_boundary(300));
+    Some((problems, rule))
+}
+
 fn reported_tokens(usage: &Value) -> u64 {
     usage["prompt_tokens"]
         .as_u64()
@@ -736,6 +769,7 @@ impl Budget {
         let mut attempt = 1;
         let mut retrying_timeout = false;
         let mut length_retry: Option<LengthRetry> = None;
+        let mut rewritten = false;
         loop {
             let mut request = body.clone();
             let answer_retry = matches!(length_retry, Some(LengthRetry::Answer(_)));
@@ -904,7 +938,31 @@ impl Budget {
                             call["function"]["name"] = json!(alias);
                         }
                     }
+                    let sent: Vec<[String; 3]> = batch
+                        .iter()
+                        .map(|call| {
+                            [
+                                &call["id"],
+                                &call["function"]["name"],
+                                &call["function"]["arguments"],
+                            ]
+                            .map(|v| v.as_str().unwrap_or_default().to_owned())
+                        })
+                        .collect();
                     let decision = state.ledger.prepare(batch, &offered, check, self.limits)?;
+                    if let repair::Decision::Refuse(Some(_)) = &decision {
+                        for [id, name, raw] in &sent {
+                            if let Some((problems, rule)) = argument_problems(&tools, name, raw) {
+                                tracing::warn!(
+                                    event = "tool.arguments",
+                                    tool = name.as_str(),
+                                    rule,
+                                    "told the model what was wrong"
+                                );
+                                state.ledger.explain(id, &problems);
+                            }
+                        }
+                    }
                     state.batches += 1;
                     if let repair::Decision::Refuse(rejection) = &decision {
                         for call in batch.iter() {
@@ -1040,6 +1098,21 @@ impl Budget {
                                 continue;
                             }
                         }
+                        let reached_for_tools =
+                            matches!(r.reason, "invalid_text" | "tools_not_offered");
+                        if final_round && !rewritten && reached_for_tools {
+                            stats.rejected(r.reason);
+                            {
+                                let mut state = self.state.lock().unwrap();
+                                state.requests -= 1;
+                                if let Some(note) = &mut state.closing {
+                                    note.push_str(REWRITE);
+                                }
+                            }
+                            rewritten = true;
+                            attempt += 1;
+                            continue;
+                        }
                         let terminal = if answer_retry && r.reason == "tools_not_offered" {
                             // A regeneration without tools still asked for one:
                             // the work was too large to finish, not a wrong app.
@@ -1104,7 +1177,11 @@ impl Budget {
                 }
                 return Err(err);
             }
-            let wait = retry::wait("openrouter.chat", attempt, delay, reason);
+            let longest = self
+                .cutoff()
+                .saturating_duration_since(Instant::now())
+                .clamp(Duration::from_secs(5), LONGEST_RETRY_WAIT);
+            let wait = retry::wait_within("openrouter.chat", attempt, delay, reason, longest);
             let (end, cause) = self.attempt_deadline(false);
             match timeout_at(end, wait).await {
                 Ok(true) => attempt += 1,
@@ -1439,7 +1516,7 @@ fn drop_earlier(body: &mut Value) {
 fn serialized_ceiling_and_model_window_are_independent() {
     let limits = Limits {
         micros: 50_000_000,
-        ..crate::limits::Policy::default().run()
+        ..crate::limits::Policy::default().run().capped()
     };
     let budget = Budget::new(
         limits,
@@ -1499,7 +1576,7 @@ async fn wire(
 
 #[tokio::test]
 async fn planning_and_final_requests_have_their_own_output() {
-    let deep = crate::limits::Policy::default().run();
+    let deep = crate::limits::Policy::default().run().capped();
     let sent = |limits: Limits, tools, final_round, seconds| async move {
         let budget = Budget::new(
             limits,
@@ -1542,7 +1619,7 @@ async fn planning_and_final_requests_have_their_own_output() {
 async fn an_answer_keeps_its_output_within_every_limit() {
     let limits = |micros| Limits {
         micros,
-        ..crate::limits::Policy::default().run()
+        ..crate::limits::Policy::default().run().capped()
     };
     let body = json!({"messages":[{"role":"system","content":"test"},
         {"role":"user","content":"x".repeat(65_700)}]});
@@ -1600,7 +1677,7 @@ async fn an_answer_keeps_its_output_within_every_limit() {
 
 #[tokio::test]
 async fn unaffordable_requests_never_reach_the_provider_and_restores_keep_spend() {
-    let run = crate::limits::Policy::default().run();
+    let run = crate::limits::Policy::default().run().capped();
     let body =
         json!({"messages":[{"role":"system","content":"test"},{"role":"user","content":"q"}]});
     let usage = json!({"prompt_tokens":10,"completion_tokens":10,"cost":0.001});
@@ -1633,7 +1710,7 @@ async fn unaffordable_requests_never_reach_the_provider_and_restores_keep_spend(
 
 #[test]
 fn money_pays_for_requests_at_the_models_price() {
-    let run = crate::limits::Policy::default().run();
+    let run = crate::limits::Policy::default().run().capped();
     let cheap = Limits {
         price_nanos: Some([100, 400]),
         ..run
@@ -1677,7 +1754,7 @@ fn replayed(limits: Limits, body: &Value) -> Budget {
 
 #[tokio::test]
 async fn a_run_low_on_money_closes_with_the_held_back_answer() {
-    let limits = crate::limits::Policy::default().run();
+    let limits = crate::limits::Policy::default().run().capped();
     let body = compact::rounds(11, 3000);
     let size = body.to_string().len();
     assert!((90_000..limits.cap() - 64_000).contains(&size));
@@ -1718,7 +1795,7 @@ async fn a_run_low_on_money_closes_with_the_held_back_answer() {
 
 #[tokio::test]
 async fn resumed_runs_cannot_replay_writes_and_revoked_evidence_is_never_summarized() {
-    let quick = crate::limits::Policy::default().run();
+    let quick = crate::limits::Policy::default().run().capped();
     let first = Budget::new(quick, Instant::now() + quick.duration, true, Arc::default());
     let write = |id: &str| {
         vec![json!({"id":id,"type":"function","function":{"name":"write","arguments":"{}"}})]
@@ -1763,7 +1840,7 @@ async fn resumed_runs_cannot_replay_writes_and_revoked_evidence_is_never_summari
 
 #[tokio::test]
 async fn the_council_debits_parent_ledger_and_reserves_final_generation() {
-    let mut limits = crate::limits::Policy::default().run();
+    let mut limits = crate::limits::Policy::default().run().capped();
     limits.attempts = 2;
     let budget = Budget::new(
         limits,
@@ -1809,7 +1886,7 @@ async fn the_council_debits_parent_ledger_and_reserves_final_generation() {
 
 #[tokio::test]
 async fn the_council_rejects_tool_responses_and_model_substitution() {
-    let limits = crate::limits::Policy::default().run();
+    let limits = crate::limits::Policy::default().run().capped();
     let budget = Budget::new(
         limits,
         Instant::now() + Duration::from_secs(60),
@@ -1844,7 +1921,7 @@ async fn the_council_rejects_tool_responses_and_model_substitution() {
 async fn native_evidence_survives_synthesis_and_unavailable_is_not_a_finding() {
     use crate::agent::plugin::native_evidence;
 
-    let limits = crate::limits::Policy::default().run();
+    let limits = crate::limits::Policy::default().run().capped();
     let budget = Budget::new(
         limits,
         Instant::now() + limits.duration,
@@ -1888,7 +1965,7 @@ async fn native_evidence_survives_synthesis_and_unavailable_is_not_a_finding() {
 fn only_executed_tools_correct_an_answer_and_web_limits_stand() {
     use crate::agent::plugin::native_evidence;
 
-    let limits = crate::limits::Policy::default().run();
+    let limits = crate::limits::Policy::default().run().capped();
     let effect = |name: &str, _: &str| {
         Some(match name {
             "tool_search" => agent::Effect::Discovery,
@@ -1952,7 +2029,7 @@ fn only_executed_tools_correct_an_answer_and_web_limits_stand() {
 
 #[test]
 fn answer_output_limits_report_the_live_cost_cap_without_modifying_tool_evidence() {
-    let mut limits = crate::limits::Policy::default().run();
+    let mut limits = crate::limits::Policy::default().run().capped();
     limits.model_output = 3900;
     limits.micros = 700_000;
     let mut request = json!({"messages":[
@@ -1983,7 +2060,7 @@ fn answer_output_limits_report_the_live_cost_cap_without_modifying_tool_evidence
 
 #[tokio::test]
 async fn exact_catalog_price_allows_large_context_with_bounded_router_and_missing_cost() {
-    let mut limits = crate::limits::Policy::default().run();
+    let mut limits = crate::limits::Policy::default().run().capped();
     limits.micros = 1_500_000;
     limits.price_nanos = super::catalog_prices(&json!({
         "prompt":"0.0000003","completion":"0.0000012","request":null,"internal_reasoning":null
@@ -2027,7 +2104,7 @@ async fn exact_catalog_price_allows_large_context_with_bounded_router_and_missin
 
 #[tokio::test]
 async fn long_answer_retry_timeout_is_scoped_and_clamps_to_run_deadline() {
-    let mut limits = crate::limits::Policy::default().run();
+    let mut limits = crate::limits::Policy::default().run().capped();
     limits.chat_timeout = Duration::from_secs(45);
     let budget = Budget::new(
         limits,
@@ -2070,7 +2147,7 @@ async fn long_answer_retry_timeout_is_scoped_and_clamps_to_run_deadline() {
 
 #[tokio::test]
 async fn a_tool_call_in_a_tool_free_regeneration_explains_the_size() {
-    let limits = crate::limits::Policy::default().run();
+    let limits = crate::limits::Policy::default().run().capped();
     {
         let budget = Budget::new(
             limits,
@@ -2137,7 +2214,7 @@ fn lookups() -> Value {
 
 #[tokio::test]
 async fn the_last_turn_keeps_the_conversation_and_forbids_tools() {
-    let quick = crate::limits::Policy::default().run();
+    let quick = crate::limits::Policy::default().run().capped();
     let usage = json!({"prompt_tokens":50,"completion_tokens":10,"cost":0.001});
     for tool_choice in [true, false] {
         let limits = Limits {
@@ -2173,7 +2250,7 @@ async fn the_last_turn_keeps_the_conversation_and_forbids_tools() {
 
 #[tokio::test]
 async fn a_tool_call_in_the_last_turn_never_runs() {
-    let mut limits = crate::limits::Policy::default().run();
+    let mut limits = crate::limits::Policy::default().run().capped();
     limits.tool_choice = false;
     let budget = Budget::new(
         limits,
@@ -2202,12 +2279,134 @@ async fn a_tool_call_in_the_last_turn_never_runs() {
         .await
         .unwrap();
     assert!(text.starts_with("Partial answer. I reached the tool call limit."));
-    assert_eq!(*sent.lock().unwrap(), 1);
+    assert_eq!(*sent.lock().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn refused_arguments_are_answered_with_the_field_and_rule() {
+    let limits = crate::limits::Policy::default().run().capped();
+    let budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    let mut body = lookups();
+    body["tools"][0]["function"]["parameters"] = json!({
+        "type":"object",
+        "additionalProperties":false,
+        "properties":{"page":{"type":"integer"}}
+    });
+    let send = |_| {
+        std::future::ready(Ok(json!({
+            "usage":{"prompt_tokens":50,"completion_tokens":10,"cost":0.001},
+            "choices":[{"finish_reason":"tool_calls","message":{"role":"assistant",
+                "tool_calls":[{"id":"c1","type":"function","function":{
+                    "name":"lookup",
+                    "arguments":"{\"page\":\"PLANTED\",\"limit\":5}"
+                }}]}}]
+        })))
+    };
+    budget
+        .exchange(body, "provider/test".into(), &send, &|_, _| None, false)
+        .await
+        .unwrap();
+    let answer = budget.refusal("c1").unwrap();
+    assert!(answer.contains("/page") && answer.contains("integer"));
+    assert!(answer.contains("limit"));
+    assert!(!answer.contains("PLANTED"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_limit_is_waited_out_and_the_run_continues() {
+    let limits = crate::limits::Policy::default().run().capped();
+    let budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    let sent = Mutex::new(0);
+    let send = |_| {
+        let mut sent = sent.lock().unwrap();
+        *sent += 1;
+        std::future::ready(if *sent == 1 {
+            Err(Failure::Temporary(crate::providers::retry::Temporary(
+                Duration::from_secs(30),
+            )))
+        } else {
+            Ok(json!({
+                "usage":{"prompt_tokens":50,"completion_tokens":10,"cost":0.001},
+                "choices":[{"finish_reason":"stop",
+                    "message":{"role":"assistant","content":"Done."}}]
+            }))
+        })
+    };
+    let started = Instant::now();
+    let reply = budget
+        .exchange(
+            lookups(),
+            "provider/test".into(),
+            &send,
+            &|_, _| None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["choices"][0]["message"]["content"], "Done.");
+    assert_eq!(*sent.lock().unwrap(), 2);
+    assert!(started.elapsed() >= Duration::from_secs(30));
+}
+
+#[tokio::test]
+async fn a_rejected_closing_reply_is_asked_for_once_more_without_tools() {
+    let limits = crate::limits::Policy::default().run().capped();
+    let budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    budget.record(
+        "list_dir",
+        json!({"entries":[{"path":"src/main.rs"}]}).to_string(),
+    );
+    let sent = Mutex::new(Vec::new());
+    let send = |request: Value| {
+        let mut sent = sent.lock().unwrap();
+        sent.push(request);
+        let content = if sent.len() == 1 {
+            "to=list_dir<|message|>atem:function_calls\n<atem:invoke name=\"list_dir\"></atem:invoke>"
+        } else {
+            "I listed one file."
+        };
+        std::future::ready(Ok(json!({
+            "usage":{"prompt_tokens":50,"completion_tokens":50,"cost":0.001},
+            "choices":[{"finish_reason":"stop",
+                "message":{"role":"assistant","content":content}}]
+        })))
+    };
+    let text = budget
+        .finish(
+            "provider/test",
+            "List source files",
+            &send,
+            Some(Failure::Temporary(crate::providers::retry::Temporary(
+                Duration::ZERO,
+            ))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(text, "I listed one file.");
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert!(tools_off(&sent[1]));
+    assert!(sent[1].to_string().contains("previous reply was rejected"));
 }
 
 #[tokio::test]
 async fn synthesis_tool_markup_is_replaced_by_a_plain_result() {
-    let limits = crate::limits::Policy::default().run();
+    let limits = crate::limits::Policy::default().run().capped();
     let budget = Budget::new(
         limits,
         Instant::now() + limits.duration,
@@ -2253,7 +2452,7 @@ async fn synthesis_tool_markup_is_replaced_by_a_plain_result() {
 
 #[tokio::test]
 async fn results_the_model_never_saw_join_the_last_turn() {
-    let limits = crate::limits::Policy::default().run();
+    let limits = crate::limits::Policy::default().run().capped();
     let budget = Budget::new(
         limits,
         Instant::now() + limits.duration,
@@ -2285,7 +2484,7 @@ async fn results_the_model_never_saw_join_the_last_turn() {
 
 #[tokio::test]
 async fn the_reported_price_replaces_the_planned_one() {
-    let limits = crate::limits::Policy::default().run();
+    let limits = crate::limits::Policy::default().run().capped();
     // Dense text: far above two bytes per token, below one token per byte.
     let body = json!({"messages":[{"role":"system","content":"test"},
         {"role":"user","content":"7".repeat(10_000)}]});
@@ -2316,7 +2515,7 @@ fn previews_cannot_exceed_the_remaining_token_or_spend_budget() {
             context,
             micros,
             price_nanos: Some([10_000, 20_000]),
-            ..crate::limits::Policy::default().run()
+            ..crate::limits::Policy::default().run().capped()
         };
         let budget = Budget::new(
             limits,

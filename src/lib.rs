@@ -95,6 +95,8 @@ pub struct App {
     /// The sandbox host, when this host is ready for sandboxes. Set once at
     /// startup, after leftovers from an earlier process were reaped.
     pub sandbox: Option<Arc<sandbox::lease::Qemu>>,
+    /// The VMs this process started and has not proven stopped.
+    pub(crate) vms: Arc<sandbox::recycle::Vms>,
     /// This process's background Implementer runner. It claims no job and
     /// its chat tools are not offered until it is enabled.
     pub(crate) implementer: Arc<implementer::run::Host>,
@@ -142,6 +144,7 @@ impl App {
             previews: Arc::new(sandbox::preview::Manager::from_env(&config)?),
             sandboxes: Arc::default(),
             sandbox: None,
+            vms: Arc::default(),
             implementer: Arc::default(),
         })
     }

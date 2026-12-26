@@ -116,7 +116,7 @@ async fn rig_loads_only_selected_guides_before_model_failure() {
     let builder = openrouter::builder(
         "google/flash",
         Arc::new(openrouter::Budget::new(
-            crate::limits::Policy::default().run(),
+            crate::limits::Policy::default().run().capped(),
             tokio::time::Instant::now() + std::time::Duration::from_secs(90),
             true,
             Arc::default(),
@@ -260,7 +260,7 @@ async fn scripted(
     let builder = openrouter::builder(
         "google/flash",
         Arc::new(openrouter::Budget::new(
-            crate::limits::Policy::default().run(),
+            crate::limits::Policy::default().run().capped(),
             tokio::time::Instant::now() + std::time::Duration::from_secs(90),
             true,
             Arc::default(),
@@ -686,7 +686,7 @@ async fn rig_retrieves_bounded_matches_from_all_pages() -> Result<()> {
     let builder = openrouter::builder(
         "google/flash",
         Arc::new(openrouter::Budget::new(
-            crate::limits::Policy::default().run(),
+            crate::limits::Policy::default().run().capped(),
             tokio::time::Instant::now() + std::time::Duration::from_secs(90),
             true,
             Arc::default(),
