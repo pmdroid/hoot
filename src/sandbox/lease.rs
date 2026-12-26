@@ -403,6 +403,9 @@ pub struct Session<S: Supervisor> {
     deadline: Instant,
     timing: Timing,
     ended: Option<Ended>,
+    /// A watchdog may finish teardown before the worker calls close.
+    /// A consumed VM handle alone does not prove that it stopped.
+    stop_recorded: bool,
 }
 
 impl<S: Supervisor> Session<S> {
@@ -463,6 +466,7 @@ impl<S: Supervisor> Session<S> {
             deadline,
             timing,
             ended: None,
+            stop_recorded: false,
         };
         let running = sqlx::query(leased!(
             session.binding.lessee,
@@ -682,10 +686,10 @@ impl<S: Supervisor> Session<S> {
 
     async fn end(&mut self, ended: Ended) -> bool {
         self.ended.get_or_insert(ended);
-        match self.vm.take() {
-            Some(vm) => stop(&self.app, &*self.supervisor, self.vm_id, vm).await,
-            None => false,
+        if let Some(vm) = self.vm.take() {
+            self.stop_recorded = stop(&self.app, &*self.supervisor, self.vm_id, vm).await;
         }
+        self.stop_recorded
     }
 
     async fn record(&self, op: Uuid, kind: Kind) -> sqlx::Result<Recorded> {

@@ -157,7 +157,9 @@ impl<S: Client> Lifecycle for Live<S> {
         let session = held.lock().await.take();
         let stopped = match session {
             Some(session) => session.close().await,
-            None => true,
+            // The entry persists if a previous close failed or was cancelled.
+            // Do not turn an unconfirmed stop into success on retry.
+            None => false,
         };
         if !stopped {
             anyhow::bail!("the guest was not proven stopped");
