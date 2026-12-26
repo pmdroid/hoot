@@ -50,6 +50,12 @@ startup. On such a host Hoot backs these tools with the QEMU supervisor
   than once. A stopped workspace is not started again in the same request.
   When a request ends Hoot stops its VM unless a live preview owns it. A stop the
   supervisor could not confirm is tried again then.
+- Every 10 seconds the worker also stops any VM it started that nothing looks
+  after any more: a stop that failed or could not be recorded, a start that was
+  cancelled during boot, or a VM still there 30 seconds after its limit because
+  its owner is stuck. This frees the host's room and the thread without a
+  restart. Until the guest is proven gone the thread stays held and the stop is
+  tried again. The log shows each attempt as `sandbox.recycle`.
 
 ## Continuing scratch work in a Slack thread
 
@@ -109,8 +115,8 @@ unattached disks first. A thread history reset, permission change or expiry
 prevents reuse. The startup reconciler stops abandoned guests before the
 storage sweep. The sweep retries every 30 seconds and logs allocated,
 reserved and pending deletion bytes under `sandbox.storage`. Failed stops
-keep the writer lock. Recover the owning host and restart the worker to
-reconcile it. Never manually detach or delete disks from a running worker.
+keep the writer lock until the worker has stopped the VM on a later try. If
+the host itself was lost, recover it and restart the worker. Never manually detach or delete disks from a running worker.
 
 The PostgreSQL suite needs `qemu-img` and `qemu-io` from `qemu-utils`.
 Run `cargo test --locked -p hoot --lib volumes_test -- --include-ignored`
@@ -1096,7 +1102,7 @@ its lease in `implementer_jobs`.
   that is not yet proven stopped, whether a chat turn or an Implementer job
   owns it. A second start on the same thread is refused until the supervisor
   has proven the old guest gone. A stop that cannot be
-  proven keeps the thread held until the next restart reaps it.
+  proven keeps the thread held until a later try or a restart proves it.
 - **Stops.** Slack Stop, a lost or handed-over lease, a paused channel or
   Hoot, the sandbox turned off or turned off and on again, the run's deadline
   and an unreadable database stop the VM. A running command is rechecked

@@ -61,6 +61,7 @@ mod provision;
 pub mod qemu;
 pub mod qmp;
 pub mod readiness;
+pub(crate) mod recycle;
 pub mod repository;
 pub mod runtimes;
 pub mod seed;

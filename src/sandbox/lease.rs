@@ -18,7 +18,7 @@
 //!   job holds the thread's VM (and the other way round), gets
 //!   [`Refused::Busy`] until the supervisor has proven the old guest gone.
 //!   [`thread_holder`] says whose VM holds the thread. A VM whose stop could
-//!   not be proven keeps the thread until [`reconcile`] reaps it.
+//!   not be proven keeps the thread until [`recycle::keep`] has stopped it.
 //! - [`Session::operate`] records the operation ID before it dispatches
 //!   anything to the guest, runs it while a watchdog rechecks the lease and the
 //!   policy, and seals the result only while the run still holds the same
@@ -40,7 +40,7 @@
 //! manager, which reconciles the host before it hands out the supervisor.
 //! Saved disks stay on the owning host. A different host refuses resume.
 use super::policy::{self, Action, Decision, Lessee, Mode};
-use super::volumes;
+use super::{recycle, volumes};
 use crate::{App, Job, Stage};
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
@@ -413,6 +413,8 @@ pub struct Session<S: Supervisor> {
     /// A watchdog may finish teardown before the worker calls close.
     /// A consumed VM handle alone does not prove that it stopped.
     stop_recorded: bool,
+    /// Hands the VM to [`recycle::keep`] if this session cannot stop it.
+    owned: Option<recycle::Owned>,
     pub(super) provisioned: super::provision::Prepared,
 }
 
@@ -456,9 +458,13 @@ impl<S: Supervisor> Session<S> {
             None => Default::default(),
         };
         let vm_id = Uuid::new_v4();
+        // Listed before the row exists, so a start that is dropped at any
+        // point still has its row and guest cleaned up.
+        let owned = app.vms.own(vm_id, deadline);
         match claim(app, &binding, vm_id).await {
             Ok(true) => {}
             Ok(false) => {
+                owned.stopped();
                 return Err(match lease_held(app, &binding).await {
                     Ok(true) => Refused::Busy,
                     Ok(false) => Refused::Denied("lease"),
@@ -480,8 +486,8 @@ impl<S: Supervisor> Session<S> {
         let vm = match tokio::time::timeout_at(deadline, supervisor.start(&spec)).await {
             Ok(Ok(vm)) => vm,
             _ => {
-                if supervisor.reap(vm_id).await.is_ok() {
-                    let _ = mark_stopped(app, vm_id).await;
+                if supervisor.reap(vm_id).await.is_ok() && mark_stopped(app, vm_id).await.is_ok() {
+                    owned.stopped();
                 }
                 return Err(Refused::Boot);
             }
@@ -496,6 +502,7 @@ impl<S: Supervisor> Session<S> {
             timing,
             ended: None,
             stop_recorded: false,
+            owned: Some(owned),
             provisioned,
         };
         let running = sqlx::query(leased!(
@@ -718,6 +725,12 @@ impl<S: Supervisor> Session<S> {
         self.ended.get_or_insert(ended);
         if let Some(vm) = self.vm.take() {
             self.stop_recorded = stop(&self.app, &*self.supervisor, self.vm_id, vm).await;
+            // Dropped with this session if the stop above is cancelled.
+            if let Some(owned) = self.owned.take()
+                && self.stop_recorded
+            {
+                owned.stopped();
+            }
         }
         self.stop_recorded
     }
@@ -765,8 +778,13 @@ impl<S: Supervisor> Drop for Session<S> {
             return;
         };
         let (app, supervisor, id) = (self.app.clone(), self.supervisor.clone(), self.vm_id);
+        let owned = self.owned.take();
         runtime.spawn(async move {
-            stop(&app, &*supervisor, id, vm).await;
+            if stop(&app, &*supervisor, id, vm).await
+                && let Some(owned) = owned
+            {
+                owned.stopped();
+            }
         });
     }
 }
@@ -888,7 +906,7 @@ async fn interrupt(app: &App, op: Uuid) -> sqlx::Result<()> {
 
 /// The supervisor proved the guest gone: free the thread and interrupt what
 /// was still dispatched.
-async fn mark_stopped(app: &App, vm_id: Uuid) -> sqlx::Result<()> {
+pub(super) async fn mark_stopped(app: &App, vm_id: Uuid) -> sqlx::Result<()> {
     let mut tx = app.db.begin().await?;
     sqlx::query(
         "UPDATE sandbox_operations SET state='interrupted', finished_at=clock_timestamp()
@@ -908,7 +926,7 @@ async fn mark_stopped(app: &App, vm_id: Uuid) -> sqlx::Result<()> {
 }
 
 /// Stop a VM. The thread is freed only once the supervisor proves the guest
-/// gone; until then the row says `stopping` and [`reconcile`] reaps it.
+/// gone; until then the row says `stopping` and [`recycle::keep`] tries again.
 async fn stop<S: Supervisor>(app: &App, supervisor: &S, vm_id: Uuid, vm: S::Vm) -> bool {
     let _ = sqlx::query(
         "UPDATE sandbox_vms SET state='stopping' WHERE vm_id=$1 AND state IN ('starting','running')",
@@ -917,13 +935,13 @@ async fn stop<S: Supervisor>(app: &App, supervisor: &S, vm_id: Uuid, vm: S::Vm) 
     .execute(&app.db)
     .await;
     if let Err(e) = supervisor.stop(vm).await {
-        tracing::warn!(event = "sandbox.stop", outcome = "unproven", vm = %vm_id, error = %e, "sandbox stop not proven; the thread stays held until reconciled");
+        tracing::warn!(event = "sandbox.stop", outcome = "unproven", vm = %vm_id, error = %e, "sandbox stop not proven; the thread stays held until it is recycled");
         return false;
     }
     match mark_stopped(app, vm_id).await {
         Ok(()) => true,
         Err(_) => {
-            tracing::warn!(event = "sandbox.stop", outcome = "unrecorded", vm = %vm_id, "sandbox stopped but not recorded; reconciled at the next start");
+            tracing::warn!(event = "sandbox.stop", outcome = "unrecorded", vm = %vm_id, "sandbox stopped but not recorded; trying again");
             false
         }
     }
@@ -965,6 +983,7 @@ impl Qemu {
             host: this_host(),
         });
         let done = reconcile(app, &*qemu).await?;
+        recycle::keep(app, &qemu, recycle::EVERY, recycle::GRACE);
         if let Some(store) = &qemu.store {
             store.maintain().await;
             let weak = Arc::downgrade(&qemu);
