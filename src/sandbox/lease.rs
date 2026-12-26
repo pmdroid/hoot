@@ -310,6 +310,11 @@ pub trait Supervisor: Send + Sync + 'static {
     /// Stop and delete whatever this host holds for `vm`. `Ok` proves it is
     /// gone, also when nothing was held.
     async fn reap(&self, vm: Uuid) -> anyhow::Result<()>;
+
+    /// What `vm` uses now, or `None` when this host cannot tell.
+    fn measure(&self, _vm: Uuid) -> Option<super::stats::Measured> {
+        None
+    }
 }
 
 /// How often a running operation is rechecked, and the longest a VM lives.
@@ -1133,6 +1138,10 @@ impl Supervisor for Qemu {
 
     async fn reap(&self, vm: Uuid) -> anyhow::Result<()> {
         self.reap_now(guest_id(vm)).await
+    }
+
+    fn measure(&self, vm: Uuid) -> Option<super::stats::Measured> {
+        Some(self.manager.measure(&guest_id(vm)))
     }
 }
 

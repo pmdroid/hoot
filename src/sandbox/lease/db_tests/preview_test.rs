@@ -332,6 +332,11 @@ async fn the_requesters_next_sandbox_replaces_their_preview(db: sqlx::PgPool) ->
     let (qemu, _) = Qemu::start(&app, testing::manager(&host)).await?;
     let live = crate::sandbox::live::Live::new(app.clone(), qemu, TIMING, Default::default());
     let (_, preview, _) = publish(&app, &fake, "507.000001", TIMING.lifetime).await?;
+    // The admin page can say which VM the preview holds and for how long.
+    let held = app.previews.held()[&preview];
+    let left = held.ends_at - chrono::Utc::now();
+    assert!(left > chrono::TimeDelta::zero() && left <= chrono::TimeDelta::minutes(60));
+    assert!(held.idle_ends_at - chrono::Utc::now() <= chrono::TimeDelta::minutes(30));
     let offered = revision(&app).await?;
     for (actor, allowed) in [("U1", false), ("U2", true)] {
         let mut job = claim(&app, "507.000001").await?;

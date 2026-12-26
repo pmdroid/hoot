@@ -192,3 +192,41 @@ fn configuration_comes_from_the_environment_with_safe_defaults() {
     let get = |name: &str| (name == "HOOT_SANDBOX_VCPUS").then(|| OsString::from("four"));
     assert!(number(&get, "HOOT_SANDBOX_VCPUS", 2u8).is_err());
 }
+
+#[tokio::test]
+async fn a_guests_use_comes_from_its_cgroup_and_its_disk() {
+    let Some(fixture) = fixture("ok") else { return };
+    let manager = manager(&fixture);
+    let guest = manager
+        .boot(manager.reserve().unwrap(), "guest-a", job())
+        .await
+        .unwrap();
+    let group = fixture.cgroups.0.join("vm-guest-a");
+    fs::write(
+        group.join("cpu.stat"),
+        "usage_usec 2500000\nuser_usec 2000000\nsystem_usec 500000\n",
+    )
+    .unwrap();
+    fs::write(group.join("memory.current"), "268435456\n").unwrap();
+    let used = manager.measure("guest-a");
+    assert_eq!(used.vcpus, 1);
+    assert_eq!(used.cpu_usec, Some(2_500_000));
+    assert_eq!(used.memory_bytes, Some(256 << 20));
+    assert_eq!(used.memory_limit_bytes, 512 << 20);
+    // The disk is sparse, so a new workspace takes almost nothing.
+    let before = used.disk_bytes.unwrap();
+    assert!(before < 1 << 20, "{before}");
+    let disk = fixture.base.0.join("guest-a").join("workspace.img");
+    let mut file = fs::OpenOptions::new().write(true).open(disk).unwrap();
+    std::io::Write::write_all(&mut file, &vec![1; 2 << 20]).unwrap();
+    file.sync_all().unwrap();
+    assert!(manager.measure("guest-a").disk_bytes.unwrap() >= before + (2 << 20));
+    assert_eq!(used.disk_limit_bytes, 4 << 20);
+    guest.stop().await.unwrap();
+    // A guest that is gone has no figures.
+    let gone = manager.measure("guest-a");
+    assert_eq!(
+        (gone.cpu_usec, gone.memory_bytes, gone.disk_bytes),
+        (None, None, None)
+    );
+}
