@@ -32,6 +32,36 @@ use crate::edit::check_path;
 /// The argument that selects the read helper of `hoot-guestd`.
 pub const FS_COMMAND: &str = "fs";
 
+/// `hoot-guestd export` emits a complete file without line numbering.
+/// An image response is big-endian u32 width and height, followed by one
+/// zlib stream of exactly width × height RGBA8 pixels in row-major order.
+/// The host never parses an image container sent by the guest.
+pub const EXPORT_COMMAND: &str = "export";
+pub const MAX_EXPORT_BYTES: u32 = 1 << 20;
+pub const MAX_IMAGE_SIDE: u32 = 1600;
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExportRequest {
+    Image { path: String },
+    Text { path: String, max_bytes: u32 },
+}
+
+impl ExportRequest {
+    /// The relative path, input file limit and maximum command output.
+    pub fn bounds(&self) -> Option<(&str, u64, u32)> {
+        let bounds = match self {
+            Self::Image { path } => (path.as_str(), MAX_READ_FILE_BYTES, MAX_EXPORT_BYTES),
+            Self::Text { path, max_bytes } if (1..=MAX_EXPORT_BYTES).contains(max_bytes) => {
+                (path.as_str(), u64::from(*max_bytes), *max_bytes)
+            }
+            _ => return None,
+        };
+        check_path(bounds.0).ok()?;
+        Some(bounds)
+    }
+}
+
 /// The most lines one `read` returns.
 pub const MAX_READ_LINES: u64 = 2000;
 /// The most bytes one shown line keeps. Longer lines are cut.

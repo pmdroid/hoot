@@ -21,6 +21,7 @@ pub(crate) mod compact;
 pub(crate) mod history;
 pub(crate) mod images;
 mod repair;
+pub(crate) mod vision;
 #[cfg(test)]
 pub(crate) use budget::tools_off;
 pub(crate) use budget::{Budget, append_system};
@@ -100,6 +101,7 @@ impl Client {
             .find(|row| row["id"].as_str() == Some(model));
         let budget = crate::ModelBudget {
             context: selected.context_length,
+            vision: selected.tools && row.is_some_and(|r| vision::supported(r, model)),
             output: selected.max_completion,
             price_nanos: (!model.starts_with("openrouter/"))
                 .then(|| row.and_then(|row| catalog_prices(&row["pricing"])))
@@ -114,6 +116,22 @@ impl Client {
             at: std::time::Instant::now(),
         });
         Ok(budget)
+    }
+    pub(super) async fn vision_route(
+        &self,
+        key: &str,
+        model: &str,
+        prices: [u64; 2],
+    ) -> Result<bool> {
+        let data = self.account_catalog(key).await?;
+        Ok(catalog(&data)?.iter().any(|m| m.id == model && m.tools)
+            && data["data"].as_array().is_some_and(|rows| {
+                rows.iter().any(|r| {
+                    r["id"] == model
+                        && vision::supported(r, model)
+                        && catalog_prices(&r["pricing"]) == Some(prices)
+                })
+            }))
     }
     async fn account_catalog(&self, key: &str) -> Result<Value> {
         // Omitting offset and limit requests the complete account catalog.
@@ -275,7 +293,7 @@ fn catalog_prices(pricing: &Value) -> Option<[u64; 2]> {
         .then_some([prompt, output])
 }
 
-fn route_prices(body: &mut Value, [prompt, output]: [u64; 2]) {
+pub(crate) fn route_prices(body: &mut Value, [prompt, output]: [u64; 2]) {
     // OpenRouter max_price is denominated in USD per million tokens.
     let max = |n: u64| format!("{}.{:03}", n / 1000, n % 1000);
     body["provider"]["max_price"] = json!({
@@ -614,7 +632,7 @@ where
         budget.supplied,
         system_max,
     );
-    let wire = OpenAIConfig::with_key(&OPENROUTER, "").chat(model);
+    let wire = OpenAIConfig::with_key(&vision::WIRE, "").chat(model);
     Ok(AgentBuilder::new(rig_core::Model::new(
         wire,
         http::DynHttpClient::new(transport),
@@ -833,6 +851,7 @@ fn validate_capped(data: &Value, request: &Value, per_request: u64) -> Result<u6
         data,
         request,
         per_request,
+        request.to_string().len().saturating_add(FRAMING),
         [PROMPT_USD_PER_MILLION * 1000, OUTPUT_USD_PER_MILLION * 1000],
     )
 }
@@ -841,6 +860,7 @@ fn validate_priced(
     data: &Value,
     request: &Value,
     per_request: u64,
+    input_limit: usize,
     [prompt_rate, output_rate]: [u64; 2],
 ) -> Result<u64, Rejection> {
     let ensure = |ok: bool, reason| if ok { Ok(()) } else { Err(refuse(reason)) };
@@ -855,9 +875,8 @@ fn validate_priced(
     let output = usage["completion_tokens"]
         .as_u64()
         .ok_or_else(|| refuse("missing_usage"))?;
-    // One token per serialized byte plus framing bounds an honest count.
-    // check_usage applies the exact request reservation.
-    let allowed = request.to_string().len().saturating_add(FRAMING) as u64;
+    // The input reservation includes any private preview.
+    let allowed = input_limit as u64;
     if input > allowed {
         return Err(limit("token_budget", "input_tokens", input, allowed));
     }

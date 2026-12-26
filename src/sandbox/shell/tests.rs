@@ -209,9 +209,9 @@ fn refusal_of(state: &ShellState) -> &'static str {
 }
 
 /// Reads a process until it ends, collecting its stdout pages.
-async fn drain(
+async fn drain<G: Guest>(
     processes: &Processes,
-    session: &Session<Counted>,
+    session: &Session<G>,
     id: &str,
 ) -> (ShellState, String, Vec<String>) {
     let mut text = String::new();
@@ -1036,10 +1036,9 @@ fn has_python() -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
-/// The issue's loopback check: a server in the background, readiness from a
-/// second command, a test against it, then the port closes when it stops.
-/// The in-process daemon runs on the test host, so this checks the tools,
-/// not isolation; in the VM there is no network card at all.
+/// In process the guest daemon shares the test host's network namespace,
+/// so use an ephemeral port. Qualification runs the same scenario on 3000
+/// inside the VM, where it also checks isolation.
 #[tokio::test]
 async fn a_loopback_web_server_serves_another_command_and_closes() {
     if !has_python() {
@@ -1047,105 +1046,114 @@ async fn a_loopback_web_server_serves_another_command_and_closes() {
         return;
     }
     let session = sandbox().await;
-    let processes = Processes::new();
-    std::fs::write(
-        session.guest().dir.join("hello.txt"),
-        "hello from the sandbox\n",
-    )
-    .unwrap();
     let port = free_port();
-    let server = processes
-        .shell(
-            &session,
-            &allow(),
-            RUN,
-            op("server"),
-            &bg(&format!(
-                "exec python3 -m http.server {port} --bind 127.0.0.1"
-            )),
-            BUDGET,
-            never(),
-        )
-        .await;
-    assert_eq!(server.state, ShellState::Running);
-    let server = server.process_id.unwrap();
+    check_loopback(&session, port, || {}).await;
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+}
 
-    let fetch = format!(
-        "python3 -c \"import urllib.request,sys; sys.stdout.write(urllib.request.urlopen(\
-         'http://127.0.0.1:{port}/hello.txt', timeout=2).read().decode())\""
-    );
-    let ready = processes
-        .shell(
-            &session,
-            &allow(),
-            RUN,
-            op("ready"),
-            &fg(&format!(
-                "for i in $(seq 100); do {fetch} >/dev/null 2>&1 && exit 0; sleep 0.1; done; exit 1"
-            )),
-            BUDGET,
-            never(),
-        )
+/// The server is a child of the shell. A terminal shell result alone would
+/// not prove that its child released the socket.
+pub(in crate::sandbox) async fn check_loopback<G: Guest>(
+    session: &Session<G>,
+    port: u16,
+    while_serving: impl FnOnce(),
+) {
+    let processes = Processes::new();
+    let gate = allow();
+    let run = async |name: &str, args: ShellArgs| {
+        processes
+            .shell(session, &gate, RUN, op(name), &args, BUDGET, never())
+            .await
+    };
+    let serve = format!("python3 -m http.server {port} --bind 127.0.0.1");
+    let server = bg(&format!(
+        "echo '<h1>Scratch</h1>' > index.html || exit 1\n{serve} & wait \"$!\""
+    ));
+    let fetch = fg(&format!(
+        r#"python3 - <<'PY'
+import http.client, time
+deadline = time.monotonic() + 5
+while True:
+    conn = http.client.HTTPConnection("127.0.0.1", {port}, timeout=2)
+    try:
+        conn.request("GET", "/index.html")
+        response = conn.getresponse()
+        assert response.status == 200, response.status
+        print(response.read().decode().strip())
+        break
+    except ConnectionRefusedError:
+        if time.monotonic() >= deadline:
+            raise
+        time.sleep(0.05)
+    finally:
+        conn.close()
+PY"#
+    ));
+    let closed = fg(&format!(
+        "python3 -c 'import socket, errno; s = socket.socket(); s.settimeout(2); \
+         assert s.connect_ex((\"127.0.0.1\", {port})) == errno.ECONNREFUSED'"
+    ));
+
+    let started = run("server", server.clone()).await;
+    assert_eq!(started.state, ShellState::Running, "{started:?}");
+    let id = started.process_id.unwrap();
+    let page = run("ready", fetch.clone()).await;
+    let log = processes
+        .output(session, &gate, RUN, &read(&id, 1000, None), BUDGET, never())
         .await;
     assert_eq!(
-        ready.state,
+        page.state,
         ShellState::Completed { exit_code: 0 },
-        "{ready:?}"
+        "{page:?} {log:?}"
     );
+    assert_eq!(page.stdout.text, "<h1>Scratch</h1>\n");
+    assert!(log.stderr.text.contains("GET /index.html"), "{log:?}");
+    while_serving();
 
-    let check = processes
-        .shell(
-            &session,
-            &allow(),
-            RUN,
-            op("check"),
-            &fg(&format!(
-                "test \"$({fetch})\" = 'hello from the sandbox' && echo ok"
-            )),
-            BUDGET,
-            never(),
-        )
-        .await;
+    // A second bind must fail without replacing or stopping the original.
+    let conflict = run("conflict", fg(&serve)).await;
+    assert!(
+        matches!(conflict.state, ShellState::Failed { .. }),
+        "{conflict:?}"
+    );
+    assert!(
+        conflict.stderr.text.contains("Address already in use"),
+        "{conflict:?}"
+    );
+    let stopped = processes.stop(session, &gate, RUN, &stop(&id)).await;
+    assert!(stopped.stopped);
+    assert_eq!(stopped.state, ShellState::Cancelled);
+    let check = run("closed", closed.clone()).await;
     assert_eq!(
         check.state,
         ShellState::Completed { exit_code: 0 },
         "{check:?}"
     );
-    assert_eq!(check.stdout.text, "ok\n");
 
-    let stopped = processes
-        .stop(&session, &allow(), RUN, &stop(&server))
-        .await;
-    assert!(stopped.stopped);
-    assert!(matches!(
-        stopped.state,
-        ShellState::Cancelled | ShellState::Failed { .. }
-    ));
-    let log = processes
-        .output(
-            &session,
-            &allow(),
-            RUN,
-            &read(&server, 0, Some("0:0")),
-            BUDGET,
-            never(),
-        )
-        .await;
-    assert!(log.stderr.text.contains("GET /hello.txt"), "{log:?}");
-
-    let closed = processes
-        .shell(
-            &session,
-            &allow(),
-            RUN,
-            op("closed"),
-            &fg(&format!(
-                "{fetch} >/dev/null 2>&1 && echo open || echo closed"
-            )),
-            BUDGET,
-            never(),
-        )
-        .await;
-    assert_eq!(closed.stdout.text, "closed\n");
-    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    // The same port can immediately be reused. This time leave the server
+    // running until the guest's command deadline kills the process group.
+    let timed = run(
+        "restart",
+        ShellArgs {
+            timeout: Some(3),
+            ..server
+        },
+    )
+    .await;
+    let id = timed.process_id.unwrap();
+    let page = run("recheck", fetch).await;
+    assert_eq!(
+        page.state,
+        ShellState::Completed { exit_code: 0 },
+        "{page:?}"
+    );
+    assert_eq!(page.stdout.text, "<h1>Scratch</h1>\n");
+    let (state, _, _) = drain(&processes, session, &id).await;
+    assert_eq!(state, ShellState::TimedOut);
+    let check = run("timeout-closed", closed).await;
+    assert_eq!(
+        check.state,
+        ShellState::Completed { exit_code: 0 },
+        "{check:?}"
+    );
 }

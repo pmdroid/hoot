@@ -257,7 +257,7 @@ impl FsReport {
 }
 
 /// What one run of the guest helper gave.
-enum HelperRun {
+pub(super) enum HelperRun {
     Done {
         replay: bool,
         code: i32,
@@ -485,8 +485,8 @@ impl<G: Guest> Session<G> {
     }
 
     /// Runs one guest helper in this session's order and collects all of
-    /// its standard output, up to [`MAX_FS_OUTPUT_BYTES`].
-    async fn run_helper(
+    /// its standard output, up to the command's output limit.
+    pub(super) async fn run_helper(
         &self,
         gate: &dyn Gate,
         op: &OperationId,
@@ -496,6 +496,7 @@ impl<G: Guest> Session<G> {
             Ok(turn) => turn,
             Err(reason) => return HelperRun::Refused(reason),
         };
+        let output_limit = command.output_limit as usize;
         let mut run = match self
             .guest()
             .start(op.clone(), turn.rerun_of.clone(), command)
@@ -518,7 +519,7 @@ impl<G: Guest> Session<G> {
                     stream: StreamKind::Stdout,
                     data,
                 })) => {
-                    if stdout.len() + data.len() > MAX_FS_OUTPUT_BYTES as usize {
+                    if stdout.len() + data.len() > output_limit {
                         overflow = true;
                     } else {
                         stdout.extend_from_slice(&data);

@@ -144,6 +144,12 @@ impl Guest for Sandbox {
                     serde_json::to_vec(&outcome).unwrap(),
                 )
             }
+            hoot_sandbox_protocol::fs::EXPORT_COMMAND => {
+                match hoot_guestd::fs::export(&self.dir, &command.argv[4]) {
+                    Some(bytes) => (0, bytes),
+                    None => (1, Vec::new()),
+                }
+            }
             other => panic!("unknown helper {other}"),
         };
         let code = i32::from(code);
@@ -1051,5 +1057,98 @@ fn tool_arguments_have_schemas_and_refuse_unknown_fields() {
             json!({"path": "a", "old": "x", "new": "y", "all": true})
         )
         .is_err()
+    );
+}
+
+#[tokio::test]
+async fn workspace_exports_are_scoped_to_the_authorized_job_and_strip_metadata() {
+    let first = sandbox().await;
+    let second = sandbox().await;
+    let gate = allow();
+    for (session, color) in [(&first, 11u8), (&second, 22)] {
+        let file = std::fs::File::create(session.guest().dir.join("chart.png")).unwrap();
+        let mut encoder = png::Encoder::new(file, 1, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder
+            .add_text_chunk("Comment".into(), "secret metadata".into())
+            .unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[color; 3]).unwrap();
+        writer.finish().unwrap();
+    }
+    assert!(
+        first
+            .image(&deny(), op("denied"), "chart.png", BUDGET)
+            .await
+            .is_err()
+    );
+    assert!(
+        first
+            .image(&gate, op("expired"), "chart.png", Duration::ZERO)
+            .await
+            .is_err()
+    );
+    assert_eq!(first.guest().starts.load(Ordering::SeqCst), 0);
+
+    let (a, b) = tokio::join!(
+        first.image(&gate, op("image"), "chart.png", BUDGET),
+        second.image(&gate, op("image"), "chart.png", BUDGET)
+    );
+    for (result, color) in [(a, 11), (b, 22)] {
+        let bytes = result.unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .unwrap();
+        assert!(reader.info().uncompressed_latin1_text.is_empty());
+        let mut pixel = [0; 4];
+        reader.next_frame(&mut pixel).unwrap();
+        assert_eq!(pixel, [color, color, color, 255]);
+    }
+}
+
+#[tokio::test]
+async fn workspace_exports_refuse_unsafe_or_partial_files() {
+    let session = sandbox().await;
+    let gate = allow();
+    let dir = &session.guest().dir;
+    std::fs::write(dir.join("broken.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    std::fs::write(dir.join("data.txt"), "one\ntwo\n").unwrap();
+    std::os::unix::fs::symlink("data.txt", dir.join("link.txt")).unwrap();
+    std::os::unix::fs::symlink(".", dir.join("nested")).unwrap();
+    for (n, path) in [
+        "../data.txt",
+        "/data.txt",
+        "missing.txt",
+        "link.txt",
+        "nested/data.txt",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(
+            session
+                .text_file(&gate, op(&format!("bad-{n}")), path, 10, BUDGET)
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        session
+            .image(&gate, op("broken"), "broken.png", BUDGET)
+            .await
+            .is_err()
+    );
+    assert!(
+        session
+            .text_file(&gate, op("short"), "data.txt", 7, BUDGET)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        session
+            .text_file(&gate, op("full"), "data.txt", 8, BUDGET)
+            .await
+            .unwrap(),
+        "one\ntwo\n"
     );
 }

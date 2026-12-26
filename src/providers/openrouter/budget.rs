@@ -411,7 +411,14 @@ impl Budget {
         body: &mut Value,
         final_round: bool,
         length_retry: Option<LengthRetry>,
+        image: bool,
     ) -> Result<Grant, &'static str> {
+        let framing = FRAMING
+            + if image {
+                vision::TOKENS * BYTES_PER_TOKEN
+            } else {
+                0
+            };
         let mut state = self.state.lock().unwrap();
         let left = self.limits.attempts - state.requests;
         let calls = self.limits.calls - state.ledger.calls;
@@ -481,7 +488,7 @@ impl Budget {
         let mut padded = prompt.clone();
         append_system(&mut padded, &guidance(max_output))?;
         let note = padded.to_string().len() - prompt.to_string().len();
-        let wire_target = cap.saturating_sub(FRAMING + note);
+        let wire_target = cap.saturating_sub(framing + note);
         if !answer_retry {
             crate::worker::shed(body, wire_target);
             crate::recall::fit(body, wire_target);
@@ -514,7 +521,7 @@ impl Budget {
                 }
             }
         }
-        let estimated = body.to_string().len().saturating_add(FRAMING + note);
+        let estimated = body.to_string().len().saturating_add(framing + note);
         if estimated > affordable {
             return Err("cost_limit");
         }
@@ -524,7 +531,7 @@ impl Budget {
         }
         body["max_tokens"] = json!(output);
         append_system(&mut body["messages"][0]["content"], &guidance(output))?;
-        let input = body.to_string().len().saturating_add(FRAMING);
+        let input = body.to_string().len().saturating_add(framing);
         debug_assert!(input <= estimated);
         let price = self.limits.price(input, output);
         // `bytes` is the serialized estimate with framing, never a token count.
@@ -664,6 +671,10 @@ impl Budget {
             }
             route_prices(&mut body, rates);
         }
+        let mut picture = vision::Picture::take(
+            &mut body,
+            self.limits.vision && self.limits.price_nanos.is_some(),
+        );
         separate(&mut body);
         // A closing request already carries the run's memory and history.
         let attached_memory = if final_round {
@@ -728,7 +739,10 @@ impl Budget {
                 } else {
                     "answer"
                 });
-            let reserved = self.reserve(&mut request, final_round, length_retry);
+            let reserved = self.reserve(&mut request, final_round, length_retry, picture.is_some());
+            if reserved.is_err() && picture.take().is_some() {
+                continue;
+            }
             // A local limit ends tool use, not the conversation: Rig's last
             // turn answers from everything it already holds.
             if let Err(reason @ ("call_limit" | "request_limit" | "cost_limit" | "context_limit")) =
@@ -797,9 +811,14 @@ impl Budget {
             } else {
                 ProgressPhase::Reviewing
             });
+            let mut outgoing = request.clone();
+            let inspecting = picture.is_some();
+            if let Some(image) = picture.take() {
+                image.attach(&mut outgoing);
+            }
             let reply = timeout_at(
                 end,
-                CHAT_ATTEMPT_TIMEOUT.scope(attempt_timeout, send(request.clone())),
+                CHAT_ATTEMPT_TIMEOUT.scope(attempt_timeout, send(outgoing)),
             )
             .await
             .unwrap_or(Err(Failure::Stopped(cause)));
@@ -812,6 +831,15 @@ impl Budget {
                 state.spent_micros = state
                     .spent_micros
                     .saturating_add(cost.saturating_sub(grant.micros));
+            }
+            // A provider can accept image input but reject images in tool results.
+            // Retry as text with a fresh reservation and authorization, never replay pixels.
+            if inspecting
+                && (matches!(reply, Err(Failure::Model))
+                    || reply.as_ref().is_ok_and(|r| !r["error"].is_null()))
+            {
+                attempt += 1;
+                continue;
             }
             let err = match reply {
                 Ok(data) if transient_reply(&data) => {
@@ -829,6 +857,7 @@ impl Budget {
                     &data,
                     &request,
                     self.limits.bound(grant.input, grant.output),
+                    grant.input,
                     self.limits.rates(),
                 )
                 .and_then(|cost| {
@@ -1402,10 +1431,13 @@ fn serialized_ceiling_and_model_window_are_independent() {
         Arc::default(),
     );
     let mut body = json!({"messages":[{"role":"system","content":"test"},{"role":"user","content":"⏱".repeat(170000)}]});
-    budget.reserve(&mut body, false, None).unwrap();
+    budget.reserve(&mut body, false, None, false).unwrap();
     assert!((500_000..=524_288).contains(&body.to_string().len()));
     body["messages"][1]["content"] = json!("⏱".repeat(180000));
-    assert_eq!(budget.reserve(&mut body, false, None), Err("context_limit"));
+    assert_eq!(
+        budget.reserve(&mut body, false, None, false),
+        Err("context_limit")
+    );
     assert_eq!(budget.state.lock().unwrap().requests, 1);
     let small = Limits {
         context: 8192,
@@ -1513,7 +1545,7 @@ async fn an_answer_keeps_its_output_within_every_limit() {
 
     // Less money shrinks the output.
     let grant = budget(limits(1_500_000))
-        .reserve(&mut body.clone(), false, None)
+        .reserve(&mut body.clone(), false, None, false)
         .unwrap();
     assert_eq!(grant.binding, "cost");
     assert!((MAX_OUTPUT..ANSWER_OUTPUT).contains(&grant.output));
@@ -1537,7 +1569,7 @@ async fn an_answer_keeps_its_output_within_every_limit() {
         ..limits(5_000_000)
     };
     assert_eq!(
-        budget(small).reserve(&mut body.clone(), false, None),
+        budget(small).reserve(&mut body.clone(), false, None, false),
         Err("context_limit")
     );
     let data = json!({"usage":usage});
@@ -1569,7 +1601,7 @@ async fn unaffordable_requests_never_reach_the_provider_and_restores_keep_spend(
         ..run
     };
     let first = Budget::new(one, Instant::now() + run.duration, true, Arc::default());
-    first.reserve(&mut body.clone(), true, None).unwrap();
+    first.reserve(&mut body.clone(), true, None, false).unwrap();
     let mut restarted = Budget::new(one, Instant::now() + run.duration, true, Arc::default());
     restarted.restore(first.snapshot().unwrap()).unwrap();
     assert_eq!(
@@ -1577,7 +1609,7 @@ async fn unaffordable_requests_never_reach_the_provider_and_restores_keep_spend(
         restarted.state.lock().unwrap().spent_micros
     );
     assert_eq!(
-        restarted.reserve(&mut body.clone(), false, None),
+        restarted.reserve(&mut body.clone(), false, None, false),
         Err("cost_limit")
     );
 }
@@ -1920,7 +1952,7 @@ fn answer_output_limits_report_the_live_cost_cap_without_modifying_tool_evidence
         Arc::default(),
     );
     let grant = budget
-        .reserve(&mut request, false, Some(LengthRetry::Answer(1800)))
+        .reserve(&mut request, false, Some(LengthRetry::Answer(1800)), false)
         .unwrap();
     assert_eq!(grant.binding, "cost");
     assert!((1800..3900).contains(&grant.output));
@@ -2247,7 +2279,9 @@ async fn the_reported_price_replaces_the_planned_one() {
             true,
             Arc::default(),
         );
-        let grant = budget.reserve(&mut body.clone(), false, None).unwrap();
+        let grant = budget
+            .reserve(&mut body.clone(), false, None, false)
+            .unwrap();
         assert!((1_000..800_000).contains(&grant.micros));
         let before = budget.state.lock().unwrap().spent_micros;
         assert_eq!(before, grant.micros);
@@ -2255,5 +2289,28 @@ async fn the_reported_price_replaces_the_planned_one() {
         let (_, result) = wire(&budget, body.clone(), false, usage, "stop").await;
         assert!(result.is_ok());
         assert_eq!(budget.state.lock().unwrap().spent_micros - before, spent);
+    }
+}
+
+#[test]
+fn previews_cannot_exceed_the_remaining_token_or_spend_budget() {
+    for (context, micros) in [(8192, 1_000_000), (128_000, 70_000)] {
+        let limits = Limits {
+            context,
+            micros,
+            price_nanos: Some([10_000, 20_000]),
+            ..crate::limits::Policy::default().run()
+        };
+        let budget = Budget::new(
+            limits,
+            Instant::now() + limits.duration,
+            true,
+            Arc::default(),
+        );
+        let body =
+            json!({"messages":[{"role":"system","content":"test"},{"role":"user","content":"q"}]});
+        assert!(budget.reserve(&mut body.clone(), true, None, true).is_err());
+        assert_eq!(budget.state.lock().unwrap().requests, 0);
+        assert!(budget.reserve(&mut body.clone(), true, None, false).is_ok());
     }
 }

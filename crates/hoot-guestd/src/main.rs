@@ -166,6 +166,21 @@ fn main() -> ExitCode {
         args.next();
         return fs(args);
     }
+    if args.peek().map(String::as_str) == Some(hoot_sandbox_protocol::fs::EXPORT_COMMAND) {
+        use std::io::Write;
+        args.next();
+        let args: Vec<_> = args.collect();
+        let [flag, workspace, request] = args.as_slice() else {
+            return ExitCode::FAILURE;
+        };
+        if flag == "--workspace"
+            && let Some(bytes) = hoot_guestd::fs::export(std::path::Path::new(workspace), request)
+            && std::io::stdout().lock().write_all(&bytes).is_ok()
+        {
+            return ExitCode::SUCCESS;
+        }
+        return ExitCode::FAILURE;
+    }
     daemon(args)
 }
 

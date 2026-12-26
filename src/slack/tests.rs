@@ -589,8 +589,9 @@ async fn an_emoji_and_a_file_go_to_the_thread_of_the_job() -> Result<()> {
     );
     assert!(client.react(&job, TS, "warning").await.is_err());
     assert!(client.react(&job, "not a time", "tada").await.is_err());
+    let ticket = client.stage_file("a.csv", b"id".to_vec()).await.unwrap();
     client
-        .share_file(&job, "a.csv", b"id".to_vec())
+        .share_file((&job).into(), "a.csv", &ticket)
         .await
         .unwrap();
     assert_eq!(
@@ -601,7 +602,7 @@ async fn an_emoji_and_a_file_go_to_the_thread_of_the_job() -> Result<()> {
     assert!(client.react(&job, TS, "tada").await.is_err());
     assert!(
         client
-            .share_file(&job, "a.csv", b"id".to_vec())
+            .share_file((&job).into(), "a.csv", &ticket)
             .await
             .is_err()
     );
@@ -1795,6 +1796,71 @@ async fn read_only_lookups_reuse_an_eligible_member_and_live_lookups_always_ask(
     assert!(client.recent_member("U2").await.is_err());
     ANSWER.store(0, Ordering::Relaxed);
     assert!(client.recent_member("U3").await?.eligible);
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn uncertain_file_completion_checks_the_same_id_and_thread_without_reposting() -> Result<()> {
+    use axum::{Json, Router, extract::State, http::Uri};
+    type Log = Arc<std::sync::Mutex<Vec<String>>>;
+    async fn slack(State(log): State<Log>, uri: Uri) -> (StatusCode, Json<Value>) {
+        log.lock().unwrap().push(uri.to_string());
+        match uri.path() {
+            "/files.completeUploadExternal" => (StatusCode::BAD_GATEWAY, Json(json!({}))),
+            "/files.info" => (
+                StatusCode::OK,
+                Json(json!({"ok":true,"file":{
+                    "id":"F123","shares":{"public":{"C1":[{"thread_ts":ROOT}]}}
+                }})),
+            ),
+            _ => (StatusCode::NOT_FOUND, Json(json!({}))),
+        }
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let log = Log::default();
+    let router = Router::new().fallback(slack).with_state(log.clone());
+    let mut client = new(
+        reqwest::Client::builder().no_proxy().build()?,
+        Arc::new(crate::fixtures::config()),
+    );
+    client.test_api = Some(format!("http://{}", listener.local_addr()?));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let job = crate::fixtures::job(ROOT);
+    let target = FileTarget::from(&job);
+    for (id, channel, root, confirmed) in [
+        ("F123", "C1", ROOT, true),
+        ("F123", "C2", ROOT, false),
+        ("F123", "C1", TS, false),
+        ("F456", "C1", ROOT, false),
+    ] {
+        let result = client
+            .share_file(
+                FileTarget {
+                    channel,
+                    root,
+                    ..target
+                },
+                "a.png",
+                id,
+            )
+            .await;
+        assert_eq!(
+            result,
+            if confirmed {
+                Ok(())
+            } else {
+                Err(FileError::Failed)
+            }
+        );
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            [
+                "/files.completeUploadExternal".to_owned(),
+                format!("/files.info?file={id}")
+            ]
+        );
+    }
     server.abort();
     Ok(())
 }

@@ -56,6 +56,8 @@ pub(crate) struct Pinned {
     pub(crate) output: Option<u64>,
     /// Prompt and output ceilings in nano-USD per token.
     pub(crate) price_nanos: Option<[u64; 2]>,
+    #[serde(default)]
+    pub(crate) vision: bool,
 }
 
 /// The workspace's choice. `None` inherits the chat model.
@@ -111,6 +113,7 @@ pub(crate) fn decide(
         context: budget.context,
         output: budget.output,
         price_nanos: budget.price_nanos,
+        vision: budget.vision && budget.price_nanos.is_some(),
     })
 }
 
@@ -219,6 +222,7 @@ mod tests {
             output: Some(output),
             price_nanos: prices,
             tool_choice: true,
+            vision: false,
         }
     }
 

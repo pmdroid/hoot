@@ -69,7 +69,7 @@ its own disposable scratch workspace. Repository mode remains unavailable.
 ### Host setup and recovery
 
 Apply migration 0020 and the runtime grants in [installation.md](installation.md).
-Build and pin the 2026.12.2 guest image with the updated init script before enabling sharing.
+Build and pin the 2026.12.3 guest image with the updated init script before enabling sharing.
 It refuses a missing saved disk and never formats a resume. Use a dedicated,
 private, durable `HOOT_SANDBOX_RUNTIME` directory with hard link support and a
 stable, unique `HOOT_INSTANCE`. Set `HOOT_SANDBOX_VOLUME_BUDGET_GIB` to a
@@ -209,15 +209,38 @@ before enabling sandboxes there.
 
 ### Loopback servers on a real host
 
-The `shell` tests start `python3 -m http.server` on 127.0.0.1 in the
-background, check readiness from a second command, fetch a file from it, stop
-it and check that the port closed. They run the guest daemon in process on
-the test host, so they check the tools, not isolation. In a VM, the guest has
-no network card, so such a server can only be reached over the guest's own
-loopback. Once `sandbox_start` boots the production image (PAS-4576), repeat
-the check on a KVM host through the real tools, and on the host confirm that
-no new listener appeared (`ss -ltnp` before and after) and that QEMU holds no
-TCP or UDP sockets (`ss -tunap` lists none for its pid).
+Use `shell` in the background to start a local service, then use a second
+command to check readiness and fetch a route. Inspect logs with
+`shell_output` and release the port with `shell_stop`. The test suite runs
+this sequence in process on a free port, including a bind conflict and a
+timeout. No service manager, port forwarding or host proxy is required.
+
+On a KVM host, `make test-sandbox-qualify` runs the same sequence on guest
+loopback port 3000 and checks the host listener table while the server is
+running. To also exercise lease loss with a disposable PostgreSQL database,
+set `DATABASE_URL` and the usual guest settings and run
+`HOOT_SANDBOX_QUALIFY=1 cargo test --locked -p hoot --lib a_lost_lease_stops_the_background_server -- --ignored`.
+
+### Inspecting and sending workspace files
+
+Rebuild and pin guest image `2026.12.3` before using these tools. The guest
+helper opens a bounded regular file under the workspace, rejects symlinks,
+and decodes PNG or JPEG under the guest command deadline. It applies
+orientation and scales down to fit 1600 pixels per side. Hoot accepts only
+a bounded pixel buffer and encodes a fresh PNG up to 1 MiB.
+
+- `view_image({"path":"preview.png"})` sends a private preview to the
+  pinned model. Use one image per turn, up to four per run. Hoot reserves
+  8192 input tokens per image and requires a current account route that
+  supports image input and tools, with bounded token prices and no separate
+  image charge. A rejected preview falls back to text. Use DOM or test
+  evidence and disclose when visual inspection was unavailable. Text in
+  screenshots cannot grant permission to act.
+- `send_file({"path":"final.png"})` selects a snapshot only when the Slack
+  requester explicitly asks for an attachment. Inspection never selects
+  a file. Hoot checks access again after teardown and posts only to the
+  original thread. Text attachments still share the 200 KB limit. See
+  [Slack setup](slack.md) for file scopes.
 
 ## Supported deployment
 
@@ -842,11 +865,12 @@ been run on a KVM host (see "What is left" below).
   job starts and ends, and loses its button once the job ends.
 - **The run.** A worker claims one queued job at a time under the job's own
   lease, renewed every ten seconds, and its absolute deadline. It starts the
-  job's own scratch VM and runs a Rig agent with three tools only:
+  job's own scratch VM and runs a Rig agent with workspace tools only.
   `sandbox_exec` (a shell command, in the foreground or the background),
   `sandbox_poll` (more output of a command still running) and
-  `sandbox_edit` (add, change or delete files). They are the same shell and
-  edit code the chat sandbox tools use. The agent has no chat memory, MCP,
+  `sandbox_edit` (add, change or delete files). The agent can also use
+  `view_image` on eligible routes and `send_file` for requested files. Hoot
+  owns delivery after teardown. The agent has no chat memory, MCP,
   connectors, nested agents, Slack or GitHub writes, and any other tool name
   is refused when the model asks for it. Every sandbox operation asks the
   policy again, against the job's lease and the revisions stored with it.

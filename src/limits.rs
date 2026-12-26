@@ -43,6 +43,8 @@ pub(crate) struct Limits {
     pub price_nanos: Option<[u64; 2]>,
     /// The selected model accepts `tool_choice`.
     pub tool_choice: bool,
+    #[serde(skip)]
+    pub vision: bool,
 }
 
 impl Default for Policy {
@@ -118,6 +120,7 @@ impl Policy {
             model_output: u64::MAX,
             price_nanos: None,
             tool_choice: true,
+            vision: false,
         }
     }
 }

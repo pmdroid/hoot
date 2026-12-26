@@ -9,6 +9,7 @@
 //!   sandboxes may use, checked again on every use.
 //! - [`files`] reads, lists, searches and edits workspace files, for `read`,
 //!   `glob`, `workspace_grep`, `edit`, `write` and `patch`.
+//! - [`images`] reads bounded workspace files for inspection and delivery.
 //! - [`manager`] reserves host capacity and boots, confines, limits and
 //!   stops each guest's QEMU, with [`cgroup`] and [`confine`].
 //! - [`npm`] checks a host-pinned npm lockfile and lays out its verified
@@ -47,6 +48,7 @@ pub mod cache;
 pub mod cgroup;
 pub mod confine;
 pub mod files;
+pub mod images;
 pub mod lease;
 pub mod live;
 pub mod manager;

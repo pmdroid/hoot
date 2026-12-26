@@ -15,6 +15,7 @@
 //! The model never names a VM. Each call is bound to the host's own run and
 //! lease token, and the work goes to [`crate::sandbox::tools`].
 use super::*;
+use crate::providers::openrouter::vision;
 use crate::sandbox::files::{
     self, EDIT_TOOL, EditFileArgs, FILE_TOOLS, GLOB_TOOL, GREP_TOOL, GlobArgs, GrepArgs,
     PATCH_TOOL, PatchArgs, READ_TOOL, ReadArgs, WRITE_TOOL, WriteArgs,
@@ -37,7 +38,9 @@ pub(super) const WORK_CALLS: usize = 60;
 pub(super) const POLL_CALLS: usize = 120;
 
 fn work(name: &str) -> bool {
-    FILE_TOOLS.contains(&name) || SHELL_TOOLS.contains(&name)
+    FILE_TOOLS.contains(&name)
+        || SHELL_TOOLS.contains(&name)
+        || matches!(name, vision::VIEW | crate::files::SEND)
 }
 
 pub(super) fn owned(name: &str) -> bool {
@@ -49,6 +52,8 @@ pub(super) fn max_calls(name: &str) -> usize {
     match name {
         START | STOP => MAX_CALLS,
         SHELL_OUTPUT => POLL_CALLS,
+        vision::VIEW => vision::MAX_VIEWS,
+        crate::files::SEND => crate::files::MAX_WRITES,
         _ => WORK_CALLS,
     }
 }
@@ -70,6 +75,8 @@ pub(super) fn valid(name: &str, raw: &str) -> bool {
     match name {
         START => parses::<serde_json::Map<String, Value>>(raw),
         STOP => parses::<Empty>(raw),
+        vision::VIEW => parses::<vision::Args>(raw),
+        crate::files::SEND => parses::<crate::files::SendArgs>(raw),
         READ_TOOL => parses::<ReadArgs>(raw),
         GLOB_TOOL => parses::<GlobArgs>(raw),
         GREP_TOOL => parses::<GrepArgs>(raw),
@@ -101,6 +108,7 @@ pub(super) async fn offered(app: &App, job: &Job, interactive: bool) -> Option<i
 pub(super) struct Host {
     scope: Arc<(App, Job)>,
     offered: i64,
+    notes: Shared,
     /// When the run's model turns must end. Workspace operations get what
     /// is left.
     cutoff: tokio::time::Instant,
@@ -307,6 +315,51 @@ work_tools! {
             &open.session, &host.policy(), &host.owner(), &args).await;
 }
 
+impl vision::Preview for Host {
+    async fn preview(&self, path: &str) -> Option<Vec<u8>> {
+        self.open()
+            .await
+            .ok()?
+            .session
+            .image(&self.policy(), Host::op(vision::VIEW), path, self.budget())
+            .await
+            .ok()
+    }
+}
+
+struct SendTool(Host);
+impl Tool for SendTool {
+    const NAME: &'static str = crate::files::SEND;
+    type Args = crate::files::SendArgs;
+    type Output = ToolOutput;
+    type Error = Failure;
+    fn description(&self) -> String {
+        crate::files::SEND_DESCRIPTION.into()
+    }
+    fn parameters(&self) -> Value {
+        parameters::<Self::Args>(json!({"path":"final.png"}))
+    }
+    async fn call(&self, _: &mut ToolContext, args: Self::Args) -> Result<ToolOutput, Failure> {
+        let host = &self.0;
+        let open = match host.open().await {
+            Ok(open) => open,
+            Err(refusal) => return Ok(refusal),
+        };
+        let selected = crate::files::select(
+            &open.session,
+            &host.policy(),
+            Host::op(Self::NAME),
+            &args,
+            host.budget(),
+            &host.scope.1.text,
+        )
+        .await;
+        Ok(ToolOutput::text(
+            crate::files::stage(&mut host.notes.lock().unwrap().files, selected).to_string(),
+        ))
+    }
+}
+
 /// Offer the sandbox tools under sandbox revision `offered`: start and stop,
 /// and the workspace tools that reach the open sandbox through
 /// [`crate::sandbox::tools::Sandboxes::sandbox`] with [`Key::of`] the job.
@@ -315,13 +368,22 @@ pub(super) fn register(
     scope: Arc<(App, Job)>,
     offered: i64,
     cutoff: tokio::time::Instant,
+    notes: Shared,
+    vision: bool,
 ) -> rig_agent::AgentBuilder {
     let host = Host {
         scope,
         offered,
         cutoff,
+        notes,
+    };
+    let builder = if vision {
+        builder.tool(vision::View(host.clone()))
+    } else {
+        builder
     };
     builder
+        .tool(SendTool(host.clone()))
         .tool(StartTool(host.clone()))
         .tool(StopTool(host.clone()))
         .tool(ReadTool(host.clone()))
@@ -376,6 +438,9 @@ pub(super) struct Completions(pub(super) Option<Arc<(App, Job)>>);
 
 impl AgentHook for Completions {
     async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
+        if event.tool_name() == Some(vision::VIEW) {
+            return OutcomeAction::proceed();
+        }
         let Some(scope) = &self.0 else {
             return OutcomeAction::proceed();
         };
@@ -508,6 +573,11 @@ mod tests {
         assert!(!valid(SHELL, r#"["ls"]"#));
         assert!(valid(SHELL_OUTPUT, r#"{"process_id":"proc_1"}"#));
         assert!(valid(SHELL_STOP, r#"{"process_id":"proc_1"}"#));
+        for name in [vision::VIEW, crate::files::SEND] {
+            assert!(valid(name, r#"{"path":"out.png"}"#));
+            assert!(!valid(name, r#"{"path":"out.png","channel":"C2"}"#));
+            assert!(owned(name) && !super::super::exchange::kept(name));
+        }
         for name in FILE_TOOLS.iter().chain(SHELL_TOOLS.iter()) {
             assert!(owned(name), "{name}");
             assert!(!super::super::exchange::kept(name), "{name}");

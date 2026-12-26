@@ -3,7 +3,8 @@
 use super::*;
 use crate::sandbox::lease::Qemu;
 use crate::sandbox::policy::{self, Change, Editor};
-use crate::sandbox::shell::ShellArgs;
+use crate::sandbox::qualify;
+use crate::sandbox::shell::{ShellArgs, ShellOutputArgs, ShellState};
 use crate::sandbox::testing::{empty, fixture, manager};
 use crate::sandbox::tools::{JobPolicy, Key, Sandboxes, StartOutcome, StopOutcome, Thread};
 use crate::{Event, Job, fixtures, queue};
@@ -69,6 +70,7 @@ async fn shell(
     gate: &JobPolicy<'_>,
     job: &Job,
     command: &str,
+    background: bool,
 ) -> Value {
     open.processes
         .shell(
@@ -79,7 +81,7 @@ async fn shell(
             &ShellArgs {
                 command: command.into(),
                 workdir: None,
-                background: None,
+                background: Some(background),
                 timeout: Some(30),
             },
             Duration::from_secs(60),
@@ -87,6 +89,19 @@ async fn shell(
         )
         .await
         .to_json()
+}
+
+async fn enabled(db: sqlx::PgPool) -> Result<App> {
+    let app = fixtures::app(db).await;
+    sqlx::query(
+        "UPDATE workspace SET active=true, reply_mode='threads', channel='C1',
+            model='google/flash', tools=true WHERE team_id='T1'",
+    )
+    .execute(&app.db)
+    .await?;
+    fixtures::activate_channel(&app).await;
+    toggle(&app, true).await?;
+    Ok(app)
 }
 
 /// A turn starts a sandbox through the tools, runs Python in its leased
@@ -98,15 +113,7 @@ async fn sandbox_start_runs_commands_in_a_lease_bound_guest(db: sqlx::PgPool) ->
     let Some(fixture) = fixture("ok") else {
         return Ok(());
     };
-    let app = fixtures::app(db).await;
-    sqlx::query(
-        "UPDATE workspace SET active=true, reply_mode='threads', channel='C1',
-            model='google/flash', tools=true WHERE team_id='T1'",
-    )
-    .execute(&app.db)
-    .await?;
-    fixtures::activate_channel(&app).await;
-    toggle(&app, true).await?;
+    let app = enabled(db).await?;
     let (qemu, _) = Qemu::start(&app, manager(&fixture)).await?;
     let runtimes = BTreeMap::from([("python".to_owned(), "3".to_owned())]);
     let sandboxes = Sandboxes::with(Arc::new(Live::new(app.clone(), qemu, TIMING, runtimes)));
@@ -135,7 +142,7 @@ async fn sandbox_start_runs_commands_in_a_lease_bound_guest(db: sqlx::PgPool) ->
     assert_eq!(open.runtimes.get("python").map(String::as_str), Some("3"));
     let vm = open_vm(&sandboxes, &app).await?;
     assert_eq!(vm_state(&app, &vm).await?, "running");
-    let sum = shell(&open, &gate, &job, "python3 -B -c 'print(2 + 3)'").await;
+    let sum = shell(&open, &gate, &job, "python3 -B -c 'print(2 + 3)'", false).await;
     assert_eq!(sum["state"], "completed", "{sum}");
     assert_eq!(
         sum["stdout"]["text"].as_str().map(str::trim),
@@ -169,7 +176,7 @@ async fn sandbox_start_runs_commands_in_a_lease_bound_guest(db: sqlx::PgPool) ->
     };
     let vm = open_vm(&sandboxes, &app).await?;
     toggle(&app, false).await?;
-    let refused = shell(&open, &gate, &job, "echo late").await;
+    let refused = shell(&open, &gate, &job, "echo late", false).await;
     assert_ne!(refused["state"], "completed", "{refused}");
     assert!(!refused.to_string().contains("late\\n"), "{refused}");
     // The watchdog stops the idle guest within a few ticks.
@@ -185,6 +192,99 @@ async fn sandbox_start_runs_commands_in_a_lease_bound_guest(db: sqlx::PgPool) ->
     assert!(empty(&fixture.base.0));
     // Stopping afterwards is harmless.
     sandboxes.finish(job.id).await;
+    Ok(())
+}
+
+/// Losing the lease must tear down a background command even when no more
+/// tools are called. The fake QEMU cannot bind TCP under Landlock. On a
+/// qualification host, wait for a real server to bind before losing the lease.
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_lost_lease_stops_the_background_server(db: sqlx::PgPool) -> Result<()> {
+    let fixture = if qualify::on_kvm() {
+        None
+    } else {
+        let Some(fake) = fixture("ok") else {
+            return Ok(());
+        };
+        Some(fake)
+    };
+    let host = fixture
+        .as_ref()
+        .map(manager)
+        .unwrap_or_else(qualify::kvm_manager);
+    let app = enabled(db).await?;
+    let (qemu, _) = Qemu::start(&app, host.clone()).await?;
+    let sandboxes = Sandboxes::with(Arc::new(Live::new(
+        app.clone(),
+        qemu,
+        TIMING,
+        BTreeMap::new(),
+    )));
+    let job = claimed(&app, "963.000001").await?;
+    let gate = JobPolicy {
+        app: &app,
+        job: &job,
+        offered: revision(&app).await?,
+    };
+    let thread = Thread {
+        channel: &job.channel,
+        root: &job.root,
+    };
+    let open = match sandboxes
+        .start(&gate, Key::of(&job), thread, &json!({}))
+        .await
+    {
+        StartOutcome::Started { open, .. } => open,
+        other => panic!("not started: {}", other.to_json()),
+    };
+    let vm = open_vm(&sandboxes, &app).await?;
+    let (command, ready) = if fixture.is_some() {
+        (
+            "echo ready; while test -d \"$PWD\"; do sleep 0.1; done",
+            "ready",
+        )
+    } else {
+        (
+            "exec python3 -u -m http.server 3000 --bind 127.0.0.1",
+            "Serving HTTP",
+        )
+    };
+    let started = shell(&open, &gate, &job, command, true).await;
+    assert_eq!(started["state"], "running", "{started}");
+    let read = ShellOutputArgs {
+        process_id: started["process_id"].as_str().unwrap().into(),
+        wait_ms: Some(5000),
+        cursor: None,
+    };
+    let output = open
+        .processes
+        .output(
+            &open.session,
+            &gate,
+            &job.id.to_string(),
+            &read,
+            Duration::from_secs(10),
+            std::future::pending(),
+        )
+        .await;
+    assert_eq!(output.state, ShellState::Running, "{output:?}");
+    assert!(output.stdout.text.contains(ready), "{output:?}");
+
+    sqlx::query("UPDATE queue_runs SET token=gen_random_uuid() WHERE id=$1")
+        .bind(job.id)
+        .execute(&app.db)
+        .await?;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while vm_state(&app, &vm).await? != "stopped" {
+            tokio::time::sleep(TIMING.tick).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert!(host.held()?.is_empty());
+    assert_eq!(sandboxes.finish(job.id).await, 0);
+    assert!(open.processes.is_closed());
     Ok(())
 }
 

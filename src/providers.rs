@@ -68,6 +68,9 @@ impl Providers for Client {
     async fn model_budget(&self, key: &str, model: &str) -> Result<crate::ModelBudget> {
         self.window(key, model).await
     }
+    async fn vision_allowed(&self, key: &str, model: &str, prices: [u64; 2]) -> bool {
+        self.vision_route(key, model, prices).await.unwrap_or(false)
+    }
     async fn models(&self, key: &str) -> Result<Vec<Model>> {
         self.catalog(key).await
     }

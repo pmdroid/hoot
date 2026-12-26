@@ -9,6 +9,9 @@
 //! directories are skipped, and every answer stays inside the bounds in
 //! [`hoot_sandbox_protocol::fs`].
 
+mod export;
+pub use export::export;
+
 use std::ffi::CStr;
 use std::fs::File;
 use std::io::{self, Read};
