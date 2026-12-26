@@ -29,7 +29,9 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use super::lease::{self, Binding, Refused, Supervisor, Timing};
 use super::ops::{Guest, GuestRun};
-use super::policy::{Lessee, Mode};
+use super::policy::{self, Action, Lessee, Mode};
+use super::repository::Repository;
+use super::seed;
 use super::tools::{
     IMPLEMENTER_HOLDS, Key, Lifecycle, Owner, Refusal, Start, Started, THREAD_BUSY, Target,
 };
@@ -57,6 +59,7 @@ pub struct Live<S: Client> {
     /// The runtimes the verified image lists, read once at startup.
     runtimes: BTreeMap<String, String>,
     open: Mutex<HashMap<String, Held<S>>>,
+    disks: seed::ClaimedDisks,
 }
 
 impl<S: Client> Live<S> {
@@ -72,18 +75,101 @@ impl<S: Client> Live<S> {
             timing,
             runtimes,
             open: Mutex::default(),
+            disks: seed::ClaimedDisks::default(),
         }
+    }
+
+    async fn prepare_repository(
+        &self,
+        start: &Start,
+        args: &super::tools::RepositoryArgs,
+        owner: Owner<'_>,
+        binding: &Binding,
+        offered: i64,
+    ) -> Result<(seed::Seeded, Arc<dyn seed::Provider>), Refusal> {
+        // Check the sandbox permission without reserving the run. The
+        // authorized repository and sandbox revisions are recorded together
+        // by Session::open once the broker has checked the target.
+        let decision = policy::peek_for(
+            &self.app,
+            binding.lessee,
+            &binding.request(Action::Open, offered),
+        )
+        .await;
+        if !decision.allowed {
+            return Err(Refusal(decision.reason));
+        }
+        // Do not redownload an archive on every Implementer retry while
+        // the parent turn holds the thread. The claim after seeding is
+        // still atomic and arbitrates any race with a second worker.
+        if let Some(holder) = lease::thread_holder(&self.app, binding)
+            .await
+            .map_err(|_| Refusal("unavailable"))?
+        {
+            return Err(
+                if binding.lessee == Lessee::Run && holder == Lessee::Implementer {
+                    Refusal(IMPLEMENTER_HOLDS)
+                } else {
+                    Refusal(THREAD_BUSY)
+                },
+            );
+        }
+        let (job, kind) = match owner {
+            Owner::Run { job, .. } => (job, seed::JobKind::Interactive),
+            Owner::Implementer(lease) => {
+                let job = lease
+                    .origin
+                    .as_deref()
+                    .filter(|job| job.repository_job == Some(lease.job))
+                    .ok_or(Refusal("repository_access_changed"))?;
+                (job, seed::JobKind::Background { parent: job.id })
+            }
+        };
+        if job.team_id != binding.team_id
+            || job.generation != binding.generation
+            || job.channel != binding.channel
+            || job.root != binding.root
+            || job.actor != binding.actor
+            || job.scope_revision != binding.scope_revision
+            || job.scheduled
+            || job.watch_parent.is_some()
+            || super::volumes::request(job).is_some()
+        {
+            return Err(Refusal("repository_access_changed"));
+        }
+        let provider = crate::repositories::SeedProvider::new(&self.app, job)
+            .await
+            .ok_or(Refusal("select_a_connected_repository_provider"))?;
+        let seed = seed::seed(
+            &provider,
+            &self.disks,
+            seed::Request {
+                repository: Some(&args.repository),
+                provider: args.provider.as_deref(),
+                revision: args.revision.as_deref(),
+                kind,
+                job: start.run,
+                disk: seed::DiskId(start.disk),
+            },
+        )
+        .await
+        .map_err(|e| Refusal(e.reason()))?;
+        Ok((seed, Arc::new(provider)))
     }
 }
 
 #[async_trait]
 impl<S: Client> Lifecycle for Live<S> {
+    fn repositories(&self) -> bool {
+        true
+    }
+
     async fn start(&self, start: &Start, owner: Option<Owner<'_>>) -> anyhow::Result<Started> {
         let Some(owner) = owner else {
             anyhow::bail!("a sandbox starts only for a claimed job");
         };
-        if start.target != Target::Scratch {
-            anyhow::bail!("only scratch workspaces start");
+        if (start.target == Target::Repository) != start.repository.is_some() {
+            return Err(Refusal("malformed_repository").into());
         }
         let key = Key {
             run: start.run,
@@ -101,7 +187,24 @@ impl<S: Client> Lifecycle for Live<S> {
             ),
         };
         let mut binding = binding.map_err(|invalid| anyhow::anyhow!("no binding: {invalid:?}"))?;
-        if let Owner::Run { job, .. } = owner {
+        let mut seeded = None;
+        if let Some(args) = &start.repository {
+            let (seed, provider) = match self
+                .prepare_repository(start, args, owner, &binding, offered)
+                .await
+            {
+                Ok(prepared) => prepared,
+                Err(refused) => {
+                    let mut request = binding.request(Action::Open, offered);
+                    request.mode = Mode::Repository;
+                    policy::deny_repository(&self.app, &request, refused.0).await;
+                    return Err(refused.into());
+                }
+            };
+            binding.mode = Mode::Repository;
+            binding.repository = Some(seed.binding.target.clone());
+            seeded = Some((seed, provider));
+        } else if let Owner::Run { job, .. } = owner {
             binding.volume = super::volumes::request(job);
             if binding.volume.is_some() {
                 crate::worker::authorized(&self.app, job, &[])
@@ -131,14 +234,38 @@ impl<S: Client> Lifecycle for Live<S> {
             None => anyhow::bail!("the VM stopped before it could be used"),
         };
         let held: Held<S> = Arc::new(AsyncMutex::new(Some(session)));
-        tokio::spawn(watch(held.clone(), self.timing.tick));
+        let repository = seeded.as_ref().map(|(seed, provider)| {
+            Arc::new(Repository {
+                app: self.app.clone(),
+                owner: binding,
+                provider: provider.clone(),
+                binding: Arc::new(seed.binding.clone()),
+            })
+        });
+        let guest = Arc::new(Leased {
+            held: held.clone(),
+            limits,
+            repository: repository.clone(),
+        });
+        tokio::spawn(watch(held.clone(), self.timing.tick, repository.clone()));
+        if let Some((seed, _)) = seeded {
+            let result = seed::guest::send(guest.as_ref(), &seed).await;
+            if let Err(reason) = result {
+                let session = held.lock().await.take();
+                if let Some(session) = session {
+                    session.close().await;
+                }
+                return Err(Refusal(reason.reason()).into());
+            }
+        }
         self.open
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(vm.clone(), held.clone());
+            .insert(vm.clone(), held);
         Ok(Started {
             vm,
-            guest: Arc::new(Leased { held, limits }),
+            repository,
+            guest,
             runtimes: self.runtimes.clone(),
         })
     }
@@ -185,9 +312,27 @@ async fn busy(app: &App, binding: &Binding) -> Refusal {
 
 /// Check the session every `tick` until it ends or a stop takes it. A failed
 /// check stops the VM.
-async fn watch<S: Client>(held: Held<S>, tick: std::time::Duration) {
+async fn watch<S: Client>(
+    held: Held<S>,
+    tick: std::time::Duration,
+    repository: Option<Arc<Repository>>,
+) {
     loop {
         tokio::time::sleep(tick).await;
+        if held.lock().await.is_none() {
+            return;
+        }
+        // Never hold the VM lock while contacting a repository guard.
+        if let Some(repo) = &repository
+            && repo.check().await.is_err()
+        {
+            if let Some(session) = held.lock().await.as_mut() {
+                session
+                    .end(lease::Ended::Denied("repository_access_changed"))
+                    .await;
+            }
+            return;
+        }
         let mut guard = held.lock().await;
         let Some(session) = guard.as_mut() else {
             return;
@@ -202,6 +347,7 @@ async fn watch<S: Client>(held: Held<S>, tick: std::time::Duration) {
 pub struct Leased<S: Client> {
     held: Held<S>,
     limits: GuestLimits,
+    repository: Option<Arc<Repository>>,
 }
 
 impl<S: Client> Leased<S> {
@@ -213,6 +359,13 @@ impl<S: Client> Leased<S> {
             &'a hoot_sandbox_protocol::client::GuestClient,
         ) -> futures_util::future::BoxFuture<'a, Result<T, ClientError>>,
     ) -> Result<T, ClientError> {
+        if let Some(repo) = &self.repository
+            && repo.check().await.is_err()
+        {
+            return Err(ClientError::Disconnected(
+                "repository access changed".into(),
+            ));
+        }
         let mut held = self.held.lock().await;
         let Some(session) = held.as_mut() else {
             return Err(ClientError::Disconnected("the sandbox stopped".into()));

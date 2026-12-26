@@ -35,6 +35,7 @@ pub(crate) struct Notes {
     pub native_sources: Option<String>,
     pub gap: Option<Gap>,
     pub clarification: Option<String>,
+    pub repository_notice: Option<String>,
     pub draft: Option<(crate::tools::Action, Value)>,
     /// Text files posted with the answer.
     pub files: Vec<crate::files::Written>,
@@ -596,7 +597,8 @@ where
             } else {
                 None
             };
-            if let Some(offered) = sandbox::offered(&scope.0, &scope.1, interactive).await {
+            let sandbox_revision = sandbox::offered(&scope.0, &scope.1, interactive).await;
+            if let Some(offered) = sandbox_revision {
                 builder = sandbox::register(
                     builder,
                     scope.clone(),
@@ -610,6 +612,8 @@ where
                 builder = implementer::register(builder, scope.clone(), offered);
             }
             let ctx = extra::Context {
+                propose_pr: sandbox_revision.is_some()
+                    && crate::proposals::offered(&scope.0, &scope.1).await,
                 scope,
                 repository_connections,
                 notes: notes.clone(),

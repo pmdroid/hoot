@@ -26,7 +26,10 @@ mod mcp_skill_store;
 mod notes;
 mod plan;
 mod plugins;
+mod proposals;
+mod publish;
 mod repositories;
+mod results;
 #[doc(hidden)]
 pub use plugins::plugin_worker;
 pub use plugins::{Isolation, isolation as plugin_isolation};

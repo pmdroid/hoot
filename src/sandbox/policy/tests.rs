@@ -39,6 +39,7 @@ fn request(action: Action) -> Request<'static> {
         scope_revision: 5,
         action,
         mode: Mode::Scratch,
+        repository: None,
         offered: 3,
     }
 }
@@ -320,5 +321,37 @@ fn an_implementer_job_opens_only_under_the_revision_it_was_admitted_with() {
             decide_for(lessee, "T1", 1, &live(), &repository).reason,
             "repository_unavailable"
         );
+    }
+}
+
+#[test]
+fn a_bound_repository_still_requires_the_same_live_sandbox_grant() {
+    let target = crate::sandbox::seed::Target {
+        repository: "owner/name".into(),
+        provider: "github".into(),
+        connection: "shared".into(),
+        connection_revision: 2,
+        connection_digest: "a".repeat(64),
+        policy_revision: 3,
+    };
+    for action in ACTIONS {
+        let req = Request {
+            mode: Mode::Repository,
+            repository: Some(&target),
+            ..request(action)
+        };
+        for lessee in [Lessee::Run, Lessee::Implementer] {
+            assert!(decide_for(lessee, "T1", 1, &live(), &req).allowed);
+            let off = Live {
+                sandbox: Some(false),
+                ..live()
+            };
+            assert!(!decide_for(lessee, "T1", 1, &off, &req).allowed);
+            let stale = Live {
+                sandbox_revision: Some(4),
+                ..live()
+            };
+            assert!(!decide_for(lessee, "T1", 1, &stale, &req).allowed);
+        }
     }
 }

@@ -18,10 +18,8 @@
 //! add another repository.
 //!
 //! [`guest::send`] streams that tar into a fresh VM's empty workspace, where
-//! `hoot-guestd seed` unpacks it and records a Git baseline commit. Nothing
-//! here is reachable from a Slack turn yet, and [`super::policy`] still
-//! denies repository sandboxes.
-use serde::Serialize;
+//! `hoot-guestd seed` unpacks it and records a Git baseline commit.
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod guest;
@@ -32,7 +30,7 @@ mod tests;
 
 /// Why a seed or a follow-up was refused. Each reason is a fixed word, safe
 /// to log and to show.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
     /// No repository was named. A scratch job never seeds.
@@ -125,7 +123,7 @@ impl std::fmt::Display for Refusal {
 impl std::error::Error for Refusal {}
 
 /// The repository, connection and policy a seed was authorized under.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {
     pub repository: String,
     pub provider: String,
@@ -138,7 +136,7 @@ pub struct Target {
 }
 
 /// Which kind of job asks. Both use the same seed operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum JobKind {
     Interactive,
@@ -149,7 +147,7 @@ pub enum JobKind {
 }
 
 /// A disk the host created for one workspace.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DiskId(pub Uuid);
 
 /// What a job asks to seed.
@@ -188,7 +186,7 @@ pub trait Disks: Send + Sync {
 }
 
 /// What the host keeps for a seeded job. It never goes to the guest.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
     pub job: Uuid,
     pub kind: JobKind,

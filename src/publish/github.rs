@@ -1,0 +1,328 @@
+//! A fixed-origin GitHub Git Data client. The only mutable operations are
+//! **create** ref and **create** PR. Neither can update an existing branch.
+use super::*;
+use crate::sandbox::seed::valid_revision;
+use reqwest::{RequestBuilder, StatusCode};
+use std::time::Duration;
+
+pub(super) enum Scope<'a> {
+    Channel(&'a App, &'a Job, Option<&'a Approved>),
+    #[cfg(test)]
+    Mock {
+        allowed: bool,
+    },
+}
+
+pub(super) struct Client<'a> {
+    pub(super) scope: Scope<'a>,
+    pub(super) http: &'a reqwest::Client,
+    pub(super) token: &'a str,
+    pub(super) repository: &'a str,
+    pub(super) endpoint: String,
+}
+
+pub(super) struct Review<'a> {
+    pub id: Uuid,
+    pub repository_id: u64,
+    pub base: &'a str,
+    pub target: &'a str,
+    pub branch: &'a str,
+    pub title: &'a str,
+}
+
+fn sha(value: &Value) -> Result<&str> {
+    value["sha"]
+        .as_str()
+        .filter(|s| valid_revision(s))
+        .context("invalid GitHub object ID")
+}
+
+async fn body(mut response: reqwest::Response) -> Result<Value> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            bytes.len() + chunk.len() <= 2 * 1024 * 1024,
+            "oversize GitHub response"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+impl<'a> Client<'a> {
+    pub(super) fn new(
+        app: &'a App,
+        job: &'a Job,
+        repository: &'a str,
+        grant: &str,
+        approved: Option<&'a Approved>,
+    ) -> Result<Self> {
+        let connection = app
+            .config
+            .github_writes
+            .as_ref()
+            .context("GitHub writes disabled")?;
+        ensure!(
+            connection.revision == grant && connection.allows(&job.channel, repository),
+            "GitHub write grant changed"
+        );
+        let origin = "https://api.github.com";
+        #[cfg(test)]
+        let origin = app.broker_endpoint.as_deref().unwrap_or(origin);
+        Ok(Self {
+            scope: Scope::Channel(app, job, approved),
+            http: &app.egress,
+            token: &connection.token,
+            repository,
+            endpoint: format!("{origin}/repos/{repository}"),
+        })
+    }
+
+    async fn check(&self, write: bool) -> Result<()> {
+        let (app, job, approved) = match self.scope {
+            Scope::Channel(app, job, approved) => (app, job, approved),
+            #[cfg(test)]
+            Scope::Mock { allowed } => {
+                ensure!(!write || allowed, "write revoked");
+                return Ok(());
+            }
+        };
+        if !crate::channels::network_allowed(
+            app,
+            &job.team_id,
+            job.generation,
+            &job.channel,
+            "https://api.github.com",
+        )
+        .await?
+        {
+            let _ = crate::channels::audit_network_denied(app, job, "destination_restricted").await;
+            anyhow::bail!("GitHub destination restricted");
+        }
+        if write {
+            proposals::recheck(app, job, approved.context("missing approval")?).await?;
+        }
+        Ok(())
+    }
+
+    async fn get(&self, path: &str) -> Result<RequestBuilder> {
+        self.check(false).await?;
+        Ok(self
+            .http
+            .get(format!("{}{path}", self.endpoint))
+            .bearer_auth(self.token)
+            .timeout(Duration::from_secs(8)))
+    }
+
+    async fn post(&self, path: &str, data: &Value) -> Result<RequestBuilder> {
+        self.check(true).await?;
+        Ok(self
+            .http
+            .post(format!("{}{path}", self.endpoint))
+            .bearer_auth(self.token)
+            .timeout(Duration::from_secs(8))
+            .json(data))
+    }
+
+    async fn read(&self, path: &str) -> Result<Value> {
+        let response = self.get(path).await?.send().await?;
+        ensure!(response.status() == StatusCode::OK, "GitHub read refused");
+        body(response).await
+    }
+
+    async fn head(&self, name: &str) -> Result<Option<String>> {
+        // Default branches can contain slashes, but cannot choose another
+        // route, query string, fragment or URL when used in this fixed URL.
+        ensure!(
+            name.split('/').all(|s| !s.is_empty()
+                && !matches!(s, "." | "..")
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))),
+            "unsupported GitHub branch name"
+        );
+        let response = self
+            .get(&format!("/git/ref/heads/{name}"))
+            .await?
+            .send()
+            .await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        ensure!(
+            response.status() == StatusCode::OK,
+            "GitHub ref unavailable"
+        );
+        let data = body(response).await?;
+        ensure!(
+            data["ref"] == format!("refs/heads/{name}") && data["object"]["type"] == "commit",
+            "unexpected GitHub ref"
+        );
+        Ok(Some(sha(&data["object"])?.to_owned()))
+    }
+
+    pub(super) async fn target(&self, base: &str) -> Result<(String, u64)> {
+        let repo = self.read("").await?;
+        ensure!(
+            repo["full_name"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(self.repository))
+                && repo["permissions"]["push"] == true
+                && repo["archived"] == false
+                && repo["disabled"] == false,
+            "GitHub repository or write access changed"
+        );
+        let id = repo["id"]
+            .as_u64()
+            .filter(|id| *id > 0)
+            .context("missing GitHub repository ID")?;
+        let branch = repo["default_branch"]
+            .as_str()
+            .context("missing GitHub default branch")?;
+        ensure!(self.head(branch).await?.as_deref() == Some(base), Conflict);
+        Ok((branch.to_owned(), id))
+    }
+
+    async fn current(&self, review: &Review<'_>) -> Result<()> {
+        let (target, id) = self.target(review.base).await?;
+        ensure!(
+            target == review.target && id == review.repository_id && review.branch != target,
+            Conflict
+        );
+        Ok(())
+    }
+
+    /// Only unreachable objects are created here. Neither is retried after
+    /// an ambiguous response because its SHA would be unknown.
+    pub(super) async fn prepare(&self, r: &Review<'_>, updates: Vec<Value>) -> Result<String> {
+        self.current(r).await?;
+        ensure!(self.head(r.branch).await?.is_none(), Conflict);
+        let base = self.read(&format!("/git/commits/{}", r.base)).await?;
+        ensure!(sha(&base)? == r.base, "GitHub base object changed");
+        let data = json!({"base_tree":sha(&base["tree"])?, "tree":updates});
+        let response = self.post("/git/trees", &data).await?.send().await?;
+        ensure!(
+            response.status() == StatusCode::CREATED,
+            "GitHub tree refused"
+        );
+        let tree = body(response).await?;
+        let tree_id = sha(&tree)?;
+        let message = format!("{}\n\nHoot-Proposal: {}", r.title, r.id);
+        let commit = json!({"message":message, "parents":[r.base], "tree":tree_id});
+        self.current(r).await?;
+        let response = self.post("/git/commits", &commit).await?.send().await?;
+        ensure!(
+            response.status() == StatusCode::CREATED,
+            "GitHub commit refused"
+        );
+        let created = body(response).await?;
+        ensure!(
+            created["message"] == message
+                && sha(&created["tree"])? == tree_id
+                && created["parents"]
+                    .as_array()
+                    .is_some_and(|parents| parents.len() == 1)
+                && sha(&created["parents"][0])? == r.base,
+            "GitHub commit mismatch"
+        );
+        Ok(sha(&created)?.to_owned())
+    }
+
+    /// Search *all* states so a closed, replaced, retargeted or otherwise
+    /// divergent proposal can never cause a second PR.
+    async fn existing(&self, r: &Review<'_>, commit: &str, marker: &str) -> Result<Option<u64>> {
+        let owner = self
+            .repository
+            .split_once('/')
+            .context("invalid repository")?
+            .0;
+        let response = self
+            .get("/pulls")
+            .await?
+            .query(&[("state", "all"), ("head", &format!("{owner}:{}", r.branch))])
+            .send()
+            .await?;
+        ensure!(
+            response.status() == StatusCode::OK,
+            "GitHub PR lookup refused"
+        );
+        let data = body(response).await?;
+        let pulls = data.as_array().context("invalid GitHub PR list")?;
+        if pulls.is_empty() {
+            return Ok(None);
+        }
+        let pr = &pulls[0];
+        ensure!(
+            pulls.len() == 1
+                && pr["state"] == "open"
+                && pr["title"] == r.title
+                && pr["body"] == marker
+                && pr["head"]["ref"] == r.branch
+                && pr["head"]["sha"] == commit
+                && pr["head"]["repo"]["id"] == r.repository_id
+                && pr["base"]["repo"]["id"] == r.repository_id
+                && pr["base"]["ref"] == r.target
+                && pr["base"]["sha"] == r.base,
+            Conflict
+        );
+        Ok(Some(
+            pr["number"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .context("invalid GitHub PR number")?,
+        ))
+    }
+
+    /// A lost response can mean success. Re-read the ref and PR after every
+    /// request, and retry an ambiguous operation only if it is still missing.
+    /// A definite rejection, redirect or malformed read never permits retry.
+    async fn create(&self, path: &str, data: &Value) -> Result<bool> {
+        let Ok(response) = self.post(path, data).await?.send().await else {
+            return Ok(true);
+        };
+        let status = response.status();
+        ensure!(
+            status == StatusCode::CREATED
+                || status.is_server_error()
+                || matches!(
+                    status,
+                    StatusCode::CONFLICT
+                        | StatusCode::UNPROCESSABLE_ENTITY
+                        | StatusCode::REQUEST_TIMEOUT
+                ),
+            "GitHub write refused"
+        );
+        Ok(status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT)
+    }
+
+    pub(super) async fn open(&self, r: &Review<'_>, commit: &str) -> Result<u64> {
+        let reference = json!({"ref":format!("refs/heads/{}", r.branch), "sha":commit});
+        let marker = format!("<!-- hoot-proposal:{} -->", r.id);
+        let pull = json!({"title":r.title, "body":marker, "head":r.branch, "base":r.target});
+        let mut branch_seen = false;
+        // Each create gets one attempt plus at most one retry. The last
+        // pass can only observe the resulting PR or fail closed.
+        let mut attempts = [2, 2];
+        for _ in 0..5 {
+            self.current(r).await?;
+            let head = self.head(r.branch).await?;
+            let (step, path, payload) = if let Some(head) = head {
+                ensure!(head == commit, Conflict);
+                branch_seen = true;
+                if let Some(number) = self.existing(r, commit, &marker).await? {
+                    return Ok(number);
+                }
+                (1, "/pulls", &pull)
+            } else {
+                ensure!(!branch_seen, Conflict);
+                (0, "/git/refs", &reference)
+            };
+            ensure!(attempts[step] > 0, "GitHub write outcome unresolved");
+            attempts[step] = if self.create(path, payload).await? {
+                attempts[step] - 1
+            } else {
+                0
+            };
+        }
+        anyhow::bail!("GitHub write outcome unresolved")
+    }
+}

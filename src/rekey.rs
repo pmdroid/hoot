@@ -58,6 +58,18 @@ struct Expiring {
 
 const EXPIRING: &[Expiring] = &[
     Expiring {
+        table: "sandbox_results",
+        key_id: "key_id",
+        filter: "t.team_id=$1 AND t.generation=$2 AND t.expires_at>clock_timestamp()",
+        lifetime: "30 minutes",
+    },
+    Expiring {
+        table: "pr_reviews",
+        key_id: "key_id",
+        filter: "t.team_id=$1 AND t.generation=$2 AND t.expires_at>clock_timestamp()",
+        lifetime: "10 minutes",
+    },
+    Expiring {
         table: "plugin_setup_candidates",
         key_id: "key_id",
         filter: "t.team_id=$1 AND t.expires_at>clock_timestamp()",

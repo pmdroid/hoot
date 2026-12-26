@@ -179,6 +179,9 @@ INSERT INTO sandbox_operations(op_id,vm_id,run_id,kind,state)
     FROM sandbox_vms v JOIN queue_runs r ON r.id=v.run_id WHERE false
     ON CONFLICT (op_id) DO NOTHING;
 SELECT run_id, state, result FROM sandbox_operations WHERE false;
+INSERT INTO sandbox_publications(proposal_id) SELECT NULL::uuid WHERE false ON CONFLICT DO NOTHING;
+UPDATE sandbox_publications SET commit_sha=NULL, pr_number=NULL WHERE false;
+SELECT proposal_id, commit_sha, pr_number FROM sandbox_publications WHERE false;
 UPDATE sandbox_operations o SET state='sealed', result='{}', finished_at=now()
     FROM sandbox_vms v, queue_runs r WHERE false AND v.vm_id=o.vm_id AND r.id=v.run_id;
 UPDATE sandbox_operations SET state='interrupted', finished_at=now() WHERE false;
@@ -186,6 +189,12 @@ UPDATE sandbox_vms SET state='stopped', stopped_at=now() WHERE false;
 SELECT vm_id FROM sandbox_vms WHERE false;
 DELETE FROM sandbox_vms WHERE false;
 SELECT id FROM sandbox_current_volumes WHERE false;
+SELECT count(*) FROM pr_reviews;
+INSERT INTO pr_reviews(run_id) SELECT NULL::uuid WHERE false;
+DELETE FROM pr_reviews WHERE false;
+INSERT INTO sandbox_results(id) SELECT NULL::uuid WHERE false;
+SELECT id FROM sandbox_results WHERE false;
+DELETE FROM sandbox_results WHERE false;
 INSERT INTO sandbox_volumes(id) SELECT NULL::uuid WHERE false;
 UPDATE sandbox_volumes SET state='deleting' WHERE false;
 DELETE FROM sandbox_volumes WHERE false;

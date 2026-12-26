@@ -259,6 +259,11 @@ pub(crate) async fn stage_run(
             .as_str()
             .context("handoff summary")?
             .to_owned(),
+        Action::ProposePr(request) => {
+            crate::proposals::validate(app, j, request, &target).await?;
+            // Only the delivery worker opens the private diff for Slack.
+            "Review the frozen pull request in the private approval card.".to_owned()
+        }
         Action::Schedule(_) => target["summary"]
             .as_str()
             .context("proposal summary")?
@@ -268,6 +273,7 @@ pub(crate) async fn stage_run(
     // Keep instruction text out of the plaintext proposal row. The target
     // already carries the authenticated ciphertext for confirmation.
     let stored_action = match &a {
+        Action::ProposePr(request) => Action::ProposePr(crate::proposals::receipt(request)),
         Action::Behavior(m) if m.instructions.is_some() => {
             let origin = target["origin_run"]
                 .as_str()
@@ -294,8 +300,16 @@ pub(crate) async fn stage_run(
         }
         _ => a.clone(),
     };
-    let result=sqlx::query("UPDATE queue_runs SET proposal=$3,proposal_until=now()+interval '10 minutes' WHERE id=$1 AND token=$2 AND stage='read' AND lease_until>now()")
- .bind(j.id).bind(j.token).bind(json!({"action":stored_action,"target":target,"rig_run":checkpoint,"ephemeral":true,"confirm":bound})).execute(&app.db).await?;
+    let result = sqlx::query(
+        "UPDATE queue_runs SET proposal=$3,proposal_until=least(now()+interval '10 minutes',
+            (SELECT expires_at FROM pr_reviews WHERE run_id=$1))
+         WHERE id=$1 AND token=$2 AND stage='read' AND lease_until>now()"
+    )
+    .bind(j.id)
+    .bind(j.token)
+    .bind(json!({"action":stored_action,"target":target,"rig_run":checkpoint,"ephemeral":true,"confirm":bound}))
+    .execute(&app.db)
+    .await?;
     ensure!(result.rows_affected() == 1, "expired");
     let _ = crate::plan::waiting(app, j).await;
     crate::worker::session_status(app, j, "suspended").await;
@@ -606,6 +620,9 @@ pub(crate) async fn decide(
         tracing::info!(event="run.confirm",outcome="ignored",reason="no_pending_proposal",run_id=%id,"no pending proposal");
         return Ok(Read::Silent("no_pending_proposal"));
     };
+    if (cancel && p["action"].get("ProposePr").is_some()) || p == json!({}) {
+        crate::proposals::discard(app, id).await?;
+    }
     if cancel {
         tracing::info!(event="run.confirm",outcome="cancelled",run_id=%id,"proposal cancelled");
         continue_after(app, j, id, &p, None, deadline).await;
@@ -720,6 +737,9 @@ async fn apply_inner(
         return Ok(Outcome::Changed);
     }
     let target = &p["target"];
+    if let Action::ProposePr(request) = &a {
+        return crate::proposals::apply(app, j, id, request, target).await;
+    }
     if let Action::Schedule(s) = &a {
         return Ok(Outcome::Scheduled {
             at: queue::wakes::save(app, j, id, s).await?,

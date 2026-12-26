@@ -16,24 +16,27 @@ revision, which stops sandbox work that has not been delivered yet.
 
 The panel also says whether this host can start a sandbox. On a host without
 `/dev/kvm`, or where the service account cannot open it, no sandbox starts
-whatever is saved, and ordinary replies and reads keep working. Only scratch is available. Repository requests are refused.
+whatever is saved, and ordinary replies and reads keep working.
 
 ## Starting and stopping a workspace
 
-The model gets two tools for the sandbox itself, `sandbox_start` and
-`sandbox_stop`. They are offered only in a run a person started (not in
+The model gets `sandbox_start`, `sandbox_diff` and `sandbox_stop`. They are offered only in a run a person started (not in
 scheduled, watch or resumed runs), only while the channel's switch is on,
 and only on a worker whose host passed `hoot check` for sandboxes at
-startup. On such a host Hoot backs both tools with the QEMU supervisor
-(`src/sandbox/live.rs`); elsewhere it offers neither tool.
+startup. On such a host Hoot backs these tools with the QEMU supervisor
+(`src/sandbox/live.rs`); elsewhere it omits these tools.
 
-- `sandbox_start` takes no arguments and by default starts an empty, offline scratch
+- `sandbox_start` with no arguments starts an empty, offline scratch
   workspace at `/workspace` on a new disk. Its result names the shell
   (`/bin/sh`) and the runtimes the guest image's manifest lists. A second
-  start in the same request returns the same workspace. A repository, pinned
-  or not, is refused and audited as a repository request; so are arguments
-  that describe one. Arguments that pick a VM, disk or host are refused: the
-  host binds the workspace to the run and lease token it claimed.
+  start in the same request returns the same workspace. For a repository
+  use `{"repository":"owner/name"}`. Supply `provider` if several providers
+  are connected, and optionally `revision` for a full commit SHA. Hoot pins
+  the current head by default. A refused repository never becomes a scratch
+  session. The host chooses the VM and disk.
+- `sandbox_diff` previews verified changed paths. Use `sandbox_stop` to
+  finalize a repository result. After shutdown, `sandbox_diff` retrieves the
+  latest review reference for this requester and thread.
 - Every start and every later operation checks the lease, the channel and
   the sandbox revision again, so turning the switch off, pausing the channel
   or losing the lease stops the next call.
@@ -64,7 +67,7 @@ these directives first in the message. The model cannot select a disk.
 Only `/workspace` persists. Processes, home, temporary files and default
 browser profiles disappear on shutdown. Treat all saved files as untrusted.
 A Slack answer includes a sharing notice. The background Implementer keeps
-its own disposable scratch workspace. Repository mode remains unavailable.
+its own disposable workspace. Repository work always uses a fresh disk.
 
 ### Host setup and recovery
 
@@ -654,8 +657,8 @@ The sandbox replaces the retired Quick Checks tool. When
 `sandbox_start` is offered, the tool guidance tells the model to save the
 data in a file with `write` and read it from a short Python or JavaScript
 script with `shell`, and to say a calculation was not executed when there is
-no sandbox. Scratch is the only mode, so a thread that worked on a repository
-before still gets an empty workspace, and nothing is fetched.
+no sandbox. A scratch request in a thread that previously used a repository still
+starts empty and fetches nothing.
 
 The old Quick Checks cases run in every `cargo test` as scratch commands
 (`scratch_checks_*` in `src/sandbox/tools/tests.rs`): arithmetic in Python and
@@ -682,15 +685,10 @@ calculations in a busy channel:
 - **Rollback.** As in step 7 above: turn the sandbox off for the channel or
   the host. The model then answers without running code and says so.
 
-## Repository seeding (not enabled)
+## Repository seeding
 
-A repository sandbox starts from one named repository at one pinned commit,
-on a disk that was never used before. Nothing turns this on yet: the
-sandbox policy still refuses repository sandboxes, and scratch sandboxes
-never reach a repository provider.
-
-`src/sandbox/seed.rs` holds the one seed operation that interactive turns
-and background Implementer jobs will share. It resolves the channel's
+Interactive turns and background Implementer jobs share the same seed
+operation in `src/sandbox/seed.rs`. It resolves the channel's
 repository selection and connection, rechecks them before and after every
 provider call (grant, connection version, channel scope, repository policy
 revision and network rules, including archive redirects), pins the commit,
@@ -728,13 +726,12 @@ links) and refuses the seed otherwise; the VM is then stopped and its disk
 is never used again. The guest's Git is a convenience for the model:
 verification always compares against the host's manifest.
 
-## Verifying repository changes (not enabled)
+## Verifying repository changes
 
-`src/sandbox/verify.rs` holds the host side of checking what a repository
-sandbox changed and keeping the result until it is delivered. Nothing turns
-it on yet: the sandbox policy still refuses repository sandboxes, collecting
-the final workspace from the guest is a later change, and nothing here is
-reachable from Slack.
+Before shutdown, Hoot collects a bounded digest listing through the guest
+daemon and reads the changed files. It uses an independent download of the
+pinned archive for unchanged content. Repository access is checked again
+when verifying and reviewing changes.
 
 The host treats the guest's final workspace listing as untrusted and
 compares it with the trusted manifest from the seed itself, so the model
@@ -765,18 +762,18 @@ that clean tree in memory, refuses it if any precondition fails, and
 requires the result to equal the intended final tree. It records the
 result's manifest digest and the SHA-256 of the patch.
 
-The sealed result stays on the host. It holds the job, requester, team,
-channel and thread, base commit, changed paths, patch and its digest, and
-the commands the host saw run. Each command is bound to the tree it ran on,
-so a check that passed before a later edit is reported as
-`unverified_on_final_tree`. Failed and skipped checks and missing offline
-dependencies are reported apart from patch verification. Delivery refuses
-a result that has expired, has a newer result for the same job or thread,
-or is asked for by another person or in another thread. It rechecks
-authorization live, verifies the patch again from the sealed data and a
-fresh download, since the editing VM is gone by then, and discards the
-result without showing anything if access was revoked. A scratch sandbox
-has no repository and never reaches a provider for any of this.
+Once shutdown is confirmed, Hoot stores the verified patch and manifest
+encrypted for up to 30 minutes. Only the latest result per requester and
+thread is reviewable. A result verifies the changed bytes. The user still
+needs the agent's report of which checks ran and what passed.
+
+The main agent can request private review with `sandbox_propose_pr` when
+[GitHub writes are configured](installation.md#optional-github-pull-requests-from-sandboxes).
+The requester reviews the exact text changes and confirms within ten minutes
+or before the result expires, whichever comes first. A job start, direction
+or completion never grants permission to create a branch. The host verifies
+the base and authorizations again before publishing. Neither the guest nor
+the background agent has a write token.
 
 ## Background Implementer jobs
 
@@ -845,10 +842,9 @@ been run on a KVM host (see "What is left" below).
   ordinary chat turn exactly where the sandbox tools are: in a turn a person
   started, on a host with a VM supervisor, in a channel whose sandbox
   permission is on, and only once the runner is on.
-- **Starting.** A start takes only a task. The job works in an empty scratch
-  workspace; a repository, a branch, a target or a VM in the arguments is
-  refused with the same reasons `sandbox_start` gives, because repository
-  mode stays denied. The Implementer model is pinned at admission (the
+- **Starting.** A start takes a task and optionally the same repository
+  arguments as `sandbox_start`. The repository connection and commit are
+  pinned before queueing and cannot change through steering. The Implementer model is pinned at admission (the
   chosen model, or the chat model) and stored with the job, never with a
   key, together with the channel's scope and sandbox revisions the turn was
   offered the tools under. The tool answers as soon as the job is queued, so
@@ -865,7 +861,7 @@ been run on a KVM host (see "What is left" below).
   job starts and ends, and loses its button once the job ends.
 - **The run.** A worker claims one queued job at a time under the job's own
   lease, renewed every ten seconds, and its absolute deadline. It starts the
-  job's own scratch VM and runs a Rig agent with workspace tools only.
+  job's own VM and runs a Rig agent with workspace tools only.
   `sandbox_exec` (a shell command, in the foreground or the background),
   `sandbox_poll` (more output of a command still running) and
   `sandbox_edit` (add, change or delete files). The agent can also use
@@ -1047,7 +1043,7 @@ Shared files stay on their original host. There is no cross-host migration.
 
 ## Disposable scratch workspaces
 
-`sandbox_open` with no arguments opens a scratch sandbox: a VM on a new,
+`sandbox_start` with no arguments opens a scratch sandbox: a VM on a new,
 empty disk made for that run alone, mounted at `/workspace`. It needs no
 repository provider, token or repository access, and it reads nothing but
 PostgreSQL before the VM is opened as "Who owns a VM" describes. A repeated
@@ -1055,11 +1051,8 @@ open in the same run reaches the same workspace. When the run completes, the
 VM is stopped and its disk deleted. A later run, in the same thread or not, gets
 another new disk, so no files, environment or browser state carry over.
 
-Any argument that names or describes a repository is refused: a
-`repository`, well formed or not, and repository details such as `ref`,
-`revision` or `path` without one. The refusal is audited as a repository
-request, records no sandbox and never falls back to scratch. A run records
-its mode when it opens, so the later repository path needs its own
-authorization and its own fresh disk. The mode is stored and sent as
+Repository details such as `revision` without a repository are refused.
+A run records its mode when it opens. Scratch files cannot become a
+repository result by running Git commands. The mode is stored and sent as
 `{"mode":"scratch"}`, with no repository or revision field.
 `src/sandbox/workspace.rs` holds this rule.

@@ -70,6 +70,7 @@ pub struct Binding {
     pub mode: Mode,
     /// The table that holds the owner's lease.
     pub lessee: Lessee,
+    pub(super) repository: Option<super::seed::Target>,
     pub(super) volume: Option<volumes::Request>,
     deadline: chrono::DateTime<chrono::Utc>,
     cancelled: Arc<AtomicBool>,
@@ -77,8 +78,10 @@ pub struct Binding {
 
 /// A claimed Implementer job's lease, as its worker holds it, with what the
 /// job was admitted under.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct JobLease {
+    /// The requesting chat job with its original grants for repository access.
+    pub origin: Option<Box<Job>>,
     pub job: Uuid,
     pub token: Uuid,
     pub team_id: String,
@@ -98,7 +101,7 @@ pub struct JobLease {
 /// A combination a sandbox never accepts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Invalid {
-    /// Repository sandboxes are not available yet.
+    /// Repository mode requires an authorized host binding.
     Repository,
     /// A scratch sandbox was given repository fields.
     RepositoryOnScratch,
@@ -150,6 +153,7 @@ impl Binding {
             scope_revision: job.scope_revision,
             mode,
             lessee: Lessee::Run,
+            repository: None,
             volume: None,
             deadline: job.deadline,
             cancelled: job.paused.clone(),
@@ -189,13 +193,14 @@ impl Binding {
             scope_revision: job.scope_revision,
             mode,
             lessee: Lessee::Implementer,
+            repository: None,
             volume: None,
             deadline: job.deadline,
             cancelled: job.stopped.clone(),
         })
     }
 
-    fn request(&self, action: Action, offered: i64) -> policy::Request<'_> {
+    pub(super) fn request(&self, action: Action, offered: i64) -> policy::Request<'_> {
         policy::Request {
             team_id: &self.team_id,
             generation: self.generation,
@@ -207,6 +212,7 @@ impl Binding {
             scope_revision: self.scope_revision,
             action,
             mode: self.mode,
+            repository: self.repository.as_ref(),
             offered,
         }
     }
@@ -684,7 +690,7 @@ impl<S: Supervisor> Session<S> {
         (!allowed).then_some(Ended::Denied(reason))
     }
 
-    async fn end(&mut self, ended: Ended) -> bool {
+    pub(super) async fn end(&mut self, ended: Ended) -> bool {
         self.ended.get_or_insert(ended);
         if let Some(vm) = self.vm.take() {
             self.stop_recorded = stop(&self.app, &*self.supervisor, self.vm_id, vm).await;

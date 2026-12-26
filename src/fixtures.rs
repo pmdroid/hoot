@@ -9,6 +9,7 @@ use std::sync::{
 
 pub fn config() -> Config {
     Config {
+        github_writes: None,
         threads: Default::default(),
         audit_days: crate::config::AUDIT_DAYS,
         debug_transcripts: false,
@@ -936,6 +937,7 @@ pub fn job(root: &str) -> Job {
         paused: Default::default(),
         engaged: Default::default(),
         acted: Default::default(),
+        repository_job: None,
         claim_ms: 0,
         delay_ms: 0,
         claimed: None,

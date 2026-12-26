@@ -159,6 +159,7 @@ impl Lifecycle for Supervisor {
             .unwrap()
             .insert(vm.clone(), workspace.clone());
         Ok(Started {
+            repository: None,
             vm,
             guest: Arc::new(Daemonized {
                 client,
@@ -639,7 +640,7 @@ async fn a_repeated_start_or_a_busy_thread_returns_the_current_job(db: PgPool) -
         .fetch_one(&p.app.db)
         .await?;
     assert_eq!(count, 1);
-    // A repository, a target or a VM is refused before anything is admitted.
+    // An unauthorized repository, a target or a VM is refused before anything is admitted.
     let third = tools::host(turn(&p.app, "100.000012", "U2").await?, 1);
     for (args, reason) in [
         (
@@ -1072,3 +1073,146 @@ async fn the_tools_are_offered_only_with_the_runner_sandbox_and_permission(
 
 mod kvm;
 mod vms;
+
+/// Run the broker and queue against a real connection fixture. Replace only
+/// the guest's final tree so this test also runs without KVM.
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn repository_results_follow_the_requester_and_the_child_lease(db: PgPool) -> Result<()> {
+    use crate::results;
+    use crate::sandbox::{
+        policy::{self, Action, Mode},
+        seed, verify,
+    };
+    use uuid::Uuid;
+    let Setup { mut p, .. } = setup(db).await?;
+    let (server, _) = super::channel_behavior::repository_fixture(&mut p).await?;
+    let writes = crate::publish::tests::connect(&mut p.app).await;
+    let app = &p.app;
+    assert!(queue::admit(app, &question(1, "U2", "Edit owner/repo")).await?);
+    let job = p.take(Stage::Read).await?;
+    let host = tools::host(Arc::new((app.clone(), job.clone())), 1);
+    let queued = host
+        .call(
+            tools::START,
+            json!({"task":"Edit README","repository":"owner/repo"}),
+        )
+        .await;
+    assert_eq!(queued["status"], "queued", "{queued}");
+    let lease = jobs::claim(app).await?.unwrap();
+    let pin = lease.pin.as_ref().unwrap().repository.as_ref().unwrap();
+    assert_eq!(pin.revision, "a".repeat(40));
+    let mut request = policy::Request::job(&job, Action::Open, Mode::Repository, 1);
+    request.repository = Some(&pin.target);
+    assert!(policy::check(app, &request).await.allowed);
+    let mut previous = None;
+    for background in [false, true] {
+        let (origin, id, kind) = if background {
+            // Release the parent lease before running the child.
+            queue::complete(app, &job, "Started.").await?;
+            p.step(Stage::Send).await?;
+            (
+                pin.origin(app, &lease).await?,
+                lease.id,
+                seed::JobKind::Background { parent: job.id },
+            )
+        } else {
+            (Box::new(job.clone()), job.id, seed::JobKind::Interactive)
+        };
+        let provider = crate::repositories::SeedProvider::new(app, &origin)
+            .await
+            .unwrap();
+        let seed = seed::seed(
+            &provider,
+            &seed::ClaimedDisks::default(),
+            seed::Request {
+                job: id,
+                kind,
+                repository: Some("owner/repo"),
+                provider: None,
+                revision: Some(&pin.revision),
+                disk: seed::DiskId(Uuid::new_v4()),
+            },
+        )
+        .await?;
+        let mut final_tree = verify::Collected::from(&seed.tree);
+        final_tree.entries.insert(
+            "README.md".into(),
+            verify::Reported::File {
+                executable: false,
+                content: b"private edit\n".to_vec(),
+            },
+        );
+        let patch = verify::changes(&seed.binding, &final_tree).patch()?;
+        let verified = verify::verify(&patch, &seed.tree, &seed.binding, &final_tree)?;
+        let scope = verify::Scope {
+            team: job.team_id.clone(),
+            channel: job.channel.clone(),
+            root: job.root.clone(),
+        };
+        let result = verify::Sealed::new(
+            verified,
+            &seed.binding,
+            &job.actor,
+            scope,
+            &[],
+            chrono::Utc::now(),
+            chrono::TimeDelta::minutes(30),
+        )?;
+        if background {
+            assert!(results::save(app, &origin, 1, &result).await.is_err());
+            jobs::finish(app, &lease, jobs::Outcome::Succeeded)
+                .await
+                .unwrap();
+        }
+        results::save(app, &origin, 1, &result).await?;
+        let read = if background {
+            let mut event = question(2, "U2", "Review those edits");
+            event.mention = true;
+            assert!(queue::admit(app, &event).await?);
+            p.take(Stage::Read).await?
+        } else {
+            job.clone()
+        };
+        assert_eq!(results::load(app, &read, result.id).await?, result);
+        assert_eq!(results::latest(app, &read).await, Some(result.id));
+        if let Some(old) = previous {
+            assert!(results::load(app, &read, old).await.is_err());
+        }
+        previous = Some(result.id);
+        let mut wrong = read.clone();
+        wrong.actor = "U1".into();
+        assert!(results::load(app, &wrong, result.id).await.is_err());
+        if background {
+            let args = crate::tools::ProposePr {
+                result: result.id,
+                title: "Improve README".into(),
+            };
+            let target = crate::proposals::prepare(app, &read, &args).await?;
+            let card =
+                crate::actions::stage(app, &read, crate::tools::Action::ProposePr(args), target)
+                    .await?;
+            queue::complete(app, &read, &card).await?;
+            let send = p.take(Stage::Send).await?;
+            let preview = crate::proposals::preview(app, &send).await?.unwrap();
+            assert!(preview.contains("private edit"));
+            worker::process(app, &send).await?;
+            assert_eq!(writes(), 0);
+            let mut confirm = question(3, "U2", &format!("confirm {}", read.id));
+            confirm.mention = true;
+            assert!(queue::admit(app, &confirm).await?);
+            p.step(Stage::Read).await?;
+            assert_eq!(writes(), 4);
+            assert!(results::load(app, &read, result.id).await.is_err());
+            let number: i64 = sqlx::query_scalar(
+                "SELECT pr_number FROM sandbox_publications WHERE proposal_id=$1",
+            )
+            .bind(read.id)
+            .fetch_one(&app.db)
+            .await?;
+            assert_eq!(number, 19);
+        }
+    }
+    server.abort();
+    Ok(())
+}

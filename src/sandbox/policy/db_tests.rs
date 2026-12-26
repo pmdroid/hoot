@@ -374,3 +374,37 @@ async fn pauses_leases_and_policy_changes_apply_on_the_next_check(db: sqlx::PgPo
     assert_eq!(act(&app, &fresh, Action::Deliver).await, "unavailable");
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn repository_grant_is_pinned_and_rechecked_after_teardown(db: sqlx::PgPool) -> Result<()> {
+    let (app, _) = setup(db).await?;
+    let granted = toggle(&app, true, 0).await?;
+    let job = claim(&app, "201.000001").await?;
+    let target = crate::sandbox::seed::Target {
+        repository: "owner/name".into(),
+        provider: "github".into(),
+        connection: "main".into(),
+        connection_revision: 4,
+        connection_digest: "a".repeat(64),
+        policy_revision: 2,
+    };
+    let mut request = Request::job(&job, Action::Open, Mode::Repository, granted.revision);
+    request.repository = Some(&target);
+    assert!(check(&app, &request).await.allowed);
+    let mut changed = target.clone();
+    changed.connection_revision += 1;
+    request.repository = Some(&changed);
+    assert!(!check(&app, &request).await.allowed);
+    assert!(
+        !open(&app, &job, Mode::Scratch, granted.revision)
+            .await
+            .allowed
+    );
+    assert_eq!(repository_target(&app.db, job.id).await?, Some(target));
+    let send = hand_over(&app, &job).await?;
+    // This fixture has no connection. Delivery must fail even when the
+    // sandbox itself is still granted to the channel.
+    assert!(!recheck(&app, &send, Action::Deliver).await.allowed);
+    Ok(())
+}

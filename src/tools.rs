@@ -26,6 +26,14 @@ macro_rules! args {
     }
 }
 args!(Empty {});
+args!(ProposePr {
+    /// Opaque verified result returned by sandbox_diff or implementation_status.
+    #[schemars(with = "String")]
+    result: uuid::Uuid,
+    /// Plain, single-line title for the pull request.
+    #[schemars(length(min = 1, max = 120))]
+    title: String
+});
 args!(RepoList {
     #[schemars(length(min = 1, max = 48))]
     provider: Option<String>,
@@ -355,6 +363,8 @@ pub enum Action {
     /// A Linear issue the requester's own linked account creates and
     /// delegates to Paws in the administrator-configured destination.
     Handoff(Handoff),
+    /// A host-verified repository result. Never a direct write.
+    ProposePr(ProposePr),
     RepoList(RepoList),
     RepoClone(RepoClone),
     RepoSearch(RepoSearch),
@@ -378,6 +388,7 @@ impl Action {
             | Self::React(_)
             | Self::File(_)
             | Self::Image(_) => "local",
+            Self::ProposePr(_) => "repository_write",
             Self::Plugin(_) => "plugin",
             Self::Native(_) => "native_mcp",
             Self::Handoff(_) => "linear_handoff",
@@ -390,7 +401,10 @@ impl Action {
     }
     pub fn preview(&self) -> bool {
         matches!(self, Self::Plugin(i) if i.writes)
-            || matches!(self, Self::Native(_) | Self::Handoff(_))
+            || matches!(
+                self,
+                Self::Native(_) | Self::Handoff(_) | Self::ProposePr(_)
+            )
             || matches!(self,Self::Manage(m) if m.operation=="disconnect")
             || matches!(self, Self::Schedule(_))
             || matches!(self, Self::Behavior(m) if m.mode != "inspect")
@@ -439,6 +453,13 @@ impl Action {
             Self::Plugin(i) => i.valid(),
             Self::Native(w) => w.valid(),
             Self::Handoff(h) => h.valid(),
+            Self::ProposePr(p) => {
+                !p.result.is_nil()
+                    && !p.title.trim().is_empty()
+                    && p.title.trim() == p.title
+                    && p.title.len() <= 120
+                    && !p.title.chars().any(char::is_control)
+            }
             Self::RepoList(a) => {
                 crate::repositories::valid_provider(a.provider.as_deref()) && a.page != Some(0)
             }

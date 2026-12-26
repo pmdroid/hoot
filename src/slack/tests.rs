@@ -1864,3 +1864,19 @@ async fn uncertain_file_completion_checks_the_same_id_and_thread_without_reposti
     server.abort();
     Ok(())
 }
+
+#[test]
+fn a_pull_request_receipt_never_accepts_a_foreign_or_injected_link() {
+    assert_eq!(
+        pull_request_link("https://github.com/org/repo/pull/12").as_deref(),
+        Some("<https://github.com/org/repo/pull/12|PR #12>")
+    );
+    for invalid in [
+        "https://github.com/owner/repo/pull/0",
+        "https://elsewhere.com/org/repo/pull/12",
+        "https://github.com/org/repo/pull/12|click>",
+        "https://github.com/org/repo/../../pull/12",
+    ] {
+        assert!(pull_request_link(invalid).is_none());
+    }
+}

@@ -26,8 +26,7 @@
 //! because the editing VM is gone by then.
 //!
 //! A scratch sandbox has no repository and never reaches a provider here:
-//! see [`diff_allowed`]. Nothing here is reachable from a Slack turn, and
-//! [`super::policy`] still denies repository sandboxes.
+//! see [`diff_allowed`].
 use super::{
     policy::Mode,
     seed::{
@@ -744,7 +743,7 @@ pub async fn baseline(
 
 /// Checks the patch's base and the independent baseline against the
 /// binding, then applies the patch in memory.
-fn apply(patch: &Patch, independent: &Tree, binding: &Binding) -> Result<Tree, Refusal> {
+pub(crate) fn apply(patch: &Patch, independent: &Tree, binding: &Binding) -> Result<Tree, Refusal> {
     if patch.base.commit != binding.commit
         || patch.base.manifest_digest != binding.manifest_digest
         || binding.manifest.digest() != binding.manifest_digest
@@ -915,7 +914,7 @@ pub struct Observed {
 }
 
 /// What a sealed result reports for one observed command.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Passed,
@@ -938,7 +937,7 @@ impl Status {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckReport {
     pub command: String,
     pub observed: Outcome,
@@ -947,7 +946,7 @@ pub struct CheckReport {
 
 /// Where a result may be delivered: the team, channel and thread root of
 /// the request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scope {
     pub team: String,
     pub channel: String,
@@ -956,7 +955,7 @@ pub struct Scope {
 
 /// A verified patch and what the host observed, kept on the host until
 /// delivery. Delivery needs nothing from the guest.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sealed {
     pub id: Uuid,
     pub job: Uuid,

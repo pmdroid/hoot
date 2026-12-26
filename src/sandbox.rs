@@ -1,8 +1,8 @@
 //! Disposable QEMU microVMs for sandboxed work.
 //!
-//! This is the foundation of the offline scratch sandbox. It builds the fixed
+//! This supports offline scratch and repository workspaces. It builds the fixed
 //! QEMU launch for one guest, refuses to start without KVM, and stops and
-//! removes a guest's private files. The workspace disk can be explicitly shared
+//! removes a guest's private files. Scratch disks can be explicitly shared
 //! across authorized Slack turns through `volumes`.
 //!
 //! - [`cache`] keeps the verified runtime archives and npm packages that
@@ -23,6 +23,7 @@
 //!   bound to its job's lease and checked again before every guest call.
 //! - [`qemu`] owns the launch arguments, the KVM preflight and teardown.
 //! - [`qmp`] is the host's small, fixed QEMU Machine Protocol client.
+//! - [`repository`] collects changed files through the authorized guest session.
 //! - [`seed`] loads an approved repository at a pinned revision into a
 //!   fresh workspace, keeping credentials and the trusted manifest on the
 //!   host.
@@ -58,6 +59,7 @@ pub mod policy;
 pub mod qemu;
 pub mod qmp;
 pub mod readiness;
+pub mod repository;
 pub mod runtimes;
 pub mod seed;
 pub mod shell;

@@ -110,6 +110,7 @@ async fn a_host_without_sandbox_settings_starts_without_sandboxes() {
 
 fn implementer() -> JobLease {
     JobLease {
+        origin: None,
         job: uuid::Uuid::from_u128(1),
         token: uuid::Uuid::from_u128(2),
         team_id: "T1".into(),
@@ -145,7 +146,7 @@ fn an_implementer_job_owns_a_scratch_vm_under_its_own_lease() {
 }
 
 #[test]
-fn an_implementer_job_never_owns_a_repository_vm_or_a_malformed_thread() {
+fn an_implementer_job_cannot_self_authorize_a_repository_or_a_malformed_thread() {
     let job = implementer();
     let refused = |job: &JobLease, host: &str, mode, repository| {
         Binding::implementer(job, host, mode, repository).unwrap_err()

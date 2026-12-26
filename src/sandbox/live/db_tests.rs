@@ -306,6 +306,7 @@ async fn a_start_without_its_claimed_job_boots_nothing(db: sqlx::PgPool) -> Resu
         channel: job.channel.clone(),
         thread: job.root.clone(),
         target: Target::Scratch,
+        repository: None,
         disk: Uuid::new_v4(),
     };
     assert!(live.start(&start, None).await.is_err());
@@ -336,4 +337,57 @@ async fn open_vm(_: &Sandboxes, app: &App) -> Result<String> {
     .fetch_one(&app.db)
     .await?;
     Ok(vm.to_string())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_repository_without_its_own_grant_never_boots_or_falls_back(
+    db: sqlx::PgPool,
+) -> Result<()> {
+    let Some(fixture) = fixture("ok") else {
+        return Ok(());
+    };
+    let app = enabled(db).await?;
+    sqlx::query("UPDATE channel_settings SET repository_allowlist='{}' WHERE channel='C1'")
+        .execute(&app.db)
+        .await?;
+    let (qemu, _) = Qemu::start(&app, manager(&fixture)).await?;
+    let sandboxes = Sandboxes::with(Arc::new(Live::new(
+        app.clone(),
+        qemu,
+        TIMING,
+        BTreeMap::new(),
+    )));
+    let job = claimed(&app, "963.000001").await?;
+    let gate = JobPolicy {
+        app: &app,
+        job: &job,
+        offered: revision(&app).await?,
+    };
+    let thread = Thread {
+        channel: &job.channel,
+        root: &job.root,
+    };
+    let outcome = sandboxes
+        .start(
+            &gate,
+            Key::of(&job),
+            thread,
+            &json!({"repository":"owner/name"}),
+        )
+        .await;
+    assert!(matches!(
+        outcome,
+        StartOutcome::Refused("select_a_connected_repository_provider")
+    ));
+    assert!(!policy::opened(&app.db, job.id).await?);
+    assert!(empty(&fixture.base.0));
+    let audit: (String, String) = sqlx::query_as(
+        "SELECT action,sandbox_mode FROM audit_log WHERE run_id=$1 AND operation='Sandbox.Open'",
+    )
+    .bind(job.id)
+    .fetch_one(&app.db)
+    .await?;
+    assert_eq!(audit, ("access.deny".into(), "repository".into()));
+    Ok(())
 }

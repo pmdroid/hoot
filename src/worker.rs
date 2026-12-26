@@ -252,7 +252,7 @@ pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Resul
             http::current(app, &live, grant).await?;
         }
     }
-    let reading_thread = job.stage != Stage::Sent
+    let reading_thread = job.stage == Stage::Read
         && follow_up(job)
         && (ops.contains(&Operation::History) || ops.contains(&Operation::ModelInput));
     if reading_thread {
@@ -480,6 +480,14 @@ async fn investigate_with_context(
                 authorized(app, job, &[Operation::ModelInput])
                     .await
                     .map_err(policy::audience::failure)?;
+                if let Some(target) = crate::sandbox::policy::repository_target(&app.db, job.id)
+                    .await
+                    .map_err(|_| Failure::Revoked)?
+                {
+                    Box::pin(crate::results::check(app, job, &target))
+                        .await
+                        .map_err(|_| Failure::Revoked)?;
+                }
                 if crate::providers::openrouter::vision::has_image(&request) {
                     let prices = limits.price_nanos.ok_or(Failure::Model)?;
                     if !app.providers.vision_allowed(&key, &job.model, prices).await
@@ -543,6 +551,19 @@ async fn investigate_with_context(
                 ));
             }
             text = with_native_sources(&text, notes.native_sources.as_deref());
+            if notes.gap.is_none() {
+                let notice = match Box::pin(crate::results::finish_chat(app, job)).await {
+                    Some(Ok(sealed)) => Some(crate::results::notice(&sealed)),
+                    Some(Err("no_changes")) | None => notes.repository_notice,
+                    Some(Err(_)) => {
+                        Some("Hoot could not verify and save these changes for review.".into())
+                    }
+                };
+                if let Some(notice) = notice {
+                    text.push_str("\n\n");
+                    text.push_str(&notice);
+                }
+            }
             Ok(match notes.gap {
                 Some(Gap::Empty) => {
                     tracing::info!(

@@ -566,6 +566,7 @@ fn scope(tools: Arc<Catalog>, live: &Workspace) -> Arc<(App, Job)> {
         paused: Default::default(),
         engaged: Default::default(),
         acted: Default::default(),
+        repository_job: None,
         claim_ms: 0,
         delay_ms: 0,
         claimed: None,
