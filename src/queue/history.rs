@@ -340,6 +340,36 @@ pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result
     Ok(())
 }
 
+/// Keep what a person wrote while Hoot stayed silent, so that channel memory
+/// can learn from it. The text stays on its finished run and expires with it.
+/// It never becomes a turn of the thread. It takes a new place in the thread's
+/// order, because an answer to an earlier question may have come in between.
+pub(crate) async fn overhear(app: &App, job: &Job, learn: bool) -> Result<()> {
+    if job.unattended() || job.edit_of.is_some() || job.ts.starts_with("button:") {
+        return Ok(());
+    }
+    sqlx::query(
+        "WITH place AS (
+            UPDATE queue_threads t SET seq=t.seq+1,
+                recall_run=CASE WHEN $2 THEN r.id ELSE t.recall_run END,
+                recall_due=CASE WHEN $2 THEN clock_timestamp()+interval '60 seconds' ELSE t.recall_due END
+            FROM queue_runs r JOIN channel_settings c USING(team_id,generation,channel,scope_revision)
+            WHERE r.id=$1 AND r.stage='cancelled' AND r.admitted AND r.expires_at>clock_timestamp()
+              AND c.active AND c.conversation_recall AND c.reply_mode IN ('smart','smart_sleeping')
+              AND NOT t.muted AND r.cutoff>t.forgotten_through
+              AND (t.team_id,t.generation,t.channel,t.root,t.scope_revision)=
+                  (r.team_id,r.generation,r.channel,r.root,r.scope_revision)
+            RETURNING t.seq)
+         UPDATE queue_runs r SET text=$3,cutoff=place.seq FROM place WHERE r.id=$1",
+    )
+    .bind(job.id)
+    .bind(learn)
+    .bind(&job.text)
+    .execute(&app.db)
+    .await?;
+    Ok(())
+}
+
 /// Policy changes can shorten deadlines, never extend an existing promise.
 pub async fn prepare(app: &App) -> Result<()> {
     sqlx::query(
@@ -390,14 +420,15 @@ async fn live(app: &App, job: &Job, db: &mut PgConnection) -> Result<Live> {
         job.team_id == app.config.team_id && job.generation == app.config.generation,
         "wrong installation"
     );
-    let query = authorized!("SELECT t.*,r.access_scope,CASE WHEN r.stage='sent' THEN r.reply_seq+1 ELSE r.cutoff END AS cutoff
+    let query = authorized!("SELECT t.*,r.access_scope,CASE r.stage WHEN 'sent' THEN r.reply_seq+1 WHEN 'cancelled' THEN r.cutoff+1 ELSE r.cutoff END AS cutoff
         FROM authorized_thread_runs r JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
         WHERE r.id=$1 AND r.token=$2 AND r.team_id=$3 AND r.generation=$4 AND r.channel=$5
           AND r.root=$6 AND r.scope_revision=$7 AND r.grants=$8 AND r.actor=$9 AND r.ts=$10
           AND r.admitted AND ((r.stage='read' AND (r.mention OR NOT t.muted))
-              OR (r.stage='sent' AND t.summary_token=$2 AND NOT t.muted
+              OR (t.summary_token=$2 AND NOT t.muted
                  AND t.summary_until>clock_timestamp()
-                 AND EXISTS(SELECT FROM thread_turns WHERE run_id=r.id AND (expires_at IS NULL OR expires_at>clock_timestamp())))) AND r.stage=$11
+                 AND ((r.stage='cancelled' AND t.recall_run=r.id AND r.text<>'')
+                   OR (r.stage='sent' AND EXISTS(SELECT FROM thread_turns WHERE run_id=r.id AND (expires_at IS NULL OR expires_at>clock_timestamp())))))) AND r.stage=$11
           AND r.cutoff>t.forgotten_through AND r.expires_at>clock_timestamp() AND r.lease_until>clock_timestamp()
         FOR UPDATE OF t");
     Ok(sqlx::query_as(query)
@@ -750,7 +781,7 @@ async fn erase(db: &mut PgConnection, s: &Scope, thread: Option<(&str, i64)>) ->
         checkpoint=NULL,checkpoint_seq=NULL,checkpoint_scope=NULL,checkpoint_format=NULL,checkpoint_until=NULL,
         recall_run=NULL,recall_due=NULL,summary_run=NULL,active_until='-infinity'
         WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision)",
-        "UPDATE queue_runs SET exchange=NULL,debug_transcript=NULL WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision) AND (exchange IS NOT NULL OR debug_transcript IS NOT NULL)",
+        "UPDATE queue_runs SET exchange=NULL,debug_transcript=NULL,text=CASE stage WHEN 'cancelled' THEN '' ELSE text END WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision) AND (exchange IS NOT NULL OR debug_transcript IS NOT NULL OR (stage='cancelled' AND text<>''))",
         "DELETE FROM mcp_context c USING queue_runs r WHERE c.run_id=r.id AND r.team_id=$1 AND r.generation=$2 AND r.channel=$3 AND r.root=coalesce($4,r.root) AND r.scope_revision=coalesce($5,r.scope_revision)",
         "DELETE FROM memory_history WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision)",
         "DELETE FROM thread_turns WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision)"]{
@@ -774,7 +805,7 @@ async fn claim_task(app: &App, recall: bool) -> Result<Option<Job>> {
         SELECT r.id FROM queue_threads t JOIN queue_runs r ON r.id=CASE WHEN $4 THEN t.recall_run ELSE t.summary_run END
         WHERE (NOT $4 OR t.recall_due<=clock_timestamp())
           AND t.team_id=$1 AND t.generation=$2 AND NOT t.muted
-          AND r.stage='sent' AND r.expires_at>clock_timestamp()
+          AND (r.stage='sent' OR ($4 AND r.stage='cancelled' AND r.text<>'')) AND r.expires_at>clock_timestamp()
           AND (t.summary_until IS NULL OR t.summary_until<=clock_timestamp())
           AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp())
         ORDER BY r.received_at LIMIT 1 FOR UPDATE OF t,r SKIP LOCKED)
@@ -831,7 +862,7 @@ pub(crate) async fn release(app: &App, job: &Job, more: bool) -> Result<()> {
     .bind(more)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE queue_runs SET token=NULL,lease_until=NULL WHERE id=$1 AND token=$2 AND stage='sent'")
+    sqlx::query("UPDATE queue_runs SET token=NULL,lease_until=NULL WHERE id=$1 AND token=$2 AND stage IN ('sent','cancelled')")
         .bind(job.id).bind(job.token).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())

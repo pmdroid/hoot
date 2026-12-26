@@ -352,3 +352,148 @@ async fn what_an_app_posts_is_never_a_command(db: PgPool) -> Result<()> {
     }
     Ok(())
 }
+
+/// What the memory update sent to the model as new messages.
+fn learned_from(p: &Pilot) -> Vec<(String, String)> {
+    let prompts = p.providers.prompts.lock().unwrap();
+    let request = &prompts.last().unwrap()["messages"][1]["content"];
+    let input: Value = serde_json::from_str(request.as_str().unwrap()).unwrap();
+    let text = |m: &Value, key: &str| m[key].as_str().unwrap().to_owned();
+    input["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (text(m, "speaker"), text(m, "message")))
+        .collect()
+}
+
+async fn count(p: &Pilot, sql: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_owned()))
+        .fetch_one(&p.app.db)
+        .await?)
+}
+
+const PENDING: &str = "SELECT count(*) FROM queue_threads WHERE recall_run IS NOT NULL";
+const KEPT: &str = "SELECT count(*) FROM queue_runs WHERE stage='cancelled' AND text<>''";
+const LABEL: &str = "Which label do we use for the spring release?";
+const GREEN: &str = "Green, we settled that today";
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_decision_is_noted_although_hoot_stays_quiet(db: PgPool) -> Result<()> {
+    let (p, _) = trusting(db).await?;
+    // A message that only passes by never causes an update.
+    assert!(
+        !hears(&p, &said(1, "U1", LABEL), &[smart_reply("SILENT")])
+            .await?
+            .1
+    );
+    assert_eq!(count(&p, PENDING).await?, 0);
+    let remember = [smart_reply("REMEMBER")];
+    assert!(!hears(&p, &said(2, "U2", GREEN), &remember).await?.1);
+    assert_eq!(count(&p, PENDING).await?, 1);
+    // The update waits until the thread is quiet.
+    assert!(!queue::history::conversations::process(&p.app).await?);
+
+    let note = json!({"source":2,"text":"The spring release uses the green label.","replace":0});
+    super::checkpoints::learn(&p, json!({"changes":[note]})).await?;
+    // The question explains the answer, and each keeps its speaker.
+    assert_eq!(
+        learned_from(&p),
+        [
+            ("U1".to_owned(), LABEL.to_owned()),
+            ("U2".to_owned(), GREEN.to_owned())
+        ]
+    );
+    let notes = super::checkpoints::document(&p).await?.markdown;
+    assert!(notes.contains("The spring release uses the green label."));
+    assert!(notes.contains("U2"));
+
+    // Nobody saw anything in Slack, and the thread has no turn of Hoot.
+    assert!(p.slack.sent.lock().unwrap().is_empty());
+    assert!(p.slack.acknowledgements.lock().unwrap().is_empty());
+    assert_eq!(count(&p, "SELECT count(*) FROM thread_turns").await?, 0);
+
+    // The next update starts after this one.
+    assert_eq!(count(&p, PENDING).await?, 0);
+    let later = "And the autumn one is blue";
+    hears(&p, &said(3, "U1", later), &remember).await?;
+    super::checkpoints::learn(&p, json!({"changes":[]})).await?;
+    assert_eq!(learned_from(&p), [("U1".to_owned(), later.to_owned())]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn an_answer_also_learns_from_what_passed_by(db: PgPool) -> Result<()> {
+    let (p, _) = trusting(db).await?;
+    hears(&p, &said(1, "U1", LABEL), &[smart_reply("SILENT")]).await?;
+    let ask = "Hoot, green it is. Does the build use it?";
+    let answer = [smart_reply("ANSWER"), smart_reply("Yes, it does.")];
+    assert!(hears(&p, &said(2, "U2", ask), &answer).await?.1);
+    super::checkpoints::learn(&p, json!({"changes":[]})).await?;
+    assert_eq!(
+        learned_from(&p),
+        [
+            ("U1".to_owned(), LABEL.to_owned()),
+            ("U2".to_owned(), ask.to_owned())
+        ]
+    );
+
+    // A look that ends without a word can have seen a decision too.
+    let quiet = [smart_reply("ANSWER"), smart_reply("SILENT")];
+    assert!(!hears(&p, &said(3, "U1", GREEN), &quiet).await?.1);
+    super::checkpoints::learn(&p, json!({"changes":[]})).await?;
+    assert_eq!(learned_from(&p), [("U1".to_owned(), GREEN.to_owned())]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn quiet_notes_stop_where_memory_or_reading_stops(db: PgPool) -> Result<()> {
+    let (p, _) = trusting(db).await?;
+    let remember = [smart_reply("REMEMBER")];
+
+    // Posts from other apps never reach the notes.
+    hears(&p, &said(1, MONITOR, ALERT), &remember).await?;
+    assert_eq!(count(&p, PENDING).await?, 0);
+    assert_eq!(count(&p, KEPT).await?, 0);
+
+    // Forgetting takes the text with it.
+    hears(&p, &said(2, "U1", LABEL), &remember).await?;
+    assert_eq!(count(&p, KEPT).await?, 1);
+    let mut tx = p.app.db.begin().await?;
+    queue::history::forget_channel(&p.app, &mut tx, "C1").await?;
+    tx.commit().await?;
+    assert_eq!(count(&p, PENDING).await?, 0);
+    assert_eq!(count(&p, KEPT).await?, 0);
+
+    // A channel that went back to mentions is no longer read.
+    let mut event = said(3, "U1", GREEN);
+    event.root = event.ts.clone();
+    hears(&p, &event, &remember).await?;
+    assert_eq!(count(&p, PENDING).await?, 1);
+    sqlx::raw_sql(
+        "UPDATE channel_settings SET reply_mode='mentions'; UPDATE queue_threads SET recall_due=now()",
+    )
+    .execute(&p.app.db)
+    .await?;
+    let calls = p.providers.prompts.lock().unwrap().len();
+    assert!(queue::history::conversations::process(&p.app).await?);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), calls);
+    assert_eq!(count(&p, PENDING).await?, 0);
+
+    // With automatic memory off, nothing is kept.
+    sqlx::raw_sql(
+        "UPDATE channel_settings SET reply_mode='smart',conversation_recall=false;
+         UPDATE queue_runs SET text='' WHERE stage='cancelled'",
+    )
+    .execute(&p.app.db)
+    .await?;
+    let mut event = said(4, "U1", GREEN);
+    event.root = event.ts.clone();
+    hears(&p, &event, &remember).await?;
+    assert_eq!(count(&p, PENDING).await?, 0);
+    assert_eq!(count(&p, KEPT).await?, 0);
+    Ok(())
+}

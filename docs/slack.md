@@ -85,6 +85,8 @@ Hoot keeps three kinds of memory. A thread remembers its own conversation, and o
 
 With **Automatic memory** on, tell Hoot “We chose the green label for the spring release.” After Hoot replies, give it a minute of quiet to start updating the document. Even one exchange can be enough. Open **Memory** to check the entry, then ask in a new thread in the same channel “Which label did we choose for the spring release?”
 
+In **Smart** mode this also works when Hoot says nothing. If a person settles something in a thread that Hoot only reads, the model can decide to note it, and the document is updated after the same minute of quiet. Hoot posts nothing about it. The entry appears in **Memory** like any other. Posts from other apps are left out.
+
 Hoot can use `memory_search` to recall earlier discussions in this channel. It searches by keyword and meaning and returns up to five dated notes with links to their Slack threads. Current corrections in `MEMORY.md` take priority.
 
 Open **Memory → Browse history** to search the text of daily notes. Admins in the channel can delete individual notes and set retention from 1 to 3,650 days. The default is 365 days. Reducing retention immediately deletes older notes. Only an admin can clear the entire document when daily notes exist.
