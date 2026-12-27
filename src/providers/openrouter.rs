@@ -31,9 +31,9 @@ pub(crate) const CHAT: &str = "https://openrouter.ai/api/v1/chat/completions";
 /// The least output worth asking for. A reply also spends it on reasoning.
 const MAX_OUTPUT: u64 = 1800;
 /// Output of a turn that plans, calls tools or writes a short answer.
-const PLAN_OUTPUT: u64 = 8000;
+const PLAN_OUTPUT: u64 = 64_000;
 /// Output of the closing answer and of a repeated, cut-off reply.
-const ANSWER_OUTPUT: u64 = 16_000;
+const ANSWER_OUTPUT: u64 = 64_000;
 const PROMPT_USD_PER_MILLION: u64 = 20;
 const OUTPUT_USD_PER_MILLION: u64 = 80;
 // Smart triage and compacted history stay within this smaller input budget.
@@ -1637,7 +1637,7 @@ mod tests {
         assert_eq!(*calls.reads.lock().unwrap(), [4]);
         let requests = calls.requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
-        assert_eq!(requests[1]["max_tokens"], PLAN_OUTPUT);
+        assert_eq!(requests[1]["max_tokens"], 12_000);
         let regenerated = &requests[2];
         assert_eq!(regenerated["max_tokens"], 12_000);
         assert!(budget::tools_off(regenerated));
@@ -1652,7 +1652,7 @@ mod tests {
                 .any(|m| m["role"] == "tool" && m["tool_call_id"] == "r4")
         );
         let system = messages[0]["content"].to_string();
-        assert!(system.contains("planning 8000 tokens (~6000 words)"));
+        assert!(system.contains("planning 12000 tokens (~9000 words)"));
         assert!(system.contains("final answer 12000 tokens (~9000 words)"));
         assert!(system.contains("This response: at most 12000 tokens"));
         assert!(system.contains("previous answer was cut off and discarded"));
@@ -1667,19 +1667,17 @@ mod tests {
     async fn answer_output_limits_retry_once_then_synthesize_from_verified_evidence() {
         let (calls, answer) = exercise(
             input(true),
-            vec![reads(9, 9), cut_text(), cut_text(), cut_text(), text()],
+            vec![reads(9, 9), cut_text(), cut_text(), text()],
             Ok(evidence()),
         )
         .await;
         assert!(answer.is_ok());
         assert_eq!(*calls.reads.lock().unwrap(), [9]);
         let requests = calls.requests.lock().unwrap();
-        assert_eq!(requests.len(), 5);
+        assert_eq!(requests.len(), 4);
         assert_eq!(requests[2]["max_tokens"], ANSWER_OUTPUT);
         assert!(!budget::tools_off(&requests[2]));
         assert!(budget::tools_off(&requests[3]));
-        assert!(budget::tools_off(&requests[4]));
-        assert!(requests[4].to_string().contains("Timeout"));
         assert!(
             requests
                 .iter()
@@ -1931,7 +1929,9 @@ mod tests {
     async fn excessive_reported_spend_prevents_even_the_reserved_request() {
         let mut expensive = reads(1, 1);
         expensive["usage"]["cost"] = json!(5.0);
-        let (calls, result) = exercise(input(true), vec![expensive], Ok(evidence())).await;
+        let mut job = input(true);
+        job.limits.micros = 5_000_000;
+        let (calls, result) = exercise(job, vec![expensive], Ok(evidence())).await;
         assert!(result.unwrap().text.contains("cost limit"));
         assert!(calls.reads.lock().unwrap().is_empty());
         assert_eq!(calls.requests.lock().unwrap().len(), 1);

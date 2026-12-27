@@ -256,8 +256,6 @@ struct State {
     results: Vec<(String, String)>,
     failed_reads: Vec<String>,
     #[serde(skip)]
-    planning_retry_used: bool,
-    answer_retry_used: bool,
     empty: bool,
     #[serde(skip)]
     gap: Option<&'static str>,
@@ -356,7 +354,10 @@ impl Budget {
     fn attempt_timeout(&self, retry: Option<LengthRetry>, output: u64) -> Duration {
         let normal = self.limits.chat_timeout;
         if matches!(retry, Some(LengthRetry::Answer(previous)) if output > previous) {
-            normal.saturating_mul(2).min(Duration::from_secs(300))
+            normal
+                .saturating_mul(2)
+                .min(Duration::from_secs(300))
+                .max(normal)
         } else {
             normal
         }
@@ -580,9 +581,6 @@ impl Budget {
             return Err("cost_limit");
         }
         let (output, binding) = self.limits.output(estimated, available, target)?;
-        if matches!(length_retry, Some(LengthRetry::Planning(previous)) if output <= previous) {
-            return Err("no_larger_output_cap");
-        }
         body["max_tokens"] = json!(output);
         append_system(&mut body["messages"][0]["content"], &guidance(output))?;
         let input = body.to_string().len().saturating_add(framing);
@@ -1070,12 +1068,11 @@ impl Budget {
                         }
                         if r.reason == "truncated_reply" {
                             let calls = &data["choices"][0]["message"]["tool_calls"];
-                            let mut state = self.state.lock().unwrap();
+                            let state = self.state.lock().unwrap();
                             let continue_work = state.ledger.calls > 0
                                 && !offered.is_empty()
-                                && !state.planning_retry_used
-                                && grant.left > 1
-                                && grant.output < self.limits.model_output.min(ANSWER_OUTPUT);
+                                && length_retry.is_none()
+                                && grant.left > 1;
                             let text_answer = !continue_work
                                 && (calls.is_null() || calls.as_array().is_some_and(Vec::is_empty));
                             let kind = if text_answer {
@@ -1083,21 +1080,14 @@ impl Budget {
                             } else {
                                 LengthRetry::Planning(grant.output)
                             };
-                            let used = if text_answer {
-                                &mut state.answer_retry_used
-                            } else {
-                                &mut state.planning_retry_used
-                            };
                             let guard = if final_round {
                                 Some("synthesis")
-                            } else if *used || answer_retry {
+                            } else if length_retry.is_some() {
                                 Some("already_retried")
                             } else if !text_answer && !self.tools {
                                 Some("tools_disabled")
                             } else if grant.left <= usize::from(self.tools && !text_answer) {
                                 Some("request_reserve")
-                            } else if !text_answer && self.limits.model_output <= grant.output {
-                                Some("model_output_cap")
                             } else {
                                 None
                             };
@@ -1113,7 +1103,6 @@ impl Budget {
                             } else {
                                 // The rejected reply itself is never fed back. A
                                 // regenerated answer cannot advance the tool ledger.
-                                *used = true;
                                 length_retry = Some(kind);
                                 attempt += 1;
                                 continue;
@@ -1677,7 +1666,7 @@ async fn an_answer_keeps_its_output_within_every_limit() {
     let usage = json!({"prompt_tokens":65_891,"completion_tokens":10,"cost":0.01});
 
     let (sent, result) = wire(
-        &budget(limits(5_000_000)),
+        &budget(limits(1_000_000_000)),
         body.clone(),
         false,
         usage.clone(),
@@ -1804,7 +1793,8 @@ fn replayed(limits: Limits, body: &Value) -> Budget {
 
 #[tokio::test]
 async fn a_run_low_on_money_closes_with_the_held_back_answer() {
-    let limits = crate::limits::Policy::default().run().capped();
+    let mut limits = crate::limits::Policy::default().run().capped();
+    limits.micros = 5_000_000;
     let body = compact::rounds(11, 3000);
     let size = body.to_string().len();
     assert!((90_000..limits.cap() - 64_000).contains(&size));
@@ -2619,7 +2609,8 @@ async fn results_the_model_never_saw_join_the_last_turn() {
 
 #[tokio::test]
 async fn the_reported_price_replaces_the_planned_one() {
-    let limits = crate::limits::Policy::default().run().capped();
+    let mut limits = crate::limits::Policy::default().run().capped();
+    limits.model_output = 8_000;
     // Dense text: far above two bytes per token, below one token per byte.
     let body = json!({"messages":[{"role":"system","content":"test"},
         {"role":"user","content":"7".repeat(10_000)}]});
