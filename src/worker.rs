@@ -1435,6 +1435,9 @@ pub(crate) async fn settle(
             queue::confirm(app, job, &ts).await?;
             if job.proposal.is_none() {
                 crate::waiting::settle(app, job, job.id, false).await;
+                if job.mcp_ticket.is_none() {
+                    reconcile_session_status(app, job).await;
+                }
             }
             if !more_parts(job) {
                 finish("sent", "delivered", started);
