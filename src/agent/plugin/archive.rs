@@ -398,6 +398,30 @@ mod tests {
     const ARCHIVE: &[u8] = include_bytes!("../../registry/queue.hoot");
 
     #[test]
+    fn pagerduty_archive_admits_only_incident_and_rotation_reads() -> Result<()> {
+        let bytes = fs::read("extensions/pagerduty/plugin.hoot")?;
+        let archive = decode(&bytes)?;
+        let manifest = archive.manifest;
+        assert_eq!(manifest.id, "pagerduty");
+        let access = manifest::parse(&manifest.access.to_string())?;
+        let ops = &access.plugins[0].operations;
+        assert_eq!(ops.len(), 3);
+        for (name, route) in [
+            ("incident", "/incidents/{incident_id}"),
+            ("incidents", "/incidents"),
+            ("oncalls", "/oncalls"),
+        ] {
+            let op = &ops[name];
+            assert_eq!(op.origin, "https://api.pagerduty.com");
+            assert_eq!(op.route, route);
+            assert_eq!(op.method, "GET");
+            assert!(op.access == Access::Read);
+        }
+        assert_eq!(manifest.skills.skills.len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn detached_signature_covers_the_exact_bytes() {
         let (signer, other) = (Signer::new(), Signer::new());
         let signature = signer.sign(ARCHIVE);

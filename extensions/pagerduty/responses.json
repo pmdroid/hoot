@@ -1,0 +1,104 @@
+[
+  {
+    "operation": "incidents",
+    "args": { "since": "2026-10-09T09:00:00Z", "until": "2026-10-09T11:00:00Z" },
+    "response": {
+      "incidents": [
+        {
+          "id": "PABC123",
+          "incident_number": 42,
+          "title": "Checkout latency",
+          "status": "triggered",
+          "service": { "summary": "Checkout" },
+          "escalation_policy": { "id": "PABC456" },
+          "urgency": "high",
+          "created_at": "2026-10-09T10:00:00Z",
+          "body": { "details": "omit me" }
+        }
+      ],
+      "offset": 0,
+      "more": true
+    },
+    "expected": {
+      "incidents": [
+        {
+          "id": "PABC123",
+          "number": 42,
+          "title": "Checkout latency",
+          "title_truncated": false,
+          "status": "triggered",
+          "service": "Checkout",
+          "policy_id": "PABC456",
+          "urgency": "high",
+          "created_at": "2026-10-09T10:00:00Z",
+          "updated_at": null
+        }
+      ],
+      "more": true,
+      "next_offset": 1
+    }
+  },
+  {
+    "operation": "incident",
+    "args": { "incident_id": "PABC123" },
+    "response": {
+      "incident": {
+        "id": "PABC123",
+        "incident_number": 42,
+        "title": "Latency",
+        "status": "acknowledged",
+        "created_at": "2026-10-09T10:00:00Z",
+        "updated_at": "2026-10-09T10:02:00Z"
+      }
+    },
+    "expected": {
+      "id": "PABC123",
+      "number": 42,
+      "title": "Latency",
+      "title_truncated": false,
+      "status": "acknowledged",
+      "service": null,
+      "urgency": null,
+      "policy_id": null,
+      "created_at": "2026-10-09T10:00:00Z",
+      "updated_at": "2026-10-09T10:02:00Z"
+    }
+  },
+  {
+    "operation": "oncalls",
+    "args": { "at": "2026-10-09T10:00:00Z", "offset": 10 },
+    "response": {
+      "offset": 10,
+      "more": false,
+      "oncalls": [
+        {
+          "escalation_policy": { "id": "PABC456", "summary": "Checkout" },
+          "escalation_level": 1,
+          "user": { "summary": "Alex", "email": "omit@example.org" },
+          "schedule": null
+        }
+      ]
+    },
+    "expected": {
+      "more": false,
+      "next_offset": null,
+      "oncalls": [
+        {
+          "policy_id": "PABC456",
+          "policy": "Checkout",
+          "level": 1,
+          "responder": "Alex",
+          "schedule": null,
+          "start": null,
+          "end": null
+        }
+      ]
+    }
+  },
+  {
+    "operation": "oncalls",
+    "args": {},
+    "response": { "offset": 0, "more": false, "oncalls": [] },
+    "expected": { "more": false, "next_offset": null, "oncalls": [] }
+  }
+]

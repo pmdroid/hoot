@@ -1129,7 +1129,7 @@ impl Offer {
         self.tools.iter().find(|t| t.name == name)
     }
 
-    /// Provider notes for the system prompt. Empty when no plugin tool is offered.
+    /// Provider notes and optional skill descriptions for the system prompt.
     pub(crate) fn guidance(&self) -> &str {
         &self.guidance
     }

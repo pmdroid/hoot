@@ -10,6 +10,7 @@ sdk="$PWD/packages/sdk"
 # Archives with a build recipe below.
 rebuilt=(
   extensions/cursor/plugin.hoot
+  extensions/pagerduty/plugin.hoot
   extensions/paws/paws.hoot
   src/registry/queue.hoot
   src/registry/queue-new.hoot
@@ -40,6 +41,7 @@ if [[ "$have" != "$want" ]]; then
 fi
 
 extensions/cursor/build.sh
+extensions/pagerduty/build.sh
 extensions/paws/build.sh
 
 # The registry tests install the SDK CLI's queue scaffold, then update it to

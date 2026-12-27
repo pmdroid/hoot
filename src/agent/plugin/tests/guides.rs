@@ -312,6 +312,85 @@ async fn scripted(
 }
 
 #[tokio::test]
+async fn oncall_loads_only_requested_guides_without_a_connector() {
+    let mut w = workspace();
+    w.grants.0.clear();
+    let catalog = paired();
+    let base = catalog.offer(&w);
+    assert_eq!(base.load_limit(), 0);
+    assert!(!catalog.probe().guidance().contains("builtin/oncall/"));
+    let offer = Arc::new(base.with_oncall_skills());
+    assert!(offer.names().is_empty());
+    for name in ["triage", "sitrep", "handoff", "postmortem"] {
+        let id = format!("builtin/oncall/{name}");
+        assert!(offer.guidance().contains(&id));
+        assert!(offer.valid(LOAD_SKILL, &json!({"id":id}).to_string()));
+    }
+    for id in [ALERT, "oncall/triage", "builtin/oncall/unknown"] {
+        assert!(!offer.valid(LOAD_SKILL, &json!({"id":id}).to_string()));
+    }
+
+    let host = Host::new(w);
+    let args = json!({"id":"builtin/oncall/triage"});
+    let replies = vec![batch(&[(LOAD_SKILL, args.clone())])];
+    let (requests, _, ok) = scripted(&offer, &host, replies, None, false).await;
+    assert!(ok);
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].to_string().contains("builtin/oncall/triage"));
+    assert!(!requests[0].to_string().contains("# Triage an alert"));
+    let next = requests[1].to_string();
+    assert!(next.contains("# Triage an alert"));
+    assert!(!next.contains("# On-call handoff"));
+    for request in &requests {
+        let names = offered(request);
+        assert!(names.iter().any(|name| name == LOAD_SKILL));
+        assert!(
+            names
+                .iter()
+                .all(|name| name == LOAD_SKILL || name == remote::SEARCH)
+        );
+    }
+    let repeat = call(&offer.tools(&host), LOAD_SKILL, args).await.unwrap();
+    assert_eq!(repeat.as_text(), Some("Guide already supplied."));
+    assert!(host.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn oncall_shares_the_provider_budget_and_preserves_grant_checks() {
+    let w = generic::read_only();
+    let catalog = paired();
+    let offer = Arc::new(catalog.offer(&w).with_oncall_skills());
+    let host = Host::new(w.clone());
+    let defs = offer.tools(&host);
+    for name in ["triage", "sitrep", "handoff", "postmortem"] {
+        let args = json!({"id":format!("builtin/oncall/{name}")});
+        let body = call(&defs, LOAD_SKILL, args).await.unwrap();
+        assert!(body.as_text().unwrap().starts_with("# "));
+    }
+    let restored = Arc::new(catalog.offer(&w).with_oncall_skills());
+    restored
+        .restore_discovery(offer.discovery_state().unwrap())
+        .unwrap();
+    let defs = restored.tools(&host);
+    let again = call(&defs, LOAD_SKILL, json!({"id":"builtin/oncall/sitrep"}))
+        .await
+        .unwrap();
+    assert_eq!(again.as_text(), Some("Guide already supplied."));
+    assert!(call(&defs, LOAD_SKILL, json!({"id":MEMO})).await.is_ok());
+    assert!(call(&defs, LOAD_SKILL, json!({"id":ALERT})).await.is_err());
+    assert!(host.calls.lock().unwrap().is_empty());
+
+    let revoked = Host::new(w);
+    revoked.workspace.lock().unwrap().grants.0.clear();
+    assert!(
+        call(&offer.tools(&revoked), LOAD_SKILL, json!({"id":MEMO}))
+            .await
+            .is_err()
+    );
+    assert_eq!(revoked.failure.get(), Some(&Failure::Revoked));
+}
+
+#[tokio::test]
 async fn only_search_adds_plugin_operations_on_the_next_request() {
     let catalog = paired();
     let w = generic::read_only();
