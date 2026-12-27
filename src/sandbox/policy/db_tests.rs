@@ -408,3 +408,93 @@ async fn repository_grant_is_pinned_and_rechecked_after_teardown(db: sqlx::PgPoo
     assert!(!recheck(&app, &send, Action::Deliver).await.allowed);
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn outbound_requires_an_admin_and_the_reviewed_network_revisions(
+    db: sqlx::PgPool,
+) -> Result<()> {
+    let (app, _) = setup(db).await?;
+    assert!(!outbound_enabled(&app, "C1", 0).await?);
+    toggle(&app, true, 0).await?;
+    sqlx::query("UPDATE channel_settings SET sandbox_previews=true")
+        .execute(&app.db)
+        .await?;
+    assert!(!outbound_enabled(&app, "C1", 1).await?);
+    let approve = |admin, workspace, channel| {
+        change_features(
+            &app.db,
+            "T1",
+            1,
+            "C1",
+            Editor { actor: "U1", admin },
+            Change {
+                enabled: true,
+                revision: 1,
+            },
+            Features {
+                previews: None,
+                outbound: Some(true),
+                network: Some(NetworkRevision { workspace, channel }),
+            },
+        )
+    };
+    assert!(matches!(
+        approve(false, 1, 1).await,
+        Err(ChangeError::Refused(Refused::NotAdmin))
+    ));
+    for (workspace, channel) in [(0, 1), (1, 0)] {
+        assert!(matches!(
+            approve(true, workspace, channel).await,
+            Err(ChangeError::Refused(Refused::Conflict))
+        ));
+    }
+    assert!(!outbound_enabled(&app, "C1", 1).await?);
+    assert_eq!(approve(true, 1, 1).await.unwrap().revision, 2);
+    assert!(matches!(
+        approve(true, 1, 1).await,
+        Err(ChangeError::Refused(Refused::Conflict))
+    ));
+    assert!(outbound_enabled(&app, "C1", 2).await?);
+    assert!(!outbound_enabled(&app, "C1", 1).await?);
+    let audit:Vec<String> = sqlx::query_scalar(
+        "SELECT changed_fields FROM channel_behavior_audit WHERE channel='C1' ORDER BY id DESC LIMIT 1",
+    ).fetch_one(&app.db).await?;
+    assert!(audit.contains(&"sandbox_outbound_on".to_owned()));
+    toggle(&app, false, 2).await?;
+    assert!(!outbound_enabled(&app, "C1", 2).await?);
+    toggle(&app, true, 3).await?;
+    assert!(!outbound_enabled(&app, "C1", 4).await?);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn outbound_follows_live_workspace_and_channel_rules(db: sqlx::PgPool) -> Result<()> {
+    let (app, _) = setup(db).await?;
+    sqlx::query(
+        "UPDATE channel_settings SET sandbox=true,sandbox_outbound=true,sandbox_revision=1",
+    )
+    .execute(&app.db)
+    .await?;
+    let current = || outbound_enabled(&app, "C1", 1);
+    assert!(current().await?);
+    sqlx::query("INSERT INTO workspace_network_rules(team_id,generation,origin) VALUES ('T1',1,'https://registry.npmjs.org')")
+        .execute(&app.db).await?;
+    assert!(current().await?);
+    sqlx::query("INSERT INTO channel_network_rules(team_id,generation,channel,origin) VALUES ('T1',1,'C1','https://other.example')")
+        .execute(&app.db).await?;
+    assert!(!current().await?);
+    sqlx::query("INSERT INTO channel_network_rules(team_id,generation,channel,origin) VALUES ('T1',1,'C1','https://registry.npmjs.org')")
+        .execute(&app.db).await?;
+    assert!(current().await?);
+    sqlx::query("UPDATE channel_settings SET network_block_all=true")
+        .execute(&app.db)
+        .await?;
+    assert!(!current().await?);
+    sqlx::query("UPDATE channel_settings SET network_block_all=false, active=false")
+        .execute(&app.db)
+        .await?;
+    assert!(!current().await?);
+    Ok(())
+}

@@ -150,7 +150,7 @@ async fn checked(host: &str) -> Result<Vec<IpAddr>, Unresolved> {
     if !all_public(&observed) {
         return Err(Unresolved::Refused);
     }
-    Ok(observed.into_iter().take(MAX_RESOLVED_ADDRESSES).collect())
+    Ok(observed)
 }
 
 async fn system(host: &str) -> Result<Vec<IpAddr>, Unresolved> {
@@ -165,6 +165,13 @@ async fn system(host: &str) -> Result<Vec<IpAddr>, Unresolved> {
 /// returned addresses with `resolve_to_addrs`. A literal address gets the
 /// same check without DNS.
 pub(crate) async fn resolve(url: &Url) -> Result<Vec<SocketAddr>, Unresolved> {
+    resolve_excluding(url, &[]).await
+}
+
+pub(crate) async fn resolve_excluding(
+    url: &Url,
+    local: &[IpAddr],
+) -> Result<Vec<SocketAddr>, Unresolved> {
     let port = url.port_or_known_default().ok_or(Unresolved::Refused)?;
     let ips = match url.host().ok_or(Unresolved::Refused)? {
         Host::Ipv4(ip) => literal(ip.into())?,
@@ -172,8 +179,12 @@ pub(crate) async fn resolve(url: &Url) -> Result<Vec<SocketAddr>, Unresolved> {
         Host::Domain(name) if local_name(name) => return Err(Unresolved::Refused),
         Host::Domain(name) => checked(name).await?,
     };
+    if ips.iter().any(|ip| local.contains(ip)) {
+        return Err(Unresolved::Refused);
+    }
     Ok(ips
         .into_iter()
+        .take(MAX_RESOLVED_ADDRESSES)
         .map(|ip| SocketAddr::new(ip, port))
         .collect())
 }
@@ -192,7 +203,11 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 async fn guarded(host: String) -> Result<Vec<SocketAddr>, BoxError> {
     match checked(&host).await {
         // Port 0 is replaced with the port of the request.
-        Ok(ips) => Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect()),
+        Ok(ips) => Ok(ips
+            .into_iter()
+            .take(MAX_RESOLVED_ADDRESSES)
+            .map(|ip| SocketAddr::new(ip, 0))
+            .collect()),
         Err(Unresolved::Refused) => Err(Box::new(Refused)),
         Err(Unresolved::Lookup) => Err("destination lookup failed".into()),
     }

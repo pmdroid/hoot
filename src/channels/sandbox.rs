@@ -48,14 +48,20 @@ fn dto(setting: policy::Setting, host: &str) -> Value {
 
 /// The permission as the channel's Tools & access tab shows it. An unknown
 /// channel reads as off.
-pub(super) async fn state(app: &App, channel: &str) -> Result<Value, ApiError> {
-    let setting = policy::setting(&app.db, &app.config.team_id, app.config.generation, channel)
-        .await?
-        .unwrap_or_default();
+pub(super) async fn state(
+    app: &App,
+    channel: &str,
+    network: &ChannelNetworkSnapshot,
+) -> Result<Value, ApiError> {
+    let setting = network.sandbox;
     let mut response = dto(setting, host());
     response["previews"] =
         json!(crate::sandbox::preview::enabled(app, channel, setting.revision).await?);
     response["previewsAvailable"] = json!(app.previews.configured());
+    response["outbound"] = json!(setting.enabled && network.outbound);
+    response["outboundOrigins"] = json!(network.outbound_origins());
+    response["network"] =
+        json!({"workspace":network.workspace_revision,"channel":network.channel_revision});
     Ok(response)
 }
 
@@ -65,6 +71,8 @@ pub(super) struct Save {
     enabled: bool,
     revision: i64,
     previews: Option<bool>,
+    outbound: Option<bool>,
+    network: Option<policy::NetworkRevision>,
 }
 
 /// Turn the channel's sandbox on or off against the revision the admin saw.
@@ -80,7 +88,7 @@ pub(super) async fn save(
     if admin {
         load_channel(&app, &id).await?.ok_or_else(forbidden)?;
     }
-    policy::change_with_previews(
+    policy::change_features(
         &app.db,
         &app.config.team_id,
         app.config.generation,
@@ -93,7 +101,11 @@ pub(super) async fn save(
             enabled: change.enabled,
             revision: change.revision,
         },
-        change.previews,
+        policy::Features {
+            previews: change.previews,
+            outbound: change.outbound,
+            network: change.network,
+        },
     )
     .await
     .map_err(|error| match error {
@@ -107,7 +119,8 @@ pub(super) async fn save(
         ),
         ChangeError::Db(error) => error.into(),
     })?;
-    Ok(Json(state(&app, &id).await?))
+    let network = channel_network_snapshot(&app, &id).await?;
+    Ok(Json(state(&app, &id, &network).await?))
 }
 
 #[cfg(test)]
@@ -132,5 +145,35 @@ mod tests {
         assert_eq!(state["host"], "missing");
         assert_eq!(state["available"], false);
         assert_eq!(dto(policy::Setting::default(), "ready")["available"], true);
+    }
+
+    #[test]
+    fn sandbox_scope_is_the_intersection_of_public_https_origins() {
+        let mut network = ChannelNetworkSnapshot {
+            workspace_revision: 1,
+            workspace_origins: BTreeSet::new(),
+            channel_revision: 1,
+            channel_origins: BTreeSet::new(),
+            block_all: false,
+            active: true,
+            sandbox: policy::Setting::default(),
+            outbound: false,
+        };
+        assert_eq!(network.outbound_origins(), None);
+        let npm = "https://registry.npmjs.org".to_owned();
+        network.channel_origins = BTreeSet::from([
+            npm.clone(),
+            "https://pypi.org".into(),
+            "https://example.com:8443".into(),
+            "https://127.0.0.1".into(),
+        ]);
+        assert_eq!(
+            network.outbound_origins(),
+            Some(BTreeSet::from([npm.clone(), "https://pypi.org".into()]))
+        );
+        network.workspace_origins = BTreeSet::from([npm.clone(), "https://crates.io".into()]);
+        assert_eq!(network.outbound_origins(), Some(BTreeSet::from([npm])));
+        network.block_all = true;
+        assert_eq!(network.outbound_origins(), Some(BTreeSet::new()));
     }
 }

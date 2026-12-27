@@ -1718,13 +1718,14 @@ function AppAccess({ entries, children }: { entries: AccessEntry[]; children?: R
 const channelNetworkLabels: Record<ChannelNetworkMode, string> = {
   inherit: "Use workspace defaults",
   allowlist: "Only selected destinations",
-  block_all: "Block all app requests",
+  block_all: "Block all requests",
 };
 
 const channelNetworkHelp: Record<ChannelNetworkMode, string> = {
-  inherit: "Hoot can reach destinations approved by both the workspace and this channel’s apps.",
+  inherit:
+    "Workspace rules apply. Without workspace restrictions, an HTTPS-enabled sandbox can reach all public HTTPS sites.",
   allowlist: "Hoot can reach only the destinations you select. Workspace limits still apply.",
-  block_all: "Hoot cannot make managed outbound requests for apps in this channel.",
+  block_all: "Block requests from apps and the sandbox in this channel.",
 };
 
 function originLabel(origin: string) {
@@ -1869,12 +1870,17 @@ function ChannelNetwork({
     ...new Set(preview?.affected_plugins?.map(({ name }) => name).filter(Boolean)),
   ];
   return (
-    <section className="panel pad stack channel-network" aria-label="Network policy">
+    <section
+      id="channel-network"
+      className="panel pad stack channel-network"
+      aria-label="Network policy"
+    >
       <div className="channel-network-heading">
         <div className="tight">
           <h2>Network rules</h2>
           <p className="muted">
-            Limit where approved apps can send requests. Network rules don’t grant app access.
+            These rules limit requests from approved apps and the sandbox. Sandbox HTTPS access
+            requires separate approval.
           </p>
         </div>
       </div>
@@ -1996,7 +2002,7 @@ function ChannelNetwork({
                 <small className="muted">
                   {selected.length
                     ? "Remove destinations no longer approved before reviewing."
-                    : "Add at least one destination, or choose Block all app requests."}
+                    : "Add at least one destination, or choose Block all requests."}
                 </small>
               )}
             </section>

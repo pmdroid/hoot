@@ -166,6 +166,7 @@ impl Lifecycle for Supervisor {
                 dir: workspace,
             }),
             provisioned: Default::default(),
+            outbound: false,
             runtimes: BTreeMap::new(),
         })
     }
@@ -230,6 +231,17 @@ async fn turn(app: &App, ts: &str, actor: &str) -> Result<Arc<(App, Job)>> {
 fn call(id: &str, name: &str, args: Value) -> Value {
     json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{
         "id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}})
+}
+
+fn sandbox_plan() -> Value {
+    call(
+        "plan",
+        "update_plan",
+        json!({"title":"Build and verify the result","tasks":[
+            {"id":"build","title":"Build in the sandbox","status":"in_progress"},
+            {"id":"check","title":"Check the result","status":"pending"}
+        ]}),
+    )
 }
 
 fn answer(text: &str) -> Value {
@@ -381,7 +393,7 @@ async fn private_previews_recheck_the_route_in_chat_and_background(db: PgPool) -
                 answer("Started."),
             ]
         } else {
-            vec![call("open", "sandbox_start", json!({}))]
+            vec![sandbox_plan(), call("open", "sandbox_start", json!({}))]
         };
         choices.extend([
             call(
@@ -429,6 +441,7 @@ async fn sandbox_length_retry_keeps_tools_and_discards_incomplete_text(db: PgPoo
     let mut cut = answer("PLANTED-TRUNCATED <atem:invoke name=\"send_file\">");
     cut["finish_reason"] = json!("length");
     p.providers.choices.lock().unwrap().extend([
+        sandbox_plan(),
         call("open", "sandbox_start", json!({})),
         call(
             "build",
@@ -441,10 +454,10 @@ async fn sandbox_length_retry_keeps_tools_and_discards_incomplete_text(db: PgPoo
     ]);
     p.ask(1, "U2", "Build and send the result").await?;
     let prompts = p.providers.prompts.lock().unwrap();
-    let retry = &prompts[3];
-    assert!(retry["tools"] == prompts[2]["tools"]);
+    let retry = &prompts[4];
+    assert!(retry["tools"] == prompts[3]["tools"]);
     assert_ne!(retry["tool_choice"], "none");
-    assert!(retry["max_tokens"].as_u64() > prompts[2]["max_tokens"].as_u64());
+    assert!(retry["max_tokens"].as_u64() > prompts[3]["max_tokens"].as_u64());
     assert!(!retry.to_string().contains("PLANTED-TRUNCATED"));
     assert_eq!(vms.running(), 0);
     let shared = p.slack.shared.lock().unwrap();
@@ -460,6 +473,7 @@ async fn a_selected_snapshot_survives_teardown_but_not_revocation(db: PgPool) ->
     let command = draw_sample()?;
     for n in [1, 2] {
         p.providers.choices.lock().unwrap().extend([
+            sandbox_plan(),
             call("open", "sandbox_start", json!({})),
             call("drafts", "shell", json!({"command":command})),
             call("pick", "send_file", json!({"path":"result.png"})),
@@ -508,6 +522,7 @@ async fn a_follow_up_can_deliver_a_screenshot_without_repeating_the_request(
     let command = format!("{} && mv result.png dashboard-desktop.png", draw_sample()?);
     p.providers.choices.lock().unwrap().extend([
         answer("The dashboard is ready."),
+        sandbox_plan(),
         call("open", "sandbox_start", json!({})),
         call("render", "shell", json!({"command":command})),
         call("pick", "send_file", json!({"path":"dashboard-desktop.png"})),
@@ -530,6 +545,7 @@ async fn a_reply_can_send_binary_chunks_and_text_without_following_links(db: PgP
     let Setup { p, vms } = setup(db).await?;
     let command = "mkdir out && python3 -c 'open(\"out/demo.webm\", \"wb\").write(bytes(range(256))*9000)' && printf '<svg/>' > logo.svg && ln -s out shortcut && ln -s logo.svg link.svg";
     p.providers.choices.lock().unwrap().extend([
+        sandbox_plan(),
         call("open", "sandbox_start", json!({})),
         call("build", "shell", json!({"command":command})),
         call(
@@ -683,10 +699,11 @@ async fn a_chat_turn_queues_a_job_that_runs_commands_and_posts_their_outcomes(
     let posted = results(&p.slack);
     assert_eq!(posted.len(), 1, "{posted:?}");
     let result = &posted[0];
+    assert!(!result.contains("printf") && !result.contains("grep -c"));
     for part in [
         "Background Implementer finished.",
-        "printf 'hello' > out.txt && cat out.txt → exit 0",
-        "grep -c one notes.txt; exit 3 → exit 3",
+        "Command 1 → exit 0",
+        "Command 2 → exit 3",
         "added notes.txt",
         "Used 3 of 400 tool calls.",
         "The workspace was deleted.",
@@ -911,7 +928,22 @@ async fn stop_mid_command_cancels_it_tears_down_and_refuses_stale_or_foreign_sto
         tool_calls(&p.app, id).await == 1
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until("a live checklist during the command", async || {
+        p.slack.updates.lock().unwrap().iter().any(|body| {
+            let plan = &body["blocks"][0];
+            body["ts"] == progress
+                && plan["type"] == "plan"
+                && plan["tasks"].as_array().is_some_and(|tasks| {
+                    tasks.iter().any(|task| task["status"] == "complete")
+                        && tasks.iter().any(|task| {
+                            task["status"] == "in_progress" && task["title"] == "Running a command"
+                        })
+                })
+                && body["blocks"][1]["elements"][0]["value"] == id.to_string()
+        })
+    })
+    .await;
+    assert!(!format!("{:?}", p.slack.updates.lock().unwrap()).contains("sleep 25"));
 
     // Someone else's click, and a click on another message, change nothing.
     assert_eq!(
@@ -973,7 +1005,7 @@ async fn a_tool_outside_the_list_is_refused_at_dispatch(db: PgPool) -> Result<()
     assert_eq!(state(&p.app, id).await?, State::Succeeded);
     let posted = results(&p.slack);
     assert!(posted[0].contains("Refused 2 calls"), "{posted:?}");
-    assert!(posted[0].contains("true → exit 0"), "{posted:?}");
+    assert!(posted[0].contains("Command 1 → exit 0"), "{posted:?}");
     // Refused names never count as tool calls.
     assert_eq!(jobs::stored(&p.app, id).await?.unwrap().tool_calls, 1);
     Ok(())
@@ -1027,7 +1059,7 @@ async fn the_tool_call_and_spend_limits_stop_the_job(db: PgPool) -> Result<()> {
         posted[0].contains("used all of its tool calls"),
         "{posted:?}"
     );
-    assert!(posted[0].contains("echo one → exit 0"), "{posted:?}");
+    assert!(posted[0].contains("Command 1 → exit 0"), "{posted:?}");
     assert!(!posted[0].contains("echo two"), "{posted:?}");
     assert_eq!(vms.running(), 0);
     p.providers.choices.lock().unwrap().clear();
@@ -1321,5 +1353,28 @@ async fn repository_results_follow_the_requester_and_the_child_lease(db: PgPool)
         }
     }
     server.abort();
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn sandbox_requires_the_agents_own_plan_before_booting(db: PgPool) -> Result<()> {
+    let Setup { p, vms } = setup(db).await?;
+    p.providers.choices.lock().unwrap().extend([
+        call("early", "sandbox_start", json!({})),
+        sandbox_plan(),
+        call("start", "sandbox_start", json!({})),
+        answer("Ready."),
+    ]);
+    let run = p.ask(1, "U2", "Run this in a sandbox").await?;
+    p.app.sandboxes.finish(run).await;
+    let prompts = p.providers.prompts.lock().unwrap();
+    let reply = prompts[1]["messages"].as_array().unwrap().last().unwrap();
+    assert!(reply.to_string().contains("plan_required"), "{reply}");
+    assert!(reply.to_string().contains("update_plan"));
+    assert_eq!(vms.starts(), 1);
+    assert_eq!(vms.stops(), 1);
+    let ack = prompts[2]["messages"].as_array().unwrap().last().unwrap();
+    assert!(ack.to_string().contains("accepted"), "{ack}");
     Ok(())
 }

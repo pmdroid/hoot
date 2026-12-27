@@ -223,14 +223,15 @@ pub(super) struct Grant {
 }
 
 impl Grant {
-    pub(super) async fn prepare(
+    pub(super) async fn prepare<S: lease::Supervisor>(
         app: &App,
         job: &Job,
-        vm: Uuid,
+        session: &mut lease::Session<S>,
         revision: i64,
         link: Link,
         lifetime: Duration,
     ) -> Result<Self> {
+        let vm = session.id();
         let id = Uuid::new_v4().simple().to_string();
         let (origin, url, slot) = match &app.previews.site {
             None => anyhow::bail!("disabled"),
@@ -277,6 +278,7 @@ impl Grant {
             members: Default::default(),
         };
         timeout(CHECK, grant.check(app, false)).await??;
+        session.tunnels.shutdown().await;
         Ok(grant)
     }
 
