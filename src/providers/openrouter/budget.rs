@@ -256,7 +256,6 @@ struct State {
     results: Vec<(String, String)>,
     failed_reads: Vec<String>,
     #[serde(skip)]
-    sandbox_open: bool,
     planning_retry_used: bool,
     answer_retry_used: bool,
     empty: bool,
@@ -374,11 +373,6 @@ impl Budget {
             // Plain-text notices (including drafts) are not observations.
             return;
         };
-        match name {
-            crate::sandbox::tools::START => state.sandbox_open = data["status"] == "started",
-            crate::sandbox::tools::STOP => state.sandbox_open = false,
-            _ => {}
-        }
         if name == "wait"
             && data["waited_seconds"]
                 .as_u64()
@@ -1080,12 +1074,12 @@ impl Budget {
                         if r.reason == "truncated_reply" {
                             let calls = &data["choices"][0]["message"]["tool_calls"];
                             let mut state = self.state.lock().unwrap();
-                            let continue_sandbox = state.sandbox_open
+                            let continue_work = state.ledger.calls > 0
                                 && !offered.is_empty()
                                 && !state.planning_retry_used
                                 && grant.left > 1
                                 && grant.output < self.limits.model_output.min(ANSWER_OUTPUT);
-                            let text_answer = !continue_sandbox
+                            let text_answer = !continue_work
                                 && (calls.is_null() || calls.as_array().is_some_and(Vec::is_empty));
                             let kind = if text_answer {
                                 LengthRetry::Answer(grant.output)

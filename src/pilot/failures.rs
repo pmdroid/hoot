@@ -158,3 +158,32 @@ async fn classified_investigations(db: PgPool) -> Result<()> {
     check(&p, 13, question, "incomplete_reply", "incomplete answer").await?;
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_reply_cut_off_mid_investigation_keeps_its_tools(db: PgPool) -> Result<()> {
+    let (p, _, _) = http::fixture(db).await?;
+    let cut =
+        json!({"finish_reason":"length","message":{"role":"assistant","content":"PLANTED-CUT"}});
+    let mut second = batch(&[("http_fixture_detail", json!({"project":"p1","id":"a0"}))]);
+    second["message"]["tool_calls"][0]["id"] = json!("second");
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("http_fixture_items", json!({"project":"p1"}))]),
+        cut,
+        second,
+        smart_reply("The project is fine."),
+    ]);
+    let mut event = question(1, "U1", "Investigate the project");
+    event.mention = true;
+    event.root = event.ts.clone();
+    assert!(queue::admit(&p.app, &event).await?);
+    p.step(Stage::Read).await?;
+    let prompts = p.providers.prompts.lock().unwrap().clone();
+    let retry = &prompts[3];
+    assert_eq!(retry["tools"], prompts[2]["tools"]);
+    assert_ne!(retry["tool_choice"], "none");
+    assert!(retry["max_tokens"].as_u64() > prompts[2]["max_tokens"].as_u64());
+    assert!(!retry.to_string().contains("PLANTED-CUT"));
+    assert_eq!(prompts.len(), 5);
+    Ok(())
+}
