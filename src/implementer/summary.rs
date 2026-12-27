@@ -96,6 +96,9 @@ fn ended(state: State, early: Option<End>) -> String {
         (_, Some(End::Sandbox(_))) => "failed: its sandbox could not be started".into(),
         (_, Some(End::Ungranted)) => "failed: it was never granted a model and sandbox".into(),
         (_, Some(End::Model)) => "failed: the model did not answer".into(),
+        (_, Some(End::Busy)) => {
+            "failed: the model provider stayed rate-limited or unavailable".into()
+        }
         _ => "failed".into(),
     }
 }
