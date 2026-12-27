@@ -53,7 +53,7 @@ pub const IMPLEMENTER_HOLDS: &str = "implementer_holds_sandbox";
 pub const THREAD_BUSY: &str = "thread_sandbox_busy";
 /// Calls of each tool one run may make. A start after the first only reports
 /// the open workspace, so a few are enough.
-pub const MAX_CALLS: usize = 4;
+pub const MAX_CALLS: usize = crate::limits::UNBOUNDED;
 
 /// One claimed attempt of a run. A reclaimed run gets a new token and so a
 /// new workspace: an earlier attempt's sandbox is never reached again.

@@ -93,7 +93,7 @@ After an approval the run keeps what it already spent and gets its full time aga
 | Variable | Default | Allowed |
 | --- | ---: | --- |
 | `HOOT_PROVIDER_TIMEOUT_SECS` | 120 | 5–300 |
-| `HOOT_MAX_REQUEST_BYTES` | 2097152 | 8192–2097152 |
+| `HOOT_MAX_REQUEST_BYTES` | no limit | 8192 or more |
 | `HOOT_CONTEXT_TOKENS` | 1048576 | 4096–1048576 |
 
 `HOOT_PROVIDER_TIMEOUT_SECS` is the longest one model request may take, including the full response body. Invalid values prevent startup.

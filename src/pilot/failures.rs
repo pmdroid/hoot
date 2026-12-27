@@ -122,7 +122,7 @@ async fn classified_investigations(db: PgPool) -> Result<()> {
         .execute(&p.app.db)
         .await?;
     requests.lock().unwrap().clear();
-    for n in 1..=3 {
+    for n in 1..=11 {
         let mut bad = batch(&[(
             "http_fixture_detail",
             json!({"project":"p1","id":["PLANTED-ARG"]}),

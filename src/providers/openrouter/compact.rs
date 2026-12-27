@@ -114,6 +114,46 @@ pub(crate) fn evidence(text: &str, room: usize) -> String {
     r#"{"truncated":true}"#.into()
 }
 
+fn clip(body: &mut Value, limit: usize, newest_too: bool) -> usize {
+    let mut excess = body.to_string().len().saturating_sub(limit);
+    if excess == 0 {
+        return 0;
+    }
+    let Some(messages) = body["messages"].as_array_mut() else {
+        return 0;
+    };
+    let Some(current) = messages.iter().rposition(|m| m["role"] == "user") else {
+        return 0;
+    };
+    let newest = messages.iter().rposition(|m| m["role"] == "tool");
+    let mut clipped = 0;
+    for (i, m) in messages.iter_mut().enumerate() {
+        if i == 0 || (i >= current && m["role"] != "tool") {
+            continue;
+        }
+        if newest_too != (Some(i) == newest) {
+            continue;
+        }
+        let user = m["role"] == "user";
+        let content = &mut m["content"];
+        let Some(s) = content.as_str() else { continue };
+        // Recall has its own structured trimming and revision accounting.
+        // Never turn that envelope into a fragment that cannot be pinned.
+        let old = content.to_string().len();
+        if old < 512 || (user && crate::recall::is_envelope(s)) {
+            continue;
+        }
+        let reduced = evidence(s, old.saturating_sub(excess).max(384));
+        *content = json!(reduced);
+        clipped += 1;
+        excess = excess.saturating_sub(old.saturating_sub(content.to_string().len()));
+        if excess == 0 {
+            break;
+        }
+    }
+    clipped
+}
+
 // Never detach a tool message from its call, rewrite an argument or
 // shorten the active question. Older messages yield space first and the
 // newest tool result stays intact unless nothing older is left to clip.
@@ -121,55 +161,64 @@ pub(crate) fn evidence(text: &str, room: usize) -> String {
 // final serialized body, including schemas and counters.
 pub(super) fn request(body: &mut Value, limit: usize) {
     let before = body.to_string().len();
-    let mut excess = before.saturating_sub(limit);
-    if excess == 0 {
+    if before <= limit {
         return;
     }
-    let Some(messages) = body["messages"].as_array_mut() else {
-        return;
-    };
-    let Some(current) = messages.iter().rposition(|m| m["role"] == "user") else {
-        return;
-    };
-    let newest = messages.iter().rposition(|m| m["role"] == "tool");
-    let mut clipped = 0;
-    for keep_newest in [true, false] {
-        for (i, m) in messages.iter_mut().enumerate() {
-            if i == 0 || (i >= current && m["role"] != "tool") {
-                continue;
-            }
-            if keep_newest == (Some(i) == newest) {
-                continue;
-            }
-            let user = m["role"] == "user";
-            let content = &mut m["content"];
-            let Some(s) = content.as_str() else { continue };
-            // Recall has its own structured trimming and revision accounting.
-            // Never turn that envelope into a fragment that cannot be pinned.
-            let old = content.to_string().len();
-            if old < 512 || (user && crate::recall::is_envelope(s)) {
-                continue;
-            }
-            let reduced = evidence(s, old.saturating_sub(excess).max(384));
-            *content = json!(reduced);
-            clipped += 1;
-            excess = excess.saturating_sub(old.saturating_sub(content.to_string().len()));
-            if excess == 0 {
-                break;
-            }
-        }
-        if excess == 0 {
-            break;
-        }
-    }
+    let older = clip(body, limit, false);
+    let dropped = drop_oldest_rounds(body, limit);
+    let clipped = older + clip(body, limit, true);
     // Sizes and counts only, never content.
     tracing::info!(
         event = "model.compact",
         before,
         after = body.to_string().len(),
         clipped,
+        dropped,
         "compacted request"
     );
+}
+
+const NOTE_ROOM: usize = 512;
+
+fn drop_oldest_rounds(body: &mut Value, limit: usize) -> usize {
+    if body.to_string().len() <= limit {
+        return 0;
+    }
+    let mut names = std::collections::BTreeMap::<String, usize>::new();
+    let mut dropped = 0;
+    while body.to_string().len().saturating_add(NOTE_ROOM) > limit {
+        let Some(messages) = body["messages"].as_array_mut() else {
+            break;
+        };
+        let asked = |m: &Value| m["tool_calls"].as_array().is_some_and(|c| !c.is_empty());
+        let Some(first) = messages.iter().position(asked) else {
+            break;
+        };
+        if messages.iter().rposition(asked) == Some(first) {
+            break;
+        }
+        let answers = messages[first + 1..]
+            .iter()
+            .take_while(|m| m["role"] == "tool")
+            .count();
+        for message in messages.drain(first..=first + answers) {
+            for call in message["tool_calls"].as_array().into_iter().flatten() {
+                if let Some(name) = call["function"]["name"].as_str() {
+                    *names.entry(name.to_owned()).or_default() += 1;
+                }
+            }
+        }
+        dropped += 1;
+    }
+    if dropped > 0 {
+        let list: Vec<String> = names.iter().map(|(n, c)| format!("{n} x{c}")).collect();
+        let note = format!(
+            "The oldest tool calls and their results were removed to fit this request: {}. Continue from what remains and do not repeat actions that change something.",
+            list.join(", ")
+        );
+        let _ = super::budget::append_system(&mut body["messages"][0]["content"], &note);
+    }
+    dropped
 }
 
 #[test]
@@ -258,5 +307,23 @@ fn size_pressure_compacts_oldest_results_and_keeps_the_protocol() {
         );
         // The newest result is intact because older ones yielded enough.
         assert_eq!(before.last(), after.last());
+    }
+}
+
+#[test]
+fn the_oldest_tool_rounds_are_dropped_when_shortening_is_not_enough() {
+    let mut body = rounds(40, 1500);
+    let newest = body["messages"].as_array().unwrap().last().unwrap().clone();
+    let limit = 12_000;
+    request(&mut body, limit);
+    assert!(body.to_string().len() <= limit);
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages[1]["content"], "Why did CI fail?");
+    assert_eq!(*messages.last().unwrap(), newest);
+    assert!(messages[0]["content"].to_string().contains("ci_read_job"));
+    for (i, m) in messages.iter().enumerate() {
+        if m["role"] == "tool" {
+            assert_eq!(messages[i - 1]["tool_calls"][0]["id"], m["tool_call_id"]);
+        }
     }
 }

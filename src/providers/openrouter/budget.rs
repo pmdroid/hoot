@@ -1546,6 +1546,7 @@ fn drop_earlier(body: &mut Value) {
 fn serialized_ceiling_and_model_window_are_independent() {
     let limits = Limits {
         micros: 50_000_000,
+        bytes: 2 * 1024 * 1024,
         ..crate::limits::Policy::default().run().capped()
     };
     let budget = Budget::new(

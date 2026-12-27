@@ -706,7 +706,7 @@ async fn a_chat_turn_queues_a_job_that_runs_commands_and_posts_their_outcomes(
         "Command 1 → exit 0",
         "Command 2 → exit 3",
         "added notes.txt",
-        "Used 3 of 400 tool calls.",
+        "Used 3 tool calls.",
         "The workspace was deleted.",
     ] {
         assert!(result.contains(part), "{part}: {result}");
@@ -1427,6 +1427,10 @@ async fn a_job_retries_a_busy_model_and_names_it_when_it_gives_up(db: PgPool) ->
         .lock()
         .unwrap()
         .extend([busy(), busy(), busy()]);
+    sqlx::query("UPDATE implementer_jobs SET deadline=now()+interval '4 seconds' WHERE id=$1")
+        .bind(id)
+        .execute(&p.app.db)
+        .await?;
     claim_and_run(&p.app).await?;
     assert_eq!(state(&p.app, id).await?, State::Failed);
     let posted = results(&p.slack);

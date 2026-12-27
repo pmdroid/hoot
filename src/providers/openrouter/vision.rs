@@ -12,7 +12,7 @@ use rig_core::{
 pub(crate) const VIEW: &str = "view_image";
 pub(crate) const UNAVAILABLE: &str = "Visual inspection unavailable. Use DOM or test evidence instead and disclose that you could not inspect the image.";
 pub(crate) const OMITTED: &str = "Private image omitted from history.";
-pub(crate) const MAX_VIEWS: usize = 4;
+pub(crate) const MAX_VIEWS: usize = crate::limits::UNBOUNDED;
 // Reserve for a preview of at most 1600 pixels per side. Compressed
 // bytes cannot be used to estimate a model's visual token count.
 pub(crate) const TOKENS: usize = 8192;

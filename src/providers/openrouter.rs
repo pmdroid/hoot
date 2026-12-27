@@ -1742,18 +1742,17 @@ mod tests {
             reply["choices"][0]["message"]["tool_calls"][0]["id"] = json!(id);
             reply
         };
-        let (calls, result) = exercise(
-            input(true),
-            vec![bad("a"), reads(1, 1), bad("b"), bad("c"), bad("d"), text()],
-            Ok(evidence()),
-        )
-        .await;
+        let mut replies = vec![bad("a"), reads(1, 1)];
+        replies.extend((0..=repair::MAX_REPAIRS).map(|n| bad(&format!("b{n}"))));
+        replies.push(text());
+        let sent = replies.len();
+        let (calls, result) = exercise(input(true), replies, Ok(evidence())).await;
         assert!(result.is_ok());
         assert_eq!(*calls.reads.lock().unwrap(), [1]);
         let requests = calls.requests.lock().unwrap();
-        assert_eq!(requests.len(), 6);
-        assert!(budget::tools_off(&requests[5]));
-        assert!(requests[5].to_string().contains("repair_limit"));
+        assert_eq!(requests.len(), sent);
+        assert!(budget::tools_off(&requests[sent - 1]));
+        assert!(requests[sent - 1].to_string().contains("repair_limit"));
     }
 
     #[tokio::test]
@@ -2013,7 +2012,7 @@ mod tests {
 
     #[tokio::test]
     async fn enforces_budgets_and_never_accepts_partial_or_failed_results() {
-        let question = "x".repeat(input(false).limits.bytes);
+        let question = "x".repeat(2 * 1024 * 1024);
         let over = agent::Input {
             question: &question,
             ..input(false)
