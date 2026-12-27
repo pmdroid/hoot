@@ -138,6 +138,7 @@ async fn offline_repository(app: &App, qemu: Arc<Qemu>, host: &provision::Host) 
     let limits = vm.vm().unwrap().client().info().limits;
     let held = Arc::new(AsyncMutex::new(Some(vm)));
     let guest = Leased {
+        running: Default::default(),
         held: held.clone(),
         env,
         limits,
