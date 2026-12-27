@@ -179,4 +179,10 @@ mod tests {
             assert!(Policy::load(|k| (k == key).then(|| value.into())).is_err());
         }
     }
+
+    #[test]
+    fn a_long_investigation_fits_two_mebibytes() {
+        let policy = Policy::load(|_| None).unwrap();
+        assert_eq!(policy.run().bytes, 2 * 1024 * 1024);
+    }
 }
