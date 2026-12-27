@@ -214,15 +214,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_run_gets_five_waits() {
+    async fn a_run_waits_as_often_as_its_time_allows() {
         let waits = run(slots(1), 600, 480);
-        for _ in 0..MAX_WAITS {
+        for _ in 0..20 {
             assert_eq!(waits.wait(1).await, json!({"waited_seconds": 1}));
         }
-        assert_eq!(
-            waits.wait(1).await,
-            json!({"waited_seconds": 0, "refused": "wait_limit_reached"})
-        );
     }
 
     #[tokio::test(start_paused = true)]
