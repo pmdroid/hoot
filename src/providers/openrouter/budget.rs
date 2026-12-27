@@ -2530,3 +2530,48 @@ fn previews_cannot_exceed_the_remaining_token_or_spend_budget() {
         assert!(budget.reserve(&mut body.clone(), true, None, false).is_ok());
     }
 }
+
+#[tokio::test]
+async fn an_empty_optional_argument_is_treated_as_omitted() {
+    let limits = crate::limits::Policy::default().run().capped();
+    let budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    let mut body = lookups();
+    body["tools"][0]["function"]["parameters"] = json!({
+        "type":"object",
+        "additionalProperties":false,
+        "required":["name"],
+        "properties":{
+            "name":{"type":"string","minLength":1},
+            "path":{"type":["string","null"],"minLength":1}
+        }
+    });
+    let send = |_| {
+        std::future::ready(Ok(json!({
+            "usage":{"prompt_tokens":50,"completion_tokens":10,"cost":0.001},
+            "choices":[{"finish_reason":"tool_calls","message":{"role":"assistant",
+                "tool_calls":[{"id":"c1","type":"function","function":{
+                    "name":"lookup","arguments":"{\"name\":\"x\",\"path\":\"\"}"
+                }}]}}]
+        })))
+    };
+    let reply = budget
+        .exchange(
+            body,
+            "provider/test".into(),
+            &send,
+            &|_, raw| (!raw.contains("path")).then_some(agent::Effect::Read),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(budget.refusal("c1").is_none());
+    assert_eq!(
+        reply["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+        r#"{"name":"x"}"#
+    );
+}
