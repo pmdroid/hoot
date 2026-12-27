@@ -356,6 +356,10 @@ fn failure_reply(job: &Job, reason: &'static str, text: String) -> String {
 const NO_DATA: &str =
     "I couldn't verify the results. Try again or ask an admin to check the connection.";
 
+fn delivers_results(gap: Option<Gap>) -> bool {
+    matches!(gap, None | Some(Gap::Empty))
+}
+
 fn explain(job: &Job, gap: Gap, answer: Option<String>) -> Read {
     let (reason, message) = gap.description();
     let Some(text) = answer else {
@@ -559,7 +563,7 @@ async fn investigate_with_context(
                 ));
             }
             text = with_native_sources(&text, notes.native_sources.as_deref());
-            if notes.gap.is_none()
+            if delivers_results(notes.gap)
                 && !notes.setup
                 && let Some(url) = notes.preview_url
             {
@@ -568,7 +572,7 @@ async fn investigate_with_context(
                     app.previews.access()
                 ));
             }
-            if notes.gap.is_none() {
+            if delivers_results(notes.gap) {
                 let notice = match Box::pin(crate::results::finish_chat(app, job)).await {
                     Some(Ok(sealed)) => Some(crate::results::notice(&sealed)),
                     Some(Err("no_changes")) | None => notes.repository_notice,
@@ -1435,6 +1439,9 @@ pub(crate) async fn settle(
             queue::confirm(app, job, &ts).await?;
             if job.proposal.is_none() {
                 crate::waiting::settle(app, job, job.id, false).await;
+                if job.mcp_ticket.is_none() {
+                    reconcile_session_status(app, job).await;
+                }
             }
             if !more_parts(job) {
                 finish("sent", "delivered", started);
@@ -1570,6 +1577,13 @@ pub(crate) async fn run_with<F: Future<Output = ()>>(
 mod tests {
     use super::*;
     use crate::telemetry::capture::Capture;
+
+    #[test]
+    fn an_empty_search_keeps_the_preview_link_and_saved_changes() {
+        assert!(delivers_results(None));
+        assert!(delivers_results(Some(Gap::Empty)));
+        assert!(!delivers_results(Some(Gap::Incomplete)));
+    }
 
     // Failure, retry and terminal events name the run through its span and
     // never carry the question or answer.

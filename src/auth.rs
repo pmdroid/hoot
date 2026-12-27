@@ -113,14 +113,18 @@ async fn start(
 #[derive(Deserialize)]
 struct Callback {
     code: Option<String>,
+    error: Option<String>,
     state: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct TokenResponse {
     ok: bool,
+    #[serde(default)]
     access_token: String,
+    #[serde(default)]
     id_token: String,
+    error: Option<String>,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -178,11 +182,11 @@ fn verify_token(
     anyhow::ensure!(
         token.ok
             && !token.access_token.is_empty()
-            && claims.nonce == nonce
             && claims.aud == client
             && (now - 300..=now + 30).contains(&claims.iat),
         "invalid OIDC response"
     );
+    anyhow::ensure!(claims.nonce == nonce, "nonce mismatch");
     if let Some(hash) = claims.at_hash {
         let value = Sha256::digest(token.access_token.as_bytes());
         anyhow::ensure!(
@@ -216,6 +220,11 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 
+fn slack_code(code: Option<&str>) -> &str {
+    code.filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+        .unwrap_or("unknown")
+}
+
 async fn exchange(app: &App, code: &str, nonce: &str) -> anyhow::Result<(String, String)> {
     let cfg = &app.config;
     let token = app
@@ -236,6 +245,11 @@ async fn exchange(app: &App, code: &str, nonce: &str) -> anyhow::Result<(String,
         .error_for_status()?
         .json::<TokenResponse>()
         .await?;
+    anyhow::ensure!(
+        token.ok,
+        "Slack refused the code: {}",
+        slack_code(token.error.as_deref())
+    );
     let keys = app
         .http
         .get("https://slack.com/openid/connect/keys")
@@ -320,9 +334,39 @@ enum Refused {
     Attempt,
 }
 
-enum Login {
+pub(crate) enum Login {
     Dashboard(String),
     Preview(String),
+}
+
+pub(crate) async fn signed_in(
+    app: &App,
+    nonce: &str,
+    actor: &str,
+    team_name: &str,
+    old: Option<&str>,
+) -> Result<Login, ApiError> {
+    if nonce.starts_with("preview.") {
+        let redirect = app
+            .previews
+            .ticket(app, nonce, &app.config.team_id, actor)
+            .await
+            .ok_or_else(|| {
+                tracing::warn!(
+                    event = "auth.login",
+                    outcome = "denied",
+                    reason = "preview",
+                    cause = "preview_access",
+                    "Slack sign-in refused"
+                );
+                ApiError::forbidden()
+            })?;
+        return Ok(Login::Preview(redirect));
+    }
+    live_member(app, actor).await?;
+    Ok(Login::Dashboard(
+        create_session(app, actor, team_name, old).await?,
+    ))
 }
 
 async fn accept_login(
@@ -335,21 +379,25 @@ async fn accept_login(
     let nonce = consume_login(app, browser, &state)
         .await
         .map_err(|_| Refused::Unknown)?;
+    let preview = nonce.starts_with("preview.");
+    let refused = |cause: &str| {
+        tracing::warn!(
+            event = "auth.login",
+            outcome = "denied",
+            reason = if preview { "preview" } else { "dashboard" },
+            cause,
+            "Slack sign-in refused"
+        );
+        ApiError::forbidden()
+    };
     let session = async {
-        let code = params.code.ok_or_else(ApiError::forbidden)?;
-        let (actor, team) = exchange(app, &code, &nonce).await?;
-        if nonce.starts_with("preview.") {
-            let redirect = app
-                .previews
-                .ticket(app, &nonce, &team, &actor)
-                .await
-                .ok_or_else(ApiError::forbidden)?;
-            return Ok(Login::Preview(redirect));
-        }
-        live_member(app, &actor).await?;
-        Ok::<_, ApiError>(Login::Dashboard(
-            create_session(app, &actor, &team, old).await?,
-        ))
+        let Some(code) = params.code else {
+            return Err(refused(slack_code(params.error.as_deref())));
+        };
+        let (actor, team_name) = exchange(app, &code, &nonce)
+            .await
+            .map_err(|error| refused(&error.to_string()))?;
+        signed_in(app, &nonce, &actor, &team_name, old).await
     };
     session.await.map_err(|_| Refused::Attempt)
 }
@@ -989,6 +1037,7 @@ mod tests {
         header.kid = Some("test".into());
         let key = EncodingKey::from_rsa_der(signing.to_pkcs1_der().unwrap().as_bytes());
         let issue = |payload: &Value| TokenResponse {
+            error: None,
             ok: true,
             access_token: "fake".to_owned(),
             id_token: encode(&header, payload, &key).unwrap(),
