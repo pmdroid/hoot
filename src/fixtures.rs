@@ -859,6 +859,9 @@ impl Providers for FakeProviders {
             json!({"finish_reason":"stop","message":{"role":"assistant",
                 "content":format!("42 timeouts. Earlier answers: {prior}")}})
         };
+        if choice["temporary"] == true {
+            return Err(crate::providers::retry::temporary());
+        }
         let offered = |name: &str| {
             request["tools"]
                 .as_array()

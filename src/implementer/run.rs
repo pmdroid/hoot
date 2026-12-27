@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::providers::openrouter::vision;
+use crate::providers::retry;
 use rig_agent::agent::{
     AgentHook, CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent,
     HookContext,
@@ -162,6 +163,8 @@ pub(crate) enum End {
     LeaseLost,
     /// The model or its provider failed.
     Model,
+    /// The provider stayed rate-limited or unavailable through the retries.
+    Busy,
     /// The sandbox could not be started.
     Sandbox(&'static str),
     /// The job was admitted without a model pin or a grant.
@@ -178,6 +181,7 @@ impl End {
             Self::Deadline => "deadline",
             Self::LeaseLost => "lease_lost",
             Self::Model => "model_failed",
+            Self::Busy => "model_busy",
             Self::Sandbox(reason) => reason,
             Self::Ungranted => "not_granted",
         }
@@ -940,6 +944,46 @@ pub(crate) fn cost_micros(reply: &Value, pin: Option<[u64; 2]>) -> i64 {
     i64::try_from(nanos.div_ceil(1000)).unwrap_or(i64::MAX)
 }
 
+const LONGEST_RETRY_WAIT: Duration = Duration::from_secs(60);
+
+async fn patiently(
+    job: &Job,
+    channel: crate::costs::Channel<'_>,
+    body: &Value,
+) -> anyhow::Result<Value> {
+    let mut attempt = 1;
+    loop {
+        let error = match crate::costs::chat_for(&job.app, channel, &job.key, body).await {
+            Ok(reply) => return Ok(reply),
+            Err(error) => error,
+        };
+        let Some(temporary) = error.downcast_ref::<retry::Temporary>().copied() else {
+            return Err(error);
+        };
+        let left = job
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now());
+        let reason = crate::diag::classify(&error).0.label();
+        let longest = left.min(LONGEST_RETRY_WAIT);
+        if !retry::wait_within(
+            "openrouter.implementer",
+            attempt,
+            temporary,
+            reason,
+            longest,
+        )
+        .await
+        {
+            let _ = job.end.set(End::Busy);
+            return Err(error);
+        }
+        if job.halted() {
+            return Err(error);
+        }
+        attempt += 1;
+    }
+}
+
 impl HttpClientExt for Transport {
     fn send(
         &self,
@@ -1011,7 +1055,7 @@ impl HttpClientExt for Transport {
             }
             let reply = match visual {
                 Some(reply) => reply,
-                None => crate::costs::chat_for(&job.app, channel, &job.key, &body)
+                None => patiently(&job, channel, &body)
                     .await
                     .map_err(|_| reject())?,
             };

@@ -1404,3 +1404,38 @@ async fn a_quiet_follow_up_starts_a_sandbox_without_a_plan(db: PgPool) -> Result
     assert_eq!(vms.starts(), 1);
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_job_retries_a_busy_model_and_names_it_when_it_gives_up(db: PgPool) -> Result<()> {
+    let Setup { p, .. } = setup(db).await?;
+    let busy = || json!({"temporary":true});
+    let host = tools::host(turn(&p.app, "100.000190", "U2").await?, 1);
+    let id = job_id(&start(&host, "Task").await);
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend([busy(), busy(), answer("Done.")]);
+    claim_and_run(&p.app).await?;
+    assert_eq!(state(&p.app, id).await?, State::Succeeded);
+
+    let host = tools::host(turn(&p.app, "100.000191", "U2").await?, 1);
+    let id = job_id(&start(&host, "Task").await);
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend([busy(), busy(), busy()]);
+    claim_and_run(&p.app).await?;
+    assert_eq!(state(&p.app, id).await?, State::Failed);
+    let posted = results(&p.slack);
+    assert!(
+        posted
+            .last()
+            .unwrap()
+            .contains("rate-limited or unavailable"),
+        "{posted:?}"
+    );
+    Ok(())
+}
