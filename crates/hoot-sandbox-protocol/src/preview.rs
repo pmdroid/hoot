@@ -16,11 +16,15 @@ pub const LIMIT: usize = 8;
 pub const LIFETIME: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 pub type Stream = Compat<yamux::Stream>;
 
-pub(crate) fn mux<T: AsyncRead + AsyncWrite + Unpin>(io: T, mode: Mode) -> Connection<Compat<T>> {
+pub(crate) fn mux<T: AsyncRead + AsyncWrite + Unpin>(
+    io: T,
+    mode: Mode,
+    streams: usize,
+) -> Connection<Compat<T>> {
     let mut config = Config::default();
     config
-        .set_max_num_streams(LIMIT)
-        .set_max_connection_receive_window(Some(4 * 1024 * 1024))
+        .set_max_num_streams(streams)
+        .set_max_connection_receive_window(Some(streams * 512 * 1024))
         .set_read_after_close(false);
     Connection::new(io.compat(), config, mode)
 }
@@ -39,12 +43,15 @@ impl Link {
         if io.read_u8().await? != 1 {
             return Err(io::ErrorKind::ConnectionRefused.into());
         }
-        Ok(Self::from_io(io))
+        Ok(Self::from_io(io, LIMIT))
     }
 
-    pub(crate) fn from_io(io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
-        let mut conn = mux(io, Mode::Client);
-        let (tx, mut rx) = mpsc::channel::<oneshot::Sender<Stream>>(LIMIT);
+    pub(crate) fn from_io(
+        io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        streams: usize,
+    ) -> Self {
+        let mut conn = mux(io, Mode::Client, streams);
+        let (tx, mut rx) = mpsc::channel::<oneshot::Sender<Stream>>(streams);
         tokio::spawn(async move {
             // Always drive the connection, including when all streams are
             // waiting for replies. Guest-initiated streams are forbidden.
@@ -100,7 +107,7 @@ pub async fn serve<T: AsyncRead + AsyncWrite + Unpin>(
     mut accept: impl FnMut(Stream) -> bool,
 ) -> io::Result<()> {
     io.write_u8(1).await?;
-    let mut conn = mux(io, Mode::Server);
+    let mut conn = mux(io, Mode::Server, LIMIT);
     // Dropping a virtio descriptor does not close QEMU's Unix socket.
     // Send GoAway explicitly when the registered listener goes away.
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));

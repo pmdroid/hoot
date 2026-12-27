@@ -480,7 +480,7 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 | `run.investigate` | `failed` or `partial` with a fixed reason listed below. Failure replies end with `Reference: <first 8 characters of run_id>`. |
 | `run.confirm` | `confirmed`, `cancelled` or `ignored` for a proposal button or command. |
 | `image.generate` | One image request: `made` with `bytes`, the listed price as `estimated` and the reported `cost` in micro-USD, `denied` with a fixed `reason` (`images_off`, `no_image_model`, `busy`, `price_unlisted`, `over_price_cap`, `over_daily_cap`, `too_close_to_time_limit`), `unpriced`, `refused`, `failed` or `unknown` with a fixed `cause`, or `over_price_cap` when OpenRouter reported a higher cost than the cap for a picture that was already made. The prompt and the picture are never logged. |
-| `agent.wait` | A pause inside a run finished `ok` with `elapsed_ms`, or was `refused` (`too_close_to_time_limit`, `wait_limit_reached`, `waiting_budget_spent`, `too_many_runs_waiting`, `invalid_seconds`). |
+| `agent.wait` | A pause inside a run finished `ok` with `elapsed_ms`, or was `refused` (`too_close_to_time_limit`, `waiting_budget_spent`, `too_many_runs_waiting`, `invalid_seconds`). |
 | `slack.reply` | `sent`, `retry` (`rate_limited`), `rejected` (`slack_error` with Slack's `code`, `reply_too_long`, `stale_installation`) or `uncertain`. A truncated reply has `reason="truncated"`. |
 | `slack.receipt` | The reply was `confirmed` by the API `response` or the Slack `echo`. |
 | `queue.retry` | `scheduled` with `delay_ms` and a `reason`: a reply waits out a Slack rate limit, or a read is repeated after a temporary failure. `waiting` for a Slack receipt. Hoot never posts the same reply twice. |

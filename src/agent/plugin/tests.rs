@@ -880,7 +880,7 @@ fn sandbox_start_and_stop_use_a_small_per_run_budget() {
 }
 
 #[test]
-fn waits_have_a_hard_per_run_cap_and_the_retired_quick_check_never_validates() {
+fn waits_have_no_per_run_cap_and_the_retired_quick_check_never_validates() {
     let offer = Offer::default();
     // Quick checks are retired: a saved or hallucinated call has no effect
     // class, so the run refuses it before any dispatch.
@@ -891,7 +891,8 @@ fn waits_have_a_hard_per_run_cap_and_the_retired_quick_check_never_validates() {
     ] {
         assert!(offer.validate("check_run", &raw).is_none(), "{raw}");
     }
-    assert!(offer.validate("wait", r#"{"seconds":60}"#) == Some(Effect::BoundedLocal(5)));
+    let unbounded = Effect::BoundedLocal(crate::limits::UNBOUNDED);
+    assert!(offer.validate("wait", r#"{"seconds":60}"#) == Some(unbounded));
     for bad in [
         r#"{}"#,
         r#"{"seconds":0}"#,

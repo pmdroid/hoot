@@ -1179,7 +1179,7 @@ impl Offer {
             Action::MemorySearch(_) => Effect::Read,
             Action::Council(_) => Effect::BoundedLocal(crate::council::PER_RUN),
             // Hard per-run caps. Each call also counts against the local limit.
-            Action::Wait(_) => Effect::BoundedLocal(wait::MAX_WAITS),
+            Action::Wait(_) => Effect::BoundedLocal(crate::limits::UNBOUNDED),
             Action::React(_) => Effect::BoundedLocal(extra::REACTIONS),
             Action::File(_) => Effect::BoundedLocal(crate::files::MAX_WRITES),
             // The host makes one request per message and answers a second

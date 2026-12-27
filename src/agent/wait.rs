@@ -15,8 +15,6 @@ use tokio::{sync::Semaphore, time::Instant};
 
 /// Longest single wait.
 pub(crate) const MAX_SECONDS: u64 = 60;
-/// Waits one run may take.
-pub(crate) const MAX_WAITS: usize = 5;
 /// Tool time that must remain after a wait, before the reserved final answer.
 const RESERVE: Duration = Duration::from_secs(10);
 /// Runs that may be waiting at once in this Hoot instance.
@@ -31,7 +29,7 @@ pub(crate) struct Waits {
     cutoff: Instant,
     /// Total waiting this run may do: half its time limit.
     limit: Duration,
-    used: Mutex<(usize, Duration)>,
+    used: Mutex<Duration>,
 }
 
 impl Waits {
@@ -44,7 +42,7 @@ impl Waits {
             slots,
             cutoff,
             limit: duration / 2,
-            used: Mutex::new((0, Duration::ZERO)),
+            used: Mutex::new(Duration::ZERO),
         }
     }
 
@@ -76,13 +74,10 @@ impl Waits {
         {
             // Charge the whole wait up front. A dropped wait ends the run.
             let mut used = self.used.lock().unwrap();
-            if used.0 >= MAX_WAITS {
-                return refused("wait_limit_reached");
-            }
-            if used.1 + pause > self.limit {
+            if *used + pause > self.limit {
                 return refused("waiting_budget_spent");
             }
-            *used = (used.0 + 1, used.1 + pause);
+            *used += pause;
         }
         worker::progress(ProgressPhase::Waiting);
         let woken = tokio::select! {
@@ -153,7 +148,7 @@ mod tests {
         );
         assert_eq!(started.elapsed(), Duration::from_secs(7));
         // The whole wait stays charged, so waking adds no waiting time.
-        assert_eq!(waits.used.lock().unwrap().1, Duration::from_secs(30));
+        assert_eq!(*waits.used.lock().unwrap(), Duration::from_secs(30));
         assert_eq!(waits.slots.available_permits(), 1);
     }
 
@@ -214,15 +209,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_run_gets_five_waits() {
+    async fn a_run_waits_as_often_as_its_time_allows() {
         let waits = run(slots(1), 600, 480);
-        for _ in 0..MAX_WAITS {
+        for _ in 0..20 {
             assert_eq!(waits.wait(1).await, json!({"waited_seconds": 1}));
         }
-        assert_eq!(
-            waits.wait(1).await,
-            json!({"waited_seconds": 0, "refused": "wait_limit_reached"})
-        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -243,7 +234,7 @@ mod tests {
         );
         assert_eq!(started.elapsed(), Duration::ZERO);
         // A refusal for a full house costs the run nothing.
-        assert_eq!(*fifth.used.lock().unwrap(), (0, Duration::ZERO));
+        assert_eq!(*fifth.used.lock().unwrap(), Duration::ZERO);
         for wait in waiting {
             assert_eq!(wait.await.unwrap(), json!({"waited_seconds": 60}));
         }
