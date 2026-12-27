@@ -780,7 +780,7 @@ where
     }
 }
 
-fn transient_reply(data: &Value) -> bool {
+pub(crate) fn transient_reply(data: &Value) -> bool {
     let choice = &data["choices"][0];
     let code = data["error"]["code"]
         .as_u64()
@@ -1737,7 +1737,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_successful_read_restores_the_two_repairs() {
-        let bad = |id| {
+        let bad = |id: &str| {
             let mut reply = tool("null");
             reply["choices"][0]["message"]["tool_calls"][0]["id"] = json!(id);
             reply

@@ -589,18 +589,21 @@ async fn run_agent(job: &Arc<Job>, open: Arc<Open>, key: Key) -> (String, Ending
             .max_turns(MAX_TURNS)
             .tool_concurrency(1)
             .max_invalid_tool_call_retries(0)
+            .max_consecutive_malformed_tool_calls(10)
             .record_content_telemetry(false);
         let response = tokio::time::timeout_at(job.deadline, async { pass.await }).await;
         let response = match response {
             Err(_) => return ended(End::Deadline),
-            Ok(Err(_)) => {
+            Ok(Err(error)) => {
                 let end = job.end.get().copied().unwrap_or(if job.halted() {
                     End::Stopped
                 } else {
                     End::Model
                 });
                 if end == End::Model {
-                    tracing::warn!(event = "implementer.model", outcome = "failed");
+                    let shown = format!("{error:?}");
+                    let cause = shown.split(['(', '{', ' ']).next().unwrap_or("unknown");
+                    tracing::warn!(event = "implementer.model", outcome = "failed", cause);
                 }
                 return ended(end);
             }
@@ -877,10 +880,13 @@ impl AgentHook for Steer {
                 reason: REFUSED.to_owned(),
             });
         }
-        None
+        Some(InvalidToolCallAction::Skip {
+            reason: UNREADABLE.to_owned(),
+        })
     }
 }
 
+const UNREADABLE: &str = "The arguments were not a complete JSON object, so nothing ran. Send the call again, and split large edits into smaller ones.";
 const REFUSED: &str =
     "This tool is not available to the Implementer. Use only the offered workspace tools.";
 
@@ -962,7 +968,10 @@ async fn patiently(
     let started = tokio::time::Instant::now();
     loop {
         let error = match crate::costs::chat_for(&job.app, channel, &job.key, body).await {
-            Ok(reply) => return Ok(reply),
+            Ok(reply) if !crate::providers::openrouter::transient_reply(&reply) => {
+                return Ok(reply);
+            }
+            Ok(_) => anyhow::Error::new(retry::Temporary(Duration::ZERO)),
             Err(error) => error,
         };
         let Some(temporary) = error.downcast_ref::<retry::Temporary>().copied() else {

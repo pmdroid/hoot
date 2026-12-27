@@ -1443,3 +1443,22 @@ async fn a_job_retries_a_busy_model_and_names_it_when_it_gives_up(db: PgPool) ->
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_job_survives_an_unusable_reply(db: PgPool) -> Result<()> {
+    let Setup { p, .. } = setup(db).await?;
+    let host = tools::host(turn(&p.app, "100.000192", "U2").await?, 1);
+    let id = job_id(&start(&host, "Task").await);
+    let mut cut = call("cut", run::EXEC, json!({}));
+    cut["message"]["tool_calls"][0]["function"]["arguments"] = json!("{\"command\":");
+    let failed = json!({"finish_reason":"error","message":{"role":"assistant","content":""}});
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend([failed, cut, answer("Done.")]);
+    claim_and_run(&p.app).await?;
+    assert_eq!(state(&p.app, id).await?, State::Succeeded);
+    Ok(())
+}
