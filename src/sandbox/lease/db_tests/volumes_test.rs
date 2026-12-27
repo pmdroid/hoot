@@ -358,3 +358,41 @@ async fn automatic_resume_is_bound_to_requester_and_thread(db: sqlx::PgPool) -> 
     assert_eq!(volumes::status(&app, &next).await.unwrap()["resumed"], true);
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL and qemu-utils"]
+async fn saved_files_never_restore_a_previous_outbound_grant(db: sqlx::PgPool) -> Result<()> {
+    let app = setup(db).await?;
+    let revision = toggle(&app, true).await?;
+    sqlx::query("UPDATE channel_settings SET sandbox_outbound=true WHERE channel='C1'")
+        .execute(&app.db)
+        .await?;
+    let dir = Dir::new("offline-resume");
+    let store = store(&app, &dir);
+    let (job, vm) = start(&app, "502.000001", "U1", "build").await?;
+    assert!(policy::outbound_enabled(&app, "C1", revision).await?);
+    let file = store.attach(vm, Request::OwnedCreate).await?;
+    booted(&app, vm).await?;
+    mark_stopped(&app, vm).await?;
+
+    sqlx::query("UPDATE channel_settings SET network_block_all=true WHERE channel='C1'")
+        .execute(&app.db)
+        .await?;
+    let (next, vm) = start(&app, &job.root, "U1", "continue").await?;
+    assert_eq!(store.attach(vm, Request::OwnedResume).await?, file);
+    booted(&app, vm).await?;
+    assert_eq!(volumes::status(&app, &next).await.unwrap()["resumed"], true);
+    assert!(!policy::outbound_enabled(&app, "C1", revision).await?);
+    mark_stopped(&app, vm).await?;
+
+    toggle(&app, false).await?;
+    let current = toggle(&app, true).await?;
+    sqlx::query("UPDATE channel_settings SET network_block_all=false WHERE channel='C1'")
+        .execute(&app.db)
+        .await?;
+    assert!(!policy::outbound_enabled(&app, "C1", current).await?);
+    let (_, vm) = start(&app, &job.root, "U1", "continue").await?;
+    assert!(store.attach(vm, Request::OwnedResume).await.is_err());
+    mark_stopped(&app, vm).await?;
+    Ok(())
+}

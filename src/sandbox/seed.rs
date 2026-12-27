@@ -27,6 +27,8 @@ pub mod tree;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::seed_fixture;
 
 /// Why a seed or a follow-up was refused. Each reason is a fixed word, safe
 /// to log and to show.

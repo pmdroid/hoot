@@ -230,7 +230,7 @@ impl Host {
                     "status": "queued",
                     "source":pin.repository.as_ref().map(crate::results::Source::args),
                     "job": status_json(&status),
-                    "hint": "The job runs in the background in its own offline workspace and posts its result in this thread. Acknowledge it in one short sentence and end your answer now; do not wait for it or describe results it has not posted.",
+                    "hint": "The job runs in the background in its own isolated workspace and posts its result in this thread. Acknowledge it in one short sentence and end your answer now; do not wait for it or describe results it has not posted.",
                 })
             }
             Ok(Started::Duplicate(status)) => json!({
@@ -307,7 +307,7 @@ impl Host {
     }
 }
 
-const START_DESCRIPTION: &str = "Start a background Implementer job for a coding task that takes longer than this answer. It works alone in an offline scratch workspace or the specified authorized repository at a pinned commit, without network or credentials, runs commands and edits files there, and posts a summary in this thread when done. Give a task and optionally the repository as owner/name. Only the person asking can steer or stop it. After it is queued, acknowledge it in one sentence and end your answer.";
+const START_DESCRIPTION: &str = "Start a background Implementer job for a coding task that takes longer than this answer. It works alone in an isolated scratch workspace or the specified authorized repository at a pinned commit, with channel network permissions and no host credentials, runs commands and edits files there, and posts a summary in this thread when done. Give a task and optionally the repository as owner/name. Only the person asking can steer or stop it. After it is queued, acknowledge it in one sentence and end your answer.";
 const STATUS_DESCRIPTION: &str = "Show the state of this thread's background Implementer job: queued, working, finished or stopped, with its tool calls used and directions waiting.";
 const STEER_DESCRIPTION: &str = "Send a direction from the requester to this thread's running background Implementer job. It applies the direction before its next step. A direction is text: it cannot change the model, the workspace or permissions.";
 const STOP_DESCRIPTION: &str = "Stop this thread's background Implementer job now, at the requester's request. Its running command is cancelled and its workspace is deleted.";

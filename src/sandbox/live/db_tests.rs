@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use uuid::Uuid;
 
+mod network;
+
 const TIMING: Timing = Timing {
     tick: Duration::from_millis(20),
     lifetime: Duration::from_secs(60),
