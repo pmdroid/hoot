@@ -215,6 +215,7 @@ async fn native_stop_fences_only_the_requesters_run_and_replays_once(db: PgPool)
     );
     let receipt = p.take(Stage::Read).await?;
     assert_eq!(receipt.text, "stop");
+    worker::reconcile_session_status(&p.app, &run).await;
     worker::process(&p.app, &receipt).await?;
     p.step(Stage::Send).await?;
     assert!(
@@ -222,6 +223,9 @@ async fn native_stop_fences_only_the_requesters_run_and_replays_once(db: PgPool)
             .3
             .starts_with("Stopped your request")
     );
+    let statuses = p.slack.native_statuses.lock().unwrap().clone();
+    let last = statuses.iter().rfind(|(_, root, _)| *root == run.root);
+    assert_eq!(last.map(|(_, _, state)| state.as_str()), Some("active"));
     Ok(())
 }
 
