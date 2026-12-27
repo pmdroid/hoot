@@ -151,7 +151,12 @@ impl Host {
     }
 
     async fn start(&self, args: Option<Value>) -> ToolOutput {
-        if !self.notes.lock().unwrap().plan_recorded {
+        let shows_plans = !self
+            .scope
+            .1
+            .quiet
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if shows_plans && !self.notes.lock().unwrap().plan_recorded {
             return ToolOutput::text(json!({
                 "status":"plan_required",
                 "hint":"Call update_plan now with 2–8 public steps and one in_progress. Once accepted, retry this sandbox call. No sandbox has been opened."
