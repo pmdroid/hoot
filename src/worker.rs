@@ -357,7 +357,7 @@ const NO_DATA: &str =
     "I couldn't verify the results. Try again or ask an admin to check the connection.";
 
 fn delivers_results(gap: Option<Gap>) -> bool {
-    gap.is_none()
+    matches!(gap, None | Some(Gap::Empty))
 }
 
 fn explain(job: &Job, gap: Gap, answer: Option<String>) -> Read {
