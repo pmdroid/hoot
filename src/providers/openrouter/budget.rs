@@ -2421,8 +2421,48 @@ async fn a_busy_provider_is_waited_out_for_the_closing_answer() {
         .finish("provider/test", "List source files", &send, Some(busy()))
         .await
         .unwrap();
-    assert_eq!(text, "I listed one file.");
+    assert_eq!(
+        text,
+        "Partial answer. The answer service could not complete this request right now. Please try again later.\nI listed one file."
+    );
     assert_eq!(*sent.lock().unwrap(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_rate_limit_is_outlasted() {
+    let limits = crate::limits::Policy::default().run().capped();
+    let budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    budget.record(
+        "list_dir",
+        json!({"entries":[{"path":"src/main.rs"}]}).to_string(),
+    );
+    let sent = Mutex::new(0);
+    let send = |_| {
+        let mut sent = sent.lock().unwrap();
+        *sent += 1;
+        std::future::ready(if *sent <= 6 {
+            Err(Failure::Temporary(crate::providers::retry::Temporary(
+                Duration::from_secs(30),
+            )))
+        } else {
+            Ok(json!({
+                "usage":{"prompt_tokens":50,"completion_tokens":10,"cost":0.001},
+                "choices":[{"finish_reason":"stop",
+                    "message":{"role":"assistant","content":"I listed one file."}}]
+            }))
+        })
+    };
+    let text = budget
+        .finish("provider/test", "List source files", &send, Some(Failure::Model))
+        .await
+        .unwrap();
+    assert!(text.ends_with("I listed one file."), "{text}");
+    assert_eq!(*sent.lock().unwrap(), 7);
 }
 
 #[tokio::test]
