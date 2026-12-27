@@ -343,13 +343,13 @@ pub(crate) async fn signed_in(
     app: &App,
     nonce: &str,
     actor: &str,
-    team: &str,
+    team_name: &str,
     old: Option<&str>,
 ) -> Result<Login, ApiError> {
     if nonce.starts_with("preview.") {
         let redirect = app
             .previews
-            .ticket(app, nonce, team, actor)
+            .ticket(app, nonce, &app.config.team_id, actor)
             .await
             .ok_or_else(|| {
                 tracing::warn!(
@@ -365,7 +365,7 @@ pub(crate) async fn signed_in(
     }
     live_member(app, actor).await?;
     Ok(Login::Dashboard(
-        create_session(app, actor, team, old).await?,
+        create_session(app, actor, team_name, old).await?,
     ))
 }
 
@@ -394,10 +394,10 @@ async fn accept_login(
         let Some(code) = params.code else {
             return Err(refused(slack_code(params.error.as_deref())));
         };
-        let (actor, team) = exchange(app, &code, &nonce)
+        let (actor, team_name) = exchange(app, &code, &nonce)
             .await
             .map_err(|error| refused(&error.to_string()))?;
-        signed_in(app, &nonce, &actor, &team, old).await
+        signed_in(app, &nonce, &actor, &team_name, old).await
     };
     session.await.map_err(|_| Refused::Attempt)
 }
