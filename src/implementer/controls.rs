@@ -14,6 +14,7 @@
 //! so nothing a model or a guest wrote becomes a mention or a link.
 use anyhow::Result;
 use serde_json::{Value, json};
+use std::time::Duration;
 use uuid::Uuid;
 
 use super::jobs::{self, Control, Refusal, State, Status};
@@ -53,25 +54,38 @@ fn headline(state: State) -> &'static str {
 /// The progress message for `status`, without its channel or ts. The Stop
 /// button shows only while the job can still be stopped.
 pub(crate) fn progress(status: &Status) -> Value {
-    let mut lines = vec![headline(status.state).to_owned()];
-    if !status.state.is_final() {
-        lines.push(format!(
-            "Tool calls: {} of {}.",
-            status.tool_calls, status.max_tool_calls
-        ));
-        if status.pending > 0 {
-            lines.push(format!("Directions waiting: {}.", status.pending));
-        }
-        lines.push("Only the person who started it can steer or stop it.".into());
+    let headline = headline(status.state);
+    if status.state.is_final() {
+        return json!({"text":headline,"blocks":[{
+            "type":"section","block_id":block_id(status.id),
+            "text":{"type":"plain_text","text":headline}
+        }]});
     }
-    let text = lines.join("\n");
-    let mut blocks = vec![json!({
-        "type": "section",
-        "block_id": block_id(status.id),
-        "text": {"type": "plain_text", "text": text},
-    })];
-    if !status.state.is_final() {
-        blocks.push(json!({
+    let plan = crate::plan::PlanSnapshot {
+        title: format!(
+            "Background Implementer · {} of {} tool calls",
+            status.tool_calls, status.max_tool_calls
+        ),
+        tasks: super::progress::tasks(status),
+    };
+    let mut body = crate::plan::body(
+        &status.channel,
+        &status.root,
+        &plan,
+        "active",
+        status.progress_ts.as_deref(),
+    );
+    let mut details = "Only the person who started it can steer or stop it.".to_owned();
+    if status.pending > 0 {
+        details.push_str(&format!(" Directions waiting: {}.", status.pending));
+    }
+    body["text"] = json!(format!(
+        "{} {}",
+        plan.title,
+        plan.tasks.last().map_or(headline, |t| &t.title)
+    ));
+    body["blocks"].as_array_mut().unwrap().extend([
+        json!({
             "type": "actions",
             "block_id": format!("{}:actions", block_id(status.id)),
             "elements": [{
@@ -81,19 +95,16 @@ pub(crate) fn progress(status: &Status) -> Value {
                 "style": "danger",
                 "text": {"type": "plain_text", "text": "Stop"},
             }],
-        }));
-    }
-    json!({"text": lines[0], "blocks": blocks})
+        }),
+        json!({"type":"context","elements":[{"type":"plain_text","text":details}]}),
+    ]);
+    body
 }
 
 /// Post the progress message of a newly admitted job and record it, so a
 /// Stop click can be matched to it. Returns its ts.
 pub(crate) async fn post_progress(app: &App, status: &Status) -> Option<String> {
-    let mut body = progress(status);
-    body["channel"] = json!(status.channel);
-    body["thread_ts"] = json!(status.root);
-    body["unfurl_links"] = json!(false);
-    body["unfurl_media"] = json!(false);
+    let body = progress(status);
     let Delivery::Sent(ts) = app.slack.plan_post(&body).await else {
         tracing::warn!(event = "implementer.progress", outcome = "not_posted", job = %status.id);
         return None;
@@ -106,18 +117,28 @@ pub(crate) async fn post_progress(app: &App, status: &Status) -> Option<String> 
 
 /// Bring the job's progress message up to date with its stored status.
 /// Cosmetic: a failure changes nothing else.
-pub(crate) async fn refresh(app: &App, job: Uuid) {
+pub(crate) async fn refresh(app: &App, job: Uuid) -> Duration {
     let Ok(Some(status)) = jobs::stored(app, job).await else {
-        return;
+        return Duration::ZERO;
     };
-    let Some(ts) = status.progress_ts.clone() else {
-        return;
+    let Some(ts) = &status.progress_ts else {
+        return Duration::ZERO;
     };
     let mut body = progress(&status);
-    body["channel"] = json!(status.channel);
-    body["ts"] = json!(ts);
-    if !matches!(app.slack.update(&body).await, EditDelivery::Applied(_)) {
-        tracing::info!(event = "implementer.progress", outcome = "not_updated", job = %job);
+    let result = if status.state.is_final() {
+        body["channel"] = json!(status.channel);
+        body["ts"] = json!(ts);
+        app.slack.update(&body).await
+    } else {
+        app.slack.plan_update(&body).await
+    };
+    match result {
+        EditDelivery::Applied(_) => Duration::ZERO,
+        EditDelivery::RetryAfter(seconds) => Duration::from_secs(seconds.into()),
+        _ => {
+            tracing::info!(event = "implementer.progress", outcome = "not_updated", job = %job);
+            Duration::ZERO
+        }
     }
 }
 
@@ -291,7 +312,7 @@ mod tests {
             format!("implementer:{}:actions", Uuid::from_u128(9))
         );
         assert!(
-            body["blocks"][0]["text"]["text"]
+            body["blocks"][2]["elements"][0]["text"]
                 .as_str()
                 .unwrap()
                 .contains("Directions waiting: 1.")
