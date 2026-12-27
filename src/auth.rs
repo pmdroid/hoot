@@ -334,9 +334,39 @@ enum Refused {
     Attempt,
 }
 
-enum Login {
+pub(crate) enum Login {
     Dashboard(String),
     Preview(String),
+}
+
+pub(crate) async fn signed_in(
+    app: &App,
+    nonce: &str,
+    actor: &str,
+    team: &str,
+    old: Option<&str>,
+) -> Result<Login, ApiError> {
+    if nonce.starts_with("preview.") {
+        let redirect = app
+            .previews
+            .ticket(app, nonce, team, actor)
+            .await
+            .ok_or_else(|| {
+                tracing::warn!(
+                    event = "auth.login",
+                    outcome = "denied",
+                    reason = "preview",
+                    cause = "preview_access",
+                    "Slack sign-in refused"
+                );
+                ApiError::forbidden()
+            })?;
+        return Ok(Login::Preview(redirect));
+    }
+    live_member(app, actor).await?;
+    Ok(Login::Dashboard(
+        create_session(app, actor, team, old).await?,
+    ))
 }
 
 async fn accept_login(
@@ -367,18 +397,7 @@ async fn accept_login(
         let (actor, team) = exchange(app, &code, &nonce)
             .await
             .map_err(|error| refused(&error.to_string()))?;
-        if preview {
-            let redirect = app
-                .previews
-                .ticket(app, &nonce, &team, &actor)
-                .await
-                .ok_or_else(|| refused("preview_access"))?;
-            return Ok(Login::Preview(redirect));
-        }
-        live_member(app, &actor).await?;
-        Ok::<_, ApiError>(Login::Dashboard(
-            create_session(app, &actor, &team, old).await?,
-        ))
+        signed_in(app, &nonce, &actor, &team, old).await
     };
     session.await.map_err(|_| Refused::Attempt)
 }
