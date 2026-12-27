@@ -568,7 +568,7 @@ async fn investigate_with_context(
                 && let Some(url) = notes.preview_url
             {
                 text.push_str(&format!(
-                    "\n\nPrivate preview (up to one hour, {}): <{url}>",
+                    "\n\nPrivate preview (up to 24 hours, {}): <{url}>",
                     app.previews.access()
                 ));
             }

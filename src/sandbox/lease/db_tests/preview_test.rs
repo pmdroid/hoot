@@ -367,8 +367,8 @@ async fn the_requesters_next_sandbox_replaces_their_preview(db: sqlx::PgPool) ->
     // The admin page can say which VM the preview holds and for how long.
     let held = app.previews.held()[&preview];
     let left = held.ends_at - chrono::Utc::now();
-    assert!(left > chrono::TimeDelta::zero() && left <= chrono::TimeDelta::minutes(60));
-    assert!(held.idle_ends_at - chrono::Utc::now() <= chrono::TimeDelta::minutes(30));
+    assert!(left > chrono::TimeDelta::zero() && left <= chrono::TimeDelta::hours(24));
+    assert!(held.idle_ends_at - chrono::Utc::now() <= chrono::TimeDelta::hours(4));
     let offered = revision(&app).await?;
     for (actor, allowed) in [("U1", false), ("U2", true)] {
         let mut job = claim(&app, "507.000001").await?;

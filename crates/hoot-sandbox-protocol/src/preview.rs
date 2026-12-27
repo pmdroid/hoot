@@ -13,7 +13,7 @@ pub const PORT: &str = "org.hoot.preview.0";
 pub const LIMIT: usize = 8;
 /// The longest a preview runs. The guest daemon stops the server after it too,
 /// so a change here needs a new guest image.
-pub const LIFETIME: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+pub const LIFETIME: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 pub type Stream = Compat<yamux::Stream>;
 
 pub(crate) fn mux<T: AsyncRead + AsyncWrite + Unpin>(
