@@ -1379,3 +1379,28 @@ async fn sandbox_requires_the_agents_own_plan_before_booting(db: PgPool) -> Resu
     assert!(ack.to_string().contains("accepted"), "{ack}");
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_quiet_follow_up_starts_a_sandbox_without_a_plan(db: PgPool) -> Result<()> {
+    let Setup { p, vms } = setup(db).await?;
+    sqlx::query("UPDATE channel_settings SET reply_mode='smart'")
+        .execute(&p.app.db)
+        .await?;
+    p.providers.choices.lock().unwrap().push_back(answer("Hi."));
+    p.ask(1, "U2", "Hello").await?;
+    p.providers.choices.lock().unwrap().extend([
+        smart_reply("ANSWER"),
+        call("start", "sandbox_start", json!({})),
+        answer("Ready."),
+    ]);
+    let mut event = question(2, "U2", "make it retro colored");
+    event.ts = "300.000002".into();
+    event.mention = false;
+    assert!(queue::admit(&p.app, &event).await?);
+    let read = p.take(Stage::Read).await?;
+    worker::process(&p.app, &read).await?;
+    p.app.sandboxes.finish(read.id).await;
+    assert_eq!(vms.starts(), 1);
+    Ok(())
+}
