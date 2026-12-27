@@ -754,6 +754,7 @@ async fn a_failed_read_is_a_gap_even_when_synthesis_fails(db: PgPool) -> Result<
         )]),
         cut.clone(),
         cut.clone(),
+        cut.clone(),
         cut,
     ]);
     failures::check(
@@ -765,7 +766,7 @@ async fn a_failed_read_is_a_gap_even_when_synthesis_fails(db: PgPool) -> Result<
     )
     .await?;
     let prompts = p.providers.prompts.lock().unwrap();
-    assert!((5..=6).contains(&prompts.len()), "{}", prompts.len());
+    assert!((6..=7).contains(&prompts.len()), "{}", prompts.len());
     let final_prompt = prompts.last().unwrap();
     assert!(crate::providers::openrouter::tools_off(final_prompt));
     let wire = final_prompt["messages"].to_string();

@@ -1664,18 +1664,19 @@ mod tests {
     async fn answer_output_limits_retry_once_then_synthesize_from_verified_evidence() {
         let (calls, answer) = exercise(
             input(true),
-            vec![reads(9, 9), cut_text(), cut_text(), text()],
+            vec![reads(9, 9), cut_text(), cut_text(), cut_text(), text()],
             Ok(evidence()),
         )
         .await;
         assert!(answer.is_ok());
         assert_eq!(*calls.reads.lock().unwrap(), [9]);
         let requests = calls.requests.lock().unwrap();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 5);
         assert_eq!(requests[2]["max_tokens"], ANSWER_OUTPUT);
-        assert!(budget::tools_off(&requests[2]));
+        assert!(!budget::tools_off(&requests[2]));
         assert!(budget::tools_off(&requests[3]));
-        assert!(requests[3].to_string().contains("Timeout"));
+        assert!(budget::tools_off(&requests[4]));
+        assert!(requests[4].to_string().contains("Timeout"));
         assert!(
             requests
                 .iter()

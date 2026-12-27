@@ -165,16 +165,15 @@ async fn a_reply_cut_off_mid_investigation_keeps_its_tools(db: PgPool) -> Result
     let (p, _, _) = http::fixture(db).await?;
     let cut =
         json!({"finish_reason":"length","message":{"role":"assistant","content":"PLANTED-CUT"}});
-    let read = |project: &str| batch(&[("http_fixture_items", json!({"project":project}))]);
-    let mut second = read("p2");
+    let mut second = batch(&[("http_fixture_detail", json!({"project":"p1","id":"a0"}))]);
     second["message"]["tool_calls"][0]["id"] = json!("second");
     p.providers.choices.lock().unwrap().extend([
-        read("p1"),
+        batch(&[("http_fixture_items", json!({"project":"p1"}))]),
         cut,
         second,
-        smart_reply("Both projects are fine."),
+        smart_reply("The project is fine."),
     ]);
-    let mut event = question(1, "U1", "Investigate both projects");
+    let mut event = question(1, "U1", "Investigate the project");
     event.mention = true;
     event.root = event.ts.clone();
     assert!(queue::admit(&p.app, &event).await?);
