@@ -1688,7 +1688,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_truncated_planning_reply_is_retried_without_partial_arguments() {
+    async fn each_truncated_planning_reply_is_retried_without_partial_arguments() {
         let mut cut = tool(r#"{"minutes":"PLANTED-PARTIAL"#);
         cut["choices"][0]["finish_reason"] = json!("length");
         let (calls, result) = exercise(
@@ -1704,8 +1704,7 @@ mod tests {
         assert_eq!(requests[0]["max_tokens"], PLAN_OUTPUT);
         assert_eq!(requests[1]["max_tokens"], ANSWER_OUTPUT);
         assert_eq!(requests[2]["max_tokens"], PLAN_OUTPUT);
-        assert!(budget::tools_off(&requests[3]));
-        assert!(requests[3].to_string().contains("truncated_reply"));
+        assert!(!budget::tools_off(&requests[3]));
         assert!(
             !requests
                 .iter()
