@@ -57,7 +57,7 @@ requested host. TLS stays between client and server. The policy covers
 destinations, including new connections after redirects. It cannot filter
 encrypted paths or methods.
 
-Each job has eight simultaneous tunnels and 4 GiB of combined traffic. When it
+Each job has 64 simultaneous tunnels and 4 GiB of combined traffic. When it
 is used up, the proxy refuses new connections as `Sandbox download limit
 reached` and tool results tell the model the network is closed.
 Connection and TLS setup each have 15 seconds. Hoot closes idle tunnels
@@ -137,7 +137,7 @@ its own disposable workspace. Repository work always uses a fresh disk.
 ### Host setup and recovery
 
 Apply migrations 0020 and 0026 and the runtime grants in [installation.md](installation.md).
-Build and pin the 2026.12.6 guest image with the updated init script before enabling sharing.
+Build and pin the 2026.12.7 guest image with the updated init script before enabling sharing.
 It refuses a missing saved disk and never formats a resume. Use a dedicated,
 private, durable `HOOT_SANDBOX_RUNTIME` directory with hard link support and a
 stable, unique `HOOT_INSTANCE`. Set `HOOT_SANDBOX_VOLUME_BUDGET_GIB` to a
@@ -406,7 +406,7 @@ used again. So this setup is weaker than a dedicated domain:
 
 ### Inspecting and sending workspace files
 
-Rebuild and pin guest image `2026.12.6` before using these tools. For private
+Rebuild and pin guest image `2026.12.7` before using these tools. For private
 previews the guest helper opens a bounded regular file under the workspace, rejects symlinks,
 and decodes PNG or JPEG under the guest command deadline. It applies
 orientation and scales down to fit 1600 pixels per side. Hoot accepts only
