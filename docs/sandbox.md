@@ -57,7 +57,9 @@ requested host. TLS stays between client and server. The policy covers
 destinations, including new connections after redirects. It cannot filter
 encrypted paths or methods.
 
-Each job has eight simultaneous tunnels and 512 MiB of combined traffic.
+Each job has eight simultaneous tunnels and 4 GiB of combined traffic. When it
+is used up, the proxy refuses new connections as `Sandbox download limit
+reached` and tool results tell the model the network is closed.
 Connection and TLS setup each have 15 seconds. Hoot closes idle tunnels
 after 60 seconds and rechecks active permissions every two seconds.
 

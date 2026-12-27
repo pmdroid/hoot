@@ -995,7 +995,13 @@ async fn outbound_rechecks_each_destination_before_dns_and_drops_the_link(
         .await?;
     let job = claim(&app, "500.300001").await?;
     let mut session = open(&app, &Arc::new(Fake::default()), &job).await.unwrap();
-    let grant = Grant::new(app.clone(), session.binding.clone(), revision, None);
+    let grant = Grant::new(
+        app.clone(),
+        session.binding.clone(),
+        revision,
+        None,
+        Arc::new(1024.into()),
+    );
     let dir = Dir::new("outbound");
     let socket = dir.0.join("https");
     let listener = UnixListener::bind(&socket)?;
