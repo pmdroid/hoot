@@ -66,7 +66,11 @@ async fn login(app: &App, host: &str) -> Result<String> {
         .unwrap();
     assert!(app.previews.ticket(app, &nonce, "T2", "U1").await.is_none());
     assert!(app.previews.ticket(app, &nonce, "T1", "U3").await.is_none());
-    let url = app.previews.ticket(app, &nonce, "T1", "U1").await.unwrap();
+    let Ok(crate::auth::Login::Preview(url)) =
+        crate::auth::signed_in(app, &nonce, "U1", "Acme Team Name", None).await
+    else {
+        anyhow::bail!("a workspace name refused the preview sign-in");
+    };
     let path = url.strip_prefix(&format!("https://{host}")).unwrap();
     let authenticated = request(app, host, path, &challenge).await;
     assert_eq!(
