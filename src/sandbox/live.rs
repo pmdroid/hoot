@@ -95,7 +95,7 @@ impl<S: Client> Live<S> {
         }
     }
 
-    /// A preview holds its thread's only VM for up to an hour. Its requester
+    /// A preview holds its thread's only VM for up to a day. Its requester
     /// can go on working in the thread: an allowed start ends the preview. If
     /// it does not stop in time, the start finds the thread busy.
     async fn release_preview(&self, binding: &Binding) {
@@ -407,7 +407,7 @@ impl<S: Client> Lifecycle for Live<S> {
             session,
             revision,
             link,
-            self.timing.lifetime,
+            hoot_sandbox_protocol::preview::LIFETIME,
         )
         .await?;
         session.check_for(true).await.map_err(|_| unavailable())?;

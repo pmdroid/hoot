@@ -137,7 +137,7 @@ its own disposable workspace. Repository work always uses a fresh disk.
 ### Host setup and recovery
 
 Apply migrations 0020 and 0026 and the runtime grants in [installation.md](installation.md).
-Build and pin the 2026.12.7 guest image with the updated init script before enabling sharing.
+Build and pin the 2026.12.8 guest image with the updated init script before enabling sharing.
 It refuses a missing saved disk and never formats a resume. Use a dedicated,
 private, durable `HOOT_SANDBOX_RUNTIME` directory with hard link support and a
 stable, unique `HOOT_INSTANCE`. Set `HOOT_SANDBOX_VOLUME_BUDGET_GIB` to a
@@ -339,13 +339,13 @@ Positive Slack membership checks last 20 seconds. Allow up to 32 seconds
 including the polling interval and two five-second verification timeouts.
 Verification errors deny access. A restart discards all grants.
 
-The host enforces a one-hour maximum from handoff, capped by the VM and
-disk lifetimes. Thirty minutes without a visit stop the preview. Until then it
+The host enforces a 24-hour maximum from the VM's start, capped by a saved
+disk's lifetime. Four hours without a visit stop the preview. Until then it
 holds its thread's only VM and one of the host's places for guests. When the
 same requester starts another sandbox in the thread, that ends their preview.
 Anyone else's start there is refused as busy. The guest daemon stops the server
-after the same hour, so an image older than `2026.12.5` still ends every
-preview after five minutes. Requests have 15 seconds,
+after the same 24 hours. An image older than `2026.12.8` still ends every
+preview after one hour, and one older than `2026.12.5` after five minutes. Requests have 15 seconds,
 2 MiB input and 8 MiB output. A preview allows eight simultaneous streams.
 WebSockets have five seconds to upgrade, 30 seconds idle, 512 KiB per
 message and a 32 MiB transfer budget. Use same-origin routes. The proxy
@@ -406,7 +406,7 @@ used again. So this setup is weaker than a dedicated domain:
 
 ### Inspecting and sending workspace files
 
-Rebuild and pin guest image `2026.12.7` before using these tools. For private
+Rebuild and pin guest image `2026.12.8` before using these tools. For private
 previews the guest helper opens a bounded regular file under the workspace, rejects symlinks,
 and decodes PNG or JPEG under the guest command deadline. It applies
 orientation and scales down to fit 1600 pixels per side. Hoot accepts only

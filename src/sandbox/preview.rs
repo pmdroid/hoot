@@ -27,7 +27,7 @@ use uuid::Uuid;
 const REFRESH: Duration = Duration::from_secs(20);
 const CHECK: Duration = Duration::from_secs(5);
 /// How long a preview stays up with no visit.
-const IDLE: Duration = Duration::from_secs(30 * 60);
+const IDLE: Duration = Duration::from_secs(4 * 60 * 60);
 
 /// Where previews get their browser origins.
 enum Site {
@@ -279,6 +279,7 @@ impl Grant {
         };
         timeout(CHECK, grant.check(app, false)).await??;
         session.tunnels.shutdown().await;
+        session.extend(grant.deadline);
         Ok(grant)
     }
 

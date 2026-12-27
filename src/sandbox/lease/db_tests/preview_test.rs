@@ -134,8 +134,18 @@ async fn publish(
     root: &str,
     lifetime: Duration,
 ) -> Result<(Job, Uuid, String)> {
+    publish_from(app, fake, root, TIMING, lifetime).await
+}
+
+async fn publish_from(
+    app: &App,
+    fake: &Arc<Fake>,
+    root: &str,
+    timing: Timing,
+    lifetime: Duration,
+) -> Result<(Job, Uuid, String)> {
     let job = claim(app, root).await?;
-    let mut session = open(app, fake, &job).await.unwrap();
+    let mut session = open_with(app, fake, &job, timing).await.unwrap();
     let vm = session.id();
     let (mut tunnel, mut closed) = tokio::sync::oneshot::channel::<()>();
     session.tunnels.spawn(async move { tunnel.closed().await });
@@ -357,8 +367,8 @@ async fn the_requesters_next_sandbox_replaces_their_preview(db: sqlx::PgPool) ->
     // The admin page can say which VM the preview holds and for how long.
     let held = app.previews.held()[&preview];
     let left = held.ends_at - chrono::Utc::now();
-    assert!(left > chrono::TimeDelta::zero() && left <= chrono::TimeDelta::minutes(60));
-    assert!(held.idle_ends_at - chrono::Utc::now() <= chrono::TimeDelta::minutes(30));
+    assert!(left > chrono::TimeDelta::zero() && left <= chrono::TimeDelta::hours(24));
+    assert!(held.idle_ends_at - chrono::Utc::now() <= chrono::TimeDelta::hours(4));
     let offered = revision(&app).await?;
     for (actor, allowed) in [("U1", false), ("U2", true)] {
         let mut job = claim(&app, "507.000001").await?;
@@ -398,3 +408,14 @@ async fn the_requesters_next_sandbox_replaces_their_preview(db: sqlx::PgPool) ->
 
 #[path = "preview_tailnet_test.rs"]
 mod tailnet;
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_preview_outlives_the_sandbox_lifetime(db: sqlx::PgPool) -> Result<()> {
+    let (app, fake, _) = configured(db).await?;
+    let long = hoot_sandbox_protocol::preview::LIFETIME;
+    let (_, vm, _) = publish_from(&app, &fake, "508.000001", TIMING, long).await?;
+    let reaped_at = app.vms.deadlines()[&vm];
+    assert!(reaped_at > tokio::time::Instant::now() + long - Duration::from_secs(120));
+    Ok(())
+}

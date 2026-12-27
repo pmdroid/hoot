@@ -733,6 +733,13 @@ impl<S: Supervisor> Session<S> {
         (!allowed).then_some(Ended::Denied(reason))
     }
 
+    pub(super) fn extend(&mut self, deadline: Instant) {
+        self.deadline = deadline;
+        if let Some(owned) = &self.owned {
+            owned.extend(deadline);
+        }
+    }
+
     pub(super) async fn end(&mut self, ended: Ended) -> bool {
         self.ended.get_or_insert(ended);
         self.tunnels.shutdown().await;

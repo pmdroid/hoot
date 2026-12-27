@@ -77,6 +77,14 @@ impl Vms {
     }
 }
 
+impl Owned {
+    pub(super) fn extend(&self, deadline: Instant) {
+        if let Some(entry) = self.vms.0.lock().unwrap().get_mut(&self.vm) {
+            entry.deadline = deadline;
+        }
+    }
+}
+
 /// An owner's hold on its entry. Dropping it without [`Owned::stopped`]
 /// leaves the VM to [`keep`].
 pub(super) struct Owned {
