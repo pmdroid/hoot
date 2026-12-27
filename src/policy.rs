@@ -81,6 +81,9 @@ impl AccessPolicy for TeamPolicy {
             || r.audience != Audience::SharedChannel
         {
             Some("audience")
+        } else if r.operation == Operation::PluginWrite && r.actor.starts_with('B') {
+            // Another app's post never changes anything.
+            Some("app_post")
         } else if activation {
             // Settings verify the selected sources before activation, and
             // the new scope's grants only exist once it commits.

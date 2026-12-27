@@ -50,7 +50,7 @@ pub(crate) async fn local(
     notes: &Mutex<Notes>,
 ) -> Result<Summary, Failure> {
     use Action::*;
-    if (j.scheduled || j.watch_parent.is_some())
+    if j.unattended()
         && !matches!(
             a,
             SlackThread(_) | SlackSearch(_) | SlackHistory(_) | Connections(_)
@@ -597,7 +597,8 @@ pub(crate) fn decision(job: &Job) -> Option<(Uuid, bool)> {
         _ => return None,
     };
     let id = Uuid::parse_str(words.next()?).ok()?;
-    (words.next().is_none() && job.watch_parent.is_none()).then_some((id, cancel))
+    (words.next().is_none() && job.watch_parent.is_none() && !job.automated())
+        .then_some((id, cancel))
 }
 
 pub(crate) async fn decide(

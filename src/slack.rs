@@ -221,7 +221,7 @@ pub(crate) fn citation(url: &str, source: &[crate::Grant]) -> Option<String> {
 
 /// Why a reply cannot be posted, as a stable log reason.
 fn unpostable(actor: &str, channel: &str, root: &str, text: &str) -> Option<&'static str> {
-    if !valid_id(actor, "UW") {
+    if !valid_id(actor, "UWB") {
         Some("invalid_actor")
     } else if !valid_id(channel, "C") {
         Some("invalid_channel")
@@ -1074,24 +1074,36 @@ impl Slack for Client {
             .iter()
             .take(100)
         {
-            let (Some(user), Some(ts), Some(text)) =
-                (m["user"].as_str(), m["ts"].as_str(), m["text"].as_str())
-            else {
+            let Some(ts) = m["ts"].as_str() else {
+                continue;
+            };
+            // Posts from other apps count too. Alerts often have their text
+            // in blocks or attachments only.
+            let app = m["bot_id"].as_str();
+            let (kind, author, text) = match app {
+                Some(id) => ("app", Some(id), thread::root_text(m)),
+                None => (
+                    "user",
+                    m["user"].as_str(),
+                    m["text"].as_str().unwrap_or_default().to_owned(),
+                ),
+            };
+            let Some(author) = author.filter(|id| valid_id(id, "UWB")) else {
                 continue;
             };
             if !private_message(m)
                 && m["type"] == "message"
-                && m["subtype"].is_null()
-                && m["bot_id"].is_null()
+                && (m["subtype"].is_null() || app.is_some() && m["subtype"] == "bot_message")
                 && m["edited"].is_null()
-                && m["app_id"].is_null()
-                && user != self.config.bot_user_id
-                && valid_id(user, "UW")
+                && (app.is_some() || m["app_id"].is_null())
+                && m["user"] != self.config.bot_user_id
+                && m["app_id"] != self.config.app_id
+                && !text.is_empty()
                 && timestamp(ts)
                 && text.to_lowercase().contains(&query)
             {
                 messages.push(
-                    json!({"user":user,"ts":ts,"text":text.chars().take(400).collect::<String>()}),
+                    json!({kind:author,"ts":ts,"text":text.chars().take(400).collect::<String>()}),
                 );
                 if messages.len() == 10 {
                     break;

@@ -36,11 +36,6 @@ const PREVIEW: &str = "sandbox_preview_open";
 const DIFF: &str = "sandbox_diff";
 const SHELL_TOOLS: [&str; 3] = [SHELL, SHELL_OUTPUT, SHELL_STOP];
 
-/// Calls of each workspace tool one run may make. `shell_output` polls, so
-/// it may be called more often.
-pub(super) const WORK_CALLS: usize = 60;
-pub(super) const POLL_CALLS: usize = 120;
-
 fn work(name: &str) -> bool {
     FILE_TOOLS.contains(&name)
         || SHELL_TOOLS.contains(&name)
@@ -55,10 +50,9 @@ pub(super) fn owned(name: &str) -> bool {
 pub(super) fn max_calls(name: &str) -> usize {
     match name {
         START | RESUME | STOP | PREVIEW => MAX_CALLS,
-        SHELL_OUTPUT => POLL_CALLS,
         vision::VIEW => vision::MAX_VIEWS,
         crate::files::SEND => crate::files::MAX_WRITES,
-        _ => WORK_CALLS,
+        _ => crate::limits::UNBOUNDED,
     }
 }
 
@@ -467,7 +461,7 @@ impl Tool for PreviewTool {
     type Output = ToolOutput;
     type Error = Failure;
     fn description(&self) -> String {
-        "Only when asked for a live preview, hand off one verified running background shell server on 127.0.0.1 (port 1024-65535) to channel members for up to five minutes. This ends editing and does not save a repository patch. Call last, without send_file. Hoot attaches the private link.".into()
+        "Only when asked for a live preview, hand off one verified running background shell server on 127.0.0.1 (port 1024-65535) to channel members for up to one hour, or until nobody has visited it for 30 minutes. This ends editing and does not save a repository patch. Call last, without send_file. Hoot attaches the private link.".into()
     }
     fn parameters(&self) -> Value {
         parameters::<Self::Args>(json!({"process_id":"p1","port":3000}))
@@ -488,6 +482,9 @@ impl Tool for PreviewTool {
             Ok(url) => {
                 host.notes.lock().unwrap().preview_url = Some(url);
                 "Preview ready. Finish your answer now. Hoot appends the link."
+            }
+            Err(_) if app.previews.full() => {
+                "Preview unavailable. All preview ports are in use. Say that one must end first. Do not invent a link."
             }
             Err(_) => {
                 "Preview unavailable. Check the background process and loopback port. Do not invent a link."
@@ -785,8 +782,8 @@ mod tests {
         assert!(!owned("grep") && !owned("read_file") && !owned("list_dir"));
         assert!(!owned("sandbox_exec") && !owned("sandbox_edit"));
         assert_eq!(max_calls(START), MAX_CALLS);
-        assert_eq!(max_calls(SHELL), WORK_CALLS);
-        assert_eq!(max_calls(SHELL_OUTPUT), POLL_CALLS);
+        assert_eq!(max_calls(SHELL), crate::limits::UNBOUNDED);
+        assert_eq!(max_calls(SHELL_OUTPUT), crate::limits::UNBOUNDED);
     }
 
     #[test]

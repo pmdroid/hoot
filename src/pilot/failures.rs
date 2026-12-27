@@ -104,17 +104,24 @@ async fn classified_investigations(db: PgPool) -> Result<()> {
     check(&p, 3, question, "access_denied", "denied").await?;
     p.providers.deny_chat.store(false, Ordering::Relaxed);
     check(&p, 4, question, "deadline", "ran out of time").await?;
+    sqlx::query("UPDATE workspace SET question_micros=5000000")
+        .execute(&p.app.db)
+        .await?;
     *p.providers.next_cost.lock().unwrap() = Some(9.0);
     replies(vec![smart_reply("PLANTED")]);
     check(&p, 5, question, "cost_limit", "cost").await?;
+    sqlx::query("UPDATE workspace SET question_turns=1")
+        .execute(&p.app.db)
+        .await?;
     replies(vec![
-        batch(&vec![
-            ("http_fixture_items", json!({"project":"p1"}));
-            p.app.config.limits.run().calls + 1
-        ]),
+        batch(&[("http_fixture_items", json!({"project":"p1"}))]),
         cut.clone(),
     ]);
-    check(&p, 6, question, "call_limit", "tool operation budget").await?;
+    check(&p, 6, question, "request_limit", "model request limit").await?;
+    sqlx::query("UPDATE workspace SET question_turns=NULL")
+        .execute(&p.app.db)
+        .await?;
+    requests.lock().unwrap().clear();
     for n in 1..=3 {
         let mut bad = batch(&[(
             "http_fixture_detail",

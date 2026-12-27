@@ -96,14 +96,77 @@ fn agent_session_stopped_requires_signed_event_shape_and_accepts_empty_streams()
     assert!(incoming(&missing).is_some());
 }
 
+/// A made-up alert, the way an incoming webhook posts one.
+fn alert() -> Value {
+    let mut payload = human();
+    payload["event"] = json!({"type":"message","subtype":"bot_message","bot_id":"B2","channel":"C1",
+        "channel_type":"channel","ts":ROOT,"text":"","attachments":[
+            {"title":"Checkout errors","text":"42 timeouts in 5 minutes","fallback":"alert"}]});
+    payload
+}
+
 #[test]
-fn reject_edits_automations_private_and_cross_workspace_messages() {
+fn posts_from_other_apps_arrive_as_data_from_that_app() {
+    let Some(Incoming::Human(e)) = incoming(&alert()) else {
+        panic!()
+    };
+    assert_eq!((&*e.actor, &*e.root, &*e.ts), ("B2", ROOT, ROOT));
+    assert_eq!(e.text, "Checkout errors\n42 timeouts in 5 minutes\nalert");
+    assert!(e.automated() && !e.mention);
+
+    // A bot user has a member ID too. Naming Hoot is no mention from an app.
+    let mut post = alert();
+    post["event"] = json!({"type":"message","user":"U9","bot_id":"B2","app_id":"A2","team":"T1",
+        "bot_profile":{"app_id":"A2"},"channel":"C1","ts":TS,"thread_ts":ROOT,
+        "text":"<@UHOOT> build 7 passed"});
+    let Some(Incoming::Human(e)) = incoming(&post) else {
+        panic!()
+    };
+    assert_eq!((&*e.actor, &*e.root, &*e.ts), ("B2", ROOT, TS));
+    assert!(!e.mention);
+
+    for (field, value) in [
+        // Hoot's own posts, however Slack describes them.
+        ("user", json!("UHOOT")),
+        ("app_id", json!("A1")),
+        ("bot_profile", json!({"app_id":"A1"})),
+        ("blocks", json!([{"block_id":"hoot:x"}])),
+        ("bot_id", json!("U2")),
+        ("type", json!("app_mention")),
+        ("subtype", json!("message_changed")),
+        ("subtype", json!("channel_join")),
+        ("message", json!({"text":"old"})),
+        ("edited", json!({"ts":TS})),
+        ("hidden", json!(true)),
+        ("team", json!("T2")),
+        ("channel_type", json!("group")),
+        ("channel", json!("D1")),
+        ("is_ephemeral", json!(true)),
+        ("attachments", json!([])),
+        ("ts", json!("not_timestamp")),
+    ] {
+        let mut payload = alert();
+        payload["event"][field] = value;
+        assert!(incoming(&payload).is_none(), "{field}");
+    }
+    for (field, value) in [
+        ("team_id", json!("T2")),
+        ("is_ext_shared_channel", json!(true)),
+        ("event_id", json!("")),
+    ] {
+        let mut payload = alert();
+        payload[field] = value;
+        assert!(incoming(&payload).is_none(), "{field}");
+    }
+}
+
+#[test]
+fn reject_edits_private_and_cross_workspace_messages() {
     for (field, value) in [
         ("subtype", json!("message_changed")),
         ("subtype", json!("thread_broadcast")),
         ("message", json!({"user":"U2","text":"<@UHOOT> replay"})),
         ("edited", json!({"ts":TS})),
-        ("bot_id", json!("B2")),
         ("app_id", json!("A2")),
         ("hidden", json!(true)),
         ("user", json!("USLACKBOT")),
@@ -471,7 +534,10 @@ async fn web_api_verifies_paginated_membership_for_bot_and_actor(db: sqlx::PgPoo
                  {"type":"message","user":"U2","ts":"100.000001","text":"Checkout timeout"},
                  {"type":"message","user":"U2","ts":"100.000002","text":"checkout private","edited":{}},
                  {"type":"message","user":"U2","ts":"100.000003","text":"other"},
-                 {"type":"message","user":"UHOOT","ts":"100.000004","text":"checkout bot"}
+                 {"type":"message","user":"UHOOT","ts":"100.000004","text":"checkout bot"},
+                 {"type":"message","user":"UHOOT","bot_id":"B1","app_id":"A1","ts":"100.000005","text":"checkout bot"},
+                 {"type":"message","subtype":"bot_message","bot_id":"B2","ts":"100.000006","text":"",
+                  "attachments":[{"title":"Checkout alert"}]}
                 ]})
             }
             // Real conversations.info responses can omit is_member.
@@ -523,9 +589,10 @@ async fn web_api_verifies_paginated_membership_for_bot_and_actor(db: sqlx::PgPoo
     let hits = client.recent("C1", "checkout").await?;
     assert_eq!(
         hits,
-        json!([{"user":"U2","ts":"100.000001","text":"Checkout timeout"}])
+        json!([{"user":"U2","ts":"100.000001","text":"Checkout timeout"},
+            {"app":"B2","ts":"100.000006","text":"Checkout alert"}])
     );
-    assert_eq!(client.recent("C1", "").await?.as_array().unwrap().len(), 2);
+    assert_eq!(client.recent("C1", "").await?.as_array().unwrap().len(), 3);
     assert_eq!(client.channel("C1", Some("U2")).await?.name, "ops");
     assert!(client.channel("C1", Some("U3")).await.is_err());
     assert!(client.channel("C2", Some("U2")).await.is_err());

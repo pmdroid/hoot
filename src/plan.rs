@@ -397,6 +397,9 @@ fn host_snapshot(snapshot: &PlanSnapshot) -> bool {
 }
 
 pub(crate) async fn record(app: &App, job: &Job, snapshot: &PlanSnapshot) -> PlanAck {
+    if job.quiet.load(std::sync::atomic::Ordering::Relaxed) {
+        return PlanAck::Rejected("quiet_run");
+    }
     if snapshot
         .tasks
         .iter()

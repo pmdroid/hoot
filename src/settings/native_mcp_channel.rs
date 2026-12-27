@@ -434,7 +434,7 @@ async fn live_write(
     expected: Uuid,
     with_headers: bool,
 ) -> Result<Option<Live>> {
-    if !eligible(job) || job.stage != Stage::Read {
+    if !eligible(job) || job.unattended() || job.stage != Stage::Read {
         return Ok(None);
     }
     Ok(

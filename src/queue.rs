@@ -178,6 +178,20 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
         return Admission::ignored("smart_sleeping", mode);
     }
 
+    if event.automated() {
+        if !matches!(ws.reply_mode.as_str(), "smart" | "smart_sleeping") {
+            return Admission::ignored("app_post", mode);
+        }
+        let place = (
+            event.team_id.as_str(),
+            ws.generation,
+            event.channel.as_str(),
+            event.root.as_str(),
+        );
+        if awaiting_person(&mut tx, place).await? {
+            return Admission::ignored("awaiting_person", mode);
+        }
+    }
     if !event.mention && ws.reply_mode == "mentions" {
         return Admission::ignored("mentions_only", mode);
     }
@@ -226,7 +240,7 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
 
     // Fence the previous lease on receipt, even when all workers are busy.
     // Never interrupt an approval edit, watch or Slack delivery already in flight.
-    if event.root != event.ts && crate::actions::stop_run(&event.text) {
+    if !event.automated() && event.root != event.ts && crate::actions::stop_run(&event.text) {
         let stopped = sqlx::query(
             "UPDATE queue_runs SET stage='cancelled', token=NULL, lease_until=NULL,
                 text='', answer=NULL, slack_parts=NULL, proposal=NULL, proposal_until=NULL,
@@ -350,6 +364,35 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
     })
 }
 
+/// Two apps must never keep each other talking. Once Hoot has spoken in a
+/// thread, posts from other apps there wait until a person writes again.
+pub(crate) async fn awaiting_person(
+    db: &mut sqlx::PgConnection,
+    (team, generation, channel, root): (&str, i64, &str, &str),
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "WITH runs AS (
+            SELECT stage, reply_ts, received_at, actor NOT LIKE 'B%' AND NOT scheduled
+                AND watch_parent IS NULL AS person,
+                CASE WHEN ts ~ '^[0-9]{1,12}[.][0-9]{1,6}$' THEN ts::numeric END AS said
+            FROM queue_runs WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4
+         ), hoot AS (
+            SELECT max(CASE WHEN stage<>'sent' THEN extract(epoch FROM clock_timestamp())
+                WHEN reply_ts ~ '^[0-9]{1,12}[.][0-9]{1,6}$' THEN reply_ts::numeric
+                ELSE extract(epoch FROM received_at) END) AS spoke
+            FROM runs WHERE stage IN ('send','reconcile','sent')
+         )
+         SELECT spoke IS NOT NULL
+            AND NOT EXISTS(SELECT FROM runs WHERE person AND said>spoke) FROM hoot",
+    )
+    .bind(team)
+    .bind(generation)
+    .bind(channel)
+    .bind(root)
+    .fetch_one(db)
+    .await?)
+}
+
 /// Native Slack Stop events use the same requester-only fence as text Stop,
 /// but authenticate the clicker from the signed event and target only work
 /// started before event_ts in that exact root. Cancellation commits before ack.
@@ -395,7 +438,7 @@ pub(crate) async fn native_stop(
     }
     let targets: Vec<Job> = sqlx::query_as(
         "SELECT r.* FROM (
-           SELECT qr.*, least(qr.expires_at,clock_timestamp()+interval '30 minutes') AS deadline
+           SELECT qr.*, qr.expires_at AS deadline
            FROM queue_runs qr
            JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
            WHERE qr.team_id=$1 AND qr.generation=$2 AND qr.channel=$3 AND qr.root=$4
@@ -528,7 +571,7 @@ pub async fn claim(app: &App) -> Result<Option<Job>> {
          FROM candidate WHERE r.id=candidate.id RETURNING r.*,
              (1000 * extract(epoch FROM clock_timestamp()-r.received_at))::bigint AS claim_ms,
              greatest(0,1000 * extract(epoch FROM r.ready_at-r.received_at))::bigint AS delay_ms,
-             least(r.expires_at,clock_timestamp() + interval '30 minutes') AS deadline",
+             r.expires_at AS deadline",
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
@@ -1062,11 +1105,7 @@ pub async fn cancel(app: &App, job: &Job) -> Result<()> {
     {
         crate::proposals::discard(app, job.id).await?;
     }
-    if job.edit_of.is_none()
-        && !job.scheduled
-        && job.watch_parent.is_none()
-        && !job.ts.starts_with("button:")
-    {
+    if job.edit_of.is_none() && !job.unattended() && !job.ts.starts_with("button:") {
         let _ = tokio::join!(
             tokio::time::timeout(
                 std::time::Duration::from_secs(2),
@@ -1152,7 +1191,7 @@ pub(crate) async fn claim_exhausted(app: &App) -> Result<Option<Job>> {
              FROM candidate WHERE r.id=candidate.id RETURNING r.*,
                  (1000 * extract(epoch FROM clock_timestamp()-r.received_at))::bigint AS claim_ms,
                  greatest(0,1000 * extract(epoch FROM r.ready_at-r.received_at))::bigint AS delay_ms,
-                 least(r.expires_at,clock_timestamp() + interval '30 minutes') AS deadline",
+                 r.expires_at AS deadline",
         )
         .bind(&app.config.team_id)
         .bind(app.config.generation)

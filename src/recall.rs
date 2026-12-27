@@ -140,7 +140,7 @@ pub(crate) async fn attach(
 }
 
 pub(crate) async fn attach_triage(app: &App, job: &Job, body: &mut Value, cap: usize) {
-    if let Some(added) = attach(app, job, body, cap, 2048).await {
+    if let Some(added) = attach(app, job, body, cap, 16 * 1024).await {
         added.pin(job, body);
     }
 }

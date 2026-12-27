@@ -20,6 +20,9 @@ const NOTICE_INTERVAL: &str = "10 minutes";
 /// already exists. A full budget must never keep anyone from them, and they
 /// are not charged. A regenerate click starts new work and is charged.
 pub(super) fn exempt(event: &Event) -> bool {
+    if event.automated() {
+        return false;
+    }
     if event.event_id.starts_with("button:") {
         return !event.event_id.starts_with("button:regen:");
     }
