@@ -951,14 +951,6 @@ pub(crate) fn cost_micros(reply: &Value, pin: Option<[u64; 2]>) -> i64 {
 }
 
 const LONGEST_RETRY_WAIT: Duration = Duration::from_secs(60);
-const PATIENCE: Duration = Duration::from_secs(10 * 60);
-
-fn busy_pause(attempt: usize, waited: Duration, asked: Duration) -> Option<Duration> {
-    let growing =
-        Duration::from_secs(5 << attempt.saturating_sub(1).min(4)).min(LONGEST_RETRY_WAIT);
-    (waited < PATIENCE).then(|| asked.max(growing))
-}
-
 async fn patiently(
     job: &Job,
     channel: crate::costs::Channel<'_>,
@@ -982,7 +974,7 @@ async fn patiently(
             .saturating_duration_since(tokio::time::Instant::now());
         let reason = crate::diag::classify(&error).0.label();
         let longest = left.min(LONGEST_RETRY_WAIT);
-        let Some(pause) = busy_pause(attempt, started.elapsed(), temporary.0) else {
+        let Some(pause) = retry::busy_pause(attempt, started.elapsed(), temporary.0) else {
             let _ = job.end.set(End::Busy);
             return Err(error);
         };
@@ -1405,19 +1397,3 @@ impl Tool for EditTool {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod patience_tests {
-    use super::*;
-
-    #[test]
-    fn a_busy_model_is_waited_for_up_to_ten_minutes() {
-        let pause = |attempt, waited| {
-            busy_pause(attempt, Duration::from_secs(waited), Duration::ZERO).map(|p| p.as_secs())
-        };
-        assert_eq!(pause(1, 0), Some(5));
-        assert_eq!(pause(3, 30), Some(20));
-        assert_eq!(pause(40, 599), Some(60));
-        assert_eq!(pause(12, 600), None);
-    }
-}

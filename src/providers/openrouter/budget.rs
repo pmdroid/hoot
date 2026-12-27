@@ -454,13 +454,8 @@ impl Budget {
     }
 
     fn labelled(&self, gap: &'static str, text: String) -> String {
-        match gap {
-            "token_limit" | "token_budget" | "deadline" => {
-                self.stats.partial(gap);
-                format!("Partial answer. {}\n{text}", stop_reason(gap))
-            }
-            _ => text,
-        }
+        self.stats.partial(gap);
+        format!("Partial answer. {}\n{text}", stop_reason(gap))
     }
 
     // Debit a full generation before dispatch, including retries. Only a
@@ -784,6 +779,8 @@ impl Budget {
         let mut retrying_timeout = false;
         let mut length_retry: Option<LengthRetry> = None;
         let mut rewritten = false;
+        let mut waits = 0;
+        let mut busy_since = None;
         loop {
             let mut request = body.clone();
             let answer_retry = matches!(length_retry, Some(LengthRetry::Answer(_)));
@@ -1188,7 +1185,24 @@ impl Budget {
                 }
             };
             let (delay, reason) = match err {
-                Failure::Temporary(t) => (t, crate::diag::Class::Unavailable.label()),
+                Failure::Temporary(t) => {
+                    let since = *busy_since.get_or_insert_with(Instant::now);
+                    waits += 1;
+                    let Some(pause) = retry::busy_pause(waits, since.elapsed(), t.0) else {
+                        tracing::warn!(
+                            event = "provider.retry",
+                            provider = "openrouter",
+                            decision = "give_up",
+                            limit = "patience",
+                            "the provider stayed busy"
+                        );
+                        return Err(err);
+                    };
+                    (
+                        retry::Temporary(pause),
+                        crate::diag::Class::Unavailable.label(),
+                    )
+                }
                 Failure::Stopped(Gap::ProviderTimeout) => {
                     retrying_timeout = true;
                     (retry::Temporary(Duration::ZERO), "provider_timeout")
@@ -1211,7 +1225,12 @@ impl Budget {
             let longest = until
                 .saturating_duration_since(Instant::now())
                 .clamp(Duration::from_secs(5), LONGEST_RETRY_WAIT);
-            let wait = retry::wait_within("openrouter.chat", attempt, delay, reason, longest);
+            let tries = if retrying_timeout {
+                attempt
+            } else {
+                waits.min(2)
+            };
+            let wait = retry::wait_within("openrouter.chat", tries, delay, reason, longest);
             let (end, cause) = self.attempt_deadline(final_round);
             match timeout_at(end, wait).await {
                 Ok(true) => attempt += 1,
@@ -2430,7 +2449,8 @@ async fn a_busy_provider_is_waited_out_for_the_closing_answer() {
 
 #[tokio::test(start_paused = true)]
 async fn a_long_rate_limit_is_outlasted() {
-    let limits = crate::limits::Policy::default().run().capped();
+    let mut limits = crate::limits::Policy::default().run().capped();
+    limits.micros = 1_000_000_000;
     let budget = Budget::new(
         limits,
         Instant::now() + limits.duration,
@@ -2458,7 +2478,12 @@ async fn a_long_rate_limit_is_outlasted() {
         })
     };
     let text = budget
-        .finish("provider/test", "List source files", &send, Some(Failure::Model))
+        .finish(
+            "provider/test",
+            "List source files",
+            &send,
+            Some(Failure::Model),
+        )
         .await
         .unwrap();
     assert!(text.ends_with("I listed one file."), "{text}");
@@ -2504,7 +2529,10 @@ async fn a_rejected_closing_reply_is_asked_for_once_more_without_tools() {
         )
         .await
         .unwrap();
-    assert_eq!(text, "I listed one file.");
+    assert_eq!(
+        text,
+        "Partial answer. The answer service could not complete this request right now. Please try again later.\nI listed one file."
+    );
     let sent = sent.lock().unwrap();
     assert_eq!(sent.len(), 2);
     assert!(tools_off(&sent[1]));

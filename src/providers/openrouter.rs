@@ -1389,7 +1389,10 @@ mod tests {
         let answer = result.unwrap();
         assert_eq!(start.elapsed().as_secs(), 75);
         assert_eq!(answer.notes.gap, Some(agent::Gap::Calls));
-        assert_eq!(answer.text, "probe_connection({minutes:30})");
+        assert_eq!(
+            answer.text,
+            "Partial answer. I reached the tool call limit.\nprobe_connection({minutes:30})"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1963,7 +1966,7 @@ mod tests {
         assert!(calls.reads.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn transient_followup_retries_only_completion() {
         let error = json!({"error":{"code":503}});
         let (calls, result) = exercise(
@@ -1981,9 +1984,12 @@ mod tests {
                 req[2]["messages"].as_array().unwrap()[1..]
             );
         }
-        let (calls, result) = exercise(input(false), vec![error; 3], Ok(evidence())).await;
+        let mut patient = input(false);
+        patient.limits.attempts = 1_000;
+        patient.limits.micros = 1_000_000_000;
+        let (calls, result) = exercise(patient, vec![error; 64], Ok(evidence())).await;
         assert!(matches!(result, Err(Failure::Temporary(_))));
-        assert_eq!(calls.requests.lock().unwrap().len(), 3);
+        assert!(calls.requests.lock().unwrap().len() > 3);
     }
 
     #[tokio::test]
