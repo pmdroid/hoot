@@ -6,6 +6,26 @@ use tokio::time::{Instant, timeout_at};
 const LONGEST_RETRY_WAIT: Duration = Duration::from_secs(60);
 const REWRITE: &str = " Your previous reply was rejected and not shown to anyone. No tool can run now. Write only the answer, in plain sentences, with no tool-call syntax.";
 
+fn without_empty_optionals(tools: &Value, name: &str, raw: &str) -> Option<String> {
+    let parameters = &tools
+        .as_array()?
+        .iter()
+        .find(|tool| tool["function"]["name"] == name)?["function"]["parameters"];
+    let mut value = serde_json::from_str::<Value>(raw).ok()?;
+    let object = value.as_object_mut()?;
+    let sent = object.len();
+    object.retain(|key, value| {
+        value != ""
+            || parameters["properties"][key]["minLength"]
+                .as_u64()
+                .is_none_or(|min| min == 0)
+            || parameters["required"]
+                .as_array()
+                .is_some_and(|required| required.iter().any(|r| r == key))
+    });
+    (object.len() < sent).then(|| value.to_string())
+}
+
 fn argument_problems(tools: &Value, name: &str, raw: &str) -> Option<(String, String)> {
     let tool = tools
         .as_array()?
@@ -936,6 +956,16 @@ impl Budget {
                             });
                         if let Some(alias) = alias {
                             call["function"]["name"] = json!(alias);
+                        }
+                    }
+                    for call in &mut *batch {
+                        let function = &call["function"];
+                        if let Some(raw) = function["name"]
+                            .as_str()
+                            .zip(function["arguments"].as_str())
+                            .and_then(|(name, raw)| without_empty_optionals(&tools, name, raw))
+                        {
+                            call["function"]["arguments"] = json!(raw);
                         }
                     }
                     let sent: Vec<[String; 3]> = batch
