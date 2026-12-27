@@ -1195,18 +1195,24 @@ impl Budget {
                 }
                 _ => return Err(err),
             };
-            if final_round || answer_retry || grant.left <= usize::from(self.tools) {
+            let busy_close = final_round && !retrying_timeout && grant.left > 0;
+            if !busy_close && (final_round || answer_retry || grant.left <= usize::from(self.tools))
+            {
                 if !final_round && self.tools && !retrying_timeout {
                     self.stop("request_limit");
                 }
                 return Err(err);
             }
-            let longest = self
-                .cutoff()
+            let until = if final_round {
+                self.deadline
+            } else {
+                self.cutoff()
+            };
+            let longest = until
                 .saturating_duration_since(Instant::now())
                 .clamp(Duration::from_secs(5), LONGEST_RETRY_WAIT);
             let wait = retry::wait_within("openrouter.chat", attempt, delay, reason, longest);
-            let (end, cause) = self.attempt_deadline(false);
+            let (end, cause) = self.attempt_deadline(final_round);
             match timeout_at(end, wait).await {
                 Ok(true) => attempt += 1,
                 Ok(false) => return Err(err),
@@ -1548,10 +1554,10 @@ fn serialized_ceiling_and_model_window_are_independent() {
         true,
         Arc::default(),
     );
-    let mut body = json!({"messages":[{"role":"system","content":"test"},{"role":"user","content":"⏱".repeat(170000)}]});
+    let mut body = json!({"messages":[{"role":"system","content":"test"},{"role":"user","content":"⏱".repeat(690_000)}]});
     budget.reserve(&mut body, false, None, false).unwrap();
-    assert!((500_000..=524_288).contains(&body.to_string().len()));
-    body["messages"][1]["content"] = json!("⏱".repeat(180000));
+    assert!((2_000_000..=2_097_152).contains(&body.to_string().len()));
+    body["messages"][1]["content"] = json!("⏱".repeat(700_000));
     assert_eq!(
         budget.reserve(&mut body, false, None, false),
         Err("context_limit")

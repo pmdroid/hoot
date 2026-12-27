@@ -89,7 +89,7 @@ impl Policy {
             chat_timeout: Duration::from_secs(
                 setting("HOOT_PROVIDER_TIMEOUT_SECS", 120, 5, 300)? as u64
             ),
-            bytes: setting("HOOT_MAX_REQUEST_BYTES", 524288, 8192, 524288)?,
+            bytes: setting("HOOT_MAX_REQUEST_BYTES", 2097152, 8192, 2097152)?,
             context: setting("HOOT_CONTEXT_TOKENS", 1048576, 4096, 1048576)?,
             actor_runs: setting("HOOT_MEMBER_OPEN_RUNS", 8, 1, 1000)?,
             channel_runs: setting("HOOT_CHANNEL_OPEN_RUNS", 24, 1, 1000)?,
