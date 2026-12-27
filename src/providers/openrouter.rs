@@ -1746,7 +1746,10 @@ mod tests {
         replies.extend((0..=repair::MAX_REPAIRS).map(|n| bad(&format!("b{n}"))));
         replies.push(text());
         let sent = replies.len();
-        let (calls, result) = exercise(input(true), replies, Ok(evidence())).await;
+        let mut job = input(true);
+        job.limits.attempts = sent + 1;
+        job.limits.calls = sent + 1;
+        let (calls, result) = exercise(job, replies, Ok(evidence())).await;
         assert!(result.is_ok());
         assert_eq!(*calls.reads.lock().unwrap(), [1]);
         let requests = calls.requests.lock().unwrap();
