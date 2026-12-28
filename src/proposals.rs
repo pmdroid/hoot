@@ -27,6 +27,8 @@ pub(crate) struct Frozen {
     pub branch: String,
     pub title: String,
     pub body: String,
+    pub labels: Vec<String>,
+    pub assignees: Vec<String>,
     pub digest: String,
     pub grant: String,
     source: Uuid,
@@ -126,8 +128,9 @@ pub(crate) async fn open_pull_request(app: &App, job: &Job, request: &ProposePr)
     let grant = publish::grant(app, job, &repo.provider, &repo.repository)
         .await
         .context("no write grant")?;
+    let labels = request.labels.as_deref().unwrap_or_default();
     let (target, repository_id) =
-        publish::target(app, job, &repo.repository, &grant, &result.base).await?;
+        publish::target(app, job, &repo.repository, &grant, &result.base, labels).await?;
     let tree = baseline(app, job, &result).await?;
     let frozen = Frozen {
         id: job.id,
@@ -147,6 +150,8 @@ pub(crate) async fn open_pull_request(app: &App, job: &Job, request: &ProposePr)
         branch: publish::branch(job.id),
         title: request.title.clone(),
         body: request.body.clone(),
+        labels: request.labels.clone().unwrap_or_default(),
+        assignees: request.assignees.clone().unwrap_or_default(),
         grant,
         digest: result.patch_digest.clone(),
         expires: result.expires.min(Utc::now() + TimeDelta::minutes(10)),

@@ -1328,16 +1328,18 @@ async fn repository_results_follow_the_requester_and_the_child_lease(db: PgPool)
                 result: result.id,
                 title: "Improve README".into(),
                 body: "Clarifies the README.".into(),
+                labels: None,
+                assignees: None,
             };
             let url = crate::proposals::open_pull_request(app, &read, &args).await?;
             assert_eq!(url, "https://github.com/owner/repo/pull/19");
-            assert_eq!(writes(), 4);
+            assert_eq!(writes(), 5);
             assert!(
                 crate::proposals::open_pull_request(app, &read, &args)
                     .await
                     .is_err()
             );
-            assert_eq!(writes(), 4);
+            assert_eq!(writes(), 5);
             let number: i64 = sqlx::query_scalar(
                 "SELECT pr_number FROM sandbox_publications WHERE proposal_id=$1",
             )

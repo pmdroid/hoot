@@ -151,11 +151,11 @@ pub(crate) async fn target(
     repository: &str,
     grant: &str,
     base_sha: &str,
+    labels: &[String],
 ) -> Result<(String, u64)> {
-    github::Client::new(app, job, repository, grant, None)
-        .await?
-        .target(base_sha)
-        .await
+    let api = github::Client::new(app, job, repository, grant, None).await?;
+    api.known_labels(labels).await?;
+    api.target(base_sha).await
 }
 
 /// Build the Git Data tree entries from a clean host-only reapplication.
@@ -228,9 +228,14 @@ pub(crate) async fn publish(app: &App, job: &Job, approved: &Approved) -> Result
         .bind(i64::try_from(number)?)
         .execute(&app.db)
         .await?;
+    let note = api.tag(number, &a.labels, &a.assignees).await;
     proposals::recheck(app, job, a).await?;
     // Never forward provider-supplied URLs or error bodies to Slack.
-    Ok(format!("https://github.com/{}/pull/{number}", a.repository))
+    let url = format!("https://github.com/{}/pull/{number}", a.repository);
+    Ok(match note {
+        Some(note) => format!("{url}\n{note}"),
+        None => url,
+    })
 }
 
 /// The queue consumes the confirmation once. This additional unique claim

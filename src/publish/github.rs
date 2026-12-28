@@ -71,6 +71,13 @@ async fn body(mut response: reqwest::Response) -> Result<Value> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+async fn ensure_ok(response: reqwest::Response) -> Option<Value> {
+    match response.status().is_success() {
+        true => body(response).await.ok(),
+        false => None,
+    }
+}
+
 impl<'a> Client<'a> {
     pub(super) async fn new(
         app: &'a App,
@@ -175,6 +182,91 @@ impl<'a> Client<'a> {
             "unexpected GitHub ref"
         );
         Ok(Some(sha(&data["object"])?.to_owned()))
+    }
+
+    pub(super) async fn known_labels(&self, wanted: &[String]) -> Result<()> {
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let data = self.read("/labels?per_page=100").await?;
+        let known: Vec<&str> = data
+            .as_array()
+            .context("invalid GitHub label list")?
+            .iter()
+            .filter_map(|label| label["name"].as_str())
+            .collect();
+        for label in wanted {
+            ensure!(
+                known.iter().any(|name| name.eq_ignore_ascii_case(label)),
+                "unknown label {label}; this repository has: {}",
+                known.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    async fn login(&self) -> Option<String> {
+        self.check(false).await.ok()?;
+        let origin = self.endpoint.split("/repos/").next()?;
+        let response = self
+            .http
+            .get(format!("{origin}/user"))
+            .bearer_auth(self.token.as_str())
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .ok()?;
+        ensure_ok(response).await?["login"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    async fn add(&self, path: &str, data: Value) -> Option<Value> {
+        let response = self.post(path, &data).await.ok()?.send().await.ok()?;
+        ensure_ok(response).await
+    }
+
+    pub(super) async fn tag(
+        &self,
+        number: u64,
+        labels: &[String],
+        assignees: &[String],
+    ) -> Option<String> {
+        let mut problems = Vec::new();
+        let path = format!("/issues/{number}/labels");
+        if !labels.is_empty() && self.add(&path, json!({"labels":labels})).await.is_none() {
+            problems.push("GitHub did not add the labels.".to_owned());
+        }
+        let assignees = match assignees {
+            [] => self.login().await.into_iter().collect(),
+            named => named.to_vec(),
+        };
+        let path = format!("/issues/{number}/assignees");
+        let added = match assignees.is_empty() {
+            true => None,
+            false => self.add(&path, json!({"assignees":assignees})).await,
+        };
+        let missing: Vec<&str> = assignees
+            .iter()
+            .filter(|login| {
+                !added.as_ref().is_some_and(|issue| {
+                    issue["assignees"].as_array().is_some_and(|list| {
+                        list.iter().any(|user| {
+                            user["login"]
+                                .as_str()
+                                .is_some_and(|name| name.eq_ignore_ascii_case(login))
+                        })
+                    })
+                })
+            })
+            .map(String::as_str)
+            .collect();
+        if assignees.is_empty() {
+            problems.push("GitHub did not name an owner to assign.".to_owned());
+        } else if !missing.is_empty() {
+            problems.push(format!("GitHub did not assign {}.", missing.join(", ")));
+        }
+        (!problems.is_empty()).then(|| problems.join(" "))
     }
 
     pub(super) async fn target(&self, base: &str) -> Result<(String, u64)> {
