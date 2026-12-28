@@ -1,6 +1,7 @@
 //! One native Rig agent per question. The worker supplies a snapshot of the
 //! thread and scoped callbacks. Neither credentials nor routing come from the model.
 mod apps;
+pub(crate) mod ask;
 pub(crate) mod exchange;
 pub(crate) mod extra;
 mod gap;
@@ -627,6 +628,9 @@ where
                     input.limits.vision,
                 )
                 .await;
+            }
+            if interactive {
+                builder = ask::register(builder, scope.clone());
             }
             let ctx = extra::Context {
                 propose_pr: sandbox_revision.is_some()

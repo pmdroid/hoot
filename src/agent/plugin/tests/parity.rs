@@ -217,6 +217,7 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
             }
         }
         if tools {
+            expected.insert(crate::agent::ask::NAME.to_owned());
             expected.insert(remote::SEARCH.to_owned());
         }
         assert_eq!(actual, expected.into_iter().collect::<Vec<_>>());

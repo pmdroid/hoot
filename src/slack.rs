@@ -1120,6 +1120,27 @@ impl Slack for Client {
     ) -> Result<String, FileError> {
         self.put_file(name, title, data, None).await
     }
+    async fn direct_prompt(&self, user: &str, blocks: &Value) -> Option<(String, String)> {
+        if !valid_id(user, "UW") {
+            return None;
+        }
+        let open = self
+            .api_post("conversations.open")
+            .json(&json!({"users":user}));
+        let data = read(open).await.ok()?;
+        let channel = data["channel"]["id"]
+            .as_str()
+            .filter(|c| valid_id(c, "D"))?;
+        let send = self.api_post("chat.postMessage").json(&json!({
+            "channel":channel,"text":"Hoot has a question for you","blocks":blocks,
+            "unfurl_links":false,"unfurl_media":false
+        }));
+        let (status, response) = request(send).await.ok()?;
+        match delivery(status, &response, channel) {
+            Delivery::Sent(ts) => Some((channel.to_owned(), ts)),
+            _ => None,
+        }
+    }
     async fn send_private(&self, user: &str, name: &str, data: Vec<u8>) -> Result<(), FileError> {
         if !valid_id(user, "UW") {
             return Err(FileError::Failed);
