@@ -28,6 +28,26 @@ pub(super) struct Review<'a> {
     pub target: &'a str,
     pub branch: &'a str,
     pub title: &'a str,
+    pub body: &'a str,
+}
+
+fn description(r: &Review<'_>) -> String {
+    let text = r.body.replace("\r\n", "\n");
+    let balanced = text.matches('`').count() % 2 == 0;
+    let text = text
+        .split('`')
+        .enumerate()
+        .map(|(at, part)| match balanced && at % 2 == 1 {
+            true => part.to_owned(),
+            false => part.replace('@', "@\u{200b}"),
+        })
+        .collect::<Vec<_>>()
+        .join("`");
+    format!(
+        "{}\n\nWritten by Hoot, an AI agent, for a request in Slack.\n\n<!-- hoot-proposal:{} -->",
+        text.trim(),
+        r.id
+    )
 }
 
 pub(super) const ORIGIN: &str = "https://api.github.com";
@@ -227,7 +247,12 @@ impl<'a> Client<'a> {
 
     /// Search *all* states so a closed, replaced, retargeted or otherwise
     /// divergent proposal can never cause a second PR.
-    async fn existing(&self, r: &Review<'_>, commit: &str, marker: &str) -> Result<Option<u64>> {
+    async fn existing(
+        &self,
+        r: &Review<'_>,
+        commit: &str,
+        description: &str,
+    ) -> Result<Option<u64>> {
         let owner = self
             .repository
             .split_once('/')
@@ -253,7 +278,7 @@ impl<'a> Client<'a> {
             pulls.len() == 1
                 && pr["state"] == "open"
                 && pr["title"] == r.title
-                && pr["body"] == marker
+                && pr["body"] == description
                 && pr["head"]["ref"] == r.branch
                 && pr["head"]["sha"] == commit
                 && pr["head"]["repo"]["id"] == r.repository_id
@@ -295,8 +320,8 @@ impl<'a> Client<'a> {
 
     pub(super) async fn open(&self, r: &Review<'_>, commit: &str) -> Result<u64> {
         let reference = json!({"ref":format!("refs/heads/{}", r.branch), "sha":commit});
-        let marker = format!("<!-- hoot-proposal:{} -->", r.id);
-        let pull = json!({"title":r.title, "body":marker, "head":r.branch, "base":r.target});
+        let description = description(r);
+        let pull = json!({"title":r.title, "body":description, "head":r.branch, "base":r.target});
         let mut branch_seen = false;
         // Each create gets one attempt plus at most one retry. The last
         // pass can only observe the resulting PR or fail closed.
@@ -307,7 +332,7 @@ impl<'a> Client<'a> {
             let (step, path, payload) = if let Some(head) = head {
                 ensure!(head == commit, Conflict);
                 branch_seen = true;
-                if let Some(number) = self.existing(r, commit, &marker).await? {
+                if let Some(number) = self.existing(r, commit, &description).await? {
                     return Ok(number);
                 }
                 (1, "/pulls", &pull)

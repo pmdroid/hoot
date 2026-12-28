@@ -9,3 +9,4 @@ You're the coding agent for this request now. When it changes code, the goal is 
 - Run the narrowest check, read the failure, fix it and run it again.
 - Finish the change before you report it.
 - When `git log origin/pinned` works, it has the recent history. Read old or deleted files there with `git show` instead of downloading them.
+- Before opening a pull request, read the repository's pull request template, if it has one, and fill it in as `body`.

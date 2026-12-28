@@ -208,6 +208,7 @@ pub(crate) async fn publish(app: &App, job: &Job, approved: &Approved) -> Result
         target: &a.target,
         branch: &a.branch,
         title: &a.title,
+        body: &a.body,
     };
     claim(&app.db, &review, a.result, job.id, &a.digest).await?;
     let commit = api.prepare(&review, updates).await?;

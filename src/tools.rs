@@ -32,7 +32,10 @@ args!(ProposePr {
     result: uuid::Uuid,
     /// Plain, single-line title for the pull request.
     #[schemars(length(min = 1, max = 120))]
-    title: String
+    title: String,
+    /// Markdown description of the pull request for its reviewer.
+    #[schemars(length(min = 1, max = 16384))]
+    body: String
 });
 args!(RepoList {
     #[schemars(length(min = 1, max = 48))]
@@ -459,6 +462,12 @@ impl Action {
                     && p.title.trim() == p.title
                     && p.title.len() <= 120
                     && !p.title.chars().any(char::is_control)
+                    && !p.body.trim().is_empty()
+                    && p.body.len() <= 16 * 1024
+                    && !p
+                        .body
+                        .chars()
+                        .any(|c| c.is_control() && !"\n\r\t".contains(c))
             }
             Self::RepoList(a) => {
                 crate::repositories::valid_provider(a.provider.as_deref()) && a.page != Some(0)

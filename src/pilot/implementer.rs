@@ -1327,6 +1327,7 @@ async fn repository_results_follow_the_requester_and_the_child_lease(db: PgPool)
             let args = crate::tools::ProposePr {
                 result: result.id,
                 title: "Improve README".into(),
+                body: "Clarifies the README.".into(),
             };
             let url = crate::proposals::open_pull_request(app, &read, &args).await?;
             assert_eq!(url, "https://github.com/owner/repo/pull/19");
