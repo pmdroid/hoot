@@ -14,7 +14,7 @@ const PICK: &str = "hoot_ask_pick";
 const SEND: &str = "hoot_ask_send";
 const TEXT: &str = "hoot_ask_text";
 const PATIENCE: Duration = Duration::from_secs(60 * 60);
-const DESCRIPTION: &str = "Ask the requester a question in this Slack thread and wait for the answer, with your sandbox and running servers kept as they are. Use it when a decision is theirs or you are blocked, and after building something to ask what to change next. kind buttons offers 1 to 5 options, select and multiselect 1 to 25, checkboxes 1 to 10, text none. The requester can always type their own answer instead. Set private, or to with a Slack user ID of another member of this channel, to send it as a direct message only that person can answer: use that when not everyone in the thread should see or answer it. Waits up to one hour.";
+const DESCRIPTION: &str = "Ask the requester a question in this Slack thread and wait for the answer, with your sandbox and running servers kept as they are. Use it when a decision is theirs or you are blocked, and after building something to ask what to change next. Pick the kind that fits: buttons (1 to 5 options) for a quick choice, radio (1 to 10) for one of a few, select (1 to 25) for one of many, checkboxes (1 to 10) or multiselect (1 to 25) when several can apply, and without options date, time, datetime, person (returns a Slack user ID) or text. The requester can always type their own answer instead. Set private, or to with a Slack user ID of another member of this channel, to send it as a direct message only that person can answer: use that when not everyone in the thread should see or answer it. Waits up to one hour.";
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -23,6 +23,11 @@ pub(crate) enum Kind {
     Select,
     Multiselect,
     Checkboxes,
+    Radio,
+    Date,
+    Time,
+    Datetime,
+    Person,
     Text,
 }
 
@@ -46,8 +51,8 @@ impl Question {
         let fits = match self.kind {
             Kind::Buttons => (1..=5).contains(&count),
             Kind::Select | Kind::Multiselect => (1..=25).contains(&count),
-            Kind::Checkboxes => (1..=10).contains(&count),
-            Kind::Text => count == 0,
+            Kind::Checkboxes | Kind::Radio => (1..=10).contains(&count),
+            Kind::Date | Kind::Time | Kind::Datetime | Kind::Person | Kind::Text => count == 0,
         };
         fits && !self.question.trim().is_empty()
             && self.question.chars().count() <= 2000
@@ -101,6 +106,14 @@ impl Question {
                 json!({"type":"checkboxes","action_id":PICK,"options":options}),
                 send,
             ]),
+            Kind::Radio => Some(vec![
+                json!({"type":"radio_buttons","action_id":PICK,"options":options}),
+            ]),
+            Kind::Date => Some(vec![json!({"type":"datepicker","action_id":PICK})]),
+            Kind::Time => Some(vec![json!({"type":"timepicker","action_id":PICK})]),
+            Kind::Datetime => Some(vec![json!({"type":"datetimepicker","action_id":PICK})]),
+            Kind::Person => Some(vec![json!({"type":"users_select","action_id":PICK,
+                "placeholder":plain("Choose a person")})]),
             Kind::Text => None,
         };
         let mut blocks = vec![json!({"type":"section","text":plain(&self.question)})];
@@ -125,7 +138,18 @@ impl Question {
         }
         match self.kind {
             Kind::Buttons if id.starts_with(PICK) => Some(vec![label(action)?]),
-            Kind::Select if id == PICK => Some(vec![label(&action["selected_option"])?]),
+            Kind::Select | Kind::Radio if id == PICK => {
+                Some(vec![label(&action["selected_option"])?])
+            }
+            Kind::Date if id == PICK => Some(vec![action["selected_date"].as_str()?.to_owned()]),
+            Kind::Time if id == PICK => Some(vec![action["selected_time"].as_str()?.to_owned()]),
+            Kind::Datetime if id == PICK => {
+                let seconds = action["selected_date_time"].as_i64()?;
+                Some(vec![
+                    chrono::DateTime::from_timestamp(seconds, 0)?.to_rfc3339(),
+                ])
+            }
+            Kind::Person if id == PICK => Some(vec![action["selected_user"].as_str()?.to_owned()]),
             Kind::Multiselect | Kind::Checkboxes if id == SEND => {
                 let picked = p["state"]["values"]
                     .as_object()?
@@ -467,6 +491,40 @@ mod tests {
         assert_eq!(open.recipient("U1"), None);
         assert_eq!(private.recipient("U1"), Some("U1"));
         assert_eq!(named.recipient("U1"), Some("U9"));
+    }
+
+    #[test]
+    fn pickers_return_what_was_picked() {
+        let pick = |kind, action: Value| question(kind, &[]).answer(&Value::Null, &action);
+        assert_eq!(
+            pick(
+                Kind::Date,
+                json!({"action_id":PICK,"selected_date":"2026-01-31"})
+            )
+            .unwrap(),
+            ["2026-01-31"]
+        );
+        assert_eq!(
+            pick(
+                Kind::Time,
+                json!({"action_id":PICK,"selected_time":"14:30"})
+            )
+            .unwrap(),
+            ["14:30"]
+        );
+        assert_eq!(
+            pick(
+                Kind::Datetime,
+                json!({"action_id":PICK,"selected_date_time":0})
+            )
+            .unwrap(),
+            ["1970-01-01T00:00:00+00:00"]
+        );
+        assert_eq!(
+            pick(Kind::Person, json!({"action_id":PICK,"selected_user":"U7"})).unwrap(),
+            ["U7"]
+        );
+        assert!(!question(Kind::Radio, &[]).valid());
     }
 
     #[test]
