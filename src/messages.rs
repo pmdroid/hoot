@@ -50,6 +50,9 @@ pub(crate) async fn post(app: &App, job: &Job, text: &str) -> Result<Outcome> {
         return Ok(Outcome::Refused("text must be 1 to 3000 characters"));
     }
     crate::worker::authorized(app, job, &[Operation::Deliver]).await?;
+    if !crate::sandbox::policy::repositories_readable(app, job).await {
+        return Ok(Outcome::Refused("repository access changed"));
+    }
     pace(app, &job.channel).await?;
     let (id, first) = (Uuid::new_v4(), hash(text));
     let marked = sqlx::query(
@@ -131,6 +134,9 @@ pub(crate) async fn edit(
         return Ok(Outcome::Refused("was must be at most 300 characters"));
     }
     crate::worker::authorized(app, job, &[Operation::Deliver]).await?;
+    if !crate::sandbox::policy::repositories_readable(app, job).await {
+        return Ok(Outcome::Refused("repository access changed"));
+    }
     pace(app, &job.channel).await?;
     let owned: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM slack_messages WHERE run_id=$1 AND ts=$3 AND EXISTS (SELECT 1 FROM queue_runs r WHERE r.id=$1 AND r.token=$2

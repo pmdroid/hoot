@@ -421,9 +421,9 @@ fn hint(reason: &str) -> &'static str {
         "unknown_argument" | "invalid_arguments" => {
             "Use no arguments for scratch, or pass tools with node, bun or rust version strings."
         }
-        "target_change" => "Keep using the current workspace. This request cannot switch targets.",
+        "target_change" => "Call sandbox_stop first, then sandbox_start with the other repository.",
         "not_started" => "Call sandbox_start first.",
-        "stopped" => "This sandbox stopped. Saved files can be resumed in a later turn.",
+        "stopped" => "This sandbox stopped. Call sandbox_start to open a new one.",
         "start_failed" => {
             "The sandbox could not start. Say so and continue without it; do not claim anything ran."
         }
@@ -554,6 +554,7 @@ enum State {
     #[default]
     Empty,
     Open(Arc<Open>),
+    Stopped,
     /// Stopped. `pending` holds a VM whose stop failed, to try again.
     Closed {
         pending: Option<String>,
@@ -673,7 +674,7 @@ impl Sandboxes {
             State::Open(open) if open.target != requested => {
                 return StartOutcome::Refused("target_change");
             }
-            State::Open(_) | State::Empty => {}
+            State::Open(_) | State::Empty | State::Stopped => {}
         }
         // A name alone cannot authorize a repository. Live checks the sandbox
         // permission and binds the broker's target before it opens the VM.
@@ -776,7 +777,7 @@ impl Sandboxes {
         match &*slot.lock().await {
             State::Open(open) => Ok(open.clone()),
             State::Empty => Err(Unavailable::NotStarted),
-            State::Closed { .. } => Err(Unavailable::Stopped),
+            State::Stopped | State::Closed { .. } => Err(Unavailable::Stopped),
         }
     }
 
@@ -825,6 +826,10 @@ impl Sandboxes {
                 *state = State::Empty;
                 return StopOutcome::NotStarted;
             }
+            State::Stopped => {
+                *state = State::Stopped;
+                return StopOutcome::AlreadyStopped;
+            }
             State::Closed { pending: None } => return StopOutcome::AlreadyStopped,
             State::Closed { pending: Some(vm) } => {
                 return match self.halt(&vm).await {
@@ -838,6 +843,7 @@ impl Sandboxes {
         };
         open.processes.close_all(&open.session).await;
         if self.halt(&open.vm).await {
+            *state = State::Stopped;
             StopOutcome::Stopped
         } else {
             *state = State::Closed {
@@ -868,7 +874,7 @@ impl Sandboxes {
                     Some(open.vm.clone())
                 }
                 State::Closed { pending } => pending,
-                State::Empty => None,
+                State::Empty | State::Stopped => None,
             };
             if let Some(vm) = vm
                 && !self.halt(&vm).await

@@ -92,7 +92,7 @@ startup. On such a host Hoot backs these tools with the QEMU supervisor
   cancelled run or the VM's two-hour lifetime stops the guest even when
   nothing calls it.
 - `sandbox_stop` stops the VM and discards disposable files. It can be called more
-  than once. A stopped workspace is not started again in the same request.
+  than once. After a stop, the same request can start a new sandbox, also on another repository.
   When a request ends Hoot stops its VM unless a live preview owns it. A stop the
   supervisor could not confirm is tried again then.
 - Every 10 seconds the worker also stops any VM it started that nothing looks
