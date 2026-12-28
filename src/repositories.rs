@@ -15,9 +15,9 @@ pub(crate) use connections::{Connections, connections};
 
 pub(crate) const LIST: &str = "list_repositories";
 pub(crate) const CLONE: &str = "clone_repo";
-const SEARCH: &str = "grep";
-const FILE: &str = "read_file";
-const FIND_FILES: &str = "list_dir";
+pub(crate) const SEARCH: &str = "grep";
+pub(crate) const FILE: &str = "read_file";
+pub(crate) const FIND_FILES: &str = "list_dir";
 
 pub(crate) fn is_tool(name: &str) -> bool {
     matches!(name, LIST | CLONE | SEARCH | FILE | FIND_FILES)

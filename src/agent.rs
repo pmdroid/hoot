@@ -635,6 +635,7 @@ where
             let ctx = extra::Context {
                 propose_pr: sandbox_revision.is_some()
                     && crate::proposals::offered(&scope.0, &scope.1).await,
+                sandbox: sandbox_revision.is_some(),
                 scope,
                 repository_connections,
                 notes: notes.clone(),
