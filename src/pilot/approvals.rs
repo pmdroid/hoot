@@ -1088,7 +1088,7 @@ fn council_review(p: &Pilot, reviewer: Value) {
     let mut choices = p.providers.choices.lock().unwrap();
     choices.push_back(batch(&[(
         "ask_council",
-        json!({"goal":"Delegate the synthetic issue.","draft":"File one synthetic issue."}),
+        json!({"goal":"Delegate the synthetic issue.","draft":"Synthetic Linear handoff\nTest only"}),
     )]));
     choices.extend([reviewer.clone(), reviewer.clone(), reviewer]);
 }
@@ -1129,6 +1129,34 @@ async fn a_failed_council_review_never_stages_a_paws_delegation(db: PgPool) -> R
         .unwrap()
         .to_string();
     assert!(last.contains("needs a council review"));
+
+    // Feedback for another issue cannot authorize a different handoff.
+    council_review(&p, smart_reply("Looks fine."));
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[(
+            "linear_delegate_to_paws",
+            json!({"title":"Synthetic Linear handoff","description":"Changed scope"}),
+        )]),
+        smart_reply("I need a new review."),
+    ]);
+    let changed = p
+        .ask(2, "U2", "File and delegate the updated issue to Paws")
+        .await?;
+    let proposal: Option<Value> = sqlx::query_scalar("SELECT proposal FROM queue_runs WHERE id=$1")
+        .bind(changed)
+        .fetch_one(&db)
+        .await?;
+    assert!(proposal.is_none_or(|card| card["action"]["Handoff"].is_null()));
+    assert!(
+        p.providers
+            .prompts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("needs a council review")
+    );
     assert_eq!(writes.load(Ordering::SeqCst), 0);
     task.abort();
     Ok(())

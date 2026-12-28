@@ -14,11 +14,7 @@ fn start(origin: &'static str) -> Start<'static> {
         origin,
         model: "anthropic/claude-sonnet",
         task: "Fix the flaky test",
-        limits: Limits {
-            tool_calls: 3,
-            spend_micros: 1_000,
-            run_time: Duration::from_secs(600),
-        },
+        run_time: Duration::from_secs(600),
         grant: None,
     }
 }
@@ -228,9 +224,7 @@ async fn limits_and_usage_survive_retries(db: sqlx::PgPool) -> Result<()> {
         used,
         Usage {
             tool_calls: 1,
-            max_tool_calls: 3,
             spend_micros: 400,
-            max_spend_micros: 1_000
         }
     );
     retry(&app, &lease).await?;
@@ -242,11 +236,7 @@ async fn limits_and_usage_survive_retries(db: sqlx::PgPool) -> Result<()> {
 
     // A replayed start with other limits changes nothing.
     let replay = Start {
-        limits: Limits {
-            tool_calls: 100,
-            spend_micros: 9_000_000,
-            run_time: Duration::from_secs(3_600),
-        },
+        run_time: Duration::from_secs(3_600),
         ..start("Ev1")
     };
     let again = implementation_start(&app, &replay, 4).await?;
@@ -256,22 +246,12 @@ async fn limits_and_usage_survive_retries(db: sqlx::PgPool) -> Result<()> {
     assert_eq!((lease.id, lease.attempts), (job.id, 2));
     assert_eq!(lease.deadline, job.deadline, "the deadline is absolute");
     let now = status_by_id(&app.db, &app, job.id, "").await?.unwrap();
-    assert_eq!(
-        (
-            now.tool_calls,
-            now.max_tool_calls,
-            now.spend_micros,
-            now.max_spend_micros
-        ),
-        (1, 3, 400, 1_000)
-    );
-    tool_call(&app, &lease).await?;
-    let used = tool_call(&app, &lease).await?;
-    assert!(!used.calls_left());
-    assert_eq!(refused(tool_call(&app, &lease).await), "tool_call_limit");
+    assert_eq!((now.tool_calls, now.spend_micros), (1, 400));
+    for count in 2..=5 {
+        assert_eq!(tool_call(&app, &lease).await?.tool_calls, count);
+    }
     let used = spend(&app, &lease, 700).await?;
     assert_eq!(used.spend_micros, 1_100, "spent money is always recorded");
-    assert!(!used.spend_left());
 
     // Past the deadline no tool call runs and the lease cannot be renewed.
     sqlx::query("UPDATE implementer_jobs SET deadline=clock_timestamp() WHERE id=$1")
@@ -412,15 +392,18 @@ async fn steering_is_ordered_deduplicated_and_applied_exactly_once(db: sqlx::PgP
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn late_steering_without_budget_is_reported_too_late(db: sqlx::PgPool) -> Result<()> {
+async fn late_steering_after_deadline_is_reported_too_late(db: sqlx::PgPool) -> Result<()> {
     let app = fixtures::app(db).await;
     let job = admitted(&app, &start("Ev1")).await?;
     let lease = claimed(&app).await?;
-    spend(&app, &lease, 1_000).await?;
     implementation_steer(&app, &control(job.id), "Es1", "try again").await?;
+    sqlx::query("UPDATE implementer_jobs SET deadline=clock_timestamp() WHERE id=$1")
+        .bind(job.id)
+        .execute(&app.db)
+        .await?;
     let Finished::Closed { status, too_late } = finish(&app, &lease, Outcome::Succeeded).await?
     else {
-        panic!("no budget left, so the job closes");
+        panic!("no time left, so the job closes");
     };
     assert_eq!(status.state, State::Succeeded);
     assert_eq!(too_late.len(), 1);

@@ -504,7 +504,6 @@ async fn investigate_with_context(
             tools: job.tools,
             history: Some(initial),
             question: &job.text,
-            explicit: None,
         },
         Some(scope),
         move |request| {
@@ -845,18 +844,6 @@ async fn engage_addressed(app: &App, job: &Job, initial: &Initial) -> Result<boo
 
 async fn addressed(app: &App, job: &Job, initial: &Initial) -> Result<bool> {
     let text = job.text.trim().to_lowercase();
-    // Only route the request. Rig and the normal approval policy decide what can run.
-    if ["sent ", "send "]
-        .iter()
-        .any(|prefix| text.starts_with(prefix))
-        && let Some((_, recipient)) = text.split_once(" to ")
-        && recipient
-            .split_whitespace()
-            .next()
-            .is_some_and(|s| s.contains('@'))
-    {
-        return Ok(true);
-    }
     if !follow_up(job) || text.starts_with("<@") || text.starts_with('>') {
         return Ok(false);
     }
@@ -932,8 +919,13 @@ async fn read_with_limits(
         return result;
     }
     let started = tokio::time::Instant::now();
-    let own = crate::costs::allowance(app, job).await?;
-    if own.used_up() {
+    // Local opt-out and private downloads remain available at zero balance.
+    if !job.automated() && job.watch_parent.is_none() && crate::actions::stop_reading(&job.text) {
+        return crate::actions::opt_out(app, job).await.map(Read::notice);
+    }
+    if !job.ts.starts_with("button:download:")
+        && crate::costs::remaining(app, job).await? == Some(0)
+    {
         // Answer who called Hoot, not every message it could have joined.
         tracing::info!(
             event = "run.investigate",
@@ -947,11 +939,9 @@ async fn read_with_limits(
             Read::Silent("channel_budget")
         });
     }
-    own.apply(limits);
     let mut initial = tokio::time::timeout_at(deadline, initial(app, job)).await??;
     if !job.mention
         && job.watch_parent.is_none()
-        && (job.automated() || !crate::actions::stop_reading(&job.text))
         && let Some(workspace) = Some(queue::live_workspace(app, job).await?)
             .filter(|w| matches!(w.reply_mode.as_str(), "smart" | "smart_sleeping"))
         && !engage_addressed(app, job, &initial).await?

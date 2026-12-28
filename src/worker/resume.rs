@@ -113,6 +113,13 @@ tokio::task_local! {
     static EVIDENCE: Mutex<Option<Summary>>;
 }
 
+pub(crate) async fn with_evidence<T>(
+    summary: Summary,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    EVIDENCE.scope(Mutex::new(Some(summary)), future).await
+}
+
 pub(crate) fn take_evidence() -> Option<Summary> {
     EVIDENCE.try_with(|m| m.lock().ok()?.take()).ok().flatten()
 }
@@ -430,12 +437,11 @@ pub(super) async fn continue_run(
     resumed.mcp_ticket = None;
     let job = &resumed;
     let context = initial(app, job).await?;
-    EVIDENCE
-        .scope(
-            Mutex::new(Some(summary)),
-            Box::pin(investigate_with_context(
-                app, job, deadline, &context, limits,
-            )),
-        )
-        .await
+    with_evidence(
+        summary,
+        Box::pin(investigate_with_context(
+            app, job, deadline, &context, limits,
+        )),
+    )
+    .await
 }

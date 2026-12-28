@@ -1266,6 +1266,7 @@ pub async fn cleanup(app: &App) -> Result<()> {
         // The daily cap looks back 24 hours. Older rows hold no prompt and
         // are kept a month for spend questions, then go.
         "DELETE FROM image_generations WHERE team_id=$1 AND created_at < now() - interval '30 days'",
+        "DELETE FROM channel_cost_holds WHERE team_id=$1 AND day < (now() - interval '400 days')::date",
         "DELETE FROM channel_costs WHERE team_id=$1 AND day < (now() - interval '400 days')::date",
         "DELETE FROM thread_wakes WHERE team_id=$1 AND due_at<now()-interval '24 hours'",
         "DELETE FROM queue_threads t WHERE team_id=$1 AND forgotten_through=0 AND active_until < now() - interval '24 hours'

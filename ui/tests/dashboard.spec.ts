@@ -179,9 +179,6 @@ const test = base.extend<{ api: Api }>({
             month: "2026-12",
             budget: {
               revision: 0,
-              question_micros: 5_000_000,
-              question_secs: 900,
-              question_turns: null,
               channel_month_micros: null,
             },
             channels: [],
@@ -1007,14 +1004,12 @@ test("costs show each channel and save the workspace budget", async ({ page, api
     today_micros: 0,
     last_month_micros: 0,
     unpriced: 0,
-    question_budget: null,
+    reserved_micros: 300_000,
+    overage: false,
     month_budget: null,
   };
   let budget = {
     revision: 0,
-    question_micros: 5_000_000,
-    question_secs: 900,
-    question_turns: null,
     channel_month_micros: null as number | null,
   };
   await page.route("**/api/workspace/costs", async (route) => {
@@ -1056,18 +1051,20 @@ test("costs show each channel and save the workspace budget", async ({ page, api
     "$4.20",
     "$0.00",
     "10",
-    "$0.42",
+    "$0.30",
+    "No limit",
     "No limit",
   ]);
   await expect(costs.getByRole("row", { name: /C2/ })).toContainText("under $0.01");
   await expect(costs).toContainText("exact price for 2 requests");
   const settings = page.getByRole("region", { name: "Budget", exact: true });
-  await expect(settings.getByRole("combobox", { name: "Time per question" })).toHaveValue("900");
+  await expect(settings.getByRole("combobox", { name: /per question/ })).toHaveCount(0);
   await settings
     .getByRole("combobox", { name: "Monthly budget per channel" })
     .selectOption("50000000");
   await expect(settings.getByRole("status")).toHaveText("Saved.");
   await expect(product).toContainText("$50");
+  await expect(product).toContainText("$45.50");
   // The channel's own "no limit" wins over the workspace budget.
   await expect(costs.getByRole("row", { name: /C2/ })).toContainText("No limit");
 });

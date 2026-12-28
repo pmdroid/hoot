@@ -15,7 +15,7 @@
 //! - Before each model turn [`Steer`] rechecks the pinned model
 //!   ([`model::recheck`]), takes queued directions in order
 //!   ([`jobs::take_pending`]) and checks the stop signal, the deadline and the
-//!   job's tool-call and spend limits. Each tool call is counted before it runs
+//!   channel's monthly balance. Each tool call is counted before it runs
 //!   ([`jobs::tool_call`]). Each model reply's cost is recorded
 //!   ([`jobs::spend`]).
 //! - At the end, [`jobs::finish`] either hands back directions that arrived
@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::providers::openrouter::vision;
-use crate::providers::retry;
+use crate::providers::{openrouter, retry};
 use rig_agent::agent::{
     AgentHook, CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent,
     HookContext,
@@ -81,15 +81,6 @@ const THREAD_WAIT: Duration = Duration::from_secs(15 * 60);
 const THREAD_POLL: Duration = Duration::from_secs(1);
 /// How long the loop sleeps when nothing wakes it.
 const IDLE: Duration = Duration::from_secs(5);
-/// The most model turns one pass of the agent may take. Above the tool-call
-/// limit, so that limit ends a long job and not this one.
-const MAX_TURNS: usize = 800;
-/// The most output tokens of one model reply.
-const MAX_OUTPUT: u64 = 8_000;
-/// Price ceilings sent with every request, in nano-USD per token, used when
-/// a reply reports no cost and the pin has no prices.
-const CEILING_NANOS: [u64; 2] = [20_000, 80_000];
-
 /// Whether the tool `name` may run in an Implementer job. Checked at
 /// dispatch, whatever the model asked for.
 pub(crate) fn allowed(name: &str) -> bool {
@@ -156,8 +147,7 @@ pub(crate) enum End {
     Stopped,
     /// The pinned model may no longer be dispatched.
     Revoked(&'static str),
-    ToolCallLimit,
-    SpendLimit,
+    ChannelBudget,
     Deadline,
     /// The lease or the job store is gone.
     LeaseLost,
@@ -176,8 +166,7 @@ impl End {
         match self {
             Self::Stopped => "stopped",
             Self::Revoked(reason) => reason,
-            Self::ToolCallLimit => "tool_call_limit",
-            Self::SpendLimit => "spend_limit",
+            Self::ChannelBudget => "channel_budget",
             Self::Deadline => "deadline",
             Self::LeaseLost => "lease_lost",
             Self::Model => "model_failed",
@@ -201,7 +190,6 @@ impl End {
         match error {
             jobs::Error::Refused(Refusal::Finished) => Self::Stopped,
             jobs::Error::Refused(Refusal::DeadlinePassed) => Self::Deadline,
-            jobs::Error::Refused(Refusal::ToolCallLimit) => Self::ToolCallLimit,
             _ => Self::LeaseLost,
         }
     }
@@ -262,6 +250,14 @@ struct Job {
 }
 
 impl Job {
+    fn channel(&self) -> crate::costs::Channel<'_> {
+        crate::costs::Channel {
+            team_id: &self.sandbox.team_id,
+            generation: self.sandbox.generation,
+            channel: &self.lease.channel,
+        }
+    }
+
     fn halted(&self) -> bool {
         *self.halt.borrow()
     }
@@ -586,7 +582,7 @@ async fn run_agent(job: &Arc<Job>, open: Arc<Open>, key: Key) -> (String, Ending
             .prompt(prompt.clone())
             .history(history.clone())
             .add_hook(Steer(job.clone(), open.clone()))
-            .max_turns(MAX_TURNS)
+            .max_turns(usize::MAX)
             .tool_concurrency(1)
             .max_invalid_tool_call_retries(0)
             .max_consecutive_malformed_tool_calls(10)
@@ -798,16 +794,12 @@ impl Steer {
         model::recheck(&job.app, &job.key, &job.pin)
             .await
             .map_err(|refusal| End::Revoked(refusal.reason()))?;
-        // Limits first: a job that must stop now applies no direction, and
-        // its directions are reported as too late when it closes.
-        let used = jobs::used(&job.app, &job.lease)
+        if crate::costs::remaining_for(&job.app, job.channel())
             .await
-            .map_err(|e| End::of(&e))?;
-        if !used.spend_left() {
-            return Err(End::SpendLimit);
-        }
-        if !used.calls_left() {
-            return Err(End::ToolCallLimit);
+            .map_err(|_| End::Model)?
+            == Some(0)
+        {
+            return Err(End::ChannelBudget);
         }
         let directions = jobs::take_pending(&job.app, &job.lease)
             .await
@@ -911,7 +903,7 @@ fn agent(job: &Arc<Job>, open: Arc<Open>) -> rig_agent::Agent {
         http::DynHttpClient::new(transport),
     ))
     .preamble(PREAMBLE)
-    .max_tokens(MAX_OUTPUT)
+    .max_tokens(openrouter::PLAN_OUTPUT)
     .additional_params(crate::providers::openrouter::routing())
     .tool(ExecTool(tools.clone()))
     .tool(PollTool(tools.clone()))
@@ -931,39 +923,28 @@ struct Transport {
     job: Arc<Job>,
 }
 
-/// The cost of a reply in micro-USD: what the provider reported, or else
-/// the tokens at the pinned (or the request's ceiling) prices.
-pub(crate) fn cost_micros(reply: &Value, pin: Option<[u64; 2]>) -> i64 {
-    let usage = &reply["usage"];
-    if let Some(cost) = usage["cost"]
-        .as_f64()
-        .filter(|c| c.is_finite() && *c >= 0.0)
-    {
-        return (cost * 1_000_000.0).ceil().min(i64::MAX as f64) as i64;
-    }
-    let [prompt, output] = pin.unwrap_or(CEILING_NANOS);
-    let input = usage["prompt_tokens"].as_u64().unwrap_or(0);
-    let out = usage["completion_tokens"].as_u64().unwrap_or(0);
-    let nanos = input
-        .saturating_mul(prompt)
-        .saturating_add(out.saturating_mul(output));
-    i64::try_from(nanos.div_ceil(1000)).unwrap_or(i64::MAX)
+/// Keep the job's usage telemetry in sync with the channel, including
+/// charged transient replies. The channel reservation authorizes spending.
+async fn dispatch(job: &Job, body: &Value) -> anyhow::Result<Value> {
+    let (data, micros) = crate::costs::chat_for(&job.app, job.channel(), &job.key, body).await?;
+    jobs::spend(&job.app, &job.lease, micros).await?;
+    Ok(data)
 }
 
 const LONGEST_RETRY_WAIT: Duration = Duration::from_secs(60);
-async fn patiently(
-    job: &Job,
-    channel: crate::costs::Channel<'_>,
-    body: &Value,
-) -> anyhow::Result<Value> {
+async fn patiently(job: &Job, body: &Value) -> anyhow::Result<Value> {
     let mut attempt = 1;
     let started = tokio::time::Instant::now();
     loop {
-        let error = match crate::costs::chat_for(&job.app, channel, &job.key, body).await {
+        let error = match dispatch(job, body).await {
             Ok(reply) if !crate::providers::openrouter::transient_reply(&reply) => {
                 return Ok(reply);
             }
             Ok(_) => anyhow::Error::new(retry::Temporary(Duration::ZERO)),
+            Err(error) if error.is::<crate::costs::Insufficient>() => {
+                let _ = job.end.set(End::ChannelBudget);
+                return Err(error);
+            }
             Err(error) => error,
         };
         let Some(temporary) = error.downcast_ref::<retry::Temporary>().copied() else {
@@ -1015,24 +996,22 @@ impl HttpClientExt for Transport {
             if body["model"].as_str() != Some(job.pin.model.as_str()) || !body["models"].is_null() {
                 return Err(reject());
             }
-            // Counted in the channel's daily costs like a chat turn's request,
-            // and in the job's own spend below, which its limit caps.
-            let channel = crate::costs::Channel {
-                team_id: &job.sandbox.team_id,
-                generation: job.sandbox.generation,
-                channel: &job.lease.channel,
-            };
+            if let Some(prices) = job.pin.price_nanos {
+                crate::providers::openrouter::route_prices(&mut body, prices);
+            }
             let picture = vision::Picture::take(&mut body, job.pin.vision);
+            let mut limits = job.app.config.limits.run();
+            limits.context = limits.context.min(job.pin.context.unwrap_or(usize::MAX));
+            limits.model_output = job.pin.output.unwrap_or(u64::MAX);
+            openrouter::fit_background(&mut body, limits).map_err(|_| reject())?;
             let mut visual = None;
             if let (Some(picture), Some(prices)) = (picture, job.pin.price_nanos) {
-                let usage = jobs::used(&job.app, &job.lease)
-                    .await
-                    .map_err(|_| reject())?;
-                let remaining = usage.max_spend_micros.saturating_sub(usage.spend_micros);
                 let input = body.to_string().len() + vision::TOKENS + 256;
-                let max_cost = (input as u64 * prices[0] + MAX_OUTPUT * prices[1]).div_ceil(1000);
-                if input + MAX_OUTPUT as usize <= job.pin.context.unwrap_or(0)
-                    && max_cost <= remaining.max(0) as u64
+                if input
+                    + body["max_tokens"]
+                        .as_u64()
+                        .unwrap_or(openrouter::PLAN_OUTPUT) as usize
+                    <= job.pin.context.unwrap_or(0)
                     && job
                         .app
                         .providers
@@ -1047,15 +1026,11 @@ impl HttpClientExt for Transport {
                         return Err(reject());
                     }
                     let mut request = body.clone();
-                    crate::providers::openrouter::route_prices(&mut request, prices);
                     picture.attach(&mut request);
-                    match crate::costs::chat_for(&job.app, channel, &job.key, &request).await {
+                    match dispatch(&job, &request).await {
                         Ok(data) if data["error"].is_null() => visual = Some(data),
-                        Ok(data) => {
-                            jobs::spend(&job.app, &job.lease, cost_micros(&data, Some(prices)))
-                                .await
-                                .map_err(|_| reject())?;
-                        }
+                        Ok(_) => {}
+                        Err(error) if error.is::<jobs::Error>() => return Err(reject()),
                         Err(error)
                             if crate::diag::classify(&error).0
                                 == crate::diag::Class::Unauthorized =>
@@ -1068,14 +1043,8 @@ impl HttpClientExt for Transport {
             }
             let reply = match visual {
                 Some(reply) => reply,
-                None => patiently(&job, channel, &body)
-                    .await
-                    .map_err(|_| reject())?,
+                None => patiently(&job, &body).await.map_err(|_| reject())?,
             };
-            let micros = cost_micros(&reply, job.pin.price_nanos);
-            if jobs::spend(&job.app, &job.lease, micros).await.is_err() {
-                return Err(reject());
-            }
             if !reply["error"].is_null() || reply["choices"].as_array().is_none_or(|c| c.len() != 1)
             {
                 return Err(reject());

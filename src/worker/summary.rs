@@ -114,7 +114,7 @@ pub(crate) async fn process(app: &App, job: &Job) -> Result<bool> {
         context: limits.context.min(context.unwrap_or(usize::MAX)),
         bytes: limits.bytes,
         tokens: limits.context,
-        micros: 720_000,
+        micros: crate::costs::remaining(app, job).await?.unwrap_or(u64::MAX),
         recent_turns: count,
         recent_tokens: RECENT,
         timeout: Duration::from_secs(12),

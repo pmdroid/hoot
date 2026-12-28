@@ -253,11 +253,7 @@ async fn a_long_run_finishes_under_the_original_renewed_lease(pool: PgPool) -> R
 
     let app = controlled(pool).await?;
     let job = next(&app, Stage::Read).await?;
-    let limits = crate::limits::Limits {
-        calls: 50,
-        attempts: 51,
-        ..app.config.limits.run()
-    };
+    let limits = app.config.limits.run();
     let requests = Arc::new(AtomicUsize::new(0));
     let tick = Arc::new(Notify::new());
     let resumed = Arc::new(Notify::new());
@@ -268,7 +264,6 @@ async fn a_long_run_finishes_under_the_original_renewed_lease(pool: PgPool) -> R
             tools: true,
             history: None,
             coding: None,
-            explicit: None,
             limits,
             deadline: tokio::time::Instant::now() + limits.duration,
         },
@@ -293,7 +288,8 @@ async fn a_long_run_finishes_under_the_original_renewed_lease(pool: PgPool) -> R
                         }]}})
                     } else {
                         assert_eq!(n, 51);
-                        assert!(request.get("tools").is_none());
+                        // The lease is still current. The agent chooses to finish.
+                        assert!(!crate::providers::openrouter::tools_off(&request));
                         json!({"finish_reason":"stop","message":{"role":"assistant","content":"complete"}})
                     };
                     Ok(

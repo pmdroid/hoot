@@ -78,11 +78,11 @@ async fn malformed_batch_cannot_stage_a_write_or_replay_a_read(db: PgPool) -> Re
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn every_call_and_a_refused_extra_call_produce_one_slack_answer(db: PgPool) -> Result<()> {
+async fn a_long_investigation_can_continue_to_one_slack_answer(db: PgPool) -> Result<()> {
     let (p, _, requests) = super::http::fixture(db).await?;
     {
         let mut choices = p.providers.choices.lock().unwrap();
-        for turn in 0..19 {
+        for turn in 0..21 {
             let calls = if turn < 9 { 11 } else { 10 };
             let ids: Vec<_> = (0..calls)
                 .map(|n| format!("budget-{}", turn * 11 + n))
@@ -100,15 +100,12 @@ async fn every_call_and_a_refused_extra_call_produce_one_slack_answer(db: PgPool
         choices.push_back(batch(&[("slack_read_channel", json!({}))]));
         choices.push_back(smart_reply("Checkout keeps timing out."));
     }
-    sqlx::query("UPDATE workspace SET question_turns=20")
-        .execute(&p.app.db)
-        .await?;
     p.ask(1, "U1", "Deep dive into timeouts").await?;
-    assert_eq!(requests.lock().unwrap().len(), 199);
+    assert_eq!(requests.lock().unwrap().len(), 219);
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 22);
-    assert!(crate::providers::openrouter::tools_off(&prompts[21]));
-    assert!(prompts[21].to_string().contains("Timeout"));
+    assert_eq!(prompts.len(), 24);
+    assert!(!crate::providers::openrouter::tools_off(&prompts[23]));
+    assert!(prompts[23].to_string().contains("Timeout"));
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 1);
     let answer = &posts[0].3;

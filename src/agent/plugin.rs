@@ -1,9 +1,7 @@
 //! SDK-declared tools for one immutable registry snapshot. The build-time
 //! catalog seeds first-party defaults and supports offline probes.
 //!
-//! A declaration runs in one of two ways. Providers that predate the generic
-//! path still bind to a reviewed host operation in `extra.rs` until their
-//! migrations remove it. Every other declaration is
+//! Bundled operations are
 //! dispatched generically: the host builds a versioned [`Invocation`], checks
 //! it against the manifest, runs the plugin's bundle in QuickJS and checks
 //! the result against the declared output schema. Tools are offered only
@@ -43,10 +41,8 @@ const MAX_INSTRUCTIONS: usize = 1500;
 /// Longest confirmation text a generic write may propose.
 const MAX_SUMMARY: usize = 1500;
 
-/// What a validated call runs: a reviewed action, a standalone lookup or a
-/// generic plugin invocation.
+/// A validated provider invocation or the synthetic connection probe.
 pub(super) enum Call {
-    Action(Action),
     Plugin(Invocation),
     /// Synthetic model check only.
     Recent(u32),
@@ -84,7 +80,6 @@ impl Call {
     /// Whether a person must confirm the result before anything changes.
     fn confirms(&self) -> bool {
         match self {
-            Self::Action(a) => a.preview(),
             Self::Plugin(i) => i.writes,
             Self::Recent(_) => false,
         }
@@ -99,25 +94,7 @@ pub(super) struct Binding {
     pub parse: fn(&str) -> Option<Call>,
 }
 
-/// The reviewed host operation behind `<provider>/<operation>`, or `None`
-/// when the plugin's own bundle runs it. When one operation has several host
-/// bindings,
-/// the declaration must name exactly one of their gates.
-fn binding(provider: &str, operation: &str, capabilities: &[String]) -> Result<Option<Binding>> {
-    let key = format!("{provider}/{operation}");
-    let mut found: Vec<Binding> = [super::extra::binding(&key)]
-        .into_iter()
-        .flatten()
-        .collect();
-    if found.len() > 1 {
-        found.retain(|b| capabilities.iter().any(|c| c == b.gate));
-        ensure!(found.len() == 1, "{key} needs exactly one host gate");
-    }
-    Ok(found.pop())
-}
-
-/// Whether the host operation behind `provider/operation` accepts `raw`.
-/// `capabilities` picks between bindings that share an operation.
+/// Check a bundled operation against the selected manifest declaration.
 #[cfg(test)]
 pub(super) fn host_accepts_as(key: &str, capabilities: &[&str], raw: &str) -> bool {
     let (provider, operation) = key.split_once('/').unwrap_or_default();
@@ -132,11 +109,7 @@ pub(super) fn host_accepts_as(key: &str, capabilities: &[&str], raw: &str) -> bo
     {
         return t.accept(raw).is_some();
     }
-    raw.trim_start().starts_with('{')
-        && binding(provider, operation, &capabilities)
-            .ok()
-            .flatten()
-            .is_some_and(|b| (b.parse)(raw).is_some())
+    false
 }
 
 #[derive(Deserialize)]
@@ -978,7 +951,6 @@ fn declare(
 ) -> Result<Declared> {
     let schema = validate_tool(provider, &t, names)?;
     let name = t.name;
-    let example = t.example.to_string();
     let mut capabilities = t.capabilities;
     capabilities.sort();
     let declared = match t.access.as_str() {
@@ -987,111 +959,84 @@ fn declare(
         _ => bail!("{name} access mode"),
     };
     ensure!(!t.minutes_command || !declared, "commands must be reads");
-    let bound = if portable {
-        None
-    } else {
-        binding(provider, &t.operation, &capabilities)
-            .with_context(|| format!("{name} binds operation {}", t.operation))?
-    };
-    let (host, writes) = match bound {
-        // A provider operation reviewed in Rust. The host decides whether it
-        // writes, and a declaration that disagrees in either direction is a
-        // conflict.
-        Some(binding) => {
-            let call = (binding.parse)(&example)
-                .with_context(|| format!("{name} example fails host validation"))?;
-            ensure!(
-                call.confirms() == declared,
-                "{name} access conflicts with its host operation"
-            );
-            ensure!(
-                t.output.is_none(),
-                "{name} output belongs to its host operation"
-            );
-
-            (Host::Bound(binding), declared)
-        }
-        None if !portable
-            && registry.get(provider).is_ok_and(|d| {
-                matches!(
-                    d.credential,
-                    broker::manifest::Credential::HostAuthorization { .. }
-                )
-            }) =>
-        {
-            let d = registry.get(provider)?;
-            let mut lookup = None;
-            let mut read = false;
-            let mut write = false;
-            for (id, op) in &d.operations {
-                if let Some(l) = &op.lookup {
-                    ensure!(
-                        (l.tool == name) == (id == &t.operation),
-                        "reserved standalone lookup"
-                    );
-                    if l.tool == name {
-                        lookup = Some(l.argument.clone())
-                    }
-                }
-                if op
-                    .steps
-                    .get(&t.operation)
-                    .is_some_and(|positions| positions.contains(&0))
-                {
-                    match op.access {
-                        broker::manifest::Access::Read => read = true,
-                        broker::manifest::Access::Write => write = true,
-                    }
-                }
-            }
-            ensure!(
-                read && (!write || declared) && write == t.preview.is_some(),
-                "incompatible workflow"
-            );
-            if let Some(field) = &lookup {
-                ensure!(
-                    !declared && !write && t.example.get(field).is_some_and(Value::is_string),
-                    "invalid lookup"
-                );
-            }
-            let broker::manifest::Credential::HostAuthorization { resource, .. } = &d.credential
-            else {
-                unreachable!()
-            };
-            (
-                Host::Workflow {
-                    access: if write {
-                        crate::Access::Write
-                    } else {
-                        crate::Access::Read
-                    },
-                    resource: resource.clone(),
-                    output: schema::Shape::compile(&t.output.context("missing workflow output")?)?,
-                    preview: t.preview.as_ref().map(schema::Shape::compile).transpose()?,
-                },
-                declared,
+    let (host, writes) = if !portable
+        && registry.get(provider).is_ok_and(|d| {
+            matches!(
+                d.credential,
+                broker::manifest::Credential::HostAuthorization { .. }
             )
+        }) {
+        let d = registry.get(provider)?;
+        let mut lookup = None;
+        let mut read = false;
+        let mut write = false;
+        for (id, op) in &d.operations {
+            if let Some(l) = &op.lookup {
+                ensure!(
+                    (l.tool == name) == (id == &t.operation),
+                    "reserved standalone lookup"
+                );
+                if l.tool == name {
+                    lookup = Some(l.argument.clone())
+                }
+            }
+            if op
+                .steps
+                .get(&t.operation)
+                .is_some_and(|positions| positions.contains(&0))
+            {
+                match op.access {
+                    broker::manifest::Access::Read => read = true,
+                    broker::manifest::Access::Write => write = true,
+                }
+            }
         }
-        // No provider-specific Rust: the plugin's reviewed bundle runs it.
-        // The manifest's access mode decides confirmation, and every result
-        // must match the declared output schema.
-        None => {
-            let source = if portable {
-                None
-            } else {
-                Some(
-                    bundle(provider)
-                        .with_context(|| format!("{name} has no host binding or plugin bundle"))?,
-                )
-            };
-            let output = t
-                .output
-                .as_ref()
-                .with_context(|| format!("{name} needs an output schema"))
-                .and_then(schema::Shape::compile)
-                .with_context(|| format!("{name} output schema"))?;
-            (Host::Generic { source, output }, declared)
+        ensure!(
+            read && (!write || declared) && write == t.preview.is_some(),
+            "incompatible workflow"
+        );
+        if let Some(field) = &lookup {
+            ensure!(
+                !declared && !write && t.example.get(field).is_some_and(Value::is_string),
+                "invalid lookup"
+            );
         }
+        let broker::manifest::Credential::HostAuthorization { resource, .. } = &d.credential else {
+            unreachable!()
+        };
+        (
+            Host::Workflow {
+                access: if write {
+                    crate::Access::Write
+                } else {
+                    crate::Access::Read
+                },
+                resource: resource.clone(),
+                output: schema::Shape::compile(&t.output.context("missing workflow output")?)?,
+                preview: t.preview.as_ref().map(schema::Shape::compile).transpose()?,
+            },
+            declared,
+        )
+    }
+    // No provider-specific Rust: the plugin's reviewed bundle runs it.
+    // The manifest's access mode decides confirmation, and every result
+    // must match the declared output schema.
+    else {
+        let source = if portable {
+            None
+        } else {
+            Some(
+                bundle(provider)
+                    .with_context(|| format!("{name} has no host binding or plugin bundle"))?,
+            )
+        };
+        let output = t
+            .output
+            .as_ref()
+            .with_context(|| format!("{name} needs an output schema"))
+            .and_then(schema::Shape::compile)
+            .with_context(|| format!("{name} output schema"))?;
+        (Host::Generic { source, output }, declared)
     };
     Ok(Declared {
         provider: provider.to_owned(),
@@ -1157,7 +1102,7 @@ impl Offer {
             return self
                 .skills
                 .valid(raw)
-                .then_some(Effect::BoundedLocal(self.load_limit()));
+                .then_some(Effect::BoundedLocal(crate::limits::UNBOUNDED));
         }
         if let Some(call) = self.resolve(name, raw) {
             return Some(if call.confirms() {
@@ -1180,8 +1125,8 @@ impl Offer {
         }
         Some(match extra::parse(name, raw)? {
             Action::MemorySearch(_) => Effect::Read,
-            Action::Council(_) => Effect::BoundedLocal(crate::council::PER_RUN),
-            // Hard per-run caps. Each call also counts against the local limit.
+            // Deduplicate unchanged reviews like other local operations.
+            Action::Council(_) => Effect::Local,
             Action::Wait(_) => Effect::BoundedLocal(crate::limits::UNBOUNDED),
             Action::React(_) => Effect::BoundedLocal(extra::REACTIONS),
             Action::File(_) => Effect::BoundedLocal(crate::files::MAX_WRITES),
@@ -1225,7 +1170,7 @@ impl Offer {
     }
 
     fn host_definitions(self: &Arc<Self>, dispatch: Dispatch) -> Vec<DynamicTool> {
-        let loader = (self.load_limit() > 0).then(|| self.loader(dispatch.clone()));
+        let loader = self.has_guides().then(|| self.loader(dispatch.clone()));
         let imported = self.import_loader(dispatch.clone());
         loader
             .into_iter()
@@ -1373,7 +1318,6 @@ impl Dispatch {
         let _ = (offer, provider, live);
         match self {
             Self::Host(ctx) => match call {
-                Call::Action(action) => ctx.invoke(action).await,
                 // The worker verifies the invocation again against the
                 // build's catalog and the live scope before it runs.
                 Call::Plugin(invocation) => ctx.invoke(Action::Plugin(invocation)).await,
@@ -1389,7 +1333,6 @@ impl Dispatch {
             #[cfg(test)]
             Self::Fake(host) => {
                 let label = match &call {
-                    Call::Action(a) => serde_json::to_string(a).unwrap(),
                     Call::Plugin(i) => serde_json::to_string(i).unwrap(),
                     Call::Recent(minutes) => format!("{provider}:recent:{minutes}"),
                 };

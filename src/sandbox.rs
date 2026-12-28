@@ -41,8 +41,6 @@
 //! - [`readiness`] reports whether this host and its guest image can run
 //!   sandboxes, for `hoot check`. Sandbox tools are offered only when it is
 //!   ready.
-//! - [`workspace`] reads `sandbox_open` and opens a run's empty scratch
-//!   workspace on a fresh disk. Repository requests are refused.
 //!
 //! See docs/sandbox.md for the KVM smoke test and the supported deployment.
 pub mod cache;
@@ -73,7 +71,6 @@ pub mod tools;
 pub mod toolset;
 pub mod verify;
 pub(crate) mod volumes;
-pub mod workspace;
 
 #[cfg(test)]
 pub(crate) mod qualify;

@@ -43,11 +43,11 @@ async fn a_channel_pays_for_its_questions_until_its_month_is_used_up(db: PgPool)
     let channel = row["channel"].as_str().unwrap().to_owned();
     let path = format!("/api/channels/{channel}/budget");
 
-    // A question can cost less in one channel than in the workspace.
-    let limit = json!({"question_micros":2_000_000,"month_micros":1_000_000});
+    // A channel may have its own monthly limit.
+    let limit = json!({"month_micros":1_000_000});
     assert_eq!(admin_post(&p, &path, limit).await?, StatusCode::OK);
-    let own = crate::costs::allowance(&p.app, &job).await?;
-    assert_eq!((own.question, own.left), (2_000_000, Some(750_000)));
+    let own = crate::costs::remaining(&p.app, &job).await?;
+    assert_eq!(own, Some(750_000));
 
     // Used up: a mention gets one line, no model call is made.
     sqlx::query("UPDATE channel_costs SET micros=1000000")
@@ -74,30 +74,68 @@ async fn a_channel_pays_for_its_questions_until_its_month_is_used_up(db: PgPool)
     sqlx::query("UPDATE channel_costs SET day=day - 40")
         .execute(&p.app.db)
         .await?;
-    let own = crate::costs::allowance(&p.app, &job).await?;
-    assert_eq!(own.left, Some(1_000_000));
-    let free = json!({"question_micros":null,"month_micros":0});
+    let own = crate::costs::remaining(&p.app, &job).await?;
+    assert_eq!(own, Some(1_000_000));
+    let free = json!({"month_micros":0});
     assert_eq!(admin_post(&p, &path, free).await?, StatusCode::OK);
-    let own = crate::costs::allowance(&p.app, &job).await?;
-    assert_eq!((own.question, own.left), (u64::MAX, None));
+    let own = crate::costs::remaining(&p.app, &job).await?;
+    assert_eq!(own, None);
     Ok(())
 }
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn a_question_has_no_limit_until_an_admin_sets_one(db: PgPool) -> Result<()> {
+async fn monthly_reservations_serialize_and_keep_the_original_day(db: PgPool) -> Result<()> {
+    use crate::costs::{remaining, reserve_image};
     let p = Pilot::fresh(db).await?;
-    let budget = costs(&p).await?["budget"].clone();
-    for key in ["question_micros", "question_secs", "question_turns"] {
-        assert!(budget[key].is_null(), "{key}");
-    }
-    let set = json!({"revision":0,"question_micros":null,"question_secs":null,
-        "question_turns":50,"channel_month_micros":null});
+    assert!(queue::admit(&p.app, &question(1, "U2", "Hello")).await?);
+    let job = p.take(Stage::Read).await?;
+    assert_eq!(remaining(&p.app, &job).await?, None);
+    let path = "/api/workspace/costs";
     assert_eq!(
-        admin_post(&p, "/api/workspace/costs", set).await?,
+        admin_post(
+            &p,
+            path,
+            json!({"revision":0,"channel_month_micros":1_000_000})
+        )
+        .await?,
         StatusCode::OK
     );
-    assert_eq!(costs(&p).await?["budget"]["question_turns"], 50);
+    let (a, b) = tokio::join!(
+        reserve_image(&p.app, &job, 600_000),
+        reserve_image(&p.app, &job, 600_000)
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let hold = a.or(b)?;
+    assert_eq!(remaining(&p.app, &job).await?, Some(400_000));
+    assert_eq!(costs(&p).await?["channels"][0]["reserved_micros"], 600_000);
+    hold.finish(&p.app, Some(120_000)).await;
+    assert_eq!(remaining(&p.app, &job).await?, Some(880_000));
+    let outstanding = reserve_image(&p.app, &job, 880_000).await?;
+    assert_eq!(remaining(&p.app, &job).await?, Some(0));
+    sqlx::query("UPDATE channel_costs SET day=day-40")
+        .execute(&p.app.db)
+        .await?;
+    sqlx::query("UPDATE channel_cost_holds SET day=day-40")
+        .execute(&p.app.db)
+        .await?;
+    assert_eq!(remaining(&p.app, &job).await?, Some(1_000_000));
+    outstanding.finish(&p.app, Some(700_000)).await;
+    assert_eq!(remaining(&p.app, &job).await?, Some(1_000_000));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT micros FROM channel_costs")
+            .fetch_one(&p.app.db)
+            .await?,
+        820_000
+    );
+    let _cancelled = reserve_image(&p.app, &job, 999_999).await?;
+    assert_eq!(remaining(&p.app, &job).await?, Some(1));
+    let override_path = format!("/api/channels/{}/budget", job.channel);
+    assert_eq!(
+        admin_post(&p, &override_path, json!({"month_micros":0})).await?,
+        StatusCode::OK
+    );
+    assert_eq!(remaining(&p.app, &job).await?, None);
     Ok(())
 }
 
@@ -106,7 +144,7 @@ async fn a_question_has_no_limit_until_an_admin_sets_one(db: PgPool) -> Result<(
 async fn budgets_need_an_admin_a_valid_value_and_the_current_revision(db: PgPool) -> Result<()> {
     let p = Pilot::fresh(db).await?;
     let path = "/api/workspace/costs";
-    let budget = json!({"revision":0,"question_micros":10_000_000,"question_secs":600,
+    let budget = json!({"revision":0,
         "channel_month_micros":50_000_000});
     let member = crate::auth::test_headers(&p.app, "U2").await;
     for method in ["GET", "POST"] {
@@ -130,11 +168,97 @@ async fn budgets_need_an_admin_a_valid_value_and_the_current_revision(db: PgPool
     }
     assert_eq!(admin_post(&p, path, budget.clone()).await?, StatusCode::OK);
     assert_eq!(admin_post(&p, path, budget).await?, StatusCode::CONFLICT);
-    assert_eq!(costs(&p).await?["budget"]["question_secs"], 600);
-    let unknown = json!({"question_micros":null,"month_micros":null});
+    assert_eq!(
+        costs(&p).await?["budget"]["channel_month_micros"],
+        50_000_000
+    );
+    let unknown = json!({"month_micros":null});
     assert_eq!(
         admin_post(&p, "/api/channels/CNONE/budget", unknown).await?,
         StatusCode::NOT_FOUND
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn cancellation_keeps_the_hold_and_other_channels_stay_independent(db: PgPool) -> Result<()> {
+    use crate::costs::{Insufficient, chat, embed, remaining};
+    let p = Pilot::fresh(db).await?;
+    assert!(queue::admit(&p.app, &question(1, "U2", "Hello")).await?);
+    let job = p.take(Stage::Read).await?;
+    let mut second = job.clone();
+    second.channel = "COTHER".into();
+    sqlx::query("UPDATE workspace SET channel_month_micros=1000000")
+        .execute(&p.app.db)
+        .await?;
+    let mut request = crate::providers::openrouter::routing();
+    request["model"] = json!(job.model);
+    request["max_tokens"] = json!(64000);
+    request["messages"] = json!([{"role":"user","content":"Hello"}]);
+    *p.providers.chat_gate.lock().unwrap() = Some(Arc::default());
+    // Cancel only after the fake provider has seen the request.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::select! {
+            _ = chat(&p.app,&job,"fixture",&request) => panic!("did not block in provider"),
+            _ = async {
+                while p.providers.arrived_at.lock().unwrap().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+    })
+    .await?;
+    *p.providers.chat_gate.lock().unwrap() = None;
+    assert!(remaining(&p.app, &job).await?.unwrap() < 80);
+    assert_eq!(remaining(&p.app, &second).await?, Some(1_000_000));
+    assert!(
+        chat(&p.app, &job, "fixture", &request)
+            .await
+            .unwrap_err()
+            .is::<Insufficient>()
+    );
+    let input = json!({"input":["demo"],"provider":{"max_price":{"request":"0","prompt":"1"}}});
+    assert!(
+        embed(&p.app, &job, "fixture", &input)
+            .await
+            .unwrap_err()
+            .is::<Insufficient>()
+    );
+    assert_eq!(p.providers.arrived_at.lock().unwrap().len(), 1);
+    // An admin can fund new calls without releasing an ambiguous dispatch.
+    sqlx::query("UPDATE workspace SET channel_month_micros=2000000")
+        .execute(&p.app.db)
+        .await?;
+    let before = remaining(&p.app, &job).await?.unwrap();
+    chat(&p.app, &job, "fixture", &request).await?;
+    assert_eq!(remaining(&p.app, &job).await?, Some(before - 1000));
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert!(prompts[0]["max_tokens"].as_u64().unwrap() < 64000);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn overage_pauses_paid_work_but_an_admin_can_still_opt_out(db: PgPool) -> Result<()> {
+    let p = Pilot::fresh(db).await?;
+    sqlx::query("UPDATE channel_settings SET reply_mode='smart'")
+        .execute(&p.app.db)
+        .await?;
+    sqlx::query("UPDATE workspace SET channel_month_micros=1000000")
+        .execute(&p.app.db)
+        .await?;
+    assert!(queue::admit(&p.app, &question(2, "U1", "stop reading this channel")).await?);
+    let job = p.take(Stage::Read).await?;
+    let hold = crate::costs::reserve_image(&p.app, &job, 500).await?;
+    hold.finish(&p.app, Some(750)).await;
+    let view = costs(&p).await?;
+    assert_eq!(view["channels"][0]["month_micros"], 750);
+    assert_eq!(view["channels"][0]["overage"], true);
+    assert_eq!(crate::costs::remaining(&p.app, &job).await?, Some(0));
+    assert!(crate::costs::reserve_image(&p.app, &job, 1).await.is_err());
+    worker::process(&p.app, &job).await?;
+    assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
+    assert!(p.providers.arrived_at.lock().unwrap().is_empty());
     Ok(())
 }

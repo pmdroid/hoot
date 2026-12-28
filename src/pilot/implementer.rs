@@ -1040,38 +1040,10 @@ async fn a_revoked_model_stops_dispatch_before_any_model_call(db: PgPool) -> Res
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn the_tool_call_and_spend_limits_stop_the_job(db: PgPool) -> Result<()> {
+async fn monthly_balance_stops_background_work_before_the_next_dispatch(db: PgPool) -> Result<()> {
     let Setup { p, vms } = setup(db).await?;
-    let host = tools::host(turn(&p.app, "100.000100", "U2").await?, 1);
-    let id = job_id(&start(&host, "Task").await);
-    sqlx::query("UPDATE implementer_jobs SET max_tool_calls=1 WHERE id=$1")
-        .bind(id)
-        .execute(&p.app.db)
-        .await?;
-    p.providers.choices.lock().unwrap().extend([
-        call("t1", run::EXEC, json!({"command":"echo one"})),
-        call("t2", run::EXEC, json!({"command":"echo two"})),
-        answer("never reached"),
-    ]);
-    claim_and_run(&p.app).await?;
-    assert_eq!(state(&p.app, id).await?, State::Failed);
-    let posted = results(&p.slack);
-    assert!(
-        posted[0].contains("used all of its tool calls"),
-        "{posted:?}"
-    );
-    assert!(posted[0].contains("Command 1 → exit 0"), "{posted:?}");
-    assert!(!posted[0].contains("echo two"), "{posted:?}");
-    assert_eq!(vms.running(), 0);
-    p.providers.choices.lock().unwrap().clear();
-
-    // A reply that costs more than the job may spend stops the next turn.
     let host = tools::host(turn(&p.app, "100.000101", "U2").await?, 1);
     let id = job_id(&start(&host, "Task").await);
-    sqlx::query("UPDATE implementer_jobs SET max_spend_micros=500 WHERE id=$1")
-        .bind(id)
-        .execute(&p.app.db)
-        .await?;
     p.providers.choices.lock().unwrap().extend([
         call("m1", run::EXEC, json!({"command":"echo spent"})),
         answer("never reached"),
@@ -1081,26 +1053,31 @@ async fn the_tool_call_and_spend_limits_stop_the_job(db: PgPool) -> Result<()> {
     let gate = hold(&p.providers, 0);
     let app = p.app.clone();
     let running = tokio::spawn(async move { claim_and_run(&app).await });
-    until("the run", async || {
-        matches!(state(&p.app, id).await, Ok(State::Working))
+    until("first reserved dispatch", async || {
+        !p.providers.arrived_at.lock().unwrap().is_empty()
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
     let late = tools::host(turn(&p.app, "100.000102", "U2").await?, 1);
     let late = late
         .call(tools::STEER, json!({"direction":"LATE-DIRECTION"}))
         .await;
     assert_eq!(late["status"], "queued", "{late}");
+    sqlx::query("UPDATE workspace SET channel_month_micros=1000000")
+        .execute(&p.app.db)
+        .await?;
+    sqlx::query("UPDATE channel_costs SET micros=1000000")
+        .execute(&p.app.db)
+        .await?;
     release(&p.providers, &gate);
     running.await??;
+    assert_eq!(vms.running(), 0);
     assert_eq!(state(&p.app, id).await?, State::Failed);
     let status = jobs::stored(&p.app, id).await?.unwrap();
     assert!(status.spend_micros >= 1_000, "{}", status.spend_micros);
-    // One request for each job: each stopped before its next model turn.
-    assert_eq!(implementer_requests(&p.providers).len(), 2);
+    assert_eq!(implementer_requests(&p.providers).len(), 1);
     let posted = results(&p.slack);
     let last = posted.last().unwrap();
-    assert!(last.contains("used all of its budget"), "{last}");
+    assert!(last.contains("monthly budget"), "{last}");
     assert!(last.contains("came too late"), "{last}");
     assert!(last.contains("LATE-DIRECTION"), "{last}");
     Ok(())
@@ -1355,24 +1332,19 @@ async fn repository_results_follow_the_requester_and_the_child_lease(db: PgPool)
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn sandbox_requires_the_agents_own_plan_before_booting(db: PgPool) -> Result<()> {
+async fn a_direct_request_can_start_a_sandbox_without_a_public_plan(db: PgPool) -> Result<()> {
     let Setup { p, vms } = setup(db).await?;
-    p.providers.choices.lock().unwrap().extend([
-        call("early", "sandbox_start", json!({})),
-        sandbox_plan(),
-        call("start", "sandbox_start", json!({})),
-        answer("Ready."),
-    ]);
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend([call("start", "sandbox_start", json!({})), answer("Ready.")]);
     let run = p.ask(1, "U2", "Run this in a sandbox").await?;
     p.app.sandboxes.finish(run).await;
     let prompts = p.providers.prompts.lock().unwrap();
-    let reply = prompts[1]["messages"].as_array().unwrap().last().unwrap();
-    assert!(reply.to_string().contains("plan_required"), "{reply}");
-    assert!(reply.to_string().contains("update_plan"));
+    assert_eq!(prompts.len(), 2);
     assert_eq!(vms.starts(), 1);
     assert_eq!(vms.stops(), 1);
-    let ack = prompts[2]["messages"].as_array().unwrap().last().unwrap();
-    assert!(ack.to_string().contains("accepted"), "{ack}");
     Ok(())
 }
 

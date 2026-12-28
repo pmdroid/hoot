@@ -140,6 +140,37 @@ fn settle(messages: &mut [Message], call: &str, result: &str) -> Option<()> {
     found.then_some(())
 }
 
+const MAX_CHECKPOINT: usize = 2 * 1024 * 1024;
+
+/// Only shorten evidence. Keep message pairs, IDs, the pending batch, host
+/// receipts, grant dependencies and the replay ledger intact.
+fn compact_evidence(messages: &mut [Message], room: usize) {
+    let split = messages.len().saturating_sub(1);
+    for msg in &mut messages[..split] {
+        if let Message::User { content } = msg {
+            for part in content {
+                if let UserContent::ToolResult(result) = part {
+                    for item in &mut result.content {
+                        match item {
+                            ToolResultContent::Text(text) => {
+                                text.text = openrouter::compact::evidence(&text.text, room)
+                            }
+                            ToolResultContent::Json { value } => {
+                                let clipped =
+                                    openrouter::compact::evidence(&value.to_string(), room);
+                                if let Ok(data) = serde_json::from_str(&clipped) {
+                                    *value = data;
+                                }
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn seal(
     app: &App,
     j: &Job,
@@ -170,7 +201,7 @@ pub(super) fn seal(
         }
     }
     exchange::rename(&mut messages, &|name| offer.stored_name(name));
-    let saved = Saved {
+    let mut saved = Saved {
         call: notes.pending.take()?,
         messages,
         action: action.clone(),
@@ -185,8 +216,24 @@ pub(super) fn seal(
         links: notes.links.clone(),
         pins: j.recalled.lock().ok()?.clone(),
     };
-    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&saved).ok()?);
-    if bytes.len() > 2 * 1024 * 1024 {
+    let encode = |s: &Saved| serde_json::to_vec(s).ok().map(zeroize::Zeroizing::new);
+    let mut bytes = encode(&saved)?;
+    for cap in [8192, 1024, 256] {
+        if bytes.len() <= MAX_CHECKPOINT {
+            break;
+        }
+        compact_evidence(&mut saved.messages, cap);
+        // The budget duplicates earlier tool results for local fallback.
+        if let Some(results) = saved.budget["results"].as_array_mut() {
+            for result in results {
+                if let Some(text) = result[1].as_str() {
+                    result[1] = Value::String(openrouter::compact::evidence(text, cap));
+                }
+            }
+        }
+        bytes = encode(&saved)?;
+    }
+    if bytes.len() > MAX_CHECKPOINT {
         return None;
     }
     Some(STANDARD.encode(crate::visuals::seal(&app.config, j.id, "rig_run", &bytes).ok()?))
@@ -261,19 +308,9 @@ pub(crate) async fn resume(
     crate::recall::recheck(app, &job)
         .await
         .map_err(|_| "memory_changed")?;
-    // The run keeps what it already spent. A person's decision starts its
-    // time again, and the channel must still have a budget.
-    let own = crate::costs::allowance(app, &job)
-        .await
-        .map_err(|_| "model_unavailable")?;
-    if own.used_up() {
-        return Err("channel_budget");
-    }
-    saved.limits.duration = own.duration;
-    if let Some(left) = own.left {
-        let spent = saved.budget["spent_micros"].as_u64().unwrap_or_default();
-        saved.limits.micros = saved.limits.micros.min(spent.saturating_add(left));
-    }
+    // Time restarts after approval. The live channel balance applies to
+    // every dispatch, including continuations saved before the migration.
+    saved.limits.duration = app.config.limits.run().duration;
     let limits = saved.limits;
     let deadline = (Instant::now() + limits.duration).min(outer);
     let key = Arc::new(
@@ -295,7 +332,6 @@ pub(crate) async fn resume(
                     question: &question,
                     history: None,
                     coding: None,
-                    explicit: None,
                 },
                 Some(scope),
                 move |body| {
@@ -377,6 +413,24 @@ fn only_the_waiting_call_gets_the_result() {
             Message::tool_results(results),
         ]
     };
+    let mut long = batch(&["read", "write", "later"]);
+    let name = ToolName::new("read").unwrap();
+    let read = ToolCall::from_wire("earlier", ToolFunction::new(name, json!({})));
+    long.insert(
+        0,
+        Message::tool_results(vec![read.result(vec![ToolResultContent::text(
+            "x".repeat(MAX_CHECKPOINT + 1),
+        )])]),
+    );
+    compact_evidence(&mut long, 8192);
+    assert!(serde_json::to_vec(&long).unwrap().len() < MAX_CHECKPOINT);
+    settle(&mut long, "write", "verified").unwrap();
+    assert!(
+        long.last()
+            .unwrap()
+            .results()
+            .any(|r| r.content[0].to_text("") == "verified")
+    );
     let mut messages = batch(&["read", "write", "later"]);
     settle(&mut messages, "write", "approved").unwrap();
     let results: Vec<_> = messages[1]

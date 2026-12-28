@@ -481,9 +481,6 @@ const test = base.extend<{
             month: "2026-12",
             budget: {
               revision: 0,
-              question_micros: 5_000_000,
-              question_secs: 900,
-              question_turns: null,
               channel_month_micros: null,
             },
             channels: [],
@@ -1794,16 +1791,14 @@ test("an admin sees what a channel costs and gives it its own budget", async ({ 
     today_micros: 0,
     questions: 1,
     unpriced: 0,
-    question_budget: null as number | null,
+    reserved_micros: 300_000,
+    overage: false,
     month_budget: null as number | null,
   };
   const view = () => ({
     month: "2026-12",
     budget: {
       revision: 0,
-      question_micros: 5_000_000,
-      question_secs: 900,
-      question_turns: null,
       channel_month_micros: 50_000_000,
     },
     channels: [row],
@@ -1811,7 +1806,7 @@ test("an admin sees what a channel costs and gives it its own budget", async ({ 
   await page.route("**/api/workspace/costs", (route) => route.fulfill({ json: view() }));
   await page.route("**/api/channels/C123/budget", (route) => {
     const body = route.request().postDataJSON();
-    expect(body).toEqual({ question_micros: null, month_micros: 0 });
+    expect(body).toEqual({ month_micros: 0 });
     row.month_budget = body.month_micros;
     return route.fulfill({ json: view() });
   });

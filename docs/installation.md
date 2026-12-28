@@ -92,6 +92,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     plugin_write_receipts, plugin_workers, memory_documents, memory_dm_receipts,
     memory_changes, memory_history, mcp_context, mcp_skill_snapshots, channel_budgets,
     channel_costs, run_files, slack_messages TO hoot_app;
+GRANT SELECT, INSERT, DELETE ON channel_cost_holds TO hoot_app;
 
 GRANT SELECT, INSERT ON plugin_provenance, plugin_notices, plugin_versions,
     plugin_history, plugin_pins TO hoot_app;
@@ -569,16 +570,17 @@ A `slack.reply` with `outcome="rejected"` names Slack's error code, for example 
 
 ### Tools, models and providers
 
-Inside a run, the agent, the bundled plugins and the provider clients log the steps below. They share the `run{run_id=…}` span, so the same `journalctl --grep 'run_id=…'` shows them. They use these extra fields: `provider`, `plugin`, `tool`, `tools`, `model`, `turn`, `phase`, `output_cap`, `previous_output_cap`, `tools_offered`, `tool_calls`, `rounds`, `finish`, `empty`, `partial`, `replayable`, `decision`, `limit`, `used`, `max`, `requests`, `requests_left`, `calls_left`, `invalid_calls`, `corrections`, `skill`, `gates`, `unavailable`, `hint` and the token `input`, `output` and `cost`. Tool names are registered names, never text from the model. A failure adds a fixed `hint` with the next step.
+Inside a run, the agent, the bundled plugins and the provider clients log the steps below. They share the `run{run_id=…}` span, so the same `journalctl --grep 'run_id=…'` shows them. They use these extra fields: `provider`, `plugin`, `tool`, `tools`, `model`, `turn`, `phase`, `output_cap`, `previous_output_cap`, `tools_offered`, `tool_calls`, `rounds`, `finish`, `empty`, `partial`, `replayable`, `decision`, `limit`, `used`, `max`, `requests`, `invalid_calls`, `corrections`, `skill`, `gates`, `unavailable`, `hint` and the token `input`, `output` and `cost`. Tool names are registered names, never text from the model. A failure adds a fixed `hint` with the next step.
 
 | Event | What it shows |
 | --- | --- |
 | `agent.scope` | Capabilities of the channel's approved grants, such as `datadog:datadog,github:github`. A missing capability explains a missing tool. |
-| `agent.tools` | Tools offered to the model, or `outcome="none"` with `text_only_route`, `explicit_lookup` or `evidence_preloaded`. |
+| `agent.tools` | Tools offered to the model, or `outcome="none"` with `text_only_route`. |
 | `agent.outside` | Content the requester did not type entered the run, once per run, with the first `reason`: `memory`, `thread`, `tool`, `evidence`, `choice` or `resumed`. Later writes in the run ask first. `channel.approvals` with `outcome="asked"` and `reason="outside_content"` marks a write the channel would otherwise have run without a preview. |
-| `model.call` | Each model attempt: `turn`, `attempt`, `phase`, actual token `output_cap`, `tool_calls`, `finish`, and the budgets left after it: `requests_left` model requests and `calls_left` tool calls. A rejected attempt adds a reason. A local limit is `tool_budget` (too many tool calls), `call_budget` (too many model requests), `token_budget` or `cost_budget`. A reply that stopped early is `truncated_reply` (`finish="length"`), `filtered_reply` or `incomplete_reply`, never a call limit. A refused call is `invalid_arguments`, `unknown_tool`, `repeated_call` or `malformed_call`. `invalid_arguments` adds a fixed `cause`: `malformed_json`, `not_object` or `schema`. A call to a retired tool, such as one from an older transcript, is `unknown_tool` and never runs. Errors use `model_error` or `model_temporary`. |
-| `agent.budget` | A local limit was reached: `limit` (`tool_calls`, `model_requests`, `input_tokens`, `output_tokens` or `cost` in hundredths of a cent), `used`, `max`, the `requests` and `tool_calls` so far, and `outcome="synthesizing"` or `outcome="stopped"`. |
-| `model.synthesis` | Hoot stops tool use. The event records the reason, completed batches and remaining requests and calls. |
+| `model.call` | Each attempt records the turn, attempt number, phase, planned output cap, tool calls and finish reason. The provider response can exceed a request bound on tokens (`token_budget`) or price (`cost_budget`). A reply that stopped early is `truncated_reply` (`finish="length"`), `filtered_reply` or `incomplete_reply`, never a call limit. A refused call is `invalid_arguments`, `unknown_tool`, `repeated_call` or `malformed_call`. `invalid_arguments` adds a fixed `cause`: `malformed_json`, `not_object` or `schema`. A call to a retired tool, such as one from an older transcript, is `unknown_tool` and never runs. Errors use `model_error` or `model_temporary`. |
+| `agent.budget` | Records the violated request bound, observed value, maximum, usage counts and whether Hoot stopped or tried to summarize. |
+| `channel.cost` | An `overage` records the host-generated `dispatch` ID and the `reserved` and `actual` amounts in micro-USD. An `unsettled` warning signals a database error while recording usage. |
+| `model.synthesis` | Hoot stops tool use. The event records the reason and completed batches. |
 | `tool.rejected`, `tool.correction` | A call Rig refused (`unknown_tool`, `disallowed_tool`, `invalid_arguments`) with the run's `invalid_calls`, and `outcome="corrected"` when the next model reply was accepted, with the run's `corrections`. |
 | `model.usage` | Token counts and cost of an accepted model reply. |
 | `model.output_retry` | A length retry was skipped: `phase` (`planning_retry` or `answer_retry`), `previous_output_cap`, and a fixed guard `reason`. Neither the clipped response nor its arguments are logged. |
@@ -634,19 +636,6 @@ WARN …:agent: giving up on temporary provider failure event="provider.retry" p
 WARN …:agent: investigation finished event="agent.run" model="google/flash" outcome="failed" reason="model_temporary" tools_offered=24 tool_calls=0 rounds=1 elapsed_ms=91530
 INFO …: read scheduled for another attempt event="queue.retry" outcome="scheduled" reason="upstream_unavailable" delay_ms=2310 elapsed_ms=91544
 ```
-
-**Example of a batch exceeding the call limit**
-
-After five calls the model requested two more. Hoot skipped both and used the earlier results to answer with tools disabled.
-
-```text
-WARN …:agent: model call event="model.call" model="google/flash" turn=4 attempt=1 outcome="rejected" reason="tool_budget" tools_offered=24 tool_calls=2 finish="tool_calls" requests_left=3 calls_left=0 elapsed_ms=2140
-WARN …:agent: investigation budget reached event="agent.budget" limit="tool_calls" used=7 max=6 outcome="synthesizing" requests=4 tool_calls=5
-INFO …:agent: ending investigation event="model.synthesis" reason="tool_budget" requests_left=3 calls_left=1 turn=3
-INFO …:agent: investigation finished event="agent.run" model="google/flash" outcome="answered" reason="answered_with_tools" tools_offered=24 tool_calls=5 rounds=5 requests=5 invalid_calls=0 corrections=0 elapsed_ms=9820
-```
-
-A reply cut off by the output token limit shows `reason="truncated_reply" finish="length"` instead, and no `agent.budget` line.
 
 ## Slack handoff storage
 
@@ -1012,3 +1001,12 @@ receipts in the `plugin_write_receipts` table.
 A channel can share more than one native MCP connection, with one grant per
 connection. A run pins every live grant of its channel and keeps one delivery
 receipt per grant it used.
+
+### Upgrading channel spending controls
+
+Drain old workers before applying migration `0032_monthly_spending.sql`.
+It keeps the existing workspace default and all monthly overrides, removes
+the old per-question settings and the Implementer job ceilings, and adds
+the reservation table. Apply the `channel_cost_holds` grant above to an
+existing restricted runtime role before restarting Hoot. Restart all
+replicas on the new version together so every dispatch uses the same meter.

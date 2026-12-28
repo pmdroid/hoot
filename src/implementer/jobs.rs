@@ -5,8 +5,7 @@
 //! turn that asked for it, even after the job finished, so a replayed Slack
 //! event never starts a second job. Admission is one transaction under a
 //! per-installation lock, with a unique index behind it. Each job stores its
-//! absolute deadline and its tool-call and spend limits once; a retry keeps
-//! them and what was already used.
+//! absolute deadline once. A retry keeps it and all usage counters.
 //!
 //! Status, steering and stop are controls on one exact job. Each is bound to
 //! the job id, the original requester and the thread, and refused with a
@@ -160,7 +159,6 @@ pub(crate) enum Refusal {
     /// The worker's lease no longer holds.
     LeaseLost,
     DeadlinePassed,
-    ToolCallLimit,
 }
 
 impl Refusal {
@@ -176,7 +174,6 @@ impl Refusal {
             Self::DirectionTooLong => "direction_too_long",
             Self::LeaseLost => "lease_lost",
             Self::DeadlinePassed => "deadline_passed",
-            Self::ToolCallLimit => "tool_call_limit",
         }
     }
 }
@@ -217,24 +214,8 @@ impl std::error::Error for Error {
     }
 }
 
-/// What a job may use. Stored at admission and never reset.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Limits {
-    pub tool_calls: i32,
-    pub spend_micros: i64,
-    /// From admission to the absolute deadline.
-    pub run_time: Duration,
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            tool_calls: i32::MAX,
-            spend_micros: i64::MAX,
-            run_time: Duration::from_secs(2 * 60 * 60),
-        }
-    }
-}
+/// From admission to the absolute job deadline.
+pub(crate) const RUN_TIME: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// What a job runs under, fixed at admission: the pinned model and the
 /// channel's scope and sandbox revisions the chat turn was offered the
@@ -257,7 +238,7 @@ pub(crate) struct Start<'a> {
     /// The model id the job is pinned to.
     pub model: &'a str,
     pub task: &'a str,
-    pub limits: Limits,
+    pub run_time: Duration,
     /// `None` only in tests of admission alone.
     pub grant: Option<Grant<'a>>,
 }
@@ -285,9 +266,7 @@ pub(crate) struct Status {
     pub progress_ts: Option<String>,
     pub deadline: DateTime<Utc>,
     pub tool_calls: i32,
-    pub max_tool_calls: i32,
     pub spend_micros: i64,
-    pub max_spend_micros: i64,
     pub attempts: i32,
     /// Directions queued but not yet taken by the worker.
     pub pending: i64,
@@ -368,19 +347,7 @@ pub(crate) struct Ack {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct Usage {
     pub tool_calls: i32,
-    pub max_tool_calls: i32,
     pub spend_micros: i64,
-    pub max_spend_micros: i64,
-}
-
-impl Usage {
-    pub(crate) fn spend_left(&self) -> bool {
-        self.spend_micros < self.max_spend_micros
-    }
-
-    pub(crate) fn calls_left(&self) -> bool {
-        self.tool_calls < self.max_tool_calls
-    }
 }
 
 /// What [`finish`] did.
@@ -495,7 +462,6 @@ fn blank(value: &str) -> bool {
 
 /// Whether a start is well formed. `bot` is Hoot's own user id.
 pub(crate) fn validate(start: &Start<'_>, bot: &str) -> Result<(), Refusal> {
-    let limits = start.limits;
     let bad = !start.channel.starts_with('C')
         || blank(start.root)
         || blank(start.actor)
@@ -505,10 +471,8 @@ pub(crate) fn validate(start: &Start<'_>, bot: &str) -> Result<(), Refusal> {
         || too_long(start.model, MAX_MODEL_BYTES)
         || blank(start.task)
         || too_long(start.task, MAX_TASK_BYTES)
-        || limits.tool_calls <= 0
-        || limits.spend_micros <= 0
-        || limits.run_time.is_zero()
-        || limits.run_time > MAX_RUN_TIME
+        || start.run_time.is_zero()
+        || start.run_time > MAX_RUN_TIME
         || start
             .grant
             .is_some_and(|grant| grant.pin.model != start.model);
@@ -587,8 +551,8 @@ pub(crate) fn direction(text: &str) -> Result<&str, Refusal> {
 /// The rule at completion. A successful job with time and budget left goes
 /// on to apply directions that arrived; anything else closes, and those
 /// directions are too late.
-pub(crate) fn settle(outcome: Outcome, pending: bool, budget_left: bool) -> Settle {
-    if pending && outcome == Outcome::Succeeded && budget_left {
+pub(crate) fn settle(outcome: Outcome, pending: bool, time_left: bool) -> Settle {
+    if pending && outcome == Outcome::Succeeded && time_left {
         Settle::Continue
     } else {
         Settle::Close
@@ -603,10 +567,6 @@ struct Held {
     token: Option<Uuid>,
     leased: bool,
     in_time: bool,
-    tool_calls: i32,
-    max_tool_calls: i32,
-    spend_micros: i64,
-    max_spend_micros: i64,
 }
 
 impl Held {
@@ -620,17 +580,11 @@ impl Held {
         }
         Ok(())
     }
-
-    fn budget_left(&self) -> bool {
-        self.in_time
-            && self.tool_calls < self.max_tool_calls
-            && self.spend_micros < self.max_spend_micros
-    }
 }
 
 const STATUS: &str = "SELECT j.id, j.state, j.channel, j.root, j.actor, j.model, j.note,
-        j.progress_ts, j.deadline, j.tool_calls, j.max_tool_calls, j.spend_micros,
-        j.max_spend_micros, j.attempts, j.created_at, j.finished_at,
+        j.progress_ts, j.deadline, j.tool_calls, j.spend_micros,
+        j.attempts, j.created_at, j.finished_at,
         (SELECT count(*) FROM implementer_directions d
           WHERE d.job_id=j.id AND d.state='pending') AS pending
      FROM implementer_jobs j";
@@ -654,8 +608,7 @@ async fn status_by_id<'e>(
 async fn held(tx: &mut sqlx::PgConnection, app: &App, lease: &Lease) -> sqlx::Result<Held> {
     let held = sqlx::query_as(
         "SELECT state, token, COALESCE(lease_until > clock_timestamp(), false) AS leased,
-                deadline > clock_timestamp() AS in_time,
-                tool_calls, max_tool_calls, spend_micros, max_spend_micros
+                deadline > clock_timestamp() AS in_time
          FROM implementer_jobs WHERE id=$1 AND team_id=$2 AND generation=$3
          FOR UPDATE",
     )
@@ -670,10 +623,6 @@ async fn held(tx: &mut sqlx::PgConnection, app: &App, lease: &Lease) -> sqlx::Re
         token: None,
         leased: false,
         in_time: false,
-        tool_calls: 0,
-        max_tool_calls: 0,
-        spend_micros: 0,
-        max_spend_micros: 0,
     }))
 }
 
@@ -746,13 +695,13 @@ pub(crate) async fn implementation_start(
         Admit::Busy => Started::Busy(thread.expect("busy has a thread job")),
         Admit::New => {
             let id = Uuid::new_v4();
-            let run_time = start.limits.run_time.as_secs_f64();
+            let run_time = start.run_time.as_secs_f64();
             sqlx::query(
                 "INSERT INTO implementer_jobs(id,team_id,generation,channel,root,actor,origin,
-                    model,task,deadline,max_tool_calls,max_spend_micros,model_pin,
+                    model,task,deadline,model_pin,
                     scope_revision,sandbox_revision)
                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,
-                    clock_timestamp() + make_interval(secs => $10),$11,$12,$13,$14,$15)",
+                    clock_timestamp() + make_interval(secs => $10),$11,$12,$13)",
             )
             .bind(id)
             .bind(team)
@@ -764,8 +713,6 @@ pub(crate) async fn implementation_start(
             .bind(start.model)
             .bind(start.task)
             .bind(run_time)
-            .bind(start.limits.tool_calls)
-            .bind(start.limits.spend_micros)
             .bind(start.grant.map(|grant| sqlx::types::Json(grant.pin)))
             .bind(start.grant.map(|grant| grant.scope_revision))
             .bind(start.grant.map(|grant| grant.sandbox_revision))
@@ -1006,8 +953,7 @@ async fn usage(
         .await
 }
 
-/// Count one tool call before it runs, or refuse it once the job is out of
-/// calls or time.
+/// Count one tool call after confirming the lease and deadline.
 pub(crate) async fn tool_call(app: &App, lease: &Lease) -> Result<Usage, Error> {
     let mut tx = app.db.begin().await?;
     let held = held(&mut tx, app, lease).await?;
@@ -1015,13 +961,10 @@ pub(crate) async fn tool_call(app: &App, lease: &Lease) -> Result<Usage, Error> 
     if !held.in_time {
         return Err(Refusal::DeadlinePassed.into());
     }
-    if held.tool_calls >= held.max_tool_calls {
-        return Err(Refusal::ToolCallLimit.into());
-    }
     let used = usage(
         &mut tx,
         "UPDATE implementer_jobs SET tool_calls=tool_calls+$2::int WHERE id=$1
-         RETURNING tool_calls, max_tool_calls, spend_micros, max_spend_micros",
+         RETURNING tool_calls, spend_micros",
         lease.id,
         1,
     )
@@ -1030,8 +973,7 @@ pub(crate) async fn tool_call(app: &App, lease: &Lease) -> Result<Usage, Error> 
     Ok(used)
 }
 
-/// Add what a model turn cost. It was spent, so it is recorded even past the
-/// limit; the worker stops once [`Usage::spend_left`] is false.
+/// Report actual usage independently of the channel ledger.
 pub(crate) async fn spend(app: &App, lease: &Lease, micros: i64) -> Result<Usage, Error> {
     if micros < 0 {
         return Err(Refusal::InvalidRequest.into());
@@ -1041,30 +983,13 @@ pub(crate) async fn spend(app: &App, lease: &Lease, micros: i64) -> Result<Usage
     let used = usage(
         &mut tx,
         "UPDATE implementer_jobs SET spend_micros=spend_micros+$2 WHERE id=$1
-         RETURNING tool_calls, max_tool_calls, spend_micros, max_spend_micros",
+         RETURNING tool_calls, spend_micros",
         lease.id,
         micros,
     )
     .await?;
     tx.commit().await?;
     Ok(used)
-}
-
-/// What the job has used so far, without adding anything.
-pub(crate) async fn used(app: &App, lease: &Lease) -> Result<Usage, Error> {
-    let mut tx = app.db.begin().await?;
-    let held = held(&mut tx, app, lease).await?;
-    held.check(lease.token, true)?;
-    if !held.in_time {
-        return Err(Refusal::DeadlinePassed.into());
-    }
-    tx.commit().await?;
-    Ok(Usage {
-        tool_calls: held.tool_calls,
-        max_tool_calls: held.max_tool_calls,
-        spend_micros: held.spend_micros,
-        max_spend_micros: held.max_spend_micros,
-    })
 }
 
 /// The newest job of a thread, final or not, so a control in the thread can
@@ -1093,7 +1018,11 @@ pub(crate) async fn stored(app: &App, id: Uuid) -> sqlx::Result<Option<Status>> 
 /// direction is taken once.
 pub(crate) async fn take_pending(app: &App, lease: &Lease) -> Result<Vec<Direction>, Error> {
     let mut tx = app.db.begin().await?;
-    held(&mut tx, app, lease).await?.check(lease.token, true)?;
+    let held = held(&mut tx, app, lease).await?;
+    held.check(lease.token, true)?;
+    if !held.in_time {
+        return Err(Refusal::DeadlinePassed.into());
+    }
     let mut taken: Vec<Direction> = sqlx::query_as(
         "UPDATE implementer_directions SET state='applied', settled_at=clock_timestamp()
          WHERE job_id=$1 AND state='pending'
@@ -1122,7 +1051,7 @@ pub(crate) async fn finish(app: &App, lease: &Lease, outcome: Outcome) -> Result
     .bind(lease.id)
     .fetch_one(&mut *tx)
     .await?;
-    let finished = match settle(outcome, pending, held.budget_left() && held.leased) {
+    let finished = match settle(outcome, pending, held.in_time && held.leased) {
         Settle::Continue => {
             let mut taken: Vec<Direction> = sqlx::query_as(
                 "UPDATE implementer_directions SET state='applied', settled_at=clock_timestamp()
@@ -1159,7 +1088,7 @@ pub(crate) async fn finish(app: &App, lease: &Lease, outcome: Outcome) -> Result
     Ok(finished)
 }
 
-/// Put a job that has not acted yet back in the queue. Its deadline, limits
+/// Put a job that has not acted yet back in the queue. Its deadline
 /// and what it used stay as they are.
 pub(crate) async fn retry(app: &App, lease: &Lease) -> Result<(), Error> {
     let mut tx = app.db.begin().await?;

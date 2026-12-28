@@ -88,8 +88,7 @@ fn ended(state: State, early: Option<End>) -> String {
         (_, Some(End::Revoked(reason))) => {
             format!("stopped: its model can no longer be used ({reason})")
         }
-        (_, Some(End::ToolCallLimit)) => "stopped: it used all of its tool calls".into(),
-        (_, Some(End::SpendLimit)) => "stopped: it used all of its budget".into(),
+        (_, Some(End::ChannelBudget)) => "stopped because the channel’s remaining monthly budget could not cover the next request".into(),
         (_, Some(End::Sandbox(crate::sandbox::tools::THREAD_BUSY))) => {
             "failed: another sandbox in this thread was still running".into()
         }

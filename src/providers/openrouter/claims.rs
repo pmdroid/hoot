@@ -93,8 +93,14 @@ fn at(words: &[String], slots: &[&[&str]]) -> bool {
 
 fn claims(sentence: &str) -> bool {
     let words = words(sentence);
-    !words.iter().any(|word| WEB.contains(&word.as_str()))
-        && (0..words.len()).any(|i| TOOLS.iter().any(|p| at(&words[i..], p)))
+    if words.iter().any(|word| WEB.contains(&word.as_str())) {
+        return false;
+    }
+    // Only correct a denial by the speaker or an explicit denial of
+    // execution. Instructions about how a person can work unaided stand.
+    let speaker = words.first().is_some_and(|s| s == "i" || s == "we");
+    let general = words.first().is_some_and(|s| s == "no");
+    (speaker || general) && (0..words.len()).any(|i| TOOLS.iter().any(|p| at(&words[i..], p)))
 }
 
 // A sentence ends at terminal punctuation and keeps its trailing space.
@@ -182,7 +188,7 @@ mod tests {
             "I don’t have access to any tools.",
             "I did not use any tools.",
             "No tool calls were made.",
-            "This is based on general knowledge without using tools.",
+            "I answered without using tools.",
         ] {
             let text = format!("Exa lists two releases. {claim} Version 2 is newest.");
             assert_eq!(
@@ -209,6 +215,8 @@ mod tests {
     #[test]
     fn legitimate_text_is_unchanged() {
         for text in [
+            "You can reproduce this without tools.",
+            "This works without any tool access.",
             "The search returned no results.",
             "No search results matched that filter.",
             "I couldn't run the search because the provider was unavailable.",

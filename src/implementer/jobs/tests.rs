@@ -12,7 +12,7 @@ fn start() -> Start<'static> {
         origin: "Ev1",
         model: "anthropic/claude-sonnet",
         task: "Fix the flaky test",
-        limits: Limits::default(),
+        run_time: RUN_TIME,
         grant: None,
     }
 }
@@ -29,9 +29,7 @@ fn status(state: State) -> Status {
         progress_ts: None,
         deadline: Utc::now(),
         tool_calls: 0,
-        max_tool_calls: 400,
         spend_micros: 0,
-        max_spend_micros: 5_000_000,
         attempts: 0,
         pending: 0,
         created_at: Utc::now(),
@@ -102,7 +100,7 @@ fn a_busy_thread_returns_its_active_job_even_when_full() {
 
 #[test]
 fn malformed_starts_are_refused() {
-    let cases: [fn(&mut Start<'static>); 12] = [
+    let cases: [fn(&mut Start<'static>); 10] = [
         |s| s.channel = "D1",
         |s| s.channel = "",
         |s| s.root = " ",
@@ -111,10 +109,8 @@ fn malformed_starts_are_refused() {
         |s| s.origin = "",
         |s| s.model = "",
         |s| s.task = "  ",
-        |s| s.limits.tool_calls = 0,
-        |s| s.limits.spend_micros = -1,
-        |s| s.limits.run_time = Duration::ZERO,
-        |s| s.limits.run_time = MAX_RUN_TIME + Duration::from_secs(1),
+        |s| s.run_time = Duration::ZERO,
+        |s| s.run_time = MAX_RUN_TIME + Duration::from_secs(1),
     ];
     for change in cases {
         let mut s = start();
@@ -213,7 +209,6 @@ fn states_and_reasons_are_fixed_words() {
         Refusal::DirectionTooLong,
         Refusal::LeaseLost,
         Refusal::DeadlinePassed,
-        Refusal::ToolCallLimit,
     ]
     .map(Refusal::reason);
     let unique: std::collections::BTreeSet<_> = reasons.iter().collect();

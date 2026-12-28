@@ -149,12 +149,6 @@ impl PlanAck {
     }
 }
 
-/// Optional in-process sink used by Rig unit tests before storage is attached.
-#[async_trait::async_trait]
-pub(crate) trait PlanSink: Send + Sync {
-    async fn record(&self, snapshot: &PlanSnapshot) -> Result<PlanAck, &'static str>;
-}
-
 tokio::task_local! {
     static READ_STARTED: std::time::Instant;
 }

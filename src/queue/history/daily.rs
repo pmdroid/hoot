@@ -48,10 +48,6 @@ impl Note {
 }
 
 async fn vectors(app: &App, job: &Job, key: &str, input: &[&str]) -> Result<Vec<Vec<f32>>> {
-    ensure!(
-        !costs::allowance(app, job).await?.used_up(),
-        "channel budget exhausted"
-    );
     let mut request = openrouter::routing();
     request["model"] = json!("openai/text-embedding-3-small");
     request["input"] = json!(input);

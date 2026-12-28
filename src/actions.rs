@@ -232,7 +232,7 @@ pub(crate) async fn stage_run(
         }
     }
     let mut bound = Value::Null;
-    let detail = match &a {
+    let mut detail = match &a {
         Action::Manage(m) => format!(
             "Disconnect {}, delete the stored credentials and pause Hoot. Reactivate in the dashboard. This stops Slack replies immediately.",
             m.provider
@@ -265,6 +265,9 @@ pub(crate) async fn stage_run(
             .to_owned(),
         _ => anyhow::bail!("invalid proposal"),
     };
+    if checkpoint.is_none() && matches!(a, Action::Plugin(_) | Action::Native(_)) {
+        detail.push_str("\nI couldn’t save the conversation. Approval will run only this action. Ask me separately for any follow-up work.");
+    }
     // Keep instruction text out of the plaintext proposal row. The target
     // already carries the authenticated ciphertext for confirmation.
     let stored_action = match &a {
@@ -406,6 +409,16 @@ pub(crate) fn stop_reading(text: &str) -> bool {
     )
 }
 
+pub(crate) async fn opt_out(app: &App, j: &Job) -> Result<String> {
+    if !crate::channels::requester_may_change_mode(app, j).await? {
+        return Ok(crate::channels::MODE_ADMIN_ONLY.into());
+    }
+    worker::authorized(app, j, &[Operation::Configure]).await?;
+    crate::channels::slack_stop_reading(app, j)
+        .await
+        .map_err(|message| anyhow::anyhow!(message))
+}
+
 pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
     if let Some(parent) = j.watch_parent {
         return poll(app, j, parent).await.map(Some);
@@ -453,16 +466,6 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
         .await
         .map_err(|message| anyhow::anyhow!(message))?;
         return stage(app, j, action, target).await.map(Some);
-    }
-    if !j.tools && stop_reading(text) {
-        if !crate::channels::requester_may_change_mode(app, j).await? {
-            return Ok(Some(crate::channels::MODE_ADMIN_ONLY.into()));
-        }
-        worker::authorized(app, j, &[Operation::Configure]).await?;
-        return crate::channels::slack_stop_reading(app, j)
-            .await
-            .map(Some)
-            .map_err(|message| anyhow::anyhow!(message));
     }
     if !j.tools
         && matches!(
