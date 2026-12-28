@@ -406,10 +406,9 @@ async fn tools_are_refused_before_start_and_after_stop() {
         sandboxes.sandbox(key).await.err(),
         Some(Unavailable::Stopped)
     );
-    // A stopped workspace is not started again in the same attempt.
-    let outcome = sandboxes.start(&policy, key, THREAD, &json!({})).await;
-    assert_eq!(refused(outcome), "stopped");
-    assert_eq!(supervisor.starts(), 1);
+    opened(sandboxes.start(&policy, key, THREAD, &json!({})).await);
+    assert!(sandboxes.sandbox(key).await.is_ok());
+    assert_eq!(supervisor.starts(), 2);
     assert_eq!(supervisor.stops(), 1);
 }
 
