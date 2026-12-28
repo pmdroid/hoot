@@ -33,7 +33,7 @@ pub(super) struct Review<'a> {
 
 fn description(r: &Review<'_>) -> String {
     let text = r.body.replace("\r\n", "\n");
-    let balanced = text.matches('`').count() % 2 == 0;
+    let balanced = text.matches('`').count().is_multiple_of(2);
     let text = text
         .split('`')
         .enumerate()

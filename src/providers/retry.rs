@@ -47,6 +47,10 @@ const LONGEST_BUSY_PAUSE: Duration = Duration::from_secs(60);
 const PATIENCE: Duration = Duration::from_secs(10 * 60);
 
 pub(crate) fn busy_pause(attempt: usize, waited: Duration, asked: Duration) -> Option<Duration> {
+    #[cfg(test)]
+    if let Ok(tries) = BUSY_TRIES.try_with(|tries| *tries) {
+        return (attempt < tries).then_some(asked);
+    }
     let growing =
         Duration::from_secs(5 << attempt.saturating_sub(1).min(4)).min(LONGEST_BUSY_PAUSE);
     (waited < PATIENCE).then(|| asked.max(growing))
@@ -59,6 +63,11 @@ pub(crate) fn deadline() -> Duration {
         return d;
     }
     Duration::from_secs(12)
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static BUSY_TRIES: usize;
 }
 
 #[cfg(test)]

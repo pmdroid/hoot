@@ -14,7 +14,6 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 

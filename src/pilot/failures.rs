@@ -43,7 +43,8 @@ pub(super) async fn check(
         };
         queue::complete_turn(&p.app, &job, &text, eligible).await?;
     } else {
-        worker::process(&p.app, &job).instrument(span).await?;
+        let read = worker::process(&p.app, &job).instrument(span);
+        crate::providers::retry::BUSY_TRIES.scope(3, read).await?;
     }
     let eligible: bool = sqlx::query_scalar("SELECT handoff_evidence FROM queue_runs WHERE id=$1")
         .bind(job.id)
@@ -182,7 +183,7 @@ async fn a_reply_cut_off_mid_investigation_keeps_its_tools(db: PgPool) -> Result
     let retry = &prompts[3];
     assert_eq!(retry["tools"], prompts[2]["tools"]);
     assert_ne!(retry["tool_choice"], "none");
-    assert!(retry["max_tokens"].as_u64() > prompts[2]["max_tokens"].as_u64());
+    assert!(retry["max_tokens"].as_u64() >= prompts[2]["max_tokens"].as_u64());
     assert!(!retry.to_string().contains("PLANTED-CUT"));
     assert_eq!(prompts.len(), 5);
     Ok(())

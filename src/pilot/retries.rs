@@ -25,9 +25,8 @@ async fn attempt(p: &Pilot) -> Result<Job> {
         .execute(&p.app.db)
         .await?;
     let job = p.take(Stage::Read).await?;
-    worker::process(&p.app, &job)
-        .instrument(telemetry::run_span(&job))
-        .await?;
+    let read = worker::process(&p.app, &job).instrument(telemetry::run_span(&job));
+    crate::providers::retry::BUSY_TRIES.scope(3, read).await?;
     Ok(job)
 }
 

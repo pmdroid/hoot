@@ -1055,7 +1055,8 @@ section. They run on hosts that pass the sandbox readiness checks.
 ## Background Implementer
 
 Each process has an Implementer runner. While it is off, the loop claims
-nothing and the chat tools are not offered. `hoot serve` turns it on at
+nothing and the chat tools are not offered. It is off unless
+`HOOT_BACKGROUND_IMPLEMENTER` is set. Then `hoot serve` turns it on at
 startup in the same step that turns on the chat sandbox tools
 (`sandbox::live::install`): only on a host that passed every readiness check
 (`hoot check`), whose leftover VMs were reaped, and that has a QEMU

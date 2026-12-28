@@ -46,6 +46,7 @@ pub const FIELDS: &[&str] = &[
     "before",
     "after",
     "clipped",
+    "dropped",
     "pressure",
     "truncated",
     "suppressed",

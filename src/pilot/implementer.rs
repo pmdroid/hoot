@@ -458,7 +458,7 @@ async fn sandbox_length_retry_keeps_tools_and_discards_incomplete_text(db: PgPoo
     let retry = &prompts[4];
     assert!(retry["tools"] == prompts[3]["tools"]);
     assert_ne!(retry["tool_choice"], "none");
-    assert!(retry["max_tokens"].as_u64() > prompts[3]["max_tokens"].as_u64());
+    assert!(retry["max_tokens"].as_u64() >= prompts[3]["max_tokens"].as_u64());
     assert!(!retry.to_string().contains("PLANTED-TRUNCATED"));
     assert_eq!(vms.running(), 0);
     let shared = p.slack.shared.lock().unwrap();

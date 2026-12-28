@@ -636,6 +636,9 @@ where
             if interactive && !crate::worker::quiet(&scope.1) {
                 builder = reply::register(builder, scope.clone());
             }
+            if let Some(offered) = implementer::offered(&scope.0, &scope.1, interactive).await {
+                builder = implementer::register(builder, scope.clone(), offered);
+            }
             let ctx = extra::Context {
                 propose_pr: sandbox_revision.is_some()
                     && crate::proposals::offered(&scope.0, &scope.1).await,
