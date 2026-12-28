@@ -309,7 +309,7 @@ pub(crate) fn valid_model(id: &str) -> bool {
 pub(crate) fn routing() -> Value {
     json!({
         "provider":{
-            "allow_fallbacks":false,
+            "allow_fallbacks":true,
             "require_parameters":true,
             "data_collection":"deny",
             "max_price":{

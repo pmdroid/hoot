@@ -26,6 +26,7 @@ pub const FIELDS: &[&str] = &[
     "stage",
     "outcome",
     "reason",
+    "upstream",
     "cause",
     "rule",
     "code",
