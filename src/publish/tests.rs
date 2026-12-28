@@ -113,10 +113,14 @@ async fn route(
     body: Bytes,
 ) -> (StatusCode, Json<Value>) {
     assert_eq!(headers["authorization"], "Bearer fixture_repository_token");
+    if uri.path() == "/user" {
+        return (StatusCode::OK, Json(json!({"login":"token-owner"})));
+    }
     let path = uri.path().strip_prefix("/repos/owner/repo").unwrap();
     let mut state = state.lock().unwrap();
     if method == Method::GET {
         let data = match path {
+            "/labels" => json!([{"name":"bug"},{"name":"area:ui"}]),
             "" => json!({"full_name":REPO,"id":7,"permissions":{"push":true},
                 "default_branch":"main","disabled":false,"archived":false}),
             "/git/ref/heads/main" => {
@@ -160,6 +164,19 @@ async fn route(
                 }));
             }
             return (StatusCode::BAD_GATEWAY, Json(Value::Null));
+        }
+        "/issues/19/labels" => {
+            return (StatusCode::OK, Json(json!([])));
+        }
+        "/issues/19/assignees" => {
+            let known: Vec<_> = payload["assignees"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|login| *login != "stranger")
+                .map(|login| json!({"login":login}))
+                .collect();
+            json!({"assignees":known})
         }
         _ => panic!("unexpected write {path}"),
     };
@@ -241,6 +258,41 @@ async fn one_commit_branch_and_pr_even_when_both_responses_are_lost() -> Result<
             )
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn labels_must_exist_and_the_token_owner_is_assigned_by_default() -> Result<()> {
+    let state = Shared::default();
+    let api = github::Client {
+        scope: github::Scope::Mock { allowed: true },
+        http: &reqwest::Client::new(),
+        token: zeroize::Zeroizing::new("fixture_repository_token".into()),
+        repository: REPO,
+        endpoint: mock(state.clone()).await,
+    };
+    let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    api.known_labels(&names(&["BUG"])).await?;
+    let refused = api.known_labels(&names(&["bug", "nope"])).await;
+    assert_eq!(
+        refused.unwrap_err().to_string(),
+        "unknown label nope; this repository has: bug, area:ui"
+    );
+    assert_eq!(api.tag(19, &names(&["bug"]), &[]).await, None);
+    assert_eq!(
+        state.lock().unwrap().writes,
+        [
+            ("/issues/19/labels".to_owned(), json!({"labels":["bug"]})),
+            (
+                "/issues/19/assignees".to_owned(),
+                json!({"assignees":["token-owner"]})
+            ),
+        ]
+    );
+    assert_eq!(
+        api.tag(19, &[], &names(&["stranger"])).await.as_deref(),
+        Some("GitHub did not assign stranger.")
+    );
     Ok(())
 }
 

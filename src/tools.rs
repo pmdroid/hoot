@@ -517,6 +517,8 @@ mod tests {
                 result: uuid::Uuid::new_v4(),
                 title: "Fix date parsing".into(),
                 body: body.into(),
+                labels: None,
+                assignees: None,
             })
             .valid()
         };
@@ -524,6 +526,21 @@ mod tests {
         for bad in ["", "  \n", "a\0b", &"x".repeat(16 * 1024 + 1)] {
             assert!(!valid(bad), "{} bytes", bad.len());
         }
+        let tagged = |labels: &[&str], assignees: &[&str]| {
+            let owned = |list: &[&str]| Some(list.iter().map(|s| s.to_string()).collect());
+            super::Action::ProposePr(super::ProposePr {
+                result: uuid::Uuid::new_v4(),
+                title: "Fix date parsing".into(),
+                body: "Why".into(),
+                labels: owned(labels),
+                assignees: owned(assignees),
+            })
+            .valid()
+        };
+        assert!(tagged(&["area:ui", "good first issue"], &["octo-cat"]));
+        assert!(!tagged(&[""], &[]));
+        assert!(!tagged(&[], &["@octocat"]));
+        assert!(!tagged(&["a", "b", "c", "d", "e", "f"], &[]));
     }
 
     use super::*;
