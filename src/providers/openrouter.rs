@@ -31,7 +31,7 @@ pub(crate) const CHAT: &str = "https://openrouter.ai/api/v1/chat/completions";
 /// The least output worth asking for. A reply also spends it on reasoning.
 const MAX_OUTPUT: u64 = 1800;
 /// Output of a turn that plans, calls tools or writes a short answer.
-const PLAN_OUTPUT: u64 = 64_000;
+pub(crate) const PLAN_OUTPUT: u64 = 64_000;
 /// Output of the closing answer and of a repeated, cut-off reply.
 const ANSWER_OUTPUT: u64 = 64_000;
 const PROMPT_USD_PER_MILLION: u64 = 20;
@@ -45,6 +45,41 @@ const FRAMING: usize = 256;
 // token. English and JSON average three to four, so this still errs high.
 // Money is bounded separately, at one token per byte.
 const BYTES_PER_TOKEN: usize = 2;
+
+/// Bound text at one token per wire byte. A private tool preview is
+/// priced by its visual tokens, independent of PNG compression.
+pub(crate) fn input_bound(request: &Value) -> u64 {
+    let mut input = request.to_string().len().saturating_add(FRAMING);
+    for msg in request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| vision::image(m))
+    {
+        input = input
+            .saturating_sub(
+                msg["content"][0]["image_url"]["url"]
+                    .as_str()
+                    .map_or(0, str::len),
+            )
+            .saturating_add(vision::TOKENS);
+    }
+    input as u64
+}
+
+/// Apply the chat context and output policy to a pinned background model.
+/// This runs before attaching an optional image or reserving payment.
+pub(crate) fn fit_background(body: &mut Value, limits: crate::limits::Limits) -> Result<()> {
+    let cap = limits.cap().saturating_sub(FRAMING);
+    compact::request(body, cap);
+    let size = body.to_string().len();
+    ensure!(size <= cap, "background model context full");
+    let (output, _) = limits
+        .output(size + FRAMING, ("planning", PLAN_OUTPUT))
+        .map_err(|_| anyhow!("background model context full"))?;
+    body["max_tokens"] = json!(output);
+    Ok(())
+}
 
 /// The planning estimate for `bytes` of serialized request.
 fn tokens(bytes: usize) -> usize {
@@ -168,7 +203,6 @@ impl Client {
             history: None,
             deadline: tokio::time::Instant::now() + limits.duration,
             coding: None,
-            explicit: None,
         };
         // The same Rig exchange as a live question, with no path to Slack,
         // stored thread history, or the organization's data.
@@ -530,9 +564,8 @@ pub(crate) async fn should_engage(
         }
         break result?;
     };
-    let (engage, cost) = triage_result(&data, &body)?;
+    let (engage, _) = triage_result(&data, &body)?;
     limits.usage(&data, &body)?;
-    limits.micros = limits.micros.saturating_sub(cost);
     Ok(engage)
 }
 
@@ -657,10 +690,6 @@ struct Call {
     offered: usize,
     phase: &'static str,
     output_cap: u64,
-    /// Tool calls already made in this run, from Rig's request.
-    max_calls: usize,
-    previous: usize,
-    requests_left: usize,
 }
 
 impl Call {
@@ -683,12 +712,6 @@ impl Call {
         });
         let model = &*self.model;
         let elapsed_ms = crate::diag::ms(start);
-        // Remaining local budgets after this attempt: model requests and
-        // tool calls. Both are bounded counters.
-        let requests_left = self.requests_left;
-        let calls_left = self
-            .max_calls
-            .saturating_sub(self.previous + tool_calls.unwrap_or(0));
         if outcome == "ok" {
             tracing::info!(
                 event = "model.call",
@@ -701,8 +724,6 @@ impl Call {
                 tools_offered = self.offered,
                 tool_calls,
                 finish,
-                requests_left,
-                calls_left,
                 elapsed_ms,
                 "model call"
             );
@@ -721,8 +742,6 @@ impl Call {
                 tools_offered = self.offered,
                 tool_calls,
                 finish,
-                requests_left,
-                calls_left,
                 elapsed_ms,
                 "model call"
             );
@@ -843,7 +862,11 @@ fn unfinished(choice: &Value) -> Rejection {
 }
 
 pub(crate) fn validate_reply(data: &Value, request: &Value) -> Result<u64, Rejection> {
-    validate_capped(data, request, budget::PER_REQUEST)
+    let max = request["max_tokens"].as_u64().unwrap_or(MAX_OUTPUT);
+    let ceiling = input_bound(request)
+        .saturating_mul(PROMPT_USD_PER_MILLION)
+        .saturating_add(max.saturating_mul(OUTPUT_USD_PER_MILLION));
+    validate_capped(data, request, ceiling)
 }
 fn validate_capped(data: &Value, request: &Value, per_request: u64) -> Result<u64, Rejection> {
     validate_priced(
@@ -1137,24 +1160,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retries_and_reads_cannot_spend_the_reserved_answer() {
-        let mut job = input(true);
-        // One planning turn fits beside the closing answer, a second does not.
-        job.limits.micros = 1_000_000;
-        let replies = vec![json!({"error":{"code":429}}), text()];
-        let (calls, result) = exercise(job, replies, Ok(evidence())).await;
-        assert!(calls.reads.lock().unwrap().is_empty());
-        let wire = calls.requests.lock().unwrap();
-        assert_eq!(wire.len(), 2);
-        assert!(budget::tools_off(&wire[1]));
-        let final_prompt = wire[1].to_string();
-        assert!(final_prompt.contains("cost_limit"));
-        assert!(!final_prompt.contains("Remaining budget"));
-        assert!(!final_prompt.contains("No tools are available"));
-        assert_eq!(result.unwrap().notes.gap, Some(agent::Gap::Cost));
-    }
-
-    #[tokio::test]
     async fn affordable_answer_output_reaches_the_wire_and_triage_stays_bounded() {
         let (calls, result) = exercise(input(false), vec![text()], Ok(evidence())).await;
         assert!(result.is_ok());
@@ -1278,18 +1283,13 @@ mod tests {
 
     fn input(tools: bool) -> agent::Input<'static> {
         agent::Input {
-            limits: Limits {
-                calls: 6,
-                attempts: 7,
-                ..crate::limits::Policy::default().run().capped()
-            },
+            limits: crate::limits::Policy::default().run().capped(),
             model: "provider/test:free",
             tools,
             history: None,
             question: "How many timeouts?",
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(90),
             coding: None,
-            explicit: None,
         }
     }
 
@@ -1347,7 +1347,6 @@ mod tests {
         let mut job = input(true);
         job.limits = crate::limits::Policy::default().run().capped();
         job.limits.chat_timeout = Duration::from_secs(12);
-        job.limits.attempts = 5;
         let mut invented = text();
         invented["choices"][0]["message"]["content"] = json!("I exhausted the tool budget.");
         let mut script = vec![(0, reads(1, 3))];
@@ -1363,7 +1362,7 @@ mod tests {
         assert_eq!(*calls.reads.lock().unwrap(), [1, 2, 3]);
         {
             let requests = calls.requests.lock().unwrap();
-            assert!(requests[3].to_string().contains("197 tool calls"));
+            assert!(!budget::tools_off(&requests[3]));
             // No further request: the host reports the timeout itself.
             assert_eq!(requests.len(), 4);
         }
@@ -1377,9 +1376,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn successful_retry_clears_timeout_and_synthesis_can_exceed_reserve() {
+    async fn successful_retry_clears_timeout_and_continues() {
         let mut job = input(true);
-        job.limits.calls = 1;
         job.limits.chat_timeout = Duration::from_secs(45);
         let start = Instant::now();
         let (_, result) = timed(
@@ -1390,11 +1388,8 @@ mod tests {
         .await;
         let answer = result.unwrap();
         assert_eq!(start.elapsed().as_secs(), 75);
-        assert_eq!(answer.notes.gap, Some(agent::Gap::Calls));
-        assert_eq!(
-            answer.text,
-            "Partial answer. I reached the tool call limit.\nprobe_connection({minutes:30})"
-        );
+        assert_eq!(answer.notes.gap, None);
+        assert_eq!(answer.text, "probe_connection({minutes:30})");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1429,17 +1424,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_only_mode_never_executes_text_and_receives_selected_fields() {
+    async fn preloaded_evidence_keeps_reads_available_on_tool_routes() {
         for tools in [false, true] {
-            let mut job = input(tools);
-            job.explicit = Some(30);
-            let (calls, answer) = exercise(job, vec![text()], Ok(evidence())).await;
+            let summary = crate::providers::apps::Summary {
+                data: json!({"title":"Timeout"}),
+                link: "https://example.invalid".into(),
+            };
+            let (calls, answer) = crate::worker::resume::with_evidence(
+                summary,
+                exercise(input(tools), vec![text()], Ok(evidence())),
+            )
+            .await;
             assert_eq!(answer.unwrap().text, "probe_connection({minutes:30})");
-            assert_eq!(*calls.reads.lock().unwrap(), [30]);
+            assert!(calls.reads.lock().unwrap().is_empty());
             let requests = calls.requests.lock().unwrap();
-            assert_eq!(requests.len(), 1);
             let body = &requests[0];
-            assert!(body.get("tools").is_none());
+            assert_eq!(body.get("tools").is_some(), tools);
             assert!(!body.to_string().contains("example.invalid"));
             assert!(body.to_string().contains("Timeout"));
         }
@@ -1483,10 +1483,16 @@ mod tests {
 
     #[tokio::test]
     async fn supplied_evidence_is_named_in_a_tool_free_request() {
-        let mut job = input(true);
-        job.explicit = Some(30);
         let denial = "5 timeouts. No tools are available this turn.";
-        let (calls, result) = exercise(job, vec![answer(denial)], Ok(evidence())).await;
+        let summary = crate::providers::apps::Summary {
+            data: json!({"count":5}),
+            link: String::new(),
+        };
+        let (calls, result) = crate::worker::resume::with_evidence(
+            summary,
+            exercise(input(false), vec![answer(denial)], Ok(evidence())),
+        )
+        .await;
         assert_eq!(
             result.unwrap().text,
             format!("5 timeouts. {}", claims::REPLACED)
@@ -1621,9 +1627,8 @@ mod tests {
     async fn answer_output_limits_allow_a_full_answer_after_tools_without_synthesis() {
         let mut job = input(true);
         job.limits.model_output = 12_000;
-        // This is the last model request; reserve protection cannot force the
-        // host to discard the original tool results and synthesize instead.
-        job.limits.attempts = 3;
+        // A clipped response after a read can still continue the investigation.
+        // Its retry must preserve the completed read without replaying it.
         let mut long = text();
         long["usage"]["completion_tokens"] = json!(3200);
         long["choices"][0]["message"]["content"] =
@@ -1642,7 +1647,7 @@ mod tests {
         assert_eq!(requests[1]["max_tokens"], 12_000);
         let regenerated = &requests[2];
         assert_eq!(regenerated["max_tokens"], 12_000);
-        assert!(budget::tools_off(regenerated));
+        assert!(!budget::tools_off(regenerated));
         let messages = regenerated["messages"].as_array().unwrap();
         assert_eq!(
             messages[1..],
@@ -1657,7 +1662,7 @@ mod tests {
         assert!(system.contains("planning 12000 tokens (~9000 words)"));
         assert!(system.contains("final answer 12000 tokens (~9000 words)"));
         assert!(system.contains("This response: at most 12000 tokens"));
-        assert!(system.contains("previous answer was cut off and discarded"));
+        assert!(system.contains("previous response was cut off and discarded"));
         assert!(
             !regenerated
                 .to_string()
@@ -1748,9 +1753,7 @@ mod tests {
         replies.extend((0..=repair::MAX_REPAIRS).map(|n| bad(&format!("b{n}"))));
         replies.push(text());
         let sent = replies.len();
-        let mut job = input(true);
-        job.limits.attempts = sent + 1;
-        job.limits.calls = sent + 1;
+        let job = input(true);
         let (calls, result) = exercise(job, replies, Ok(evidence())).await;
         assert!(result.is_ok());
         assert_eq!(*calls.reads.lock().unwrap(), [1]);
@@ -1822,67 +1825,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn six_reads_then_a_seventh_never_dispatches_again() {
-        let mut replies: Vec<_> = (1..=6).map(|n| reads(n, n)).collect();
-        let mut ignored = reads(7, 7);
-        ignored["choices"][0]["message"]["tool_calls"][0]["function"]["name"] =
-            json!("config_connections");
-        replies.extend([ignored.clone(), ignored]);
+    async fn retries_and_reads_leave_tools_available() {
+        let mut replies: Vec<_> = (1..=8).map(|n| reads(n, n)).collect();
+        replies.extend([json!({"error":{"code":503}}), reads(9, 9), text()]);
         let (calls, result) = exercise(input(true), replies, Ok(evidence())).await;
-        let answer = result.unwrap();
-        assert_eq!(answer.notes.evidence.len(), 6);
-        assert!(answer.text.contains("tool call limit"));
-        assert_eq!(*calls.reads.lock().unwrap(), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(result.unwrap().notes.evidence.len(), 9);
+        assert_eq!(*calls.reads.lock().unwrap(), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
         let requests = calls.requests.lock().unwrap();
-        assert_eq!(requests.len(), 8);
-        for (i, request) in requests.iter().take(6).enumerate() {
-            assert!(
-                request["messages"][0]["content"]
-                    .to_string()
-                    .contains(&format!("{} tool calls", 6 - i))
-            );
-        }
-        let last = &requests[6];
-        assert!(budget::tools_off(last));
-        assert!(last.to_string().contains("Host stop reason (call_limit)"));
-        assert!(!last.to_string().contains("Remaining budget:"));
-        assert_incident_answer(&last["messages"][0].to_string());
-        assert_eq!(last.to_string().matches("Timeout").count(), 6);
-    }
-
-    #[tokio::test]
-    async fn overflow_and_repeated_reads_keep_prior_results_and_skip_the_entire_batch() {
-        let mut repeated = reads(6, 6);
-        repeated["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] =
-            json!(r#"{"minutes":1}"#);
-        for rejected in [reads(6, 7), repeated, reads(1, 1)] {
-            let (calls, result) = exercise(
-                input(true),
-                vec![reads(1, 5), rejected, text()],
-                Ok(evidence()),
-            )
-            .await;
-            assert_eq!(result.unwrap().notes.evidence.len(), 5);
-            assert_eq!(*calls.reads.lock().unwrap(), [1, 2, 3, 4, 5]);
-            let requests = calls.requests.lock().unwrap();
-            assert_eq!(requests.len(), 3);
-            assert!(budget::tools_off(&requests[2]));
-            assert_eq!(requests[2].to_string().matches("Timeout").count(), 5);
-        }
-    }
-
-    #[tokio::test]
-    async fn retry_uses_penultimate_request_then_only_synthesis_is_allowed() {
-        let mut replies: Vec<_> = (1..=4).map(|n| reads(n, n)).collect();
-        replies.extend([json!({"error":{"code":503}}), reads(5, 5), text()]);
-        let (calls, result) = exercise(input(true), replies, Ok(evidence())).await;
-        assert!(result.is_ok());
-        assert_eq!(*calls.reads.lock().unwrap(), [1, 2, 3, 4, 5]);
-        let requests = calls.requests.lock().unwrap();
-        assert_eq!(requests.len(), 7);
-        assert!(requests[5].get("tools").is_some());
-        assert!(budget::tools_off(&requests[6]));
-        assert!(requests[6].to_string().contains("request_limit"));
+        assert_eq!(requests.len(), 11);
+        assert!(!budget::tools_off(&requests[10]));
+        assert!(!requests[10].to_string().contains("Remaining budget:"));
     }
 
     #[tokio::test]
@@ -1910,7 +1862,6 @@ mod tests {
         let mut sample = evidence();
         sample.issues[0].title = "⏱".repeat(24000);
         let mut job = input(true);
-        job.limits.calls = 1;
         job.limits.bytes = 64 * 1024;
         let (calls, result) = exercise(job, vec![reads(1, 1), text()], Ok(sample)).await;
         assert!(result.is_ok());
@@ -1919,7 +1870,7 @@ mod tests {
             let requests = calls.requests.lock().unwrap();
             assert_eq!(requests.len(), 2);
             let last = &requests[1];
-            assert!(budget::tools_off(last));
+            assert!(!budget::tools_off(last));
             let wire = last.to_string();
             assert!(
                 wire.contains("⏱") && wire.contains("[truncated]") && wire.len() <= (64 * 1024)
@@ -1928,13 +1879,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn excessive_reported_spend_prevents_even_the_reserved_request() {
+    async fn a_price_above_the_route_ceiling_prevents_tool_dispatch() {
         let mut expensive = reads(1, 1);
-        expensive["usage"]["cost"] = json!(5.0);
-        let mut job = input(true);
-        job.limits.micros = 5_000_000;
+        expensive["usage"]["cost"] = json!(100.0);
+        let job = input(true);
         let (calls, result) = exercise(job, vec![expensive], Ok(evidence())).await;
-        assert!(result.unwrap().text.contains("cost limit"));
+        assert!(result.unwrap().text.contains("above the quoted price"));
         assert!(calls.reads.lock().unwrap().is_empty());
         assert_eq!(calls.requests.lock().unwrap().len(), 1);
     }
@@ -1985,9 +1935,7 @@ mod tests {
                 req[2]["messages"].as_array().unwrap()[1..]
             );
         }
-        let mut patient = input(false);
-        patient.limits.attempts = 1_000;
-        patient.limits.micros = 1_000_000_000;
+        let patient = input(false);
         let (calls, result) = exercise(patient, vec![error; 64], Ok(evidence())).await;
         assert!(matches!(result, Err(Failure::Temporary(_))));
         assert!(calls.requests.lock().unwrap().len() > 3);

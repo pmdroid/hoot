@@ -337,7 +337,7 @@ enum Trigger {
     ChannelPause,
     HootPause,
     SandboxOff,
-    DisabledAndEnabled,
+    RevisionChanged,
     LeaseLost,
     Deadline,
 }
@@ -360,8 +360,10 @@ async fn fire(app: &App, job: &Job, trigger: Trigger) -> Result<()> {
             toggle(app, false).await?;
             return Ok(());
         }
-        Trigger::DisabledAndEnabled => {
-            toggle(app, false).await?;
+        Trigger::RevisionChanged => {
+            // A real admin save advances the revision while keeping the
+            // sandbox enabled. Two separate saves could let the lease tick
+            // see the intermediate off state, covered by SandboxOff above.
             toggle(app, true).await?;
             return Ok(());
         }
@@ -401,7 +403,7 @@ async fn running_work_stops_on_stop_pause_revocation_lost_lease_and_deadline(
         (Trigger::ChannelPause, Ended::Denied("paused")),
         (Trigger::HootPause, Ended::Denied("paused")),
         (Trigger::SandboxOff, Ended::Denied("sandbox_off")),
-        (Trigger::DisabledAndEnabled, Ended::Denied("stale_sandbox")),
+        (Trigger::RevisionChanged, Ended::Denied("stale_sandbox")),
         (Trigger::LeaseLost, Ended::Denied("lease")),
         (Trigger::Deadline, Ended::Deadline),
     ];

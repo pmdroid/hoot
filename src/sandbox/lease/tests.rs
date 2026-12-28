@@ -191,8 +191,5 @@ fn an_implementer_job_cannot_self_authorize_a_repository_or_a_malformed_thread()
 fn a_vm_and_a_background_job_have_two_hours() {
     let two_hours = Duration::from_secs(2 * 60 * 60);
     assert_eq!(Timing::default().lifetime, two_hours);
-    assert_eq!(
-        crate::implementer::jobs::Limits::default().run_time,
-        two_hours
-    );
+    assert_eq!(crate::implementer::jobs::RUN_TIME, two_hours);
 }

@@ -6,9 +6,8 @@ pub(crate) enum Gap {
     Repeated,
     Deadline,
     ProviderTimeout,
-    Requests,
     Cost,
-    Calls,
+    Price,
     Size,
     Incomplete,
     Unfinished,
@@ -24,9 +23,8 @@ impl Gap {
     pub fn stopped(reason: &str) -> Self {
         match reason {
             "deadline" => Self::Deadline,
-            "cost_budget" | "cost_limit" => Self::Cost,
-            "tool_budget" | "call_limit" => Self::Calls,
-            "request_limit" => Self::Requests,
+            "cost_limit" => Self::Cost,
+            "cost_budget" | "provider_price" => Self::Price,
             "provider_timeout" => Self::ProviderTimeout,
             "context_limit" | "token_budget" | "token_limit" => Self::Size,
             "repeated_call" => Self::Repeated,
@@ -61,14 +59,10 @@ impl Gap {
                 "provider_timeout",
                 "The model provider timed out. Please try again.",
             ),
-            Self::Requests => ("request_limit", "I reached the model request limit."),
-            Self::Cost => (
-                "cost_limit",
-                "I reached the cost limit for this investigation. Try a narrower question.",
-            ),
-            Self::Calls => (
-                "call_limit",
-                "I hit the tool call limit. Which check should I try next?",
+            Self::Cost => ("cost_limit", crate::costs::INSUFFICIENT),
+            Self::Price => (
+                "provider_price",
+                "The model provider reported a charge above the quoted price. A Hoot admin should check Costs.",
             ),
             Self::Size => (
                 "context_limit",

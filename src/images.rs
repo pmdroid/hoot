@@ -303,6 +303,17 @@ pub(crate) async fn generate(
         settle(&app.db, id, "failed", None).await;
         return Err(Failure::Unavailable);
     }
+    let hold = match crate::costs::reserve_image(app, job, route.micro_usd).await {
+        Ok(hold) => hold,
+        Err(e) => {
+            settle(&app.db, id, "failed", None).await;
+            return if e.is::<crate::costs::Insufficient>() {
+                Ok(refused(crate::costs::INSUFFICIENT))
+            } else {
+                Err(Failure::Unavailable)
+            };
+        }
+    };
     worker::progress(worker::ProgressPhase::Drawing);
     let started = Instant::now();
     let request = ImageRequest {
@@ -320,8 +331,12 @@ pub(crate) async fn generate(
             };
             let (outcome, text) = failure(class, status);
             settle(&app.db, id, outcome, None).await;
-            if outcome == "unknown" {
-                crate::costs::image(app, job, None).await;
+            if let Ok(image) = result {
+                hold.finish(app, image.cost_micro_usd).await;
+            } else if matches!(status, Some(400 | 401 | 402 | 403 | 404 | 429))
+                || matches!(class, Class::Connect | Class::Credential | Class::Busy)
+            {
+                hold.finish(app, Some(0)).await;
             }
             tracing::warn!(event = "image.generate", outcome, cause = ?class, status, run_id = %job.id,
                 elapsed_ms = started.elapsed().as_millis() as u64, "image request made no picture");
@@ -329,12 +344,7 @@ pub(crate) async fn generate(
         }
     };
     settle(&app.db, id, "made", made.cost_micro_usd).await;
-    crate::costs::image(
-        app,
-        job,
-        Some(made.cost_micro_usd.unwrap_or(route.micro_usd)),
-    )
-    .await;
+    hold.finish(app, made.cost_micro_usd).await;
     let over = made
         .cost_micro_usd
         .is_some_and(|cost| cost > policy.image_price_cap());

@@ -117,10 +117,7 @@ impl Stats {
         let _ = self.partial.set(reason);
     }
 
-    /// A local limit was reached. `limit` is `model_requests`, `tool_calls`,
-    /// `output_tokens` or `cost`; `outcome` is `stopped`, or `synthesizing`
-    /// when a final answer is requested. `used` and `max`
-    /// are bounded counters, never content.
+    /// A provider reply exceeded the request envelope. Report counts only.
     pub(crate) fn exhausted(
         &self,
         limit: &'static str,
@@ -145,7 +142,7 @@ impl Stats {
 /// invalid call and an incomplete reply stay distinct from upstream errors.
 pub(crate) fn terminal_class(reason: &str) -> &'static str {
     match reason {
-        "tool_budget" | "call_budget" | "token_budget" | "cost_budget" => "limit_reached",
+        "token_budget" | "cost_budget" => "limit_reached",
         "invalid_arguments" | "unknown_tool" | "repeated_call" | "malformed_call"
         | "tools_not_offered" => "invalid_call",
         "truncated_reply" | "filtered_reply" | "incomplete_reply" | "invalid_text"
@@ -466,8 +463,6 @@ mod tests {
 
     #[test]
     fn terminal_classes_keep_limits_calls_and_replies_apart() {
-        assert_eq!(terminal_class("tool_budget"), "limit_reached");
-        assert_eq!(terminal_class("call_budget"), "limit_reached");
         assert_eq!(terminal_class("invalid_arguments"), "invalid_call");
         assert_eq!(terminal_class("truncated_reply"), "incomplete_reply");
         assert_eq!(terminal_class("anything else"), "model_error");

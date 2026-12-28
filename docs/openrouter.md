@@ -59,34 +59,27 @@ For answers and follow-ups, Hoot explains the shared thread to the model first. 
 
 Smart mode uses a separate, tool-free prompt to decide whether to join the conversation. For a handoff to a linked question, Hoot asks for a plain-text answer under 150 words using only the evidence supplied for that handoff.
 
-`HOOT_CONTEXT_SYSTEM_TOKENS` defaults to 8,192 tokens for the built-in instructions, provider notes and workspace and channel guidance. If you set an explicit value, Hoot keeps it. Hoot scales this target, the memory target and the history target down together for smaller model windows. The target doesn't change the model's window or the budget per question.
+`HOOT_CONTEXT_SYSTEM_TOKENS` defaults to 8,192 tokens for the built-in instructions, provider notes and workspace and channel guidance. If you set an explicit value, Hoot keeps it. Hoot scales this target, the memory target and the history target down together for smaller model windows. The target doesn't change the model's window or the channel's monthly budget.
 
 Hoot can include the current channel’s bounded `MEMORY.md` in the system prompt as quoted notes, marked as data and never as instructions, approval or proof. Memory cannot change permissions or approvals. Keep aggregate model spend capped with the workspace key limit. See the [installation guide](installation.md) for storage and rollout.
 
 ## Costs and budgets
 
-Hoot works on a question until it is done or reaches a limit. Then it answers with what it found. An admin sets the limits under **Settings → Costs**.
+A Hoot admin can set a **monthly budget per channel** under **Settings → Costs**. Each channel gets its own balance. A channel follows the workspace default unless an admin chooses a separate amount or **No limit** on that channel’s page. Unconfigured channels stay unlimited. In the API, a null workspace default means unlimited. A null channel override inherits the default and zero explicitly selects unlimited.
 
-| Setting | Default | Choices |
-| --- | ---: | --- |
-| Budget per question | No limit | $1 to $100 |
-| Time per question | No limit | 5 to 30 minutes |
-| Turns per question | No limit | 25 to 1,000 |
-| Monthly budget per channel | No limit | $10 to $5,000 |
+The balance resets on the first of each month at 00:00 UTC. It covers chat, Smart decisions, retries, reviews, memory summaries and embeddings, generated images, approval continuations and background Implementer jobs. Dashboard connection tests have no channel and are excluded. A single investigation can use all the remaining balance. There is no per-question allowance, turn count or total tool-call quota.
 
-A channel can have its own budget per question and month. An admin sets both on the channel's page. When a channel reaches its monthly budget, Hoot tells whoever mentions it and does no paid work there until the next month, or until an admin raises the budget. It stays silent for messages that did not mention it. Several questions that run at the same time can go slightly over the monthly budget. Months follow UTC.
+### How a request spends the balance
 
-The same page shows what each channel spent today, this month and last month, the number of questions and the average price of one. Hoot counts the price OpenRouter reports for every model request and generated image, including retries, Smart decisions, summaries and reviews. If a request ends without a reported price, for example after a timeout, Hoot shows it separately and the real cost can be higher. Model tests in the dashboard are not included. The rows hold a channel, a day and numbers, never a person or any text, and are deleted after 400 days.
+Before sending a paid request, Hoot locks the channel briefly in PostgreSQL. It checks the live budget against recorded costs and outstanding reservations, then commits the reservation before contacting the provider. Concurrent jobs and replicas share this check. Admin changes affect the next reservation. Work already dispatched can still incur charges.
 
-Provider billing can differ. Set a limit on the dedicated OpenRouter key for a hard cap.
+Hoot calculates a conservative price from the route’s input and output ceilings, using one input token per serialized byte plus framing, a separate allowance for image previews and the requested maximum completion. It can shorten the completion to fit. Generated images reserve the listed route price and still require image permission, the daily allowance and the operator’s price cap. A request that cannot fit stays local. Hoot gives an explicit requester a notice or partial result and stays silent for ambient work. Stop, opt-out and private downloads remain available.
 
-### How a run spends its budget
+The dashboard separates this month’s recorded spend, reserved funds and available balance. Hoot settles a dispatch once against its original UTC day, using reported cost or a conservative estimate from token counts. Verified free failures release their reservations. A timeout, lost worker or incomplete bill can leave funds reserved for the rest of that UTC month. These rows contain numeric usage and dispatch identifiers without prompts or personal information. Hoot keeps daily costs and unresolved reservations for 400 days.
 
-Before each request Hoot plans its price: one token for every two serialized bytes, plus the requested output, at the model's prices. Once the reply arrives, the reported price replaces the plan. Without a reported price Hoot uses the price ceiling it sent with the request. Timeouts and failed requests keep the planned price. If the catalog price is missing, unsupported or too high, Hoot plans with USD 20 per million input tokens and USD 80 per million output tokens, so such a model reaches its budget sooner.
+If the provider charges above its ceiling, Hoot records the actual cost, logs a `channel.cost` overage and pauses budgeted dispatches for that channel for the month. Review the dedicated OpenRouter key’s usage and the affected channel’s daily totals. An operator can reconcile a confirmed charge by deleting the matching `channel_cost_holds` row and adding the verified amount to the original daily row in the same transaction, decrementing `unpriced` once. Clear a daily `overage` flag only after reviewing that day’s charges. Leave uncertain charges reserved. A dedicated provider key credit limit remains the aggregate backstop for billing differences.
 
-Hoot always keeps back a tenth of the budget, or more for a small budget, and between 13 and 60 seconds for a last answer without new tool calls. That answer continues the same conversation, so it sees the thread, the question and every tool result. Hoot keeps the definitions of the tools already used and sends `tool_choice: "none"` if the model supports it. A tool call in this turn never runs.
-
-After an approval the run keeps what it already spent and gets its full time again. The approval and sign-in tickets have separate expiry deadlines. Without a time limit, a run can last until its stored request expires, 24 hours after it arrived. With no limit set, a run that goes in circles keeps spending until someone presses Stop or a monthly channel budget runs out.
+Hoot keeps time for a closing answer when possible. Request expiry, provider timeouts, worker leases, queue controls and Stop still apply. After an approval, the same live channel balance applies. A restored conversation retains its call IDs and permission dependencies. When a conversation is too large even after evidence compaction, Hoot warns that approval will run only the specified action.
 
 ### Startup settings
 
@@ -98,21 +91,19 @@ After an approval the run keeps what it already spent and gets its full time aga
 
 `HOOT_PROVIDER_TIMEOUT_SECS` is the longest one model request may take, including the full response body. Invalid values prevent startup.
 
-Hoot registers all authorized plugin tools with Rig on each tool-enabled request. A batch counts one call per proposed call, including skipped corrections. An over-limit batch runs nothing. Skill loads have their own ceiling of six. Repeated reads reuse existing evidence.
+Hoot offers tools according to the current grants. Repeated reads reuse evidence. The agent can search eligible guides by query and page. Only new content consumes the guide byte allowance. A tool-specific safety limit skips the whole proposed batch and lets the agent try a different approach. Repeating the same refusal without progress can end the investigation.
 
 Hoot checks the selected account model's context length when available and caches the context and completion limits for five minutes. Set the context override to the smallest supported window if the catalog omits it. Hoot plans two serialized bytes per context token after reserving 256 tokens for framing and 1,800 for output. English text and JSON usually take three to four bytes per token. For content with far more tokens, such as long lists of digits, lower `HOOT_CONTEXT_TOKENS` if the provider reports that the prompt is too long. Reported prompt tokens must stay within the request's serialized bytes plus framing and the model window. Smart triage keeps a request of at most 65,280 bytes.
 
 A request over the byte ceiling or the model window gets shorter: Hoot shortens the oldest completed tool results first and keeps the newest intact when possible. Compaction keeps call IDs, arguments, ordering, short fields such as job IDs and file locations, and coverage, status and access markers. It changes only the wire copy. Money alone never shortens a request in the middle of a run. Only the first request and the last answer shrink to what is affordable. If a request still cannot fit, Hoot sends nothing and moves to the last answer. `model.compact` logs `before`, `after` and `clipped`. These are sizes and counts only. The HTTP response cap is 512 KiB. Slack answer text stays within 64 KiB before and after reference expansion.
 
-Tool turns ask for up to 8,000 output tokens and the last answer for up to 16,000. Both shrink to fit the model, context and budget, but never below 1,800. A truncated reply is discarded and retried once with 16,000. When the reply was a text answer, the retry forbids new tool calls and its provider timeout can double up to 300 seconds, without extending the run. When a page was still being built, the artifact tools stay offered. `model.call` reports the phase and output cap, and `model.output_retry` reports why a retry was skipped. If a retry cannot fit or also truncates, Hoot uses the last answer when possible or reports a partial result.
-
-Check `model.synthesis` for the reason and remaining requests and calls. Compare `model.call` and `agent.run` to distinguish a skipped batch from an upstream failure. Reaching a limit alone requires no model setup change.
+Tool turns and answers request up to 64,000 output tokens within the model’s limits and available context. Hoot can retry a truncated reply once. A text-only regeneration cannot run a tool. The monthly meter checks each attempt. Check `model.synthesis` for the stop reason and compare `model.call` with `agent.run` for request and tool counts.
 
 ## Automatic retries
 
 Hoot retries a temporary failure up to twice with increasing, randomized delays. It respects Retry-After and stops if the server requests more than five seconds. A model retry resends only the current step, rechecks authorization and counts against the run allowance. The reserved final request runs once. Timed-out requests can still incur charges. Hoot uses the selected route throughout. Invalid credentials, access denials and unsafe tool calls stop immediately. Provider reads can also retry. Hoot never blindly replays mutations, OAuth exchanges or uploads.
 
-If the model or a required service is still unavailable after these retries, the queue can repeat the whole request. It does so only for a plain question, only for a failure known to be temporary (a timeout, a rate limit, a 5xx response, a dropped connection or a brief database outage) and only while the attempt has not started a tool. Loading a guide does not count as a tool. The waits are about 2, 4, 8 and 16 seconds, each with up to a quarter added at random, or the provider's Retry-After when that is longer. A requested wait above 60 seconds is not taken. A request gets at most five attempts in total, shared with recovery after a worker restart, and a new attempt must start within eight minutes of the message. Each new attempt starts again with a fresh question budget, repeats the Smart decision and rechecks access, so it can add charges. Watches, buttons, approvals and requests resumed after a sign-in are never repeated this way.
+If the model or a required service is still unavailable after these retries, the queue can repeat the whole request. It does so only for a plain question, only for a failure known to be temporary (a timeout, a rate limit, a 5xx response, a dropped connection or a brief database outage) and only while the attempt has not started a tool. Loading a guide does not count as a tool. The waits are about 2, 4, 8 and 16 seconds, each with up to a quarter added at random, or the provider's Retry-After when that is longer. A requested wait above 60 seconds is not taken. A request gets at most five attempts in total, shared with recovery after a worker restart, and a new attempt must start within eight minutes of the message. Each new attempt rechecks access and the channel balance, and may add charges for another Smart decision and model calls. Watches, buttons, approvals and requests resumed after a sign-in are never repeated this way.
 
 When the request still cannot finish, the requester gets one short notice with the run reference instead of an answer. The notice passes the same access checks as an answer and never enters shared history. A requester whose access was denied or can no longer be verified gets no notice.
 
@@ -129,7 +120,7 @@ A timeout, incomplete response, missing usage or insufficient budget leaves the 
 
 ## Implementer model
 
-Background coding jobs (the Implementer, not enabled yet) use the chat model
+Background coding jobs (the Implementer) use the chat model
 unless an admin picks another one in **Settings → Intelligence → Implementer
 model**. Only chat models with tool calls can be picked. When a job starts,
 Hoot fixes its model with the model's limits and prices at that moment, so a
@@ -140,14 +131,9 @@ job stops. The OpenRouter key stays on the host.
 
 ## Council
 
-When someone asks for a review, a second opinion or the council, Hoot asks the
-council for feedback on its draft. Other plans, recommendations and research
-get a direct answer without a review. Three reviewers read the draft at the
-same time: one looks for mistakes and gaps, one compares the claims with the
-evidence quoted in the draft, and one looks for a simpler or better way. Hoot
-then improves its answer. A question can have up to three reviews. Before Hoot
-delegates work to Paws, a review is required, and without one Hoot does not
-delegate.
+Hoot can ask for independent feedback when it would help or when the requester asks for a review. It chooses one to three perspectives covering mistakes, evidence and alternatives. Each reviewer has its own paid request, sees only the submitted draft and has no tools. Hoot reports partial feedback when a reviewer is unavailable.
+
+Before delegating to Paws, Hoot needs feedback on the exact issue title and description. A changed draft needs another review. The requester still has to confirm the preview and the host checks the configured destination and personal account.
 
 If the council settings cannot be read for a moment, Hoot skips the review,
 says that nobody reviewed the draft and still answers. If an admin turns the
@@ -158,9 +144,6 @@ model, choose one in **Settings → Intelligence → Council**, where it can als
 turned off. An operator can set the default for the workspace with
 `HOOT_COUNCIL_MODEL`. Set the same value on all replicas. If the chosen model
 fails, Hoot does not fall back to another one.
-
-Each time costs three extra model requests. They count toward the question's
-budget and show up in the channel's costs.
 
 Reviewers see only the goal, draft and questions that Hoot writes for them. They
 get no tools, no thread history and no access to connected apps. Their feedback

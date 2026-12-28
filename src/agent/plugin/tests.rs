@@ -675,7 +675,6 @@ async fn exchange_in(
         question,
         history: None,
         coding: None,
-        explicit: None,
     };
     let result = crate::agent::execute(
         input,
@@ -926,7 +925,6 @@ async fn offered_to(
         question: "Investigate timeouts",
         history: None,
         coding: None,
-        explicit: None,
     };
     let result = crate::agent::execute(
         input,

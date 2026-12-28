@@ -19,6 +19,9 @@ pub(super) struct Ledger {
     effects: HashSet<Effect>,
     unclassified_local_effect: bool,
     repairs: usize,
+    // Ignore fresh call IDs when recognizing the same unproductive retry.
+    #[serde(default)]
+    last_refusal: Option<u64>,
     pub provider_reads: usize,
     pub local_calls: usize,
     /// What Rig tells the model for each call of a refused batch.
@@ -50,14 +53,13 @@ impl Ledger {
         self.refused.remove(id)
     }
 
-    // IDs and call slots are spent even when nothing runs. Only a wholly
+    // IDs are spent even when nothing runs. Only a wholly
     // valid batch can commit read keys or reserve side effects.
     pub fn prepare(
         &mut self,
         batch: &mut Vec<Value>,
         offered: &[&str],
         check: &dyn Fn(&str, &str) -> Option<Effect>,
-        limits: Limits,
     ) -> Result<Decision, Rejection> {
         // A model must receive the council's feedback before it can propose
         // a later action; never dispatch a co-batched write ahead of it.
@@ -68,16 +70,7 @@ impl Ledger {
         {
             return Err(refuse("council_requires_own_turn"));
         }
-        let used = self.calls + batch.len();
-        if used > limits.calls {
-            return Err(limit(
-                "tool_budget",
-                "tool_calls",
-                used as u64,
-                limits.calls as u64,
-            ));
-        }
-        self.calls = used;
+        self.calls += batch.len();
         let mut bounded = self.bounded.clone();
         let mut provider_reads = self.provider_reads;
         let mut local_calls = self.local_calls;
@@ -144,12 +137,8 @@ impl Ledger {
                 let count = bounded.entry(key).or_default();
                 *count += 1;
                 if *count > max {
-                    return Err(limit(
-                        "tool_budget",
-                        "local_calls",
-                        *count as u64,
-                        max as u64,
-                    ));
+                    *causes.last_mut().unwrap() = Some("operation_limit");
+                    invalid.get_or_insert(refuse("policy_denied"));
                 }
             } else if matches!(effect, Effect::Read | Effect::Local) {
                 // Local includes durable memory changes. Do not let imported
@@ -202,6 +191,29 @@ impl Ledger {
         {
             return Err(refuse("imported_reference_requires_read_only"));
         }
+        if (fresh.is_empty() && invalid.is_none())
+            || invalid
+                .as_ref()
+                .is_some_and(|r| r.reason == "policy_denied")
+        {
+            use std::hash::{Hash, Hasher};
+            let mut fingerprint = std::hash::DefaultHasher::new();
+            for (call, cause) in batch.iter().zip(&causes) {
+                let function = &call["function"];
+                function["name"].hash(&mut fingerprint);
+                let args = function["arguments"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                args.hash(&mut fingerprint);
+                cause.hash(&mut fingerprint);
+            }
+            let key = fingerprint.finish();
+            if self.last_refusal.replace(key) == Some(key) {
+                return Err(refuse("repeated_call"));
+            }
+        } else {
+            self.last_refusal = None;
+        }
         if let Some(rejection) = invalid {
             if rejection.reason != "policy_denied" {
                 if self.repairs == MAX_REPAIRS {
@@ -252,6 +264,9 @@ impl Ledger {
             let id = call["id"].as_str().unwrap_or_default().to_owned();
             let name = call["function"]["name"].take();
             let answer = match cause {
+                Some("operation_limit") => {
+                    json!({"error":"operation_limit","tool":name,"hint":"This operation reached its safety limit. Nothing ran. Continue with other available tools.","batch_skipped":true})
+                }
                 Some(code @ ("untrusted_source" | "approval_followup")) => {
                     let hint = if code == "untrusted_source" {
                         "This action cannot run with external MCP data. Continue without it. A separate user request is required."
@@ -285,11 +300,10 @@ mod tests {
     fn a_refused_batch_loses_its_arguments_and_answers_each_call_once() {
         let mut ledger = Ledger::default();
         let check = |name: &str, _: &str| (name == "good").then_some(Effect::Read);
-        let limits = crate::limits::Policy::default().run();
         let call = |id: &str, name: &str| json!({"id":id,"type":"function","extra_content":"PLANTED","function":{"name":name,"arguments":r#"{"a":"PLANTED"}"#}});
         let mut batch = vec![call("a", "good"), call("b", "bad")];
         assert!(matches!(
-            ledger.prepare(&mut batch, &["good", "bad"], &check, limits),
+            ledger.prepare(&mut batch, &["good", "bad"], &check),
             Ok(Decision::Refuse(Some(_)))
         ));
         assert!(!json!(batch).to_string().contains("PLANTED"));
@@ -304,16 +318,11 @@ mod tests {
     #[test]
     fn a_dispatched_batch_restores_the_repair_budget() {
         let mut ledger = Ledger::default();
-        let limits = crate::limits::Policy::default().run();
         let check = |name: &str, raw: &str| (name == "read" && raw != "{}").then_some(Effect::Read);
         for (id, args) in ["{}", "{}", r#"{"n":1}"#, "{}", "{}"].iter().enumerate() {
             let mut batch = vec![json!({"id":format!("call-{id}"),"type":"function",
                 "function":{"name":"read","arguments":args}})];
-            assert!(
-                ledger
-                    .prepare(&mut batch, &["read"], &check, limits)
-                    .is_ok()
-            );
+            assert!(ledger.prepare(&mut batch, &["read"], &check).is_ok());
         }
     }
 
@@ -328,7 +337,6 @@ mod tests {
             _ => None,
         };
         let call = |id: &str, name: &str| json!({"id":id,"type":"function","function":{"name":name,"arguments":"{}"}});
-        let limits = crate::limits::Policy::default().run();
         for (first, second) in [
             (load, write),
             (write, load),
@@ -339,20 +347,14 @@ mod tests {
             let mut parallel = vec![call("a", first), call("b", second)];
             assert!(
                 ledger
-                    .prepare(
-                        &mut parallel,
-                        &[load, write, "memory_write"],
-                        &check,
-                        limits
-                    )
+                    .prepare(&mut parallel, &[load, write, "memory_write"], &check)
                     .is_err()
             );
             assert!(matches!(
                 ledger.prepare(
                     &mut vec![call("c", first)],
                     &[load, write, "memory_write"],
-                    &check,
-                    limits
+                    &check
                 ),
                 Ok(Decision::Dispatch)
             ));
@@ -361,8 +363,7 @@ mod tests {
                     .prepare(
                         &mut vec![call("d", second)],
                         &[load, write, "memory_write"],
-                        &check,
-                        limits
+                        &check
                     )
                     .is_err()
             );
@@ -380,15 +381,12 @@ mod tests {
             })
         };
         let offered = ["slack_search_messages", "memory_write"];
-        let limits = crate::limits::Policy::default().run();
         for (turn, expected) in [(0, 2), (1, 0), (2, 1)] {
             if turn == 2 {
                 ledger.after_wait();
             }
             let mut batch = offered.iter().map(|name| json!({"id":format!("{turn}_{name}"),"type":"function","function":{"name":name,"arguments":"{}"}})).collect();
-            let decision = ledger
-                .prepare(&mut batch, &offered, &check, limits)
-                .unwrap();
+            let decision = ledger.prepare(&mut batch, &offered, &check).unwrap();
             assert_eq!(matches!(decision, Decision::Dispatch), expected > 0);
             if expected > 0 {
                 assert_eq!(batch.len(), expected);
@@ -402,7 +400,6 @@ mod tests {
     fn repairs_and_repeats_charge_their_own_budget() {
         let mut ledger = Ledger::default();
         let call = |id: usize, name: &str| json!({"id":format!("call-{id}"),"type":"function","function":{"name":name,"arguments":"{}"}});
-        let limits = crate::limits::Policy::default().run();
         let offered = ["read", "guide"];
         let check = |name: &str, _: &str| match name {
             "guide" => Some(Effect::BoundedLocal(2)),
@@ -411,22 +408,56 @@ mod tests {
         };
         let mut invalid = vec![call(0, "read"), call(1, "guide")];
         assert!(matches!(
-            ledger.prepare(&mut invalid, &offered, &|_, _| None, limits),
+            ledger.prepare(&mut invalid, &offered, &|_, _| None),
             Ok(Decision::Refuse(Some(_)))
         ));
         assert_eq!((ledger.calls, ledger.local_calls), (2, 0));
         let mut batch = vec![call(2, "guide"), call(3, "guide")];
         assert!(matches!(
-            ledger.prepare(&mut batch, &offered, &check, limits),
+            ledger.prepare(&mut batch, &offered, &check),
             Ok(Decision::Dispatch)
         ));
         assert_eq!(batch.len(), 2);
         let mut over = vec![call(4, "read"), call(5, "guide")];
-        assert!(ledger.prepare(&mut over, &offered, &check, limits).is_err());
+        assert!(matches!(
+            ledger.prepare(&mut over, &offered, &check),
+            Ok(Decision::Refuse(Some(_)))
+        ));
         assert_eq!(
             (ledger.calls, ledger.local_calls, ledger.provider_reads),
             (6, 2, 0)
         );
+    }
+
+    #[test]
+    fn repeat_denials_close_only_until_new_evidence() {
+        let mut ledger = Ledger::default();
+        let check = |name: &str, _: &str| {
+            Some(if name == "read" {
+                Effect::Read
+            } else {
+                Effect::BlockedBySource
+            })
+        };
+        let mut attempt = |id, name| {
+            ledger.prepare(
+                &mut vec![
+                    json!({"id":id,"type":"function","function":{"name":name,"arguments":"{}"}}),
+                ],
+                &["read", "write"],
+                &check,
+            )
+        };
+        assert!(matches!(attempt("1", "write"), Ok(Decision::Refuse(_))));
+        assert!(matches!(attempt("2", "read"), Ok(Decision::Dispatch)));
+        assert!(matches!(attempt("3", "write"), Ok(Decision::Refuse(_))));
+        assert!(matches!(
+            attempt("4", "write"),
+            Err(Rejection {
+                reason: "repeated_call",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -440,11 +471,10 @@ mod tests {
             })
         };
         let offered = ["tool_search", "web_search_exa", "web_search_demo"];
-        let limits = crate::limits::Policy::default().run();
         let call = |id: &str, name: &str| json!({"id":id,"type":"function","function":{"name":name,"arguments":"{}"}});
         let mut batch = vec![call("a", "tool_search"), call("b", "tool_search")];
         assert!(matches!(
-            ledger.prepare(&mut batch, &offered, &check, limits),
+            ledger.prepare(&mut batch, &offered, &check),
             Ok(Decision::Dispatch)
         ));
         assert_eq!(
@@ -454,7 +484,7 @@ mod tests {
         for (id, name) in [("c", "web_search_exa"), ("d", "web_search_demo")] {
             let mut batch = vec![call(id, name)];
             assert!(matches!(
-                ledger.prepare(&mut batch, &offered, &check, limits),
+                ledger.prepare(&mut batch, &offered, &check),
                 Ok(Decision::Dispatch)
             ));
         }

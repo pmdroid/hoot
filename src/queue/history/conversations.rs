@@ -78,8 +78,8 @@ async fn extract(app: &App, job: &Job) -> Result<()> {
         ensure!(s.channel_pins(app, &pins), "invalid channel memory");
         *pins = vec![scope.pin(doc.revision)];
     }
-    let allowance = costs::allowance(app, job).await?;
-    if allowance.left.is_some_and(|n| n < 250_000) {
+    let left = costs::remaining(app, job).await?;
+    if left == Some(0) {
         return Ok(());
     }
     let key = crate::settings::run_secret(app, "openrouter", job.scope_revision).await?;
@@ -97,11 +97,7 @@ async fn extract(app: &App, job: &Job) -> Result<()> {
         "memory request too large"
     );
     let (tokens, _) = limits
-        .output(
-            body.to_string().len(),
-            allowance.left.unwrap_or(u64::MAX),
-            ("conversation", SUMMARY_TOKENS),
-        )
+        .output(body.to_string().len(), ("conversation", SUMMARY_TOKENS))
         .map_err(|reason| anyhow!(reason))?;
     body["max_tokens"] = json!(tokens);
     worker::authorized(app, job, &[Operation::History, Operation::ModelInput]).await?;

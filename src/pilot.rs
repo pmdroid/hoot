@@ -1256,6 +1256,18 @@ async fn socket_and_http_buttons_validate_receipt_actor_expiry_and_first_click(
     db: PgPool,
 ) -> Result<()> {
     let (p, _, log) = http::fixture(db).await?;
+    // The fake Slack client gives progress posts 300.* timestamps.
+    // A slow test can publish one before the private approval card.
+    let card_updates = || {
+        p.slack
+            .updates
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|edit| !edit["ts"].as_str().is_some_and(|ts| ts.starts_with("300.")))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
     for (i, verb) in ["confirm", "cancel", "expired"].into_iter().enumerate() {
         p.providers.choices.lock().unwrap().push_back(batch(&[(
             "http_fixture_create",
@@ -1314,10 +1326,7 @@ async fn socket_and_http_buttons_validate_receipt_actor_expiry_and_first_click(
         let read = p.take(Stage::Read).await?;
         worker::process(&p.app, &read).await?;
         if verb == "confirm" {
-            assert_eq!(
-                p.slack.updates.lock().unwrap()[0]["text"],
-                "⏳ Applying change…"
-            );
+            assert_eq!(card_updates()[0]["text"], "⏳ Applying change…");
             p.slack.edit_lost.store(true, Ordering::Relaxed);
             p.step(Stage::Send).await?;
             sqlx::query("UPDATE queue_runs SET ready_at=now() WHERE id=$1 AND stage='send'")
@@ -1331,7 +1340,7 @@ async fn socket_and_http_buttons_validate_receipt_actor_expiry_and_first_click(
         assert!(queue::claim(&p.app).await?.is_none());
         // The approved write also brought an answer for everyone.
         assert_eq!(p.slack.sent.lock().unwrap().len(), i + 2);
-        let updates = p.slack.updates.lock().unwrap();
+        let updates = card_updates();
         let result = updates.last().unwrap();
         assert_eq!(result["ts"], ts);
         assert_eq!(result["channel"], "C1");
@@ -1381,7 +1390,7 @@ async fn smart_routes_replies_to_hoot_without_a_second_look(db: PgPool) -> Resul
     for (n, text, answer) in [
         (
             1,
-            "sent a email to <mailto:a@example.org|a@example.org> with best christmas wishes",
+            "Draft an email with best Christmas wishes.",
             "Here's the draft.",
         ),
         (2, "sent the emal", "✅ Change applied"),
@@ -1390,7 +1399,7 @@ async fn smart_routes_replies_to_hoot_without_a_second_look(db: PgPool) -> Resul
         (5, "yes", "Would you like another update?"),
     ] {
         let mut e = question(n, "U1", text);
-        e.mention = false;
+        e.mention = n == 1;
         if n > 1 {
             e.ts = format!("300.{n:06}");
         }
@@ -1404,7 +1413,13 @@ async fn smart_routes_replies_to_hoot_without_a_second_look(db: PgPool) -> Resul
         p.step(Stage::Send).await?;
     }
     assert_eq!(p.providers.prompts.lock().unwrap().len(), 5);
-    let mut e = question(6, "U2", "maybe send the update");
+    // Another person's statement about email is for Smart triage, even
+    // with an address. It does not establish a pending reply or mention.
+    let mut e = question(
+        6,
+        "U2",
+        "Sent the report to <mailto:a@example.org|a@example.org>",
+    );
     e.ts = "300.000006".into();
     p.providers
         .choices
@@ -1499,10 +1514,6 @@ async fn participant_stops_channel_and_admin_restores_smart_by_tool(db: PgPool) 
         .execute(&p.app.db)
         .await?;
     assert!(queue::admit(&p.app, &question(2, "U1", "stop reading this channel")).await?);
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[("slack_set_response_mode", json!({"mode":"mentions"}))]),
-        smart_reply("Draft"),
-    ]);
     let stop = p.take(Stage::Read).await?;
     assert!(queue::admit(&p.app, &question(3, "U1", "queued")).await?);
     let stale = p.take(Stage::Read).await?;
@@ -1511,7 +1522,7 @@ async fn participant_stops_channel_and_admin_restores_smart_by_tool(db: PgPool) 
     p.step(Stage::Send).await?;
     assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
     assert!(!queue::admit(&p.app, &question(4, "U2", "private chatter")).await?);
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
+    assert!(p.providers.prompts.lock().unwrap().is_empty());
     let restore = batch(&[("slack_set_response_mode", json!({"mode":"smart"}))]);
     p.providers.choices.lock().unwrap().extend([
         smart_reply("Admin required"),

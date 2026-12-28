@@ -27,7 +27,6 @@ async fn ask(replies: Vec<Result<Value, Failure>>) -> (Capture, Result<Answer, F
         question: "Find our checkout issues PLANTED-PROMPT sk-or-planted",
         history: None,
         coding: None,
-        explicit: None,
     };
     let fixture = catalog(&manifest());
     let scope = scope(fixture.clone(), &workspace());
@@ -124,8 +123,6 @@ async fn issue_search_rejected_for_invalid_arguments() {
             "cause=schema",
             "tool=graphql_fixture_search_issues",
             "tool_calls=1",
-            "requests_left=200",
-            "calls_left=199",
         ],
     );
     assert!(log.lines("tool.call").is_empty());
@@ -142,50 +139,6 @@ async fn issue_search_rejected_for_invalid_arguments() {
             "tool_calls=0",
         ],
     );
-}
-
-#[tokio::test]
-async fn a_call_over_the_limit_is_a_call_limit_not_a_model_error() {
-    let calls: Vec<_> = (0..201)
-        .map(|i| {
-            (
-                "graphql_fixture_search_issues",
-                json!({"query": format!("PLANTED-ARG {i}")}),
-            )
-        })
-        .collect();
-    let (log, result, requests) = ask(vec![
-        Ok(batch(&calls)),
-        Ok(answer("No evidence PLANTED-REPLY")),
-    ])
-    .await;
-    assert!(result.is_ok());
-    assert_eq!(requests, 2);
-    let attempts = log.lines("model.call");
-    assert_eq!(attempts.len(), 2);
-    has(
-        &attempts[0],
-        &[
-            "outcome=rejected",
-            "reason=tool_budget",
-            "finish=tool_calls",
-            "tool_calls=201",
-            "calls_left=0",
-        ],
-    );
-    has(&attempts[1], &["tools_offered=0", "outcome=ok"]);
-    has(
-        &one(&log, "agent.budget"),
-        &[
-            "limit=tool_calls",
-            "used=201",
-            "max=200",
-            "outcome=synthesizing",
-            "requests=1",
-        ],
-    );
-    assert!(log.lines("tool.call").is_empty());
-    has(&one(&log, "agent.run"), &["requests=2", "invalid_calls=0"]);
 }
 
 #[tokio::test]

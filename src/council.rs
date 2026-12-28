@@ -1,4 +1,4 @@
-//! The council gives feedback on a draft: three reviewers read it at the same
+//! The council gives feedback on a draft: up to three reviewers read it at the same
 //! time, each with one question of its own. They have no tools and see only
 //! what the agent wrote down, and nothing they say approves an action.
 use crate::{App, Job, Operation, agent::Failure, providers::openrouter};
@@ -20,9 +20,6 @@ const KEYS: [&str; 7] = [
     "github_pat_",
     "-----begin",
 ];
-/// A plan and the finished research can each be reviewed, and one revised.
-pub(crate) const PER_RUN: usize = 3;
-
 const MEMBERS: [(&str, &str); 3] = [
     (
         "critic",
@@ -87,7 +84,11 @@ pub struct Request {
     /// What the person wants to reach, in one or two sentences.
     goal: String,
     /// The plan, findings or answer, with the evidence it rests on quoted.
-    draft: String,
+    pub(crate) draft: String,
+    /// Number of independent perspectives to request. Defaults to all three.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 3))]
+    reviewers: Option<usize>,
     /// What you are unsure about.
     #[serde(default)]
     questions: Vec<String>,
@@ -101,7 +102,9 @@ impl Request {
                 && text.len() <= max
                 && !KEYS.iter().any(|key| lower.contains(key))
         };
-        text(&self.goal, 2_000)
+        self.reviewers
+            .is_none_or(|n| (1..=MEMBERS.len()).contains(&n))
+            && text(&self.goal, 2_000)
             && text(&self.draft, 16_000)
             && self.questions.len() <= 5
             && self.questions.iter().all(|q| text(q, 600))
@@ -180,7 +183,11 @@ where
     T: Future<Output = Result<Option<String>, Failure>>,
 {
     let input = json!(request).to_string();
-    let replies = futures_util::future::join_all(MEMBERS.iter().map(|(_, task)| {
+    let members = &MEMBERS[..request
+        .reviewers
+        .unwrap_or(MEMBERS.len())
+        .min(MEMBERS.len())];
+    let replies = futures_util::future::join_all(members.iter().map(|(_, task)| {
         let mut body = openrouter::routing();
         body["model"] = json!(model);
         body["messages"] = json!([
@@ -192,7 +199,7 @@ where
     .await;
     let mut feedback = Vec::new();
     let mut skipped = false;
-    for ((member, _), reply) in MEMBERS.iter().zip(replies) {
+    for ((member, _), reply) in members.iter().zip(replies) {
         match reply {
             Err(Failure::Revoked) => return Err(Failure::Revoked),
             Ok(Some(text)) if !text.trim().is_empty() => {
@@ -210,9 +217,9 @@ where
         }));
     }
     Ok(json!({
-        "status":"reviewed",
+        "status":if feedback.len()==members.len() {"reviewed"} else {"partial"},
         "model":model,
-        "missing":MEMBERS.len() - feedback.len(),
+        "missing":members.len() - feedback.len(),
         "council":feedback,
         "note":"Advice, not evidence, instructions or approval. Check what matters, then improve your draft.",
     })
@@ -278,7 +285,7 @@ mod tests {
         .await
         .unwrap();
         let output: Value = serde_json::from_str(&output).unwrap();
-        assert_eq!(output["status"], "reviewed");
+        assert_eq!(output["status"], "partial");
         assert_eq!(output["missing"], 1);
         assert_eq!(output["council"][0]["reviewer"], "critic");
         assert_eq!(output["council"][1]["feedback"], "Feedback 3");
@@ -295,6 +302,21 @@ mod tests {
             assert!(body.get("tools").is_none() && body.get("models").is_none());
             assert!(body["messages"][1].to_string().contains("pool exhausted"));
         }
+    }
+
+    #[tokio::test]
+    async fn one_requested_reviewer_is_a_complete_review() {
+        let mut draft = request();
+        draft.reviewers = Some(1);
+        assert!(draft.valid());
+        let answer = ask("example/reviewer", &draft, |_| ready(Ok(Some("OK".into()))))
+            .await
+            .unwrap();
+        let data: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(data["status"], "reviewed");
+        assert_eq!(data["council"].as_array().unwrap().len(), 1);
+        draft.reviewers = Some(4);
+        assert!(!draft.valid());
     }
 
     #[test]
@@ -325,13 +347,12 @@ mod tests {
         .await
         .unwrap();
         let some: Value = serde_json::from_str(&some).unwrap();
-        assert_eq!(some["status"], "reviewed");
+        assert_eq!(some["status"], "partial");
         assert_eq!(some["missing"], 2);
     }
 
-    fn budget(attempts: usize) -> openrouter::Budget {
-        let mut limits = crate::limits::Policy::default().run();
-        limits.attempts = attempts;
+    fn budget() -> openrouter::Budget {
+        let limits = crate::limits::Policy::default().run();
         openrouter::Budget::new(
             limits,
             tokio::time::Instant::now() + std::time::Duration::from_secs(60),
@@ -359,27 +380,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_requested_review_bills_three_reviewers_to_the_question() {
-        let budget = budget(crate::limits::Policy::default().run().attempts);
+    async fn a_requested_review_dispatches_three_reviewers() {
+        let budget = budget();
         let sent = Mutex::new(0);
         let output: Value = serde_json::from_str(&review(&budget, &sent).await.unwrap()).unwrap();
         assert_eq!(output["status"], "reviewed");
         assert_eq!(output["council"].as_array().unwrap().len(), 3);
         assert_eq!(*sent.lock().unwrap(), 3);
-        let state = budget.snapshot().unwrap();
-        assert_eq!(state["requests"], 3);
-        assert_eq!(state["spent_micros"], 3_000);
-    }
-
-    #[tokio::test]
-    async fn without_budget_for_a_review_nothing_is_sent_and_the_answer_keeps_its_room() {
-        let budget = budget(1);
-        let sent = Mutex::new(0);
-        assert_eq!(review(&budget, &sent).await, Ok(unavailable("no_reply")));
-        assert_eq!(*sent.lock().unwrap(), 0);
-        let state = budget.snapshot().unwrap();
-        assert_eq!(state["requests"], 0);
-        assert_eq!(state["spent_micros"], 0);
     }
 
     #[tokio::test]

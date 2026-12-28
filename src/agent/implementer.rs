@@ -21,7 +21,7 @@
 //! The model never names a channel, thread or person. Each call is bound to
 //! the host's own run.
 use super::*;
-use crate::implementer::jobs::{self, Control, Grant, Limits, Start, Started, Status};
+use crate::implementer::jobs::{self, Control, Grant, Start, Started, Status};
 use crate::implementer::{controls, model};
 use crate::{App, Job};
 
@@ -41,7 +41,7 @@ pub(super) fn max_calls(name: &str) -> usize {
     match name {
         START => 1,
         STEER | STOP => 2,
-        _ => 4,
+        _ => crate::limits::UNBOUNDED,
     }
 }
 
@@ -144,7 +144,6 @@ pub(super) fn status_json(status: &Status) -> Value {
         "job_id": status.id.to_string(),
         "state": status.state.as_str(),
         "tool_calls": status.tool_calls,
-        "max_tool_calls": status.max_tool_calls,
         "pending_directions": status.pending,
         "note": crate::implementer::progress::note(status),
         "deadline": status.deadline.to_rfc3339(),
@@ -215,7 +214,7 @@ impl Host {
             origin: &job.ts,
             model: &pin.model,
             task: &task,
-            limits: Limits::default(),
+            run_time: jobs::RUN_TIME,
             grant: Some(Grant {
                 pin: &pin,
                 scope_revision: job.scope_revision,

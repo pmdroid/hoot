@@ -21,13 +21,10 @@ pub struct Policy {
     channel_runs: usize,
 }
 
-/// The budget of one run. Money and time are the limits a person sees.
+/// Operational deadlines and the selected model’s request envelope.
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Limits {
-    pub micros: u64,
     pub duration: Duration,
-    pub calls: usize,
-    pub attempts: usize,
     pub chat_timeout: Duration,
     pub bytes: usize,
     pub context: usize,
@@ -103,10 +100,7 @@ impl Policy {
 
     pub(crate) fn run(self) -> Limits {
         Limits {
-            micros: u64::MAX,
             duration: LONGEST,
-            calls: UNBOUNDED,
-            attempts: UNBOUNDED,
             chat_timeout: self.chat_timeout,
             bytes: self.bytes,
             context: self.context,
@@ -122,10 +116,7 @@ impl Policy {
 impl Limits {
     pub(crate) fn capped(self) -> Self {
         Self {
-            micros: 1_000_000_000,
             duration: Duration::from_secs(900),
-            calls: 200,
-            attempts: 201,
             ..self
         }
     }
@@ -136,14 +127,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slack_limit_counts_utf8_without_raising_spend() {
+    fn slack_limit_counts_utf8() {
         let policy =
             Policy::load(|k| (k == "HOOT_SLACK_MESSAGE_BYTES").then(|| "40000".into())).unwrap();
         let text = "🦉".repeat(10_000);
         assert!(policy.accepts(&text));
         assert!(!policy.accepts(&(text.clone() + "!")));
         assert!(!Policy::default().accepts(&text));
-        assert_eq!(policy.run().micros, Policy::default().run().micros);
     }
 
     #[test]

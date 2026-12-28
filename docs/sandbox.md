@@ -413,7 +413,7 @@ orientation and scales down to fit 1600 pixels per side. Hoot accepts only
 a bounded pixel buffer and encodes a fresh PNG up to 1 MiB.
 
 - `view_image({"path":"preview.png"})` sends a private preview to the
-  pinned model. Use one image per turn, up to four per run. Hoot reserves
+  pinned model. Use one image per turn. Hoot reserves
   8192 input tokens per image and requires a current account route that
   supports image input and tools, with bounded token prices and no separate
   image charge. A rejected preview falls back to text. Use DOM or test
@@ -1026,16 +1026,15 @@ section. They run on hosts that pass the sandbox readiness checks.
   lock were bypassed.
 - **What a job keeps.** Its own id, the requester, channel and thread root,
   the progress message once it is posted, the pinned model id, an absolute
-  deadline and its tool-call and spend limits. These are stored once at
-  admission. A retry keeps the deadline, the limits and what was already
-  used, and a replayed start cannot change them.
+  deadline and its usage totals. A retry keeps the deadline and the
+  previous usage. A replayed start cannot change them.
 - **Status** reads the stored state (queued, working, blocked, then
   succeeded, failed, stopped, expired or interrupted) and touches no VM.
 - **Steering** is text only, at most 4,000 bytes and never empty. Directions
   are kept in order and deduplicated by Slack event id. The worker takes all
   pending directions, each exactly once, before its next model turn. When a
   job ends, directions that arrived in time keep a successful job with time
-  and budget left going; otherwise they are marked too late and returned, so
+  and a live lease going. Otherwise they are marked too late and returned, so
   the requester can be told. A direction cannot change the model, the
   target, permissions or approval: there is no field for them.
 - **Stop** ends a queued or running job at once. It clears the lease, so a
@@ -1108,14 +1107,11 @@ been run on a KVM host (see "What is left" below).
 - **Before every model turn** the worker checks the stop signal, rechecks
   the pinned model against the live catalog (a model that left the catalog,
   lost tool calls or got more expensive stops the job), checks the deadline
-  and the job's tool-call and spend limits, and then takes the requester's
-  directions in order. Directions join the agent's instructions; they cannot
-  change its tools, the workspace or the model. Each tool call is counted
-  before it runs. Each model request is counted in the channel's daily costs
-  (Settings, Costs) like a chat turn's request, and each reply's cost is also
-  added to the job, whose own spend limit stops it. A job's requests count
-  toward the channel's monthly budget once made, but the budget does not stop
-  a job that is already running; its own limit does.
+  and checks the channel’s monthly balance before taking new directions.
+  Each paid dispatch reserves funds against that same live balance, including
+  retries and private previews. A running job stops if the next request
+  cannot fit. Tool calls and spend remain visible in the job’s totals. The
+  worker enforces the absolute deadline, lease and Stop independently.
 - **The job's VM.** The VM is bound to the job's own lease in
   `implementer_jobs` the way a chat turn's VM is bound to its read lease in
   `queue_runs`, with the same rules described under "Who owns a VM" below.

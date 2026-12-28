@@ -79,8 +79,7 @@ async fn an_ordinary_plan_is_answered_without_a_review(db: PgPool) -> Result<()>
         .as_str()
         .unwrap();
     for rule in [
-        "only when the requester asks for a review, a second opinion or the council, or before delegating work to Paws.",
-        "Otherwise give a plan, recommendation, root cause or research answer directly.",
+        "when an independent review would improve the answer or the requester asks for one. Review is required before delegating work to Paws.",
         "alone in its turn.",
     ] {
         assert!(system.contains(rule) && tool.contains(rule), "{rule}");

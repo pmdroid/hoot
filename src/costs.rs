@@ -1,70 +1,55 @@
-//! What a channel spends on the model, and what it may spend.
-//!
-//! Every paid request for a channel goes through [`chat`], which counts it
-//! before it is sent and adds the price OpenRouter reports. A request that
-//! never reports a price stays visible as unpriced. The rows hold a channel, a
-//! day and numbers, never a person or any text.
-use crate::{App, Job, diag::Class, limits::Limits};
-use anyhow::Result;
+//! Reserve a channel's money before every dispatch. The daily totals and
+//! outstanding dispatches hold no user, prompt or provider response.
+use crate::{App, Job, diag::Class, providers::openrouter};
+use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
 use serde_json::Value;
-use std::time::Duration;
+use uuid::Uuid;
 
-/// Less than this left in the month cannot pay for a useful answer.
-const LEAST: u64 = 100_000;
+pub(crate) const USED_UP: &str = "This channel has used its Hoot budget for this month. A Hoot admin can check reservations or raise it in the dashboard under Settings, Costs.";
+pub(crate) const INSUFFICIENT: &str = "This request won't fit in the channel's remaining monthly Hoot budget. A Hoot admin can check Settings, Costs.";
 
-pub(crate) const USED_UP: &str = "This channel has used its Hoot budget for this month. A Hoot admin can raise it in the dashboard under Settings, Costs.";
-
-/// What one question in this channel may use now.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Allowance {
-    pub question: u64,
-    pub duration: Duration,
-    pub turns: Option<usize>,
-    /// What is left of the monthly budget, if the channel has one.
-    pub left: Option<u64>,
-}
-
-impl Allowance {
-    pub(crate) fn used_up(self) -> bool {
-        self.left.is_some_and(|left| left < LEAST)
-    }
-
-    pub(crate) fn apply(self, limits: &mut Limits) {
-        limits.micros = self.question.min(self.left.unwrap_or(u64::MAX));
-        limits.duration = self.duration;
-        if let Some(turns) = self.turns {
-            limits.attempts = turns + 1;
-        }
+#[derive(Debug)]
+pub(crate) struct Insufficient;
+impl std::fmt::Display for Insufficient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(INSUFFICIENT)
     }
 }
+impl std::error::Error for Insufficient {}
 
-/// Months and days are UTC, like OpenRouter's own.
-pub(crate) async fn allowance(app: &App, job: &Job) -> Result<Allowance> {
-    type Stored = (Option<i64>, Option<i32>, Option<i32>, Option<i64>, i64);
-    let (question, seconds, turns, month, spent): Stored = sqlx::query_as(
-        "SELECT coalesce(b.question_micros,w.question_micros), w.question_secs, w.question_turns,
-            nullif(coalesce(b.month_micros,w.channel_month_micros),0),
-            (SELECT coalesce(sum(c.micros),0)::bigint FROM channel_costs c
-             WHERE (c.team_id,c.generation,c.channel)=(w.team_id,w.generation,$3)
-               AND c.day >= date_trunc('month',now() AT TIME ZONE 'UTC')::date)
-         FROM workspace w LEFT JOIN channel_budgets b
-           ON (b.team_id,b.generation,b.channel)=(w.team_id,w.generation,$3)
-         WHERE w.team_id=$1 AND w.generation=$2",
-    )
-    .bind(&job.team_id)
-    .bind(job.generation)
-    .bind(&job.channel)
-    .fetch_one(&app.db)
-    .await?;
-    Ok(Allowance {
-        question: question.map_or(u64::MAX, i64::unsigned_abs),
-        duration: seconds.map_or(crate::limits::LONGEST, |s| {
-            Duration::from_secs(u64::from(s.unsigned_abs()))
-        }),
-        turns: turns.map(|t| t.unsigned_abs() as usize),
-        left: month.map(|month| u64::try_from(month - spent).unwrap_or(0)),
-    })
+/// This snapshot is advisory. Only reserve() authorizes payment.
+pub(crate) async fn remaining(app: &App, job: &Job) -> Result<Option<u64>> {
+    remaining_for(app, Channel::of(job)).await
+}
+
+pub(crate) async fn remaining_for(app: &App, channel: Channel<'_>) -> Result<Option<u64>> {
+    let mut db = app.db.acquire().await?;
+    Ok(balance(&mut db, channel).await?.1)
+}
+
+// Read both totals in the same statement snapshot. Settlement can move
+// money between them concurrently. Zero is an explicit unlimited override.
+async fn balance(
+    db: &mut sqlx::PgConnection,
+    job: Channel<'_>,
+) -> Result<(NaiveDate, Option<u64>)> {
+    let (day, left): (NaiveDate, Option<i64>) = sqlx::query_as(
+        "WITH at AS (SELECT (statement_timestamp() AT TIME ZONE 'UTC')::date AS day),
+         period AS (SELECT day, date_trunc('month',day)::date AS start FROM at),
+         paid AS (SELECT coalesce(sum(c.micros),0) AS spent, bool_or(c.overage) AS overage
+           FROM channel_costs c, period p WHERE (c.team_id,c.generation,c.channel)=($1,$2,$3)
+             AND c.day BETWEEN p.start AND p.day),
+         held AS (SELECT coalesce(sum(h.micros),0) AS pending FROM channel_cost_holds h, period p
+           WHERE (h.team_id,h.generation,h.channel)=($1,$2,$3) AND h.day BETWEEN p.start AND p.day)
+         SELECT p.day, CASE WHEN coalesce(b.month_micros,w.channel_month_micros,0)=0 THEN NULL
+            WHEN paid.overage THEN 0 ELSE greatest(0,coalesce(b.month_micros,w.channel_month_micros)
+              - paid.spent - held.pending)::bigint END
+         FROM workspace w CROSS JOIN period p CROSS JOIN paid CROSS JOIN held
+         LEFT JOIN channel_budgets b ON (b.team_id,b.generation,b.channel)=(w.team_id,w.generation,$3)
+         WHERE w.team_id=$1 AND w.generation=$2")
+        .bind(job.team_id).bind(job.generation).bind(job.channel).fetch_one(db).await?;
+    Ok((day, left.map(i64::unsigned_abs)))
 }
 
 /// Count a question once, on its first attempt.
@@ -114,21 +99,107 @@ impl<'a> Channel<'a> {
     }
 }
 
-/// Count a request before it is sent. It is unpriced until [`settle`] runs, so
-/// a request that is cut off or never answered stays visible.
-async fn start(app: &App, job: Channel<'_>) -> Result<NaiveDate> {
-    Ok(sqlx::query_scalar(
-        "INSERT INTO channel_costs(team_id,generation,channel,day,requests,unpriced)
-         VALUES ($1,$2,$3,(now() AT TIME ZONE 'UTC')::date,1,1)
+/// Prices in nano-USD per token. OpenRouter's max_price is in USD per
+/// million tokens, written by routing() or route_prices() with <=3 decimals.
+struct Quote {
+    input_nanos: u64,
+    output_rate: u64,
+    output: u64,
+}
+
+fn rate(price: &Value) -> Option<u64> {
+    let raw = price.as_str()?;
+    let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
+    if fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    whole
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1000)?
+        .checked_add(format!("{fraction:0<3}").parse().ok()?)
+}
+
+impl Quote {
+    fn model(request: &Value, embed: bool) -> Result<Self> {
+        let prices = &request["provider"]["max_price"];
+        ensure!(prices["request"] == "0", "unbounded request fee");
+        let input = openrouter::input_bound(request);
+        let prompt = rate(&prices["prompt"]).context("missing prompt ceiling")?;
+        let (output_rate, output) = if embed {
+            (0, 0)
+        } else {
+            (
+                rate(&prices["completion"]).context("missing completion ceiling")?,
+                request["max_tokens"]
+                    .as_u64()
+                    .context("missing output limit")?,
+            )
+        };
+        Ok(Self {
+            input_nanos: input.saturating_mul(prompt),
+            output_rate,
+            output,
+        })
+    }
+
+    // Allow cheap calls and shorter completions all the way to the balance.
+    fn fit(&self, left: Option<u64>) -> Result<(i64, u64)> {
+        let mut output = self.output;
+        if let Some(left) = left {
+            let nanos = left.saturating_mul(1000);
+            ensure!(left > 0 && nanos >= self.input_nanos, Insufficient);
+            if let Some(affordable) = (nanos - self.input_nanos).checked_div(self.output_rate) {
+                output = output.min(affordable);
+                ensure!(output > 0, Insufficient);
+            }
+        }
+        let micros = self
+            .input_nanos
+            .saturating_add(output.saturating_mul(self.output_rate))
+            .div_ceil(1000);
+        Ok((micros.try_into()?, output))
+    }
+}
+
+struct Hold {
+    id: Uuid,
+    micros: i64,
+    output: u64,
+}
+
+async fn reserve(app: &App, job: Channel<'_>, quote: Quote) -> Result<Hold> {
+    let mut tx = app.db.begin().await?;
+    // Serialize only admission, never network I/O. Workspace edits take an
+    // exclusive row lock and channel edits lock the same channel_settings row.
+    sqlx::query("SELECT 1 FROM workspace WHERE team_id=$1 AND generation=$2 FOR SHARE")
+        .bind(job.team_id)
+        .bind(job.generation)
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query("SELECT 1 FROM channel_settings WHERE team_id=$1 AND generation=$2 AND channel=$3 FOR NO KEY UPDATE")
+        .bind(job.team_id).bind(job.generation).bind(job.channel).fetch_one(&mut *tx).await?;
+    let (day, left) = balance(&mut tx, job).await?;
+    let (micros, output) = quote.fit(left)?;
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "WITH held AS (INSERT INTO channel_cost_holds(id,team_id,generation,channel,day,micros)
+             VALUES ($1,$2,$3,$4,$5,$6) RETURNING team_id,generation,channel,day)
+         INSERT INTO channel_costs(team_id,generation,channel,day,requests,unpriced)
+         SELECT *,1,1 FROM held
          ON CONFLICT (team_id,generation,channel,day)
-         DO UPDATE SET requests=channel_costs.requests+1,unpriced=channel_costs.unpriced+1
-         RETURNING day",
+         DO UPDATE SET requests=channel_costs.requests+1,unpriced=channel_costs.unpriced+1",
     )
+    .bind(id)
     .bind(job.team_id)
     .bind(job.generation)
     .bind(job.channel)
-    .fetch_one(&app.db)
-    .await?)
+    .bind(day)
+    .bind(micros)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Hold { id, micros, output })
 }
 
 #[derive(Default)]
@@ -139,117 +210,163 @@ struct Bill {
     exact: bool,
 }
 
-/// The reported price, or the most the request's own price ceiling allows.
-fn bill(request: &Value, reply: &Value) -> Bill {
+fn bill(request: &Value, reply: &Value, embed: bool) -> Option<Bill> {
     let usage = &reply["usage"];
-    let input = usage["prompt_tokens"].as_u64().unwrap_or_default();
-    let output = usage["completion_tokens"].as_u64().unwrap_or_default();
+    let input = usage["prompt_tokens"].as_u64();
+    let output = if embed {
+        Some(0)
+    } else {
+        usage["completion_tokens"].as_u64()
+    };
     let reported = usage["cost"]
         .as_f64()
         .filter(|cost| cost.is_finite() && *cost >= 0.0);
-    let ceiling = |kind: &str| {
-        request["provider"]["max_price"][kind]
-            .as_str()
-            .and_then(|price| price.parse::<f64>().ok())
-            .unwrap_or_default()
+    let micros = if let Some(cost) = reported {
+        (cost * 1_000_000.0).ceil() as u64
+    } else {
+        let prices = &request["provider"]["max_price"];
+        let prompt = input?.checked_mul(rate(&prices["prompt"])?)?;
+        let completion = if embed {
+            0
+        } else {
+            output?.checked_mul(rate(&prices["completion"])?)?
+        };
+        prompt.checked_add(completion)?.div_ceil(1000)
     };
-    // Dollars per million tokens are micro-dollars per token.
-    let micros = reported.map_or_else(
-        || input as f64 * ceiling("prompt") + output as f64 * ceiling("completion"),
-        |cost| cost * 1_000_000.0,
-    );
-    Bill {
-        input,
-        output,
-        micros: micros.ceil() as u64,
+    Some(Bill {
+        input: input.unwrap_or_default(),
+        output: output.unwrap_or_default(),
+        micros,
         exact: reported.is_some(),
-    }
+    })
 }
 
-async fn settle(app: &App, job: Channel<'_>, day: NaiveDate, bill: Bill) {
-    let number = |n: u64| i64::try_from(n).unwrap_or(i64::MAX / 1_000_000);
+async fn settle(app: &App, hold: Hold, bill: Bill) {
+    if bill.micros > hold.micros as u64 {
+        tracing::error!(event="channel.cost",outcome="overage",dispatch=%hold.id, reserved=hold.micros, actual=bill.micros,"provider exceeded price envelope");
+    }
+    // Removing the dispatch and charging its original day are one operation.
+    // A second settlement has no matching dispatch and cannot double-charge.
     let saved = sqlx::query(
-        "UPDATE channel_costs SET input_tokens=input_tokens+$5,output_tokens=output_tokens+$6,
-            micros=micros+$7,unpriced=unpriced-$8
-         WHERE team_id=$1 AND generation=$2 AND channel=$3 AND day=$4",
-    )
-    .bind(job.team_id)
-    .bind(job.generation)
-    .bind(job.channel)
-    .bind(day)
-    .bind(number(bill.input))
-    .bind(number(bill.output))
-    .bind(number(bill.micros))
-    .bind(i64::from(bill.exact))
-    .execute(&app.db)
-    .await;
+        "WITH held AS (DELETE FROM channel_cost_holds h USING channel_costs d
+           WHERE h.id=$1 AND (d.team_id,d.generation,d.channel,d.day)=(h.team_id,h.generation,h.channel,h.day)
+           RETURNING h.*)
+         UPDATE channel_costs c SET input_tokens=c.input_tokens+$2,output_tokens=c.output_tokens+$3,
+            micros=c.micros+$4,unpriced=c.unpriced-$5,overage=c.overage OR $4>h.micros
+         FROM held h WHERE (c.team_id,c.generation,c.channel,c.day)=(h.team_id,h.generation,h.channel,h.day)")
+        .bind(hold.id).bind(i64::try_from(bill.input).unwrap_or_default())
+        .bind(i64::try_from(bill.output).unwrap_or_default()).bind(i64::try_from(bill.micros).unwrap_or(i64::MAX))
+        .bind(i64::from(bill.exact)).execute(&app.db).await;
     if saved.is_err() {
         unsettled();
     }
 }
 
-/// One paid model request for this job's channel.
 pub(crate) async fn chat(app: &App, job: &Job, key: &str, request: &Value) -> Result<Value> {
-    chat_for(app, Channel::of(job), key, request).await
+    chat_for(app, Channel::of(job), key, request)
+        .await
+        .map(|r| r.0)
 }
 
-/// One paid model request for `job`'s channel that no chat run makes, such
-/// as a background Implementer job's. Counted like a chat turn's request.
 pub(crate) async fn chat_for(
     app: &App,
     job: Channel<'_>,
     key: &str,
     request: &Value,
-) -> Result<Value> {
-    metered(app, job, request, app.providers.chat(key, request)).await
+) -> Result<(Value, i64)> {
+    metered(app, job, key, request, false).await
 }
 
 pub(crate) async fn embed(app: &App, job: &Job, key: &str, request: &Value) -> Result<Value> {
-    metered(
-        app,
-        Channel::of(job),
-        request,
-        app.providers.embed(key, request),
-    )
-    .await
+    metered(app, Channel::of(job), key, request, true)
+        .await
+        .map(|r| r.0)
 }
 
 async fn metered(
     app: &App,
     job: Channel<'_>,
+    key: &str,
     request: &Value,
-    send: impl Future<Output = Result<Value>>,
-) -> Result<Value> {
-    let day = start(app, job).await?;
-    let reply = send.await;
+    embed: bool,
+) -> Result<(Value, i64)> {
+    let quote = Quote::model(request, embed)?;
+    let output = quote.output;
+    let hold = reserve(app, job, quote).await?;
+    let mut reduced;
+    let request = if hold.output < output {
+        reduced = request.clone();
+        reduced["max_tokens"] = hold.output.into();
+        &reduced
+    } else {
+        request
+    };
+    let reply = if embed {
+        app.providers.embed(key, request).await
+    } else {
+        app.providers.chat(key, request).await
+    };
+    let mut charged = 0;
     match &reply {
-        Ok(data) => settle(app, job, day, bill(request, data)).await,
-        // The provider may still bill a request that only timed out here.
-        Err(e) if crate::diag::classify(e).0 != Class::Timeout => {
-            let free = Bill {
-                exact: true,
-                ..Bill::default()
-            };
-            settle(app, job, day, free).await;
+        Ok(data) => {
+            if let Some(bill) = bill(request, data, embed) {
+                charged = i64::try_from(bill.micros).unwrap_or(i64::MAX);
+                let invalid = bill.output > hold.output;
+                settle(app, hold, bill).await;
+                ensure!(!invalid, "provider exceeded completion bound");
+            }
         }
-        Err(_) => (),
+        Err(e) => {
+            // A timeout, broken stream, or server failure can still be billed.
+            if matches!(
+                crate::diag::classify(e),
+                (Class::Connect | Class::Credential, _)
+                    | (Class::Busy, None)
+                    | (_, Some(400 | 401 | 402 | 403 | 404 | 429))
+            ) {
+                settle(
+                    app,
+                    hold,
+                    Bill {
+                        exact: true,
+                        ..Bill::default()
+                    },
+                )
+                .await;
+            }
+        }
     }
-    reply
+    reply.map(|data| (data, charged))
 }
 
-/// The price of a generated image, counted with the channel's model costs.
-pub(crate) async fn image(app: &App, job: &Job, micros: Option<u64>) {
-    let job = Channel::of(job);
-    let Ok(day) = start(app, job).await else {
-        return unsettled();
-    };
-    if let Some(micros) = micros {
-        let bill = Bill {
-            micros,
-            exact: true,
-            ..Bill::default()
-        };
-        settle(app, job, day, bill).await;
+pub(crate) struct ImageHold(Hold);
+pub(crate) async fn reserve_image(app: &App, job: &Job, micros: u64) -> Result<ImageHold> {
+    reserve(
+        app,
+        Channel::of(job),
+        Quote {
+            input_nanos: micros.checked_mul(1000).context("image price overflow")?,
+            output_rate: 0,
+            output: 0,
+        },
+    )
+    .await
+    .map(ImageHold)
+}
+
+impl ImageHold {
+    pub(crate) async fn finish(self, app: &App, cost: Option<u64>) {
+        let micros = cost.unwrap_or(self.0.micros as u64);
+        settle(
+            app,
+            self.0,
+            Bill {
+                micros,
+                exact: cost.is_some(),
+                ..Bill::default()
+            },
+        )
+        .await;
     }
 }
 
@@ -257,36 +374,31 @@ pub(crate) async fn image(app: &App, job: &Job, micros: Option<u64>) {
 mod tests {
     use super::*;
     use serde_json::json;
-
     #[test]
-    fn a_missing_price_uses_the_ceiling_sent_with_the_request() {
+    fn missing_prices_require_usage_and_use_route_ceilings() {
         let request = json!({"provider":{"max_price":{"prompt":"2","completion":"10"}}});
         let mut reply = json!({"usage":{"prompt_tokens":1000,"completion_tokens":100}});
-        let guess = bill(&request, &reply);
+        let guess = bill(&request, &reply, false).unwrap();
         assert_eq!((guess.micros, guess.exact), (3000, false));
+        assert_eq!(
+            bill(&openrouter::routing(), &reply, false).unwrap().micros,
+            28_000
+        );
         reply["usage"]["cost"] = json!(0.0012);
-        let exact = bill(&request, &reply);
+        let exact = bill(&request, &reply, false).unwrap();
         assert_eq!((exact.micros, exact.exact), (1200, true));
-        assert_eq!((exact.input, exact.output), (1000, 100));
+        assert!(bill(&request, &json!({}), false).is_none());
+        assert_eq!(rate(&json!("0.015")), Some(15));
     }
-
     #[test]
-    fn the_smaller_of_both_budgets_wins() {
-        let mut limits = crate::limits::Policy::default().run();
-        let mut own = Allowance {
-            question: 5_000_000,
-            duration: Duration::from_secs(300),
-            turns: Some(7),
-            left: None,
+    fn only_the_available_balance_can_fund_output() {
+        let quote = Quote {
+            input_nanos: 1500,
+            output_rate: 500,
+            output: 500,
         };
-        own.apply(&mut limits);
-        assert_eq!((limits.micros, limits.duration.as_secs()), (5_000_000, 300));
-        assert_eq!(limits.attempts, 8);
-        assert!(!own.used_up());
-        own.left = Some(700_000);
-        own.apply(&mut limits);
-        assert_eq!(limits.micros, 700_000);
-        own.left = Some(99_999);
-        assert!(own.used_up());
+        assert_eq!(quote.fit(Some(2)).unwrap(), (2, 1));
+        assert!(quote.fit(Some(1)).is_err());
+        assert_eq!(quote.fit(None).unwrap(), (252, 500));
     }
 }

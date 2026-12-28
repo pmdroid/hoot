@@ -71,7 +71,7 @@ async fn replicas_pin_grants_and_recheck_even_cached_selections() {
     let b = Arc::new(paired().offer(&w));
     assert_eq!(a.guidance(), b.guidance());
     let denied = paired().scoped_offer(&w, |_, _| false);
-    assert_eq!(denied.load_limit(), 0);
+    assert!(!denied.has_guides());
     assert!(denied.guidance().is_empty());
     assert!(denied.names().is_empty());
     assert!(!a.guidance().contains("Save a memo"));
@@ -162,7 +162,11 @@ async fn rig_loads_only_selected_guides_before_model_failure() {
     );
     assert!(initial.contains(ALERT) && initial.contains(MEMO));
     let next = requests[1].to_string();
-    assert!(next.contains("196 tool calls"));
+    assert!(
+        offered(&requests[1])
+            .iter()
+            .any(|name| name == "load_skill")
+    );
     for marker in [
         "Check firing monitors",
         "Identify the affected service",
@@ -204,6 +208,10 @@ async fn read_only_guidance_omits_protected_references_and_bounds_total_input() 
     assert!(offer.guidance().contains(MEMO));
     let host = Host::new(w);
     let defs = offer.tools(&host);
+    let results = call(&defs, "load_skill", json!({"query":MEMO}))
+        .await
+        .unwrap();
+    assert!(results.as_text().unwrap().contains(MEMO));
     let load = |id| call(&defs, "load_skill", json!({"id":id}));
     assert!(
         load(MEMO)
@@ -213,10 +221,9 @@ async fn read_only_guidance_omits_protected_references_and_bounds_total_input() 
             .unwrap()
             .contains("exceeds")
     );
-    for _ in 1..skills::MAX_LOADS {
+    for _ in 0..12 {
         assert!(load(ALERT).await.is_ok());
     }
-    assert!(load(ALERT).await.is_err());
 }
 
 /// Another hook's per-request patch, composed with the production pause hook.

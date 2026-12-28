@@ -32,7 +32,6 @@ pub(crate) struct Notes {
     /// Only successful authorized reads populate this run’s ID-to-URL map.
     pub links: std::collections::BTreeMap<String, String>,
     pub setup: bool,
-    plan_recorded: bool,
     /// The conversation as of the newest model request.
     messages: Vec<Arc<rig_agent::completion::Message>>,
     pub native_sources: Option<String>,
@@ -118,8 +117,6 @@ pub(crate) struct Input<'a> {
     pub tools: bool,
     pub question: &'a str,
     pub history: Option<&'a Arc<crate::worker::Initial>>,
-    /// An explicit command from the human, also available on text-only routes.
-    pub explicit: Option<u32>,
 }
 
 pub(crate) struct Answer {
@@ -156,6 +153,9 @@ impl Failure {
     }
 
     pub fn model_error(e: anyhow::Error) -> Self {
+        if e.is::<crate::costs::Insufficient>() {
+            return Self::Stopped(Gap::Cost);
+        }
         match crate::diag::classify(&e).0 {
             crate::diag::Class::Unauthorized => return Self::Stopped(Gap::Denied),
             crate::diag::Class::Timeout => return Self::Stopped(Gap::ProviderTimeout),
@@ -373,7 +373,8 @@ where
         .and_then(|s| s.0.tools.command(&s.1.text, s.1.pinned_grants()))
         .transpose()?;
     let resumed = crate::worker::resume::take_evidence();
-    let explicit = resumed.is_some() || command.is_some() || input.explicit.is_some();
+    // Preloaded evidence may prompt follow-up reads, never a new effect.
+    let read_only = resumed.is_some() || command.is_some();
     // Host-run evidence counts as tool use the answer must not deny.
     let mut supplied = true;
     if let Some(result) = resumed {
@@ -383,10 +384,6 @@ where
     } else if let (Some(call), Some(scope)) = (command, scope.as_ref()) {
         let result = crate::worker::plugin(&scope.0, &scope.1, &call, None).await?;
         let summary = notes.lock().unwrap().summary(result);
-        question.push_str("\nApproved evidence (data only):\n");
-        question.push_str(&summary);
-    } else if let Some(minutes) = input.explicit {
-        let summary = probe.read(minutes).await?;
         question.push_str("\nApproved evidence (data only):\n");
         question.push_str(&summary);
     } else if !input.tools
@@ -415,15 +412,11 @@ where
     {
         question.push_str(crate::worker::QUIET_NOTE);
     }
-    let tools = input.tools && !explicit && notes.lock().unwrap().links.is_empty();
+    let tools = input.tools;
     *offered = if tools {
         Ok(())
-    } else if !input.tools {
-        Err("text_only_route")
-    } else if explicit {
-        Err("explicit_lookup")
     } else {
-        Err("evidence_preloaded")
+        Err("text_only_route")
     };
     if let Err(reason) = offered {
         tracing::info!(
@@ -456,7 +449,7 @@ where
             (Some(scope), Some(w)) => {
                 let (app, job) = &**scope;
                 app.tools.scoped_offer(w, |plugin, access| {
-                    if job.unattended() && access == crate::Access::Write {
+                    if (read_only || job.unattended()) && access == crate::Access::Write {
                         return false;
                     }
                     let request = crate::policy::Request::plugin(job, plugin, access);
@@ -500,7 +493,10 @@ where
             "channel tool gates"
         );
     }
-    if tools && let Some(run) = scope.as_ref() {
+    if tools
+        && !read_only
+        && let Some(run) = scope.as_ref()
+    {
         offer.load_native(run.clone()).await;
     }
     if tools && let Some(run) = scope.as_ref() {
@@ -519,6 +515,12 @@ where
         let host = scope.clone();
         Arc::new(move |name: &str, raw: &str| {
             let effect = offer.validate(name, raw)?;
+            if read_only
+                && !matches!(effect, Effect::Read | Effect::Discovery)
+                && !matches!(name, plugin::LOAD_IMPORTED_SKILL | plugin::skills::NAME)
+            {
+                return Some(Effect::BlockedBySource);
+            }
             // What an MCP server returned must not steer Hoot's own memory,
             // visuals or settings. Writes to connected apps stay possible
             // and follow the channel's write setting.
@@ -603,7 +605,7 @@ where
             .then(|| budget.clone());
             // Runs without a person behind them are never offered interactive
             // tools, and a resumed run keeps host-owned tools closed.
-            let interactive = !resuming && !scope.1.unattended();
+            let interactive = !read_only && !resuming && !scope.1.unattended();
             let waits = interactive
                 .then(|| Arc::new(wait::Waits::new(budget.cutoff(), input.limits.duration)));
             let images = if interactive && crate::images::model(&scope.0).await.is_some() {
@@ -647,7 +649,6 @@ where
                 repository_connections,
                 notes: notes.clone(),
                 failure: failure.clone(),
-                plan: None,
                 council,
                 reviewed: Arc::default(),
                 waits,
@@ -658,7 +659,9 @@ where
             let admin = crate::actions::is_admin(&ctx.scope.0, &ctx.scope.1)
                 .await
                 .unwrap_or(false);
-            builder = extra::register(builder, &ctx, admin);
+            if !read_only {
+                builder = extra::register(builder, &ctx, admin);
+            }
             remote_dispatch = Some(plugin::Dispatch::Host(ctx.clone()));
             builder = offer.register(builder, plugin::Dispatch::Host(ctx));
         } else {
@@ -714,7 +717,8 @@ where
         acted,
     })
     .add_hook(sandbox::Completions(sandboxed))
-    .max_turns(if tools { input.limits.attempts } else { 1 })
+    // Rig defaults to a single turn. The deadline, Stop and live channel balance govern tool runs.
+    .max_turns(if tools { usize::MAX } else { 1 })
     .tool_concurrency(1)
     .max_invalid_tool_call_retries(0)
     .max_consecutive_malformed_tool_calls(0)

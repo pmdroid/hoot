@@ -83,10 +83,12 @@ pub const FIELDS: &[&str] = &[
     "output",
     "cost",
     "estimated",
+    // Host-generated billing UUID and micro-USD amounts only.
+    "dispatch",
+    "reserved",
+    "actual",
     // Investigation budgets, corrections and plugin skills.
     "requests",
-    "requests_left",
-    "calls_left",
     "invalid_calls",
     "corrections",
     "used",
