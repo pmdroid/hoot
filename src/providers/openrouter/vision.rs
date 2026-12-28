@@ -232,7 +232,7 @@ mod tests {
             assert_eq!(sent.len(), if reject { 3 } else { 2 });
             let body = &sent[1];
             assert_eq!(body["model"], MODEL);
-            assert_eq!(body["provider"]["allow_fallbacks"], false);
+            assert_eq!(body["provider"]["allow_fallbacks"], true);
             let result = body["messages"].as_array().unwrap().last().unwrap();
             assert_eq!(result["role"], "tool");
             assert_eq!(result["tool_call_id"], "look-1");

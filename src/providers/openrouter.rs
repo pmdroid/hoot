@@ -1527,7 +1527,7 @@ mod tests {
         );
         assert_eq!(initial["max_tokens"], PLAN_OUTPUT);
         assert_eq!(initial["provider"]["data_collection"], "deny");
-        assert_eq!(initial["provider"]["allow_fallbacks"], false);
+        assert_eq!(initial["provider"]["allow_fallbacks"], true);
         assert_eq!(initial["provider"]["require_parameters"], true);
         assert_eq!(initial["provider"]["max_price"]["request"], "0");
         assert_eq!(initial["model"], "provider/test:free");

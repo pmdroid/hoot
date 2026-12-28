@@ -2144,7 +2144,7 @@ async fn exact_catalog_price_allows_large_context_with_bounded_router_and_missin
             "prompt":"0.300","completion":"1.200","request":"0"
         })
     );
-    assert_eq!(sent["provider"]["allow_fallbacks"], false);
+    assert_eq!(sent["provider"]["allow_fallbacks"], true);
     assert_eq!(sent["messages"][1], body["messages"][1]);
 
     let unknown = Limits {

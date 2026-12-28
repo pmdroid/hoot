@@ -295,6 +295,44 @@ mod tests {
     use axum::http;
 
     #[tokio::test]
+    async fn openrouter_requests_name_hoot() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(|headers: http::HeaderMap| async move {
+                let get = |name| {
+                    headers
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                };
+                serde_json::json!({
+                    "title": get("x-openrouter-title"),
+                    "referer": get("http-referer"),
+                    "visibility": get("x-openrouter-app-visibility"),
+                })
+                .to_string()
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::builder().no_proxy().build()?;
+        let client = new(http.clone());
+        let sent = client
+            .request("openrouter.chat", http.post(&url), "fixture", 1000)
+            .await?;
+        let other = client
+            .request("linear.read", http.post(&url), "fixture", 1000)
+            .await?;
+        server.abort();
+        assert_eq!(sent["title"], "Hoot");
+        assert_eq!(sent["referer"], "https://github.com/pmdroid/hoot");
+        assert_eq!(sent["visibility"], "hidden");
+        assert_eq!(other["title"], "");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn chat_deadline_uses_the_configured_timeout() -> Result<()> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
