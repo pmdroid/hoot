@@ -97,13 +97,15 @@ impl LengthRetry {
     }
 }
 
+const CODING: &str = include_str!("prompts/coding.md");
+
 fn output_guidance(limits: Limits, cap: u64, retry: Option<LengthRetry>) -> String {
     let planning = PLAN_OUTPUT.min(limits.model_output);
     let answer = ANSWER_OUTPUT.min(limits.model_output);
     // A rough English estimate, not a promise for code or other languages.
     let words = |n: u64| n.saturating_mul(3) / 4;
     let mut notice = format!(
-        "Run output ceilings: planning {planning} tokens (~{} words); final answer {answer} tokens (~{} words). This response: at most {cap} tokens (~{} words), including any reasoning. Keep planning text short. Use an offered progress tool for public updates.",
+        "Run output ceilings: planning {planning} tokens (~{} words); final answer {answer} tokens (~{} words). This response: at most {cap} tokens (~{} words), including any reasoning. Use an offered progress tool for public updates.",
         words(planning),
         words(answer),
         words(cap)
@@ -568,7 +570,10 @@ impl Budget {
         if body.to_string().len() > wire_target {
             return Err("context_limit");
         }
-        if reserve > 0 && !answer_retry {
+        let limited = self.limits.micros < u64::MAX
+            || self.limits.duration < crate::limits::LONGEST
+            || self.limits.calls < crate::limits::UNBOUNDED;
+        if reserve > 0 && !answer_retry && limited {
             let report = format!(
                 "Remaining budget: ${:.2}, {} s, {calls} tool calls. Repeat a status read only after a successful wait.",
                 available as f64 / 1_000_000.0,
@@ -717,10 +722,12 @@ impl Budget {
         F: Fn(Value) -> M,
         M: Future<Output = Result<Value, Failure>>,
     {
-        let coding = self
-            .coding
-            .clone()
-            .filter(|_| self.state.lock().unwrap().sandboxed);
+        let sandboxed = self.state.lock().unwrap().sandboxed;
+        if sandboxed {
+            append_system(&mut body["messages"][0]["content"], CODING)
+                .map_err(|_| Failure::Model)?;
+        }
+        let coding = self.coding.clone().filter(|_| sandboxed);
         let model = match coding {
             Some(coding) => {
                 body["model"] = json!(&*coding);
@@ -2731,10 +2738,12 @@ async fn a_sandbox_run_gets_coding_instructions_and_a_stable_prompt() {
     );
     let prompts = Mutex::new(Vec::new());
     let send = |request: Value| {
-        prompts
-            .lock()
-            .unwrap()
-            .push(request["messages"][0]["content"].as_str().unwrap().to_owned());
+        prompts.lock().unwrap().push(
+            request["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
         std::future::ready(Ok(json!({
             "usage":{"prompt_tokens":50,"completion_tokens":10,"cost":0.001},
             "choices":[{"finish_reason":"stop",
