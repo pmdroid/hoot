@@ -325,8 +325,7 @@ async fn edits_additions_removals_renames_modes_links_and_binaries_are_found() {
     };
     assert_eq!(*old_sha256, tree::sha256(b"hello\n"));
 
-    // Eight paths are over the limit: refused whole, nothing dropped.
-    assert_eq!(set.patch(), Err(Refusal::PatchTooLarge));
+    assert!(set.patch().is_ok());
     assert_eq!(set.ops.len(), 8);
 }
 
@@ -522,28 +521,24 @@ async fn oversize_patches_are_refused_whole() {
     assert_eq!(set.patch(), Err(Refusal::PatchTooLarge));
     assert_eq!(set.ops.len(), MAX_FILES + 1);
 
-    let big = vec![b'a'; MAX_BYTES + 1];
-    let set = changes(&binding, &edited(&tree, &[("big.txt", file(&big, false))]));
-    assert_eq!(set.patch(), Err(Refusal::PatchTooLarge));
-    let Op::Add {
-        new: Content::Text { text, .. },
-        ..
-    } = &set.ops[0]
-    else {
-        panic!("not an added text file")
-    };
-    assert_eq!(text.len(), MAX_BYTES + 1);
-
-    // Exactly the limit, across files, passes; binary content counts by its
-    // decoded size, not its base64.
-    let half = vec![0u8; MAX_BYTES / 2];
-    let collected = edited(
-        &tree,
-        &[("a.bin", file(&half, false)), ("b.bin", file(&half, false))],
-    );
+    let most = vec![0u8; crate::sandbox::seed::tree::FILE_BYTES as usize];
+    let names: Vec<String> = (0..MAX_BYTES / most.len())
+        .map(|n| format!("most/{n}.bin"))
+        .collect();
+    let rest = vec![0u8; MAX_BYTES % most.len()];
+    let mut edits: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_str(), file(&most, false)))
+        .collect();
+    edits.push(("rest.bin", file(&rest, false)));
+    let collected = edited(&tree, &edits);
     let set = changes(&binding, &collected);
     let patch = set.patch().unwrap();
     assert!(verify(&patch, &tree, &binding, &collected).is_ok());
+
+    edits.push(("one-more.bin", file(b"x", false)));
+    let set = changes(&binding, &edited(&tree, &edits));
+    assert_eq!(set.patch(), Err(Refusal::PatchTooLarge));
 
     let stored = vec![b' '; JSON_BYTES + 1];
     assert_eq!(Patch::from_json(&stored), Err(Refusal::PatchTooLarge));

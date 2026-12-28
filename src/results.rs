@@ -199,6 +199,9 @@ pub(crate) async fn finish_chat(app: &App, job: &Job) -> Option<Result<Sealed, &
     let open = app.sandboxes.sandbox(key).await.ok()?;
     open.binding.as_ref()?;
     let result = app.sandboxes.seal(key).await;
+    if result.as_ref().err() == Some(&"patch_too_large") {
+        return Some(Err("patch_too_large"));
+    }
     if !matches!(
         app.sandboxes.stop(key).await,
         StopOutcome::Stopped | StopOutcome::AlreadyStopped

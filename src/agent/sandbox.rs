@@ -227,6 +227,11 @@ impl Host {
                         Some(crate::results::notice(&sealed));
                     json!({"status":"stopped","verified":crate::results::summary(&sealed)})
                 }
+                Err("patch_too_large") => json!({
+                    "status":"not_saved",
+                    "reason":"patch_too_large",
+                    "hint":"The change is over 1000 files or 100 MB, or one file is over 16 MB. The sandbox is still open: remove generated files, then call sandbox_stop again."
+                }),
                 Err(reason) => json!({"status":"unavailable","reason":reason}),
             };
             return ToolOutput::text(value.to_string());

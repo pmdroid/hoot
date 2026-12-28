@@ -986,8 +986,8 @@ over 16 MiB, is listed as unsupported and makes the result unverifiable.
 The patch is a JSON format the host defines, not a diff from the guest. It
 names the base commit and manifest digest from the seed binding and has one
 operation per path with the full new content (base64 for binary files), the
-new mode, and the old mode and SHA-256 as preconditions. A patch may change at most 5 paths with at most 200,000 bytes of
-new content in all. A larger patch is refused whole with `patch_too_large`.
+new mode, and the old mode and SHA-256 as preconditions. A patch may change at most 1,000 paths with at most 100 MiB of
+new content in all, and 16 MiB in one file. A larger patch is refused whole with `patch_too_large`.
 
 Verification downloads the pinned commit a second time through the same
 provider checks and reads it as the seed does. That tree must match the

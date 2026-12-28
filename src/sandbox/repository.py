@@ -45,7 +45,7 @@ def read(path, limit, offset=None, chunk=None):
         return len(data).to_bytes(8, "big") + hashlib.sha256(data).digest() + data[:chunk]
 
 
-def index(skip):
+def index(skip, anywhere):
     entries = []
     remaining = 192 * 1024 * 1024
 
@@ -59,7 +59,7 @@ def index(skip):
             mode = info.st_mode
             if stat.S_ISDIR(mode):
                 # Fresh ext4 disks have a root-only recovery directory.
-                if path == ".git" or path in skip or (path == "lost+found" and info.st_uid == 0):
+                if path == ".git" or path in skip or name in anywhere or (path == "lost+found" and info.st_uid == 0):
                     continue
                 child = os.open(name, DIRECTORY, dir_fd=directory)
                 walk(child, path + "/")
@@ -82,6 +82,6 @@ def index(skip):
 
 request = json.loads(sys.argv[1])
 if "skip" in request:
-    sys.stdout.buffer.write(index(request["skip"]))
+    sys.stdout.buffer.write(index(request["skip"], request.get("anywhere", [])))
 else:
     sys.stdout.buffer.write(read(**request))
