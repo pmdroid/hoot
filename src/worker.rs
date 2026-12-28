@@ -466,6 +466,31 @@ async fn investigate_with_context(
             )));
         }
     }
+    let mut coding = None;
+    if job.tools
+        && let Some(id) = crate::implementer::model::choice(app)
+            .await?
+            .filter(|id| *id != job.model)
+    {
+        match app.providers.model_budget(&key, &id).await {
+            Ok(model) => {
+                limits.context = limits.context.min(model.context.unwrap_or(usize::MAX));
+                limits.model_output = limits.model_output.min(model.output.unwrap_or(u64::MAX));
+                limits.price_nanos = limits
+                    .price_nanos
+                    .zip(model.price_nanos)
+                    .map(|(chat, own)| [chat[0].max(own[0]), chat[1].max(own[1])]);
+                limits.tool_choice = limits.tool_choice.min(model.tool_choice);
+                limits.vision &= model.vision && model.price_nanos.is_some();
+                coding = Some(id);
+            }
+            Err(_) => tracing::warn!(
+                event = "model.coding",
+                outcome = "unavailable",
+                "the coding model could not be checked"
+            ),
+        }
+    }
     // Rig owns the handlers for this run. Capture trusted scope here, never in tool arguments.
     let key = Arc::new(key);
     let scope = Arc::new((app.clone(), job.clone()));
@@ -475,6 +500,7 @@ async fn investigate_with_context(
             limits,
             deadline: deadline - Duration::from_secs(2),
             model: &job.model,
+            coding: coding.as_deref(),
             tools: job.tools,
             history: Some(initial),
             question: &job.text,
@@ -499,7 +525,14 @@ async fn investigate_with_context(
                 }
                 if crate::providers::openrouter::vision::has_image(&request) {
                     let prices = limits.price_nanos.ok_or(Failure::Model)?;
-                    if !app.providers.vision_allowed(&key, &job.model, prices).await
+                    if !app
+                        .providers
+                        .vision_allowed(
+                            &key,
+                            request["model"].as_str().unwrap_or(&job.model),
+                            prices,
+                        )
+                        .await
                         || !crate::sandbox::policy::recheck(
                             app,
                             job,

@@ -26,6 +26,7 @@ async fn ask(replies: Vec<Result<Value, Failure>>) -> (Capture, Result<Answer, F
         tools: true,
         question: "Find our checkout issues PLANTED-PROMPT sk-or-planted",
         history: None,
+        coding: None,
         explicit: None,
     };
     let fixture = catalog(&manifest());

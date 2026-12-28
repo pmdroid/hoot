@@ -167,6 +167,7 @@ impl Client {
             },
             history: None,
             deadline: tokio::time::Instant::now() + limits.duration,
+            coding: None,
             explicit: None,
         };
         // The same Rig exchange as a live question, with no path to Slack,
@@ -1287,6 +1288,7 @@ mod tests {
             history: None,
             question: "How many timeouts?",
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(90),
+            coding: None,
             explicit: None,
         }
     }

@@ -112,6 +112,7 @@ pub(crate) struct Input<'a> {
     pub limits: crate::limits::Limits,
     pub deadline: tokio::time::Instant,
     pub model: &'a str,
+    pub coding: Option<&'a str>,
     pub tools: bool,
     pub question: &'a str,
     pub history: Option<&'a Arc<crate::worker::Initial>>,
@@ -550,6 +551,7 @@ where
     };
     let mut budget = openrouter::Budget::new(input.limits, input.deadline, tools, stats.clone());
     budget.supplied = supplied;
+    budget.coding = input.coding.map(Into::into);
     if let Some(scope) = scope.as_ref() {
         budget.behavior_guidance = crate::channels::guidance(&scope.0, &scope.1).await;
     }

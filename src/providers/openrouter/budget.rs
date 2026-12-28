@@ -250,6 +250,8 @@ pub(super) const PER_REQUEST: u64 = 720_000;
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct State {
     ledger: repair::Ledger,
+    #[serde(default)]
+    sandboxed: bool,
     requests: usize,
     batches: usize,
     spent_micros: u64,
@@ -376,6 +378,9 @@ impl Budget {
             // Plain-text notices (including drafts) are not observations.
             return;
         };
+        if matches!(name, "sandbox_start" | "sandbox_resume") && data["error"].is_null() {
+            state.sandboxed = true;
+        }
         if name == "wait"
             && data["waited_seconds"]
                 .as_u64()
@@ -712,6 +717,17 @@ impl Budget {
         F: Fn(Value) -> M,
         M: Future<Output = Result<Value, Failure>>,
     {
+        let coding = self
+            .coding
+            .clone()
+            .filter(|_| self.state.lock().unwrap().sandboxed);
+        let model = match coding {
+            Some(coding) => {
+                body["model"] = json!(&*coding);
+                coding
+            }
+            None => model,
+        };
         let targets = self.targets();
         let cap = self
             .limits
