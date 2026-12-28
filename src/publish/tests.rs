@@ -92,19 +92,6 @@ fn check_both_sides_of_renames_and_reapply_to_a_clean_tree() {
     assert!(entries(&patch, &tree, &binding).is_err());
 }
 
-#[test]
-fn write_credentials_are_separate_scoped_and_revocable() {
-    let raw = r#"{"C1":["owner/repo"]}"#;
-    assert!(Connection::parse("token".into(), r#"{"C1":["owner/*"]}"#).is_err());
-    assert!(Connection::parse("token".into(), r#"{"*":["owner/repo"]}"#).is_err());
-    let first = Connection::parse("first".into(), raw).unwrap();
-    let rotated = Connection::parse("second".into(), raw).unwrap();
-    assert_ne!(first.revision, rotated.revision);
-    assert!(first.allows("C1", "Owner/Repo"));
-    assert!(!first.allows("C1", "owner/unlisted"));
-    assert!(!first.allows("C2", REPO));
-}
-
 #[derive(Default)]
 struct Provider {
     writes: Vec<(String, Value)>,
@@ -124,7 +111,7 @@ async fn route(
     headers: HeaderMap,
     body: Bytes,
 ) -> (StatusCode, Json<Value>) {
-    assert_eq!(headers["authorization"], "Bearer write");
+    assert_eq!(headers["authorization"], "Bearer fixture_repository_token");
     let path = uri.path().strip_prefix("/repos/owner/repo").unwrap();
     let mut state = state.lock().unwrap();
     if method == Method::GET {
@@ -182,8 +169,6 @@ pub(crate) async fn connect(app: &mut App) -> impl Fn() -> usize + use<> {
     let state = Shared::default();
     let url = mock(state.clone()).await;
     app.broker_endpoint = Some(url.strip_suffix("/repos/owner/repo").unwrap().to_owned());
-    Arc::get_mut(&mut app.config).unwrap().github_writes =
-        Some(Connection::parse("write".into(), r#"{"C1":["owner/repo"]}"#).unwrap());
     move || state.lock().unwrap().writes.len()
 }
 
