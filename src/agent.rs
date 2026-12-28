@@ -455,14 +455,16 @@ where
         Arc::new(match (&scope, &live) {
             (Some(scope), Some(w)) => {
                 let (app, job) = &**scope;
-                app.tools.scoped_offer(w, |plugin, access| {
-                    if job.unattended() && access == crate::Access::Write {
-                        return false;
-                    }
-                    let request = crate::policy::Request::plugin(job, plugin, access);
-                    let decision = app.policy.decide(w, &request);
-                    decision.allowed && decision.revision == job.scope_revision
-                })
+                app.tools
+                    .scoped_offer(w, |plugin, access| {
+                        if job.unattended() && access == crate::Access::Write {
+                            return false;
+                        }
+                        let request = crate::policy::Request::plugin(job, plugin, access);
+                        let decision = app.policy.decide(w, &request);
+                        decision.allowed && decision.revision == job.scope_revision
+                    })
+                    .with_oncall_skills()
             }
             (None, _) if tools => Catalog::shared().map(|c| c.probe()).unwrap_or_default(),
             _ => plugin::Offer::default(),
