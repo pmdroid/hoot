@@ -142,6 +142,10 @@ impl Registry {
         self.declarations.values().map(Arc::as_ref)
     }
 
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &str> {
+        self.declarations.keys().map(String::as_str)
+    }
+
     pub fn get(&self, plugin: &str) -> Result<&Declaration> {
         self.declarations
             .get(plugin)

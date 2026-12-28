@@ -82,11 +82,12 @@ impl<'a> Client<'a> {
     pub(super) async fn new(
         app: &'a App,
         job: &'a Job,
+        provider: &str,
         repository: &'a str,
         grant: &str,
         approved: Option<&'a Approved>,
     ) -> Result<Self> {
-        let (token, revision) = access(app, job, PROVIDER, repository)
+        let (token, revision) = access(app, job, provider, repository)
             .await
             .context("GitHub writes disabled")?;
         ensure!(revision == grant, "GitHub write grant changed");

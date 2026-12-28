@@ -37,14 +37,20 @@ pub(crate) fn conflict(error: &anyhow::Error) -> bool {
     error.is::<Conflict>()
 }
 
-const PROVIDER: &str = "github_code";
+pub(crate) fn hosted(provider: &str) -> bool {
+    broker::Registry::bundled()
+        .get(provider)
+        .ok()
+        .and_then(|plugin| plugin.repository.as_ref())
+        .is_some_and(|reader| reader.origin == github::ORIGIN)
+}
 
-async fn credential(app: &App) -> Option<(Zeroizing<String>, String)> {
-    let (revision, digest) = repositories::stamp(app, PROVIDER, broker::SHARED, false)
+async fn credential(app: &App, provider: &str) -> Option<(Zeroizing<String>, String)> {
+    let (revision, digest) = repositories::stamp(app, provider, broker::SHARED, false)
         .await
         .ok()??;
     let token = PgStore(app.clone())
-        .fields(PROVIDER, broker::SHARED)
+        .fields(provider, broker::SHARED)
         .await
         .ok()??
         .remove("api_key")?;
@@ -53,7 +59,13 @@ async fn credential(app: &App) -> Option<(Zeroizing<String>, String)> {
 }
 
 pub(crate) async fn enabled(app: &App) -> bool {
-    credential(app).await.is_some()
+    let registry = broker::Registry::bundled();
+    for provider in registry.ids().filter(|id| hosted(id)) {
+        if credential(app, provider).await.is_some() {
+            return true;
+        }
+    }
+    false
 }
 
 async fn access(
@@ -62,13 +74,13 @@ async fn access(
     provider: &str,
     repository: &str,
 ) -> Option<(Zeroizing<String>, String)> {
-    if provider != PROVIDER {
+    if !hosted(provider) {
         return None;
     }
     channels::repositories::offered(app, job)
         .await?
         .assignment(repository)?;
-    credential(app).await
+    credential(app, provider).await
 }
 
 pub(crate) async fn grant(
@@ -147,12 +159,13 @@ pub(crate) fn check_patch(patch: &Patch) -> Result<()> {
 pub(crate) async fn target(
     app: &App,
     job: &Job,
+    provider: &str,
     repository: &str,
     grant: &str,
     base_sha: &str,
     labels: &[String],
 ) -> Result<(String, u64)> {
-    let api = github::Client::new(app, job, repository, grant, None).await?;
+    let api = github::Client::new(app, job, provider, repository, grant, None).await?;
     api.known_labels(labels).await?;
     api.target(base_sha).await
 }
@@ -199,7 +212,7 @@ pub(crate) async fn publish(app: &App, job: &Job, approved: &Approved) -> Result
         .follow_up(Some(&a.repository), Some(&a.provider), Some(&a.base))?;
     proposals::recheck(app, job, a).await?;
     let updates = entries(&a.patch, &a.baseline, &a.binding)?;
-    let api = github::Client::new(app, job, &a.repository, &a.grant, Some(a)).await?;
+    let api = github::Client::new(app, job, &a.provider, &a.repository, &a.grant, Some(a)).await?;
     let review = github::Review {
         id: a.id,
         repository_id: a.repository_id,

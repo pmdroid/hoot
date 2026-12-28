@@ -766,7 +766,7 @@ impl Sandboxes {
                 });
                 if open.outbound
                     && let Some(binding) = &open.binding
-                    && binding.target.provider.starts_with("github_code")
+                    && crate::publish::hosted(&binding.target.provider)
                 {
                     fetch_history(&open, policy, binding).await;
                 }

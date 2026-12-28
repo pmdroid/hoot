@@ -129,8 +129,16 @@ pub(crate) async fn open_pull_request(app: &App, job: &Job, request: &ProposePr)
         .await
         .context("no write grant")?;
     let labels = request.labels.as_deref().unwrap_or_default();
-    let (target, repository_id) =
-        publish::target(app, job, &repo.repository, &grant, &result.base, labels).await?;
+    let (target, repository_id) = publish::target(
+        app,
+        job,
+        &repo.provider,
+        &repo.repository,
+        &grant,
+        &result.base,
+        labels,
+    )
+    .await?;
     let tree = baseline(app, job, &result).await?;
     let frozen = Frozen {
         id: job.id,
