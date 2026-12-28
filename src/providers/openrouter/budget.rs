@@ -276,6 +276,7 @@ struct Last {
 }
 
 pub(crate) struct Budget {
+    pub(crate) coding: Option<std::sync::Arc<str>>,
     limits: Limits,
     state: Mutex<State>,
     deadline: Instant,
@@ -293,6 +294,7 @@ pub(crate) struct Budget {
 impl Budget {
     pub fn new(limits: Limits, deadline: Instant, tools: bool, stats: Arc<agent::Stats>) -> Self {
         Self {
+            coding: None,
             limits,
             state: Mutex::default(),
             recall: None,
@@ -2699,5 +2701,47 @@ async fn an_empty_optional_argument_is_treated_as_omitted() {
     assert_eq!(
         reply["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
         r#"{"name":"x"}"#
+    );
+}
+
+#[tokio::test]
+async fn an_opened_sandbox_hands_the_run_to_the_coding_model() {
+    let limits = crate::limits::Policy::default().run().capped();
+    let mut budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    budget.coding = Some("provider/coder".into());
+    let models = Mutex::new(Vec::new());
+    let send = |request: Value| {
+        models.lock().unwrap().push(request["model"].clone());
+        std::future::ready(Ok(json!({
+            "usage":{"prompt_tokens":50,"completion_tokens":10,"cost":0.001},
+            "choices":[{"finish_reason":"stop",
+                "message":{"role":"assistant","content":"Done."}}]
+        })))
+    };
+    let ask = || async {
+        budget
+            .exchange(
+                lookups(),
+                "provider/test".into(),
+                &send,
+                &|_, _| None,
+                false,
+            )
+            .await
+            .unwrap();
+    };
+    ask().await;
+    budget.record("sandbox_start", json!({"error":"no capacity"}).to_string());
+    ask().await;
+    budget.record("sandbox_start", json!({"network":"https"}).to_string());
+    ask().await;
+    assert_eq!(
+        *models.lock().unwrap(),
+        ["provider/test", "provider/test", "provider/coder"]
     );
 }
