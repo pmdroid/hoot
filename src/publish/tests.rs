@@ -190,7 +190,7 @@ async fn one_commit_branch_and_pr_even_when_both_responses_are_lost() -> Result<
         let api = github::Client {
             scope: github::Scope::Mock { allowed: true },
             http: &reqwest::Client::new(),
-            token: "write",
+            token: zeroize::Zeroizing::new("fixture_repository_token".into()),
             repository: REPO,
             endpoint: mock(state.clone()).await,
         };
@@ -242,7 +242,7 @@ async fn changed_base_revocation_and_divergent_refs_fail_closed() -> Result<()> 
     let mut api = github::Client {
         scope: github::Scope::Mock { allowed: true },
         http: &reqwest::Client::new(),
-        token: "write",
+        token: zeroize::Zeroizing::new("fixture_repository_token".into()),
         repository: REPO,
         endpoint: mock(state.clone()).await,
     };

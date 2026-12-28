@@ -16,7 +16,7 @@ pub(super) enum Scope<'a> {
 pub(super) struct Client<'a> {
     pub(super) scope: Scope<'a>,
     pub(super) http: &'a reqwest::Client,
-    pub(super) token: &'a str,
+    pub(super) token: Zeroizing<String>,
     pub(super) repository: &'a str,
     pub(super) endpoint: String,
 }
@@ -52,29 +52,24 @@ async fn body(mut response: reqwest::Response) -> Result<Value> {
 }
 
 impl<'a> Client<'a> {
-    pub(super) fn new(
+    pub(super) async fn new(
         app: &'a App,
         job: &'a Job,
         repository: &'a str,
         grant: &str,
         approved: Option<&'a Approved>,
     ) -> Result<Self> {
-        let connection = app
-            .config
-            .github_writes
-            .as_ref()
+        let (token, revision) = access(app, job, PROVIDER, repository)
+            .await
             .context("GitHub writes disabled")?;
-        ensure!(
-            connection.revision == grant && connection.allows(&job.channel, repository),
-            "GitHub write grant changed"
-        );
+        ensure!(revision == grant, "GitHub write grant changed");
         let origin = ORIGIN;
         #[cfg(test)]
         let origin = app.broker_endpoint.as_deref().unwrap_or(origin);
         Ok(Self {
             scope: Scope::Channel(app, job, approved),
             http: &app.egress,
-            token: &connection.token,
+            token,
             repository,
             endpoint: format!("{origin}/repos/{repository}"),
         })
@@ -112,7 +107,7 @@ impl<'a> Client<'a> {
         Ok(self
             .http
             .get(format!("{}{path}", self.endpoint))
-            .bearer_auth(self.token)
+            .bearer_auth(self.token.as_str())
             .timeout(Duration::from_secs(8)))
     }
 
@@ -121,7 +116,7 @@ impl<'a> Client<'a> {
         Ok(self
             .http
             .post(format!("{}{path}", self.endpoint))
-            .bearer_auth(self.token)
+            .bearer_auth(self.token.as_str())
             .timeout(Duration::from_secs(8))
             .json(data))
     }

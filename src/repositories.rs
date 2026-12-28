@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 
 mod connections;
 use connections::Provider;
-pub(crate) use connections::{Connections, connections};
+pub(crate) use connections::{Connections, connections, stamp};
 
 pub(crate) const LIST: &str = "list_repositories";
 pub(crate) const CLONE: &str = "clone_repo";

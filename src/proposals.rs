@@ -61,7 +61,7 @@ pub(crate) async fn offered(app: &App, job: &Job) -> bool {
 /// never does, but Hoot may offer one in its answer.
 pub(crate) async fn possible(app: &App, job: &Job) -> bool {
     job.edit_of.is_none()
-        && publish::enabled(app, &job.channel)
+        && publish::enabled(app).await
         && crate::sandbox::policy::setting(&app.db, &job.team_id, job.generation, &job.channel)
             .await
             .ok()
@@ -106,7 +106,7 @@ impl Frozen {
 
     async fn current(&self, app: &App, job: &Job, id: Uuid) -> Result<Sealed> {
         worker::authorized(app, job, &[Operation::Deliver]).await?;
-        let grant = publish::grant(app, &job.channel, &self.provider, &self.repository);
+        let grant = publish::grant(app, job, &self.provider, &self.repository).await;
         let result = results::load(app, job, self.result).await?;
         self.matches(job, id, &result, grant.as_deref())?;
         Ok(result)
@@ -122,7 +122,8 @@ pub(crate) async fn open_pull_request(app: &App, job: &Job, request: &ProposePr)
     let result = results::load(app, job, request.result).await?;
     publish::check_patch(&result.patch)?;
     let repo = &result.binding.target;
-    let grant = publish::grant(app, &job.channel, &repo.provider, &repo.repository)
+    let grant = publish::grant(app, job, &repo.provider, &repo.repository)
+        .await
         .context("no write grant")?;
     let (target, repository_id) =
         publish::target(app, job, &repo.repository, &grant, &result.base).await?;

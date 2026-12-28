@@ -1003,7 +1003,7 @@ thread is reviewable. A result verifies the changed bytes. The user still
 needs the agent's report of which checks ran and what passed.
 
 The main agent opens a pull request with `sandbox_propose_pr` when
-[GitHub writes are configured](installation.md#optional-github-pull-requests-from-sandboxes).
+the GitHub Code token may write ([details](installation.md#optional-github-pull-requests-from-sandboxes)).
 No approval is asked. The host verifies the base and authorizations before
 publishing. The guest has no write token.
 

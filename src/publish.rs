@@ -1,17 +1,20 @@
-//! Host-only writes for an approved, immutable sandbox result. The GitHub
-//! Code connectors remain read-only. No model or guest has this credential.
+//! Host-only writes for an immutable sandbox result. No model or guest has the
+//! GitHub credential.
 use crate::{
     App, Job,
+    broker::{self, store::Store},
+    channels,
     proposals::{self, Approved},
     repositories,
     sandbox::{
         seed::tree::{self, Node, Tree},
         verify::{self, Op, Patch},
     },
+    settings::grants::PgStore,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, env};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -35,81 +38,49 @@ pub(crate) fn conflict(error: &anyhow::Error) -> bool {
     error.is::<Conflict>()
 }
 
-/// A separate fine-grained GitHub token plus exact channel-to-repo grants.
-/// An absent connection disables all writes, independently of read access.
-pub(crate) struct Connection {
-    token: Zeroizing<String>,
-    grants: BTreeMap<String, Vec<String>>,
-    revision: String,
+const PROVIDER: &str = "github_code";
+
+async fn credential(app: &App) -> Option<(Zeroizing<String>, String)> {
+    let (revision, digest) = repositories::stamp(app, PROVIDER, broker::SHARED, false)
+        .await
+        .ok()??;
+    let token = PgStore(app.clone())
+        .fields(PROVIDER, broker::SHARED)
+        .await
+        .ok()??
+        .remove("api_key")?;
+    let token = Zeroizing::new(std::str::from_utf8(&token).ok()?.to_owned());
+    Some((token, format!("{revision}:{digest}")))
 }
 
-impl Connection {
-    fn allows(&self, channel: &str, repository: &str) -> bool {
-        self.grants.get(channel).is_some_and(|repos| {
-            repos
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(repository))
-        })
-    }
-
-    pub(crate) fn from_env() -> Result<Option<Self>> {
-        match (
-            env::var_os("HOOT_GITHUB_WRITE_TOKEN"),
-            env::var_os("HOOT_GITHUB_WRITE_GRANTS"),
-        ) {
-            (None, None) => Ok(None),
-            _ => Self::parse(
-                crate::config::required("HOOT_GITHUB_WRITE_TOKEN")?,
-                &crate::config::required("HOOT_GITHUB_WRITE_GRANTS")?,
-            )
-            .map(Some),
-        }
-    }
-
-    pub(crate) fn parse(token: String, raw: &str) -> Result<Self> {
-        let token = Zeroizing::new(token);
-        let grants: BTreeMap<String, Vec<String>> =
-            serde_json::from_str(raw).context("invalid HOOT_GITHUB_WRITE_GRANTS")?;
-        ensure!(
-            !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
-            "invalid GitHub write token"
-        );
-        ensure!(
-            !grants.is_empty()
-                && grants.iter().all(|(channel, repos)| {
-                    !channel.is_empty()
-                        && channel.bytes().all(|b| b.is_ascii_alphanumeric())
-                        && !repos.is_empty()
-                        && repos
-                            .iter()
-                            .all(|repo| repositories::valid_repository(repo))
-                }),
-            "expected exact Slack channels and GitHub repositories"
-        );
-        let revision = tree::sha256(format!("{}:{raw}", tree::sha256(token.as_bytes())).as_bytes());
-        Ok(Self {
-            token,
-            grants,
-            revision,
-        })
-    }
+pub(crate) async fn enabled(app: &App) -> bool {
+    credential(app).await.is_some()
 }
 
-pub(crate) fn enabled(app: &App, channel: &str) -> bool {
-    app.config
-        .github_writes
-        .as_ref()
-        .is_some_and(|c| c.grants.contains_key(channel))
+async fn access(
+    app: &App,
+    job: &Job,
+    provider: &str,
+    repository: &str,
+) -> Option<(Zeroizing<String>, String)> {
+    if provider != PROVIDER {
+        return None;
+    }
+    channels::repositories::offered(app, job)
+        .await?
+        .assignment(repository)?;
+    credential(app).await
 }
 
-pub(crate) fn grant(app: &App, channel: &str, provider: &str, repository: &str) -> Option<String> {
-    let connection = app.config.github_writes.as_ref()?;
-    // Only a bundled repository reader for this same GitHub host can
-    // supply a base. An installed plugin cannot opt itself into publishing.
-    let registry = crate::broker::Registry::bundled();
-    let reader = registry.get(provider).ok()?.repository.as_ref()?;
-    (reader.origin == github::ORIGIN && connection.allows(channel, repository))
-        .then(|| connection.revision.clone())
+pub(crate) async fn grant(
+    app: &App,
+    job: &Job,
+    provider: &str,
+    repository: &str,
+) -> Option<String> {
+    access(app, job, provider, repository)
+        .await
+        .map(|(_, revision)| revision)
 }
 
 pub(crate) fn branch(id: Uuid) -> String {
@@ -181,7 +152,8 @@ pub(crate) async fn target(
     grant: &str,
     base_sha: &str,
 ) -> Result<(String, u64)> {
-    github::Client::new(app, job, repository, grant, None)?
+    github::Client::new(app, job, repository, grant, None)
+        .await?
         .target(base_sha)
         .await
 }
@@ -217,7 +189,7 @@ fn entries(
 pub(crate) async fn publish(app: &App, job: &Job, approved: &Approved) -> Result<String> {
     let a = approved;
     ensure!(
-        grant(app, &job.channel, &a.provider, &a.repository).as_ref() == Some(&a.grant),
+        grant(app, job, &a.provider, &a.repository).await.as_ref() == Some(&a.grant),
         "GitHub writes revoked"
     );
     ensure!(
@@ -228,7 +200,7 @@ pub(crate) async fn publish(app: &App, job: &Job, approved: &Approved) -> Result
         .follow_up(Some(&a.repository), Some(&a.provider), Some(&a.base))?;
     proposals::recheck(app, job, a).await?;
     let updates = entries(&a.patch, &a.baseline, &a.binding)?;
-    let api = github::Client::new(app, job, &a.repository, &a.grant, Some(a))?;
+    let api = github::Client::new(app, job, &a.repository, &a.grant, Some(a)).await?;
     let review = github::Review {
         id: a.id,
         repository_id: a.repository_id,
