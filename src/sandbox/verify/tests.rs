@@ -1193,3 +1193,15 @@ async fn repository_collection_verifies_guest_edits_and_refuses_links_outside() 
         Err(Refusal::Unsupported)
     );
 }
+
+#[test]
+fn a_change_may_hold_a_thousand_files_and_a_hundred_megabytes() {
+    assert_eq!(MAX_FILES, 1000);
+    assert_eq!(MAX_BYTES, 100 * 1024 * 1024);
+}
+
+#[test]
+fn installed_packages_are_left_out_at_any_depth() {
+    assert!(generated("packages/a/node_modules/b/index.js"));
+    assert!(!generated("packages/a/src/index.js"));
+}
