@@ -2721,6 +2721,54 @@ async fn an_empty_optional_argument_is_treated_as_omitted() {
 }
 
 #[tokio::test]
+async fn a_sandbox_run_gets_coding_instructions_and_a_stable_prompt() {
+    let limits = crate::limits::Policy::default().run();
+    let budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    let prompts = Mutex::new(Vec::new());
+    let send = |request: Value| {
+        prompts
+            .lock()
+            .unwrap()
+            .push(request["messages"][0]["content"].as_str().unwrap().to_owned());
+        std::future::ready(Ok(json!({
+            "usage":{"prompt_tokens":50,"completion_tokens":10,"cost":0.001},
+            "choices":[{"finish_reason":"stop",
+                "message":{"role":"assistant","content":"Done."}}]
+        })))
+    };
+    let ask = || async {
+        budget
+            .exchange(
+                lookups(),
+                "provider/test".into(),
+                &send,
+                &|_, _| None,
+                false,
+            )
+            .await
+            .unwrap();
+    };
+    ask().await;
+    budget.record("sandbox_start", json!({"network":"https"}).to_string());
+    ask().await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    ask().await;
+    let prompts = prompts.lock().unwrap();
+    assert!(!prompts[0].contains("Working in the sandbox"));
+    assert!(prompts[1].contains("Working in the sandbox"));
+    assert_eq!(prompts[1], prompts[2]);
+    for prompt in prompts.iter() {
+        assert!(!prompt.contains("Remaining budget"), "{prompt}");
+        assert!(!prompt.contains("Keep planning text short"));
+    }
+}
+
+#[tokio::test]
 async fn an_opened_sandbox_hands_the_run_to_the_coding_model() {
     let limits = crate::limits::Policy::default().run().capped();
     let mut budget = Budget::new(
