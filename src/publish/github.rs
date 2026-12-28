@@ -199,7 +199,8 @@ impl<'a> Client<'a> {
         let response = self.post("/git/trees", &data).await?.send().await?;
         ensure!(
             response.status() == StatusCode::CREATED,
-            "GitHub tree refused"
+            "GitHub tree refused with HTTP {}",
+            response.status().as_u16()
         );
         let tree = body(response).await?;
         let tree_id = sha(&tree)?;
@@ -286,7 +287,8 @@ impl<'a> Client<'a> {
                         | StatusCode::UNPROCESSABLE_ENTITY
                         | StatusCode::REQUEST_TIMEOUT
                 ),
-            "GitHub write refused"
+            "GitHub write refused with HTTP {}",
+            status.as_u16()
         );
         Ok(status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT)
     }
