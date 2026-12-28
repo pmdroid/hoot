@@ -31,9 +31,9 @@ pub(crate) const CHAT: &str = "https://openrouter.ai/api/v1/chat/completions";
 /// The least output worth asking for. A reply also spends it on reasoning.
 const MAX_OUTPUT: u64 = 1800;
 /// Output of a turn that plans, calls tools or writes a short answer.
-const PLAN_OUTPUT: u64 = 8000;
+const PLAN_OUTPUT: u64 = 64_000;
 /// Output of the closing answer and of a repeated, cut-off reply.
-const ANSWER_OUTPUT: u64 = 16_000;
+const ANSWER_OUTPUT: u64 = 64_000;
 const PROMPT_USD_PER_MILLION: u64 = 20;
 const OUTPUT_USD_PER_MILLION: u64 = 80;
 // Smart triage and compacted history stay within this smaller input budget.
@@ -167,6 +167,7 @@ impl Client {
             },
             history: None,
             deadline: tokio::time::Instant::now() + limits.duration,
+            coding: None,
             explicit: None,
         };
         // The same Rig exchange as a live question, with no path to Slack,
@@ -308,7 +309,7 @@ pub(crate) fn valid_model(id: &str) -> bool {
 pub(crate) fn routing() -> Value {
     json!({
         "provider":{
-            "allow_fallbacks":false,
+            "allow_fallbacks":true,
             "require_parameters":true,
             "data_collection":"deny",
             "max_price":{
@@ -780,7 +781,7 @@ where
     }
 }
 
-fn transient_reply(data: &Value) -> bool {
+pub(crate) fn transient_reply(data: &Value) -> bool {
     let choice = &data["choices"][0];
     let code = data["error"]["code"]
         .as_u64()
@@ -1287,6 +1288,7 @@ mod tests {
             history: None,
             question: "How many timeouts?",
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(90),
+            coding: None,
             explicit: None,
         }
     }
@@ -1389,7 +1391,10 @@ mod tests {
         let answer = result.unwrap();
         assert_eq!(start.elapsed().as_secs(), 75);
         assert_eq!(answer.notes.gap, Some(agent::Gap::Calls));
-        assert_eq!(answer.text, "probe_connection({minutes:30})");
+        assert_eq!(
+            answer.text,
+            "Partial answer. I reached the tool call limit.\nprobe_connection({minutes:30})"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1522,7 +1527,7 @@ mod tests {
         );
         assert_eq!(initial["max_tokens"], PLAN_OUTPUT);
         assert_eq!(initial["provider"]["data_collection"], "deny");
-        assert_eq!(initial["provider"]["allow_fallbacks"], false);
+        assert_eq!(initial["provider"]["allow_fallbacks"], true);
         assert_eq!(initial["provider"]["require_parameters"], true);
         assert_eq!(initial["provider"]["max_price"]["request"], "0");
         assert_eq!(initial["model"], "provider/test:free");
@@ -1634,7 +1639,7 @@ mod tests {
         assert_eq!(*calls.reads.lock().unwrap(), [4]);
         let requests = calls.requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
-        assert_eq!(requests[1]["max_tokens"], PLAN_OUTPUT);
+        assert_eq!(requests[1]["max_tokens"], 12_000);
         let regenerated = &requests[2];
         assert_eq!(regenerated["max_tokens"], 12_000);
         assert!(budget::tools_off(regenerated));
@@ -1649,7 +1654,7 @@ mod tests {
                 .any(|m| m["role"] == "tool" && m["tool_call_id"] == "r4")
         );
         let system = messages[0]["content"].to_string();
-        assert!(system.contains("planning 8000 tokens (~6000 words)"));
+        assert!(system.contains("planning 12000 tokens (~9000 words)"));
         assert!(system.contains("final answer 12000 tokens (~9000 words)"));
         assert!(system.contains("This response: at most 12000 tokens"));
         assert!(system.contains("previous answer was cut off and discarded"));
@@ -1664,19 +1669,17 @@ mod tests {
     async fn answer_output_limits_retry_once_then_synthesize_from_verified_evidence() {
         let (calls, answer) = exercise(
             input(true),
-            vec![reads(9, 9), cut_text(), cut_text(), cut_text(), text()],
+            vec![reads(9, 9), cut_text(), cut_text(), text()],
             Ok(evidence()),
         )
         .await;
         assert!(answer.is_ok());
         assert_eq!(*calls.reads.lock().unwrap(), [9]);
         let requests = calls.requests.lock().unwrap();
-        assert_eq!(requests.len(), 5);
+        assert_eq!(requests.len(), 4);
         assert_eq!(requests[2]["max_tokens"], ANSWER_OUTPUT);
         assert!(!budget::tools_off(&requests[2]));
         assert!(budget::tools_off(&requests[3]));
-        assert!(budget::tools_off(&requests[4]));
-        assert!(requests[4].to_string().contains("Timeout"));
         assert!(
             requests
                 .iter()
@@ -1685,7 +1688,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_truncated_planning_reply_is_retried_without_partial_arguments() {
+    async fn each_truncated_planning_reply_is_retried_without_partial_arguments() {
         let mut cut = tool(r#"{"minutes":"PLANTED-PARTIAL"#);
         cut["choices"][0]["finish_reason"] = json!("length");
         let (calls, result) = exercise(
@@ -1701,8 +1704,7 @@ mod tests {
         assert_eq!(requests[0]["max_tokens"], PLAN_OUTPUT);
         assert_eq!(requests[1]["max_tokens"], ANSWER_OUTPUT);
         assert_eq!(requests[2]["max_tokens"], PLAN_OUTPUT);
-        assert!(budget::tools_off(&requests[3]));
-        assert!(requests[3].to_string().contains("truncated_reply"));
+        assert!(!budget::tools_off(&requests[3]));
         assert!(
             !requests
                 .iter()
@@ -1737,23 +1739,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_successful_read_restores_the_two_repairs() {
-        let bad = |id| {
+        let bad = |id: &str| {
             let mut reply = tool("null");
             reply["choices"][0]["message"]["tool_calls"][0]["id"] = json!(id);
             reply
         };
-        let (calls, result) = exercise(
-            input(true),
-            vec![bad("a"), reads(1, 1), bad("b"), bad("c"), bad("d"), text()],
-            Ok(evidence()),
-        )
-        .await;
+        let mut replies = vec![bad("a"), reads(1, 1)];
+        replies.extend((0..=repair::MAX_REPAIRS).map(|n| bad(&format!("b{n}"))));
+        replies.push(text());
+        let sent = replies.len();
+        let mut job = input(true);
+        job.limits.attempts = sent + 1;
+        job.limits.calls = sent + 1;
+        let (calls, result) = exercise(job, replies, Ok(evidence())).await;
         assert!(result.is_ok());
         assert_eq!(*calls.reads.lock().unwrap(), [1]);
         let requests = calls.requests.lock().unwrap();
-        assert_eq!(requests.len(), 6);
-        assert!(budget::tools_off(&requests[5]));
-        assert!(requests[5].to_string().contains("repair_limit"));
+        assert_eq!(requests.len(), sent);
+        assert!(budget::tools_off(&requests[sent - 1]));
+        assert!(requests[sent - 1].to_string().contains("repair_limit"));
     }
 
     #[tokio::test]
@@ -1927,7 +1931,9 @@ mod tests {
     async fn excessive_reported_spend_prevents_even_the_reserved_request() {
         let mut expensive = reads(1, 1);
         expensive["usage"]["cost"] = json!(5.0);
-        let (calls, result) = exercise(input(true), vec![expensive], Ok(evidence())).await;
+        let mut job = input(true);
+        job.limits.micros = 5_000_000;
+        let (calls, result) = exercise(job, vec![expensive], Ok(evidence())).await;
         assert!(result.unwrap().text.contains("cost limit"));
         assert!(calls.reads.lock().unwrap().is_empty());
         assert_eq!(calls.requests.lock().unwrap().len(), 1);
@@ -1961,7 +1967,7 @@ mod tests {
         assert!(calls.reads.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn transient_followup_retries_only_completion() {
         let error = json!({"error":{"code":503}});
         let (calls, result) = exercise(
@@ -1979,9 +1985,12 @@ mod tests {
                 req[2]["messages"].as_array().unwrap()[1..]
             );
         }
-        let (calls, result) = exercise(input(false), vec![error; 3], Ok(evidence())).await;
+        let mut patient = input(false);
+        patient.limits.attempts = 1_000;
+        patient.limits.micros = 1_000_000_000;
+        let (calls, result) = exercise(patient, vec![error; 64], Ok(evidence())).await;
         assert!(matches!(result, Err(Failure::Temporary(_))));
-        assert_eq!(calls.requests.lock().unwrap().len(), 3);
+        assert!(calls.requests.lock().unwrap().len() > 3);
     }
 
     #[tokio::test]
@@ -2013,7 +2022,7 @@ mod tests {
 
     #[tokio::test]
     async fn enforces_budgets_and_never_accepts_partial_or_failed_results() {
-        let question = "x".repeat(input(false).limits.bytes);
+        let question = "x".repeat(2 * 1024 * 1024);
         let over = agent::Input {
             question: &question,
             ..input(false)

@@ -45,12 +45,8 @@ mod tests;
 
 /// The patch format this host writes and reads.
 pub const FORMAT: u32 = 1;
-/// Changed paths one patch may carry, as for files posted with an answer.
-/// A rename counts once.
-pub const MAX_FILES: usize = 5;
-/// Combined bytes of new content (text, binary and link targets) one patch
-/// may carry, as for files posted with an answer.
-pub const MAX_BYTES: usize = 200_000;
+pub const MAX_FILES: usize = 1000;
+pub const MAX_BYTES: usize = 100 * 1024 * 1024;
 /// The largest stored patch [`Patch::from_json`] reads. JSON escapes and
 /// base64 make it larger than its content.
 const JSON_BYTES: usize = MAX_BYTES * 6 + 64 * 1024;
@@ -58,7 +54,7 @@ const JSON_BYTES: usize = MAX_BYTES * 6 + 64 * 1024;
 /// Top-level directories that hold generated build output.
 pub const GENERATED_ROOTS: [&str; 5] = ["target", "node_modules", "dist", "build", ".pytest_cache"];
 /// Directories that hold generated build output at any depth.
-pub const GENERATED_ANYWHERE: [&str; 1] = ["__pycache__"];
+pub const GENERATED_ANYWHERE: [&str; 2] = ["__pycache__", "node_modules"];
 
 /// Why a change set, patch, verification or delivery was refused. Each
 /// reason is a fixed word, safe to log and to show.

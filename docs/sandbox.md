@@ -92,7 +92,7 @@ startup. On such a host Hoot backs these tools with the QEMU supervisor
   cancelled run or the VM's two-hour lifetime stops the guest even when
   nothing calls it.
 - `sandbox_stop` stops the VM and discards disposable files. It can be called more
-  than once. A stopped workspace is not started again in the same request.
+  than once. After a stop, the same request can start a new sandbox, also on another repository.
   When a request ends Hoot stops its VM unless a live preview owns it. A stop the
   supervisor could not confirm is tried again then.
 - Every 10 seconds the worker also stops any VM it started that nothing looks
@@ -986,8 +986,8 @@ over 16 MiB, is listed as unsupported and makes the result unverifiable.
 The patch is a JSON format the host defines, not a diff from the guest. It
 names the base commit and manifest digest from the seed binding and has one
 operation per path with the full new content (base64 for binary files), the
-new mode, and the old mode and SHA-256 as preconditions. A patch may change at most 5 paths with at most 200,000 bytes of
-new content in all. A larger patch is refused whole with `patch_too_large`.
+new mode, and the old mode and SHA-256 as preconditions. A patch may change at most 1,000 paths with at most 100 MiB of
+new content in all, and 16 MiB in one file. A larger patch is refused whole with `patch_too_large`.
 
 Verification downloads the pinned commit a second time through the same
 provider checks and reads it as the seed does. That tree must match the
@@ -1002,13 +1002,10 @@ encrypted for up to 30 minutes. Only the latest result per requester and
 thread is reviewable. A result verifies the changed bytes. The user still
 needs the agent's report of which checks ran and what passed.
 
-The main agent can request private review with `sandbox_propose_pr` when
-[GitHub writes are configured](installation.md#optional-github-pull-requests-from-sandboxes).
-The requester reviews the exact text changes and confirms within ten minutes
-or before the result expires, whichever comes first. A job start, direction
-or completion never grants permission to create a branch. The host verifies
-the base and authorizations again before publishing. Neither the guest nor
-the background agent has a write token.
+The main agent opens a pull request with `sandbox_propose_pr` when
+the GitHub Code token may write ([details](installation.md#optional-github-pull-requests-from-sandboxes)).
+No approval is asked. The host verifies the base and authorizations before
+publishing. The guest has no write token.
 
 ## Background Implementer jobs
 
@@ -1058,7 +1055,8 @@ section. They run on hosts that pass the sandbox readiness checks.
 ## Background Implementer
 
 Each process has an Implementer runner. While it is off, the loop claims
-nothing and the chat tools are not offered. `hoot serve` turns it on at
+nothing and the chat tools are not offered. It is off unless
+`HOOT_BACKGROUND_IMPLEMENTER` is set. Then `hoot serve` turns it on at
 startup in the same step that turns on the chat sandbox tools
 (`sandbox::live::install`): only on a host that passed every readiness check
 (`hoot check`), whose leftover VMs were reaped, and that has a QEMU

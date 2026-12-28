@@ -432,6 +432,13 @@ pub trait Slack: Send + Sync {
     /// Ask Slack about a member now. Every check that lets someone change,
     /// approve, sign in or run a request uses this.
     async fn member(&self, id: &str) -> anyhow::Result<Member>;
+    async fn direct_prompt(
+        &self,
+        _user: &str,
+        _blocks: &serde_json::Value,
+    ) -> Option<(String, String)> {
+        None
+    }
     /// A member Slack reported as eligible at most 30 seconds ago, or else a
     /// live lookup. Only for dashboard requests that read and change nothing.
     async fn recent_member(&self, id: &str) -> anyhow::Result<Member> {

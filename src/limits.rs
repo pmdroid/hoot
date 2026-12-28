@@ -87,9 +87,9 @@ impl Policy {
             images_per_day: setting("HOOT_IMAGES_PER_CHANNEL_DAY", 20, 1, 1_000)?,
             message_bytes: setting("HOOT_SLACK_MESSAGE_BYTES", 6000, 1, 40000)?,
             chat_timeout: Duration::from_secs(
-                setting("HOOT_PROVIDER_TIMEOUT_SECS", 120, 5, 300)? as u64
+                setting("HOOT_PROVIDER_TIMEOUT_SECS", 600, 5, 3600)? as u64
             ),
-            bytes: setting("HOOT_MAX_REQUEST_BYTES", 524288, 8192, 524288)?,
+            bytes: setting("HOOT_MAX_REQUEST_BYTES", usize::MAX, 8192, usize::MAX)?,
             context: setting("HOOT_CONTEXT_TOKENS", 1048576, 4096, 1048576)?,
             actor_runs: setting("HOOT_MEMBER_OPEN_RUNS", 8, 1, 1000)?,
             channel_runs: setting("HOOT_CHANNEL_OPEN_RUNS", 24, 1, 1000)?,
@@ -122,7 +122,7 @@ impl Policy {
 impl Limits {
     pub(crate) fn capped(self) -> Self {
         Self {
-            micros: 5_000_000,
+            micros: 1_000_000_000,
             duration: Duration::from_secs(900),
             calls: 200,
             attempts: 201,
@@ -167,7 +167,7 @@ mod tests {
         for (key, value) in [
             ("HOOT_SLACK_MESSAGE_BYTES", "40001"),
             ("HOOT_PROVIDER_TIMEOUT_SECS", "4"),
-            ("HOOT_PROVIDER_TIMEOUT_SECS", "301"),
+            ("HOOT_PROVIDER_TIMEOUT_SECS", "3601"),
             ("HOOT_PROVIDER_TIMEOUT_SECS", "45s"),
             ("HOOT_PROVIDER_TIMEOUT_SECS", ""),
             ("HOOT_MAX_REQUEST_BYTES", "bad"),
@@ -178,5 +178,11 @@ mod tests {
         ] {
             assert!(Policy::load(|k| (k == key).then(|| value.into())).is_err());
         }
+    }
+
+    #[test]
+    fn requests_are_bounded_only_by_the_model_window() {
+        let policy = Policy::load(|_| None).unwrap();
+        assert_eq!(policy.run().bytes, usize::MAX);
     }
 }

@@ -6,6 +6,7 @@ use axum::{
     extract::State,
     http::{HeaderMap, Method, StatusCode, Uri},
 };
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -13,6 +14,7 @@ const TREE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const COMMIT: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const REPO: &str = "owner/repo";
 const TITLE: &str = "Improve the greeting";
+const BODY: &str = "Ask @octocat or `@types/node`.\r\n\nPart of PAS-1";
 
 fn changes() -> (Tree, Binding, Patch) {
     let baseline = Tree {
@@ -92,19 +94,6 @@ fn check_both_sides_of_renames_and_reapply_to_a_clean_tree() {
     assert!(entries(&patch, &tree, &binding).is_err());
 }
 
-#[test]
-fn write_credentials_are_separate_scoped_and_revocable() {
-    let raw = r#"{"C1":["owner/repo"]}"#;
-    assert!(Connection::parse("token".into(), r#"{"C1":["owner/*"]}"#).is_err());
-    assert!(Connection::parse("token".into(), r#"{"*":["owner/repo"]}"#).is_err());
-    let first = Connection::parse("first".into(), raw).unwrap();
-    let rotated = Connection::parse("second".into(), raw).unwrap();
-    assert_ne!(first.revision, rotated.revision);
-    assert!(first.allows("C1", "Owner/Repo"));
-    assert!(!first.allows("C1", "owner/unlisted"));
-    assert!(!first.allows("C2", REPO));
-}
-
 #[derive(Default)]
 struct Provider {
     writes: Vec<(String, Value)>,
@@ -124,11 +113,15 @@ async fn route(
     headers: HeaderMap,
     body: Bytes,
 ) -> (StatusCode, Json<Value>) {
-    assert_eq!(headers["authorization"], "Bearer write");
+    assert_eq!(headers["authorization"], "Bearer fixture_repository_token");
+    if uri.path() == "/user" {
+        return (StatusCode::OK, Json(json!({"login":"token-owner"})));
+    }
     let path = uri.path().strip_prefix("/repos/owner/repo").unwrap();
     let mut state = state.lock().unwrap();
     if method == Method::GET {
         let data = match path {
+            "/labels" => json!([{"name":"bug"},{"name":"area:ui"}]),
             "" => json!({"full_name":REPO,"id":7,"permissions":{"push":true},
                 "default_branch":"main","disabled":false,"archived":false}),
             "/git/ref/heads/main" => {
@@ -173,6 +166,19 @@ async fn route(
             }
             return (StatusCode::BAD_GATEWAY, Json(Value::Null));
         }
+        "/issues/19/labels" => {
+            return (StatusCode::OK, Json(json!([])));
+        }
+        "/issues/19/assignees" => {
+            let known: Vec<_> = payload["assignees"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|login| *login != "stranger")
+                .map(|login| json!({"login":login}))
+                .collect();
+            json!({"assignees":known})
+        }
         _ => panic!("unexpected write {path}"),
     };
     (StatusCode::CREATED, Json(created))
@@ -182,8 +188,6 @@ pub(crate) async fn connect(app: &mut App) -> impl Fn() -> usize + use<> {
     let state = Shared::default();
     let url = mock(state.clone()).await;
     app.broker_endpoint = Some(url.strip_suffix("/repos/owner/repo").unwrap().to_owned());
-    Arc::get_mut(&mut app.config).unwrap().github_writes =
-        Some(Connection::parse("write".into(), r#"{"C1":["owner/repo"]}"#).unwrap());
     move || state.lock().unwrap().writes.len()
 }
 
@@ -205,7 +209,7 @@ async fn one_commit_branch_and_pr_even_when_both_responses_are_lost() -> Result<
         let api = github::Client {
             scope: github::Scope::Mock { allowed: true },
             http: &reqwest::Client::new(),
-            token: "write",
+            token: zeroize::Zeroizing::new("fixture_repository_token".into()),
             repository: REPO,
             endpoint: mock(state.clone()).await,
         };
@@ -217,6 +221,7 @@ async fn one_commit_branch_and_pr_even_when_both_responses_are_lost() -> Result<
             target: "main",
             branch: &name,
             title: TITLE,
+            body: BODY,
         };
         let (tree, binding, patch) = changes();
         let updates = entries(&patch, &tree, &binding)?;
@@ -244,7 +249,51 @@ async fn one_commit_branch_and_pr_even_when_both_responses_are_lost() -> Result<
         assert_eq!(writes[3].1["title"], TITLE);
         assert_eq!(writes[3].1["base"], "main");
         assert_eq!(writes[3].1["head"], name);
+        assert_eq!(
+            writes[3].1["body"],
+            format!(
+                "Ask @\u{200b}octocat or `@types/node`.\n\nPart of PAS-1\n\n\
+                 Written by Hoot, an AI agent, for a request in Slack.\n\n\
+                 <!-- hoot-proposal:{} -->",
+                Uuid::nil()
+            )
+        );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn labels_must_exist_and_the_token_owner_is_assigned_by_default() -> Result<()> {
+    let state = Shared::default();
+    let api = github::Client {
+        scope: github::Scope::Mock { allowed: true },
+        http: &reqwest::Client::new(),
+        token: zeroize::Zeroizing::new("fixture_repository_token".into()),
+        repository: REPO,
+        endpoint: mock(state.clone()).await,
+    };
+    let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    api.known_labels(&names(&["BUG"])).await?;
+    let refused = api.known_labels(&names(&["bug", "nope"])).await;
+    assert_eq!(
+        refused.unwrap_err().to_string(),
+        "unknown label nope; this repository has: bug, area:ui"
+    );
+    assert_eq!(api.tag(19, &names(&["bug"]), &[]).await, None);
+    assert_eq!(
+        state.lock().unwrap().writes,
+        [
+            ("/issues/19/labels".to_owned(), json!({"labels":["bug"]})),
+            (
+                "/issues/19/assignees".to_owned(),
+                json!({"assignees":["token-owner"]})
+            ),
+        ]
+    );
+    assert_eq!(
+        api.tag(19, &[], &names(&["stranger"])).await.as_deref(),
+        Some("GitHub did not assign stranger.")
+    );
     Ok(())
 }
 
@@ -257,7 +306,7 @@ async fn changed_base_revocation_and_divergent_refs_fail_closed() -> Result<()> 
     let mut api = github::Client {
         scope: github::Scope::Mock { allowed: true },
         http: &reqwest::Client::new(),
-        token: "write",
+        token: zeroize::Zeroizing::new("fixture_repository_token".into()),
         repository: REPO,
         endpoint: mock(state.clone()).await,
     };
@@ -269,6 +318,7 @@ async fn changed_base_revocation_and_divergent_refs_fail_closed() -> Result<()> 
         target: "main",
         branch: &name,
         title: TITLE,
+        body: BODY,
     };
     assert!(conflict(&api.open(&review, COMMIT).await.unwrap_err()));
     review.base = BASE;
@@ -296,6 +346,7 @@ async fn concurrent_callbacks_cannot_publish_twice(db: sqlx::PgPool) -> Result<(
         target: "main",
         branch: &name,
         title: TITLE,
+        body: BODY,
     };
     let result = Uuid::new_v4();
     let digest = changes().2.digest()?;

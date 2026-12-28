@@ -97,13 +97,15 @@ impl LengthRetry {
     }
 }
 
+const CODING: &str = include_str!("prompts/coding.md");
+
 fn output_guidance(limits: Limits, cap: u64, retry: Option<LengthRetry>) -> String {
     let planning = PLAN_OUTPUT.min(limits.model_output);
     let answer = ANSWER_OUTPUT.min(limits.model_output);
     // A rough English estimate, not a promise for code or other languages.
     let words = |n: u64| n.saturating_mul(3) / 4;
     let mut notice = format!(
-        "Run output ceilings: planning {planning} tokens (~{} words); final answer {answer} tokens (~{} words). This response: at most {cap} tokens (~{} words), including any reasoning. Keep planning text short. Use an offered progress tool for public updates.",
+        "Run output ceilings: planning {planning} tokens (~{} words); final answer {answer} tokens (~{} words). This response: at most {cap} tokens (~{} words), including any reasoning. Use an offered progress tool for public updates.",
         words(planning),
         words(answer),
         words(cap)
@@ -250,14 +252,14 @@ pub(super) const PER_REQUEST: u64 = 720_000;
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct State {
     ledger: repair::Ledger,
+    #[serde(default)]
+    sandboxed: bool,
     requests: usize,
     batches: usize,
     spent_micros: u64,
     results: Vec<(String, String)>,
     failed_reads: Vec<String>,
     #[serde(skip)]
-    planning_retry_used: bool,
-    answer_retry_used: bool,
     empty: bool,
     #[serde(skip)]
     gap: Option<&'static str>,
@@ -278,6 +280,7 @@ struct Last {
 }
 
 pub(crate) struct Budget {
+    pub(crate) coding: Option<std::sync::Arc<str>>,
     limits: Limits,
     state: Mutex<State>,
     deadline: Instant,
@@ -295,6 +298,7 @@ pub(crate) struct Budget {
 impl Budget {
     pub fn new(limits: Limits, deadline: Instant, tools: bool, stats: Arc<agent::Stats>) -> Self {
         Self {
+            coding: None,
             limits,
             state: Mutex::default(),
             recall: None,
@@ -356,7 +360,10 @@ impl Budget {
     fn attempt_timeout(&self, retry: Option<LengthRetry>, output: u64) -> Duration {
         let normal = self.limits.chat_timeout;
         if matches!(retry, Some(LengthRetry::Answer(previous)) if output > previous) {
-            normal.saturating_mul(2).min(Duration::from_secs(300))
+            normal
+                .saturating_mul(2)
+                .min(Duration::from_secs(300))
+                .max(normal)
         } else {
             normal
         }
@@ -373,6 +380,9 @@ impl Budget {
             // Plain-text notices (including drafts) are not observations.
             return;
         };
+        if matches!(name, "sandbox_start" | "sandbox_resume") && data["error"].is_null() {
+            state.sandboxed = true;
+        }
         if name == "wait"
             && data["waited_seconds"]
                 .as_u64()
@@ -454,13 +464,8 @@ impl Budget {
     }
 
     fn labelled(&self, gap: &'static str, text: String) -> String {
-        match gap {
-            "token_limit" | "token_budget" | "deadline" => {
-                self.stats.partial(gap);
-                format!("Partial answer. {}\n{text}", stop_reason(gap))
-            }
-            _ => text,
-        }
+        self.stats.partial(gap);
+        format!("Partial answer. {}\n{text}", stop_reason(gap))
     }
 
     // Debit a full generation before dispatch, including retries. Only a
@@ -565,7 +570,10 @@ impl Budget {
         if body.to_string().len() > wire_target {
             return Err("context_limit");
         }
-        if reserve > 0 && !answer_retry {
+        let limited = self.limits.micros < u64::MAX
+            || self.limits.duration < crate::limits::LONGEST
+            || self.limits.calls < crate::limits::UNBOUNDED;
+        if reserve > 0 && !answer_retry && limited {
             let report = format!(
                 "Remaining budget: ${:.2}, {} s, {calls} tool calls. Repeat a status read only after a successful wait.",
                 available as f64 / 1_000_000.0,
@@ -585,9 +593,6 @@ impl Budget {
             return Err("cost_limit");
         }
         let (output, binding) = self.limits.output(estimated, available, target)?;
-        if matches!(length_retry, Some(LengthRetry::Planning(previous)) if output <= previous) {
-            return Err("no_larger_output_cap");
-        }
         body["max_tokens"] = json!(output);
         append_system(&mut body["messages"][0]["content"], &guidance(output))?;
         let input = body.to_string().len().saturating_add(framing);
@@ -717,6 +722,19 @@ impl Budget {
         F: Fn(Value) -> M,
         M: Future<Output = Result<Value, Failure>>,
     {
+        let sandboxed = self.state.lock().unwrap().sandboxed;
+        if sandboxed {
+            append_system(&mut body["messages"][0]["content"], CODING)
+                .map_err(|_| Failure::Model)?;
+        }
+        let coding = self.coding.clone().filter(|_| sandboxed);
+        let model = match coding {
+            Some(coding) => {
+                body["model"] = json!(&*coding);
+                coding
+            }
+            None => model,
+        };
         let targets = self.targets();
         let cap = self
             .limits
@@ -784,6 +802,8 @@ impl Budget {
         let mut retrying_timeout = false;
         let mut length_retry: Option<LengthRetry> = None;
         let mut rewritten = false;
+        let mut waits = 0;
+        let mut busy_since = None;
         loop {
             let mut request = body.clone();
             let answer_retry = matches!(length_retry, Some(LengthRetry::Answer(_)));
@@ -1073,12 +1093,11 @@ impl Budget {
                         }
                         if r.reason == "truncated_reply" {
                             let calls = &data["choices"][0]["message"]["tool_calls"];
-                            let mut state = self.state.lock().unwrap();
+                            let state = self.state.lock().unwrap();
                             let continue_work = state.ledger.calls > 0
                                 && !offered.is_empty()
-                                && !state.planning_retry_used
-                                && grant.left > 1
-                                && grant.output < self.limits.model_output.min(ANSWER_OUTPUT);
+                                && length_retry.is_none()
+                                && grant.left > 1;
                             let text_answer = !continue_work
                                 && (calls.is_null() || calls.as_array().is_some_and(Vec::is_empty));
                             let kind = if text_answer {
@@ -1086,21 +1105,14 @@ impl Budget {
                             } else {
                                 LengthRetry::Planning(grant.output)
                             };
-                            let used = if text_answer {
-                                &mut state.answer_retry_used
-                            } else {
-                                &mut state.planning_retry_used
-                            };
                             let guard = if final_round {
                                 Some("synthesis")
-                            } else if *used || answer_retry {
+                            } else if length_retry.is_some() {
                                 Some("already_retried")
                             } else if !text_answer && !self.tools {
                                 Some("tools_disabled")
                             } else if grant.left <= usize::from(self.tools && !text_answer) {
                                 Some("request_reserve")
-                            } else if !text_answer && self.limits.model_output <= grant.output {
-                                Some("model_output_cap")
                             } else {
                                 None
                             };
@@ -1116,7 +1128,6 @@ impl Budget {
                             } else {
                                 // The rejected reply itself is never fed back. A
                                 // regenerated answer cannot advance the tool ledger.
-                                *used = true;
                                 length_retry = Some(kind);
                                 attempt += 1;
                                 continue;
@@ -1188,25 +1199,53 @@ impl Budget {
                 }
             };
             let (delay, reason) = match err {
-                Failure::Temporary(t) => (t, crate::diag::Class::Unavailable.label()),
+                Failure::Temporary(t) => {
+                    let since = *busy_since.get_or_insert_with(Instant::now);
+                    waits += 1;
+                    let Some(pause) = retry::busy_pause(waits, since.elapsed(), t.0) else {
+                        tracing::warn!(
+                            event = "provider.retry",
+                            provider = "openrouter",
+                            decision = "give_up",
+                            limit = "patience",
+                            "the provider stayed busy"
+                        );
+                        return Err(err);
+                    };
+                    (
+                        retry::Temporary(pause),
+                        crate::diag::Class::Unavailable.label(),
+                    )
+                }
                 Failure::Stopped(Gap::ProviderTimeout) => {
                     retrying_timeout = true;
                     (retry::Temporary(Duration::ZERO), "provider_timeout")
                 }
                 _ => return Err(err),
             };
-            if final_round || answer_retry || grant.left <= usize::from(self.tools) {
+            let busy_close = final_round && !retrying_timeout && grant.left > 0;
+            if !busy_close && (final_round || answer_retry || grant.left <= usize::from(self.tools))
+            {
                 if !final_round && self.tools && !retrying_timeout {
                     self.stop("request_limit");
                 }
                 return Err(err);
             }
-            let longest = self
-                .cutoff()
+            let until = if final_round {
+                self.deadline
+            } else {
+                self.cutoff()
+            };
+            let longest = until
                 .saturating_duration_since(Instant::now())
                 .clamp(Duration::from_secs(5), LONGEST_RETRY_WAIT);
-            let wait = retry::wait_within("openrouter.chat", attempt, delay, reason, longest);
-            let (end, cause) = self.attempt_deadline(false);
+            let tries = if retrying_timeout {
+                attempt
+            } else {
+                waits.min(2)
+            };
+            let wait = retry::wait_within("openrouter.chat", tries, delay, reason, longest);
+            let (end, cause) = self.attempt_deadline(final_round);
             match timeout_at(end, wait).await {
                 Ok(true) => attempt += 1,
                 Ok(false) => return Err(err),
@@ -1540,6 +1579,7 @@ fn drop_earlier(body: &mut Value) {
 fn serialized_ceiling_and_model_window_are_independent() {
     let limits = Limits {
         micros: 50_000_000,
+        bytes: 2 * 1024 * 1024,
         ..crate::limits::Policy::default().run().capped()
     };
     let budget = Budget::new(
@@ -1548,10 +1588,10 @@ fn serialized_ceiling_and_model_window_are_independent() {
         true,
         Arc::default(),
     );
-    let mut body = json!({"messages":[{"role":"system","content":"test"},{"role":"user","content":"⏱".repeat(170000)}]});
+    let mut body = json!({"messages":[{"role":"system","content":"test"},{"role":"user","content":"⏱".repeat(690_000)}]});
     budget.reserve(&mut body, false, None, false).unwrap();
-    assert!((500_000..=524_288).contains(&body.to_string().len()));
-    body["messages"][1]["content"] = json!("⏱".repeat(180000));
+    assert!((2_000_000..=2_097_152).contains(&body.to_string().len()));
+    body["messages"][1]["content"] = json!("⏱".repeat(700_000));
     assert_eq!(
         budget.reserve(&mut body, false, None, false),
         Err("context_limit")
@@ -1651,7 +1691,7 @@ async fn an_answer_keeps_its_output_within_every_limit() {
     let usage = json!({"prompt_tokens":65_891,"completion_tokens":10,"cost":0.01});
 
     let (sent, result) = wire(
-        &budget(limits(5_000_000)),
+        &budget(limits(1_000_000_000)),
         body.clone(),
         false,
         usage.clone(),
@@ -1778,7 +1818,8 @@ fn replayed(limits: Limits, body: &Value) -> Budget {
 
 #[tokio::test]
 async fn a_run_low_on_money_closes_with_the_held_back_answer() {
-    let limits = crate::limits::Policy::default().run().capped();
+    let mut limits = crate::limits::Policy::default().run().capped();
+    limits.micros = 5_000_000;
     let body = compact::rounds(11, 3000);
     let size = body.to_string().len();
     assert!((90_000..limits.cap() - 64_000).contains(&size));
@@ -2110,7 +2151,7 @@ async fn exact_catalog_price_allows_large_context_with_bounded_router_and_missin
             "prompt":"0.300","completion":"1.200","request":"0"
         })
     );
-    assert_eq!(sent["provider"]["allow_fallbacks"], false);
+    assert_eq!(sent["provider"]["allow_fallbacks"], true);
     assert_eq!(sent["messages"][1], body["messages"][1]);
 
     let unknown = Limits {
@@ -2382,6 +2423,88 @@ async fn a_rate_limit_is_waited_out_and_the_run_continues() {
     assert!(started.elapsed() >= Duration::from_secs(30));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_busy_provider_is_waited_out_for_the_closing_answer() {
+    let limits = crate::limits::Policy::default().run().capped();
+    let budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    budget.record(
+        "list_dir",
+        json!({"entries":[{"path":"src/main.rs"}]}).to_string(),
+    );
+    let busy = || Failure::Temporary(crate::providers::retry::Temporary(Duration::from_secs(30)));
+    let sent = Mutex::new(0);
+    let send = |_| {
+        let mut sent = sent.lock().unwrap();
+        *sent += 1;
+        std::future::ready(if *sent == 1 {
+            Err(busy())
+        } else {
+            Ok(json!({
+                "usage":{"prompt_tokens":50,"completion_tokens":10,"cost":0.001},
+                "choices":[{"finish_reason":"stop",
+                    "message":{"role":"assistant","content":"I listed one file."}}]
+            }))
+        })
+    };
+    let text = budget
+        .finish("provider/test", "List source files", &send, Some(busy()))
+        .await
+        .unwrap();
+    assert_eq!(
+        text,
+        "Partial answer. The answer service could not complete this request right now. Please try again later.\nI listed one file."
+    );
+    assert_eq!(*sent.lock().unwrap(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_rate_limit_is_outlasted() {
+    let mut limits = crate::limits::Policy::default().run().capped();
+    limits.micros = 1_000_000_000;
+    let budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    budget.record(
+        "list_dir",
+        json!({"entries":[{"path":"src/main.rs"}]}).to_string(),
+    );
+    let sent = Mutex::new(0);
+    let send = |_| {
+        let mut sent = sent.lock().unwrap();
+        *sent += 1;
+        std::future::ready(if *sent <= 6 {
+            Err(Failure::Temporary(crate::providers::retry::Temporary(
+                Duration::from_secs(30),
+            )))
+        } else {
+            Ok(json!({
+                "usage":{"prompt_tokens":50,"completion_tokens":10,"cost":0.001},
+                "choices":[{"finish_reason":"stop",
+                    "message":{"role":"assistant","content":"I listed one file."}}]
+            }))
+        })
+    };
+    let text = budget
+        .finish(
+            "provider/test",
+            "List source files",
+            &send,
+            Some(Failure::Model),
+        )
+        .await
+        .unwrap();
+    assert!(text.ends_with("I listed one file."), "{text}");
+    assert_eq!(*sent.lock().unwrap(), 7);
+}
+
 #[tokio::test]
 async fn a_rejected_closing_reply_is_asked_for_once_more_without_tools() {
     let limits = crate::limits::Policy::default().run().capped();
@@ -2421,7 +2544,10 @@ async fn a_rejected_closing_reply_is_asked_for_once_more_without_tools() {
         )
         .await
         .unwrap();
-    assert_eq!(text, "I listed one file.");
+    assert_eq!(
+        text,
+        "Partial answer. The answer service could not complete this request right now. Please try again later.\nI listed one file."
+    );
     let sent = sent.lock().unwrap();
     assert_eq!(sent.len(), 2);
     assert!(tools_off(&sent[1]));
@@ -2508,7 +2634,8 @@ async fn results_the_model_never_saw_join_the_last_turn() {
 
 #[tokio::test]
 async fn the_reported_price_replaces_the_planned_one() {
-    let limits = crate::limits::Policy::default().run().capped();
+    let mut limits = crate::limits::Policy::default().run().capped();
+    limits.model_output = 8_000;
     // Dense text: far above two bytes per token, below one token per byte.
     let body = json!({"messages":[{"role":"system","content":"test"},
         {"role":"user","content":"7".repeat(10_000)}]});
@@ -2597,5 +2724,97 @@ async fn an_empty_optional_argument_is_treated_as_omitted() {
     assert_eq!(
         reply["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
         r#"{"name":"x"}"#
+    );
+}
+
+#[tokio::test]
+async fn a_sandbox_run_gets_coding_instructions_and_a_stable_prompt() {
+    let limits = crate::limits::Policy::default().run();
+    let budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    let prompts = Mutex::new(Vec::new());
+    let send = |request: Value| {
+        prompts.lock().unwrap().push(
+            request["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+        std::future::ready(Ok(json!({
+            "usage":{"prompt_tokens":50,"completion_tokens":10,"cost":0.001},
+            "choices":[{"finish_reason":"stop",
+                "message":{"role":"assistant","content":"Done."}}]
+        })))
+    };
+    let ask = || async {
+        budget
+            .exchange(
+                lookups(),
+                "provider/test".into(),
+                &send,
+                &|_, _| None,
+                false,
+            )
+            .await
+            .unwrap();
+    };
+    ask().await;
+    budget.record("sandbox_start", json!({"network":"https"}).to_string());
+    ask().await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    ask().await;
+    let prompts = prompts.lock().unwrap();
+    assert!(!prompts[0].contains("Working in the sandbox"));
+    assert!(prompts[1].contains("Working in the sandbox"));
+    assert_eq!(prompts[1], prompts[2]);
+    for prompt in prompts.iter() {
+        assert!(!prompt.contains("Remaining budget"), "{prompt}");
+        assert!(!prompt.contains("Keep planning text short"));
+    }
+}
+
+#[tokio::test]
+async fn an_opened_sandbox_hands_the_run_to_the_coding_model() {
+    let limits = crate::limits::Policy::default().run().capped();
+    let mut budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    budget.coding = Some("provider/coder".into());
+    let models = Mutex::new(Vec::new());
+    let send = |request: Value| {
+        models.lock().unwrap().push(request["model"].clone());
+        std::future::ready(Ok(json!({
+            "usage":{"prompt_tokens":50,"completion_tokens":10,"cost":0.001},
+            "choices":[{"finish_reason":"stop",
+                "message":{"role":"assistant","content":"Done."}}]
+        })))
+    };
+    let ask = || async {
+        budget
+            .exchange(
+                lookups(),
+                "provider/test".into(),
+                &send,
+                &|_, _| None,
+                false,
+            )
+            .await
+            .unwrap();
+    };
+    ask().await;
+    budget.record("sandbox_start", json!({"error":"no capacity"}).to_string());
+    ask().await;
+    budget.record("sandbox_start", json!({"network":"https"}).to_string());
+    ask().await;
+    assert_eq!(
+        *models.lock().unwrap(),
+        ["provider/test", "provider/test", "provider/coder"]
     );
 }

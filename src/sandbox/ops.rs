@@ -59,9 +59,9 @@ pub const EDIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The most bytes per stream the guest is asked to keep.
 pub const MAX_RETAINED_OUTPUT: u32 = 1024 * 1024;
 /// The bytes of output shown from the start of each stream.
-pub const SHOWN_HEAD: usize = 6 * 1024;
+pub const SHOWN_HEAD: usize = 24 * 1024;
 /// The bytes of output shown from the end of each stream.
-pub const SHOWN_TAIL: usize = 6 * 1024;
+pub const SHOWN_TAIL: usize = 24 * 1024;
 /// The longest shell command.
 pub const MAX_SCRIPT_BYTES: usize = 16 * 1024;
 /// The most output the edit helper may print.
@@ -455,7 +455,10 @@ impl Keep {
         let omitted = self.received - kept;
         let mut text = clean(&self.head);
         if omitted > 0 {
-            text.push_str(&format!("\n[... {omitted} bytes omitted ...]\n"));
+            text.push_str(&format!(
+                "\n[... {omitted} bytes omitted. Read them with shell_output and this result's \
+                 process_id and cursor ...]\n"
+            ));
         }
         let tail: Vec<u8> = self.tail.into_iter().collect();
         text.push_str(&clean(&tail));

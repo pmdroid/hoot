@@ -9,7 +9,6 @@ use std::sync::{
 
 pub fn config() -> Config {
     Config {
-        github_writes: None,
         threads: Default::default(),
         audit_days: crate::config::AUDIT_DAYS,
         debug_transcripts: false,

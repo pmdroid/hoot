@@ -130,7 +130,7 @@ fn oauth(declaration: &broker::manifest::Declaration) -> bool {
     )
 }
 
-async fn stamp(
+pub(crate) async fn stamp(
     app: &App,
     plugin: &str,
     connection: &str,

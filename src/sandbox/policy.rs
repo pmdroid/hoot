@@ -583,17 +583,20 @@ async fn decide_and_record(
         .unwrap_or_default();
     let mut decision = decide_for(lessee, team, generation, &live, request);
     if decision.allowed && request.action == Action::Open && lessee == Lessee::Run {
-        // A run opens at most one recorded sandbox. A second open must match
-        // what was recorded, so it can never move a run to a newer policy.
         let recorded = sqlx::query(
             "INSERT INTO sandbox_runs(run_id,team_id,generation,channel,root,actor,mode,
                 scope_revision,sandbox_revision,repository_target)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-             ON CONFLICT (run_id) DO UPDATE SET run_id=excluded.run_id
+             ON CONFLICT (run_id) DO UPDATE SET mode=excluded.mode,
+               repository_target=excluded.repository_target,
+               earlier_targets=CASE
+                 WHEN sandbox_runs.repository_target IS NULL
+                   OR sandbox_runs.repository_target IS NOT DISTINCT FROM excluded.repository_target
+                 THEN sandbox_runs.earlier_targets
+                 ELSE sandbox_runs.earlier_targets || jsonb_build_array(sandbox_runs.repository_target)
+               END
              WHERE sandbox_runs.scope_revision=excluded.scope_revision
-               AND sandbox_runs.sandbox_revision=excluded.sandbox_revision
-               AND sandbox_runs.mode=excluded.mode
-               AND sandbox_runs.repository_target IS NOT DISTINCT FROM excluded.repository_target",
+               AND sandbox_runs.sandbox_revision=excluded.sandbox_revision",
         )
         .bind(request.run_id)
         .bind(request.team_id)
@@ -712,11 +715,39 @@ pub async fn repository_target(
     Ok(target.map(|json| json.0))
 }
 
+pub(crate) async fn repositories_readable(app: &App, job: &Job) -> bool {
+    use super::seed::Provider;
+    type Targets = sqlx::types::Json<Vec<super::seed::Target>>;
+    let Ok(targets) = sqlx::query_scalar::<_, Targets>(
+        "SELECT CASE WHEN repository_target IS NULL THEN earlier_targets
+                ELSE earlier_targets || jsonb_build_array(repository_target) END
+         FROM sandbox_runs WHERE run_id=$1",
+    )
+    .bind(job.id)
+    .fetch_optional(&app.db)
+    .await
+    else {
+        return false;
+    };
+    let targets = targets.map(|json| json.0).unwrap_or_default();
+    if targets.is_empty() {
+        return true;
+    }
+    let Some(provider) = crate::repositories::SeedProvider::new(app, job).await else {
+        return false;
+    };
+    for target in &targets {
+        if provider.check(target).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Check a later action or a delivery for a claimed run against the
 /// revisions recorded when its sandbox opened.
 pub async fn recheck(app: &App, job: &Job, action: Action) -> Decision {
     debug_assert!(action != Action::Open, "use open");
-    use super::seed::Provider;
     let Ok(target) = repository_target(&app.db, job.id).await else {
         return Decision::deny("unavailable");
     };
@@ -724,14 +755,9 @@ pub async fn recheck(app: &App, job: &Job, action: Action) -> Decision {
     if let Some(target) = &target {
         request.mode = Mode::Repository;
         request.repository = Some(target);
-        if action == Action::Deliver {
-            let Some(provider) = crate::repositories::SeedProvider::new(app, job).await else {
-                return deny_repository(app, &request, "repository_access_changed").await;
-            };
-            if provider.check(target).await.is_err() {
-                return deny_repository(app, &request, "repository_access_changed").await;
-            }
-        }
+    }
+    if action == Action::Deliver && !Box::pin(repositories_readable(app, job)).await {
+        return deny_repository(app, &request, "repository_access_changed").await;
     }
     check(app, &request).await
 }

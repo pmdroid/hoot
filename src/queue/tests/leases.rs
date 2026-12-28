@@ -267,6 +267,7 @@ async fn a_long_run_finishes_under_the_original_renewed_lease(pool: PgPool) -> R
             question: "deep dive",
             tools: true,
             history: None,
+            coding: None,
             explicit: None,
             limits,
             deadline: tokio::time::Instant::now() + limits.duration,

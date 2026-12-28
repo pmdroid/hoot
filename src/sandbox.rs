@@ -49,6 +49,7 @@ pub mod cache;
 pub mod cgroup;
 pub mod confine;
 pub mod files;
+mod history;
 pub mod images;
 pub mod lease;
 pub mod live;

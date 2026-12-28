@@ -264,6 +264,9 @@ async fn button(app: &App, p: &Value) -> Result<()> {
     if crate::worker::resume::click(app, p).await? {
         return Ok(());
     }
+    if crate::agent::ask::click(app, p).await? {
+        return Ok(());
+    }
     // An Implementer Stop goes straight to its job, never through the queue.
     if crate::implementer::controls::click(app, p).await?
         != crate::implementer::controls::Click::NotOurs

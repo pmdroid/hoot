@@ -91,7 +91,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     visual_artifacts, image_generations, plugin_oauth_state, plugin_oauth_clients, plugin_grants,
     plugin_write_receipts, plugin_workers, memory_documents, memory_dm_receipts,
     memory_changes, memory_history, mcp_context, mcp_skill_snapshots, channel_budgets,
-    channel_costs, run_files TO hoot_app;
+    channel_costs, run_files, slack_messages TO hoot_app;
 
 GRANT SELECT, INSERT ON plugin_provenance, plugin_notices, plugin_versions,
     plugin_history, plugin_pins TO hoot_app;
@@ -953,16 +953,13 @@ Hoot offers `clone_repo`, `grep`, `list_dir`, and `read_file` when a repository 
 
 ## Optional GitHub pull requests from sandboxes
 
-Publishing is off by default. Keep the GitHub Code connection read-only. To enable publication, apply the migrations and runtime grants above, then set both variables on every Hoot worker and restart the service.
+Hoot publishes with the token saved in the GitHub Code connection. To open pull requests, give that fine-grained token **Contents** and **Pull requests** read and write permissions and leave **Workflows** disabled. A read-only token keeps publishing off in practice, because GitHub refuses the write.
 
-- Store a **separate** fine-grained GitHub token in `HOOT_GITHUB_WRITE_TOKEN` through your service's secret manager. Limit it to the selected repositories with **Contents** and **Pull requests** read and write permissions. Leave **Workflows** disabled.
-- Set `HOOT_GITHUB_WRITE_GRANTS` to a JSON object such as `{"C012345":["owner/project"]}`. Each key is an exact Slack channel ID. Every authorized requester in that channel can approve their own verified changes to the listed repositories. Wildcards are refused. Channel sandbox access, repository read access and outbound network policy still apply.
+Anyone who can ask Hoot in a channel can have it open a pull request on any repository that channel can read, without an approval step. Narrow a channel under **Repositories** to limit this. Channel sandbox access and outbound network policy still apply. GitHub App and admin OAuth connections read repositories but do not publish.
 
-**To disable writes**, remove both variables and restart every worker. Revoke the token in GitHub for an immediate stop. Existing sandbox and repository read settings are independent. Changing the token or grants invalidates outstanding approvals.
+Only a verified text patch against the current default branch can publish. The host checks the GitHub repository ID and head commit and creates a fresh `hoot/<proposal UUID without hyphens>` branch. It never force-pushes, updates a branch, merges a PR or deletes a ref. Publishing refuses binary files, symlinks, `.github`, CI definitions, Git hooks and other protected paths. **Branch creation alone can trigger CI.** Restrict access to the channel and review your repository's workflows, secret exposure and branch rules before enabling writes. Changes to ordinary code or build scripts can affect CI too.
 
-Only a reviewed text patch against the current default branch can publish. The host checks the GitHub repository ID and head commit and creates a fresh `hoot/<proposal UUID without hyphens>` branch. It never force-pushes, updates a branch, merges a PR or deletes a ref. The review excludes binary files, symlinks, `.github`, CI definitions, Git hooks and other protected paths. **Branch creation alone can trigger CI.** Restrict access to the channel and review your repository's workflows, secret exposure and branch rules before enabling writes. Changes to ordinary code or build scripts can affect CI too.
-
-If a response is lost, Hoot checks the exact commit, branch and PR before retrying a missing operation during the same approval. A differing head, closed PR or changed target stops publication. If the worker exits or publication remains uncertain, inspect `sandbox_publications` by proposal ID. It records only identifiers, digests, timestamps and the verified PR number when available. Compare `repository_id`, `base_sha` and `commit_sha` with GitHub and look for the proposal ID in the commit message and PR body. A missing PR number alone does not prove the PR was never created. Resolve partial results in GitHub before requesting a fresh review. A consumed approval cannot be replayed.
+If a response is lost, Hoot checks the exact commit, branch and PR before retrying a missing operation during the same request. A differing head, closed PR or changed target stops publication. If the worker exits or publication remains uncertain, inspect `sandbox_publications` by proposal ID. It records only identifiers, digests, timestamps and the verified PR number when available. Compare `repository_id`, `base_sha` and `commit_sha` with GitHub and look for the proposal ID in the commit message and PR body. A missing PR number alone does not prove the PR was never created. Resolve partial results in GitHub before asking again. A used publication cannot be replayed.
 
 ## Paws notifications
 

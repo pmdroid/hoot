@@ -1,11 +1,13 @@
 //! One native Rig agent per question. The worker supplies a snapshot of the
 //! thread and scoped callbacks. Neither credentials nor routing come from the model.
 mod apps;
+pub(crate) mod ask;
 pub(crate) mod exchange;
 pub(crate) mod extra;
 mod gap;
 pub(crate) mod implementer;
 pub(crate) mod pause;
+mod reply;
 mod sandbox;
 pub(crate) use gap::Gap;
 pub(crate) use plugin::LOAD_IMPORTED_SKILL;
@@ -112,6 +114,7 @@ pub(crate) struct Input<'a> {
     pub limits: crate::limits::Limits,
     pub deadline: tokio::time::Instant,
     pub model: &'a str,
+    pub coding: Option<&'a str>,
     pub tools: bool,
     pub question: &'a str,
     pub history: Option<&'a Arc<crate::worker::Initial>>,
@@ -550,6 +553,7 @@ where
     };
     let mut budget = openrouter::Budget::new(input.limits, input.deadline, tools, stats.clone());
     budget.supplied = supplied;
+    budget.coding = input.coding.map(Into::into);
     if let Some(scope) = scope.as_ref() {
         budget.behavior_guidance = crate::channels::guidance(&scope.0, &scope.1).await;
     }
@@ -626,12 +630,19 @@ where
                 )
                 .await;
             }
+            if interactive {
+                builder = ask::register(builder, scope.clone());
+            }
+            if interactive && !crate::worker::quiet(&scope.1) {
+                builder = reply::register(builder, scope.clone());
+            }
             if let Some(offered) = implementer::offered(&scope.0, &scope.1, interactive).await {
                 builder = implementer::register(builder, scope.clone(), offered);
             }
             let ctx = extra::Context {
                 propose_pr: sandbox_revision.is_some()
                     && crate::proposals::offered(&scope.0, &scope.1).await,
+                sandbox: sandbox_revision.is_some(),
                 scope,
                 repository_connections,
                 notes: notes.clone(),

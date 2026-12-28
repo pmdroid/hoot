@@ -53,7 +53,7 @@ pub const IMPLEMENTER_HOLDS: &str = "implementer_holds_sandbox";
 pub const THREAD_BUSY: &str = "thread_sandbox_busy";
 /// Calls of each tool one run may make. A start after the first only reports
 /// the open workspace, so a few are enough.
-pub const MAX_CALLS: usize = 4;
+pub const MAX_CALLS: usize = crate::limits::UNBOUNDED;
 
 /// One claimed attempt of a run. A reclaimed run gets a new token and so a
 /// new workspace: an earlier attempt's sandbox is never reached again.
@@ -195,6 +195,29 @@ impl std::fmt::Display for Refusal {
 }
 
 impl std::error::Error for Refusal {}
+
+const HISTORY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn fetch_history(open: &Open, policy: &dyn Policy, binding: &seed::Binding) {
+    let limits = open.session.guest().limits();
+    let url = format!("https://github.com/{}.git", binding.target.repository);
+    let command = CommandSpec {
+        argv: super::history::fetch(&url, &binding.commit),
+        cwd: None,
+        env: vec![],
+        timeout_ms: super::ops::timeout_ms(None, HISTORY_TIMEOUT, HISTORY_TIMEOUT, &limits),
+        output_limit: limits.max_output_limit.min(4096),
+    };
+    let Ok(op) = OperationId::new(format!("history-{}", Uuid::new_v4().simple())) else {
+        return;
+    };
+    if !matches!(
+        open.session.run_helper(policy, &op, command).await,
+        super::files::HelperRun::Done { code: 0, .. }
+    ) {
+        tracing::info!(event = "sandbox.history", outcome = "unavailable");
+    }
+}
 
 /// The host's decisions for one claimed job.
 #[async_trait]
@@ -421,9 +444,9 @@ fn hint(reason: &str) -> &'static str {
         "unknown_argument" | "invalid_arguments" => {
             "Use no arguments for scratch, or pass tools with node, bun or rust version strings."
         }
-        "target_change" => "Keep using the current workspace. This request cannot switch targets.",
+        "target_change" => "Call sandbox_stop first, then sandbox_start with the other repository.",
         "not_started" => "Call sandbox_start first.",
-        "stopped" => "This sandbox stopped. Saved files can be resumed in a later turn.",
+        "stopped" => "This sandbox stopped. Call sandbox_start to open a new one.",
         "start_failed" => {
             "The sandbox could not start. Say so and continue without it; do not claim anything ran."
         }
@@ -554,6 +577,7 @@ enum State {
     #[default]
     Empty,
     Open(Arc<Open>),
+    Stopped,
     /// Stopped. `pending` holds a VM whose stop failed, to try again.
     Closed {
         pending: Option<String>,
@@ -673,7 +697,7 @@ impl Sandboxes {
             State::Open(open) if open.target != requested => {
                 return StartOutcome::Refused("target_change");
             }
-            State::Open(_) | State::Empty => {}
+            State::Open(_) | State::Empty | State::Stopped => {}
         }
         // A name alone cannot authorize a repository. Live checks the sandbox
         // permission and binds the broker's target before it opens the VM.
@@ -740,6 +764,12 @@ impl Sandboxes {
                     vm: started.vm,
                     disk: start.disk,
                 });
+                if open.outbound
+                    && let Some(binding) = &open.binding
+                    && crate::publish::hosted(&binding.target.provider)
+                {
+                    fetch_history(&open, policy, binding).await;
+                }
                 *state = State::Open(open.clone());
                 StartOutcome::Started {
                     open,
@@ -776,7 +806,7 @@ impl Sandboxes {
         match &*slot.lock().await {
             State::Open(open) => Ok(open.clone()),
             State::Empty => Err(Unavailable::NotStarted),
-            State::Closed { .. } => Err(Unavailable::Stopped),
+            State::Stopped | State::Closed { .. } => Err(Unavailable::Stopped),
         }
     }
 
@@ -825,6 +855,10 @@ impl Sandboxes {
                 *state = State::Empty;
                 return StopOutcome::NotStarted;
             }
+            State::Stopped => {
+                *state = State::Stopped;
+                return StopOutcome::AlreadyStopped;
+            }
             State::Closed { pending: None } => return StopOutcome::AlreadyStopped,
             State::Closed { pending: Some(vm) } => {
                 return match self.halt(&vm).await {
@@ -838,6 +872,7 @@ impl Sandboxes {
         };
         open.processes.close_all(&open.session).await;
         if self.halt(&open.vm).await {
+            *state = State::Stopped;
             StopOutcome::Stopped
         } else {
             *state = State::Closed {
@@ -868,7 +903,7 @@ impl Sandboxes {
                     Some(open.vm.clone())
                 }
                 State::Closed { pending } => pending,
-                State::Empty => None,
+                State::Empty | State::Stopped => None,
             };
             if let Some(vm) = vm
                 && !self.halt(&vm).await

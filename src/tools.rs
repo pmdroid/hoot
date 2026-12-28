@@ -32,7 +32,16 @@ args!(ProposePr {
     result: uuid::Uuid,
     /// Plain, single-line title for the pull request.
     #[schemars(length(min = 1, max = 120))]
-    title: String
+    title: String,
+    /// Markdown description of the pull request for its reviewer.
+    #[schemars(length(min = 1, max = 16384))]
+    body: String,
+    /// Up to five labels that already exist in the repository.
+    #[schemars(length(max = 5))]
+    labels: Option<Vec<String>>,
+    /// GitHub logins to assign. Omit to assign the owner of the GitHub connection.
+    #[schemars(length(max = 5))]
+    assignees: Option<Vec<String>>
 });
 args!(RepoList {
     #[schemars(length(min = 1, max = 48))]
@@ -459,6 +468,24 @@ impl Action {
                     && p.title.trim() == p.title
                     && p.title.len() <= 120
                     && !p.title.chars().any(char::is_control)
+                    && !p.body.trim().is_empty()
+                    && p.body.len() <= 16 * 1024
+                    && !p
+                        .body
+                        .chars()
+                        .any(|c| c.is_control() && !"\n\r\t".contains(c))
+                    && p.labels
+                        .iter()
+                        .all(|list| list.len() <= 5 && list.iter().all(|label| text(label, 50)))
+                    && p.assignees.iter().all(|list| {
+                        list.len() <= 5
+                            && list.iter().all(|login| {
+                                (1..=39).contains(&login.len())
+                                    && login
+                                        .bytes()
+                                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                            })
+                    })
             }
             Self::RepoList(a) => {
                 crate::repositories::valid_provider(a.provider.as_deref()) && a.page != Some(0)
@@ -501,6 +528,39 @@ impl Action {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pull_request_needs_a_description_of_reasonable_size() {
+        let valid = |body: &str| {
+            super::Action::ProposePr(super::ProposePr {
+                result: uuid::Uuid::new_v4(),
+                title: "Fix date parsing".into(),
+                body: body.into(),
+                labels: None,
+                assignees: None,
+            })
+            .valid()
+        };
+        assert!(valid("What changed.\n\n- why\r\n\t- how"));
+        for bad in ["", "  \n", "a\0b", &"x".repeat(16 * 1024 + 1)] {
+            assert!(!valid(bad), "{} bytes", bad.len());
+        }
+        let tagged = |labels: &[&str], assignees: &[&str]| {
+            let owned = |list: &[&str]| Some(list.iter().map(|s| s.to_string()).collect());
+            super::Action::ProposePr(super::ProposePr {
+                result: uuid::Uuid::new_v4(),
+                title: "Fix date parsing".into(),
+                body: "Why".into(),
+                labels: owned(labels),
+                assignees: owned(assignees),
+            })
+            .valid()
+        };
+        assert!(tagged(&["area:ui", "good first issue"], &["octo-cat"]));
+        assert!(!tagged(&[""], &[]));
+        assert!(!tagged(&[], &["@octocat"]));
+        assert!(!tagged(&["a", "b", "c", "d", "e", "f"], &[]));
+    }
+
     use super::*;
     use serde_json::{Value, json};
 

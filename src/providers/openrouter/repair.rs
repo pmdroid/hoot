@@ -2,7 +2,7 @@ use super::*;
 use agent::Effect;
 use std::collections::{HashMap, HashSet};
 
-pub(super) const MAX_REPAIRS: usize = 2;
+pub(super) const MAX_REPAIRS: usize = 10;
 /// Image calls one run may make. The host answers the second with data.
 const IMAGE_CALLS: usize = 2;
 

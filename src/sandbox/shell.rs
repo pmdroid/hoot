@@ -89,7 +89,7 @@ pub const FOREGROUND_WAIT: Duration = Duration::from_secs(30);
 /// The longest one `shell_output` call waits.
 pub const MAX_WAIT_MS: u64 = 30_000;
 /// The most bytes of each stream one `shell_output` call returns.
-pub const OUTPUT_PAGE: usize = 12 * 1024;
+pub const OUTPUT_PAGE: usize = 16 * 1024;
 /// The most processes one sandbox keeps track of. The oldest ended ones make
 /// room for new ones and their IDs then read as expired.
 pub const MAX_TRACKED: usize = 64;
@@ -651,7 +651,12 @@ impl Processes {
                 "the command contains a NUL byte",
             );
         }
-        if let Some(workdir) = &args.workdir
+        let workdir = args
+            .workdir
+            .as_deref()
+            .map(|dir| dir.strip_prefix("./").unwrap_or(dir))
+            .filter(|dir| *dir != ".");
+        if let Some(workdir) = workdir
             && let Err(why) = ops::check_cwd(workdir)
         {
             return refuse(
@@ -667,7 +672,7 @@ impl Processes {
         let timeout_ms = command_timeout(args.timeout, budget, &limits);
         let command = CommandSpec {
             argv: vec!["/bin/sh".into(), "-c".into(), args.command.clone()],
-            cwd: args.workdir.clone(),
+            cwd: workdir.map(str::to_owned),
             env: vec![],
             timeout_ms,
             output_limit: limits.max_output_limit.min(MAX_RETAINED_OUTPUT),
@@ -823,8 +828,10 @@ impl Processes {
                 report.elapsed_ms = finished.elapsed_ms;
                 report.stdout = out.shown(Some(&finished.stdout));
                 report.stderr = err.shown(Some(&finished.stderr));
-                report.process_id = None;
-                report.cursor = None;
+                if report.stdout.omitted + report.stderr.omitted == 0 {
+                    report.process_id = None;
+                    report.cursor = None;
+                }
             }
             Ok(None) => {
                 self.set_cursor(&id, offsets);

@@ -197,7 +197,7 @@ Hoot gives the result first. Ask "Did the rerun help?" and you might hear "The t
 
 In Smart mode, "I'm stuck on the checkout build" can get a reply without a mention. Hoot looks at the thread, the recent posts and what it remembers about the channel, checks the connected apps if that helps, and then decides whether it has something worth saying. If it finds the cause, it can offer a fix, such as a pull request. If it doesn't, it says nothing. "I'm already looking into the build" and "Fixed it, thanks" usually need no reply.
 
-Reporting a problem doesn't ask Hoot to change anything. Say yes to an offer to have Hoot make the change. It shows you a private preview first, and a pull request from a sandbox always needs your approval.
+Reporting a problem doesn't ask Hoot to change anything. Say yes to an offer to have Hoot make the change. A pull request from a sandbox is opened right away, without an approval step.
 
 For a quick debugging question, expect a likely explanation and what Hoot still needs to check. Ask for an incident report or a full investigation to get a timeline, affected scope and confidence assessment. Ask separately if you want an issue draft.
 
@@ -275,13 +275,11 @@ Both channels must be active public channels in this workspace. The requester an
 
 Hoot posts once under the destination root and sends the requester a private receipt in the original thread. Continuing makes the approved summary available to subsequent questions there under that channel’s permissions. Mention Hoot in the destination to follow up. Neither mode subscribes the threads to each other or transfers private notes, proposals or approvals.
 
-## Reviewing a sandbox pull request
+## Pull requests from a sandbox
 
-When an operator enables GitHub writes for the channel and repository, ask Hoot to propose a pull request for a completed repository sandbox or background Implementer job. Scratch workspaces cannot publish changes. The Implementer can prepare a result but cannot approve it.
+When the GitHub Code token may write, Hoot opens a pull request for a completed repository sandbox and replies with its link. It does not ask for approval first. Scratch workspaces cannot publish changes.
 
-Hoot shows the requester a private card in the original thread. Check the source commit, target and proposed branches, title, file list, line counts and complete diff. The card includes the patch digest. Hoot refuses changes that cannot fit the full review into one card, binary files, symbolic links and protected automation paths. Opening a pull request or pushing its branch may trigger CI.
-
-Only the requester can use **Open pull request** or **Cancel**. Approval expires after ten minutes or when the result expires, whichever comes first. Changes to the base, result or permissions require a fresh review. Hoot deletes the encrypted review and patch after cancellation or expiry.
+Anyone who can ask Hoot in that channel can cause a pull request on any repository the channel can read. Opening it pushes a branch, which may trigger CI on code nobody has reviewed yet. Hoot refuses binary files, symbolic links and protected automation paths.
 
 ## Channel write approvals
 

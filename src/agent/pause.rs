@@ -294,6 +294,7 @@ pub(crate) async fn resume(
                     tools: true,
                     question: &question,
                     history: None,
+                    coding: None,
                     explicit: None,
                 },
                 Some(scope),

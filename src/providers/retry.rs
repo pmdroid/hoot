@@ -43,6 +43,19 @@ pub(crate) fn after_value(value: &str) -> Duration {
         })
         .unwrap_or(Duration::MAX)
 }
+const LONGEST_BUSY_PAUSE: Duration = Duration::from_secs(60);
+const PATIENCE: Duration = Duration::from_secs(10 * 60);
+
+pub(crate) fn busy_pause(attempt: usize, waited: Duration, asked: Duration) -> Option<Duration> {
+    #[cfg(test)]
+    if let Ok(tries) = BUSY_TRIES.try_with(|tries| *tries) {
+        return (attempt < tries).then_some(asked);
+    }
+    let growing =
+        Duration::from_secs(5 << attempt.saturating_sub(1).min(4)).min(LONGEST_BUSY_PAUSE);
+    (waited < PATIENCE).then(|| asked.max(growing))
+}
+
 /// The deadline for one provider attempt, headers and body included.
 pub(crate) fn deadline() -> Duration {
     #[cfg(test)]
@@ -50,6 +63,11 @@ pub(crate) fn deadline() -> Duration {
         return d;
     }
     Duration::from_secs(12)
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static BUSY_TRIES: usize;
 }
 
 #[cfg(test)]
@@ -252,5 +270,21 @@ mod tests {
         );
         server.abort();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod patience_tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_model_is_waited_for_up_to_ten_minutes() {
+        let pause = |attempt, waited| {
+            busy_pause(attempt, Duration::from_secs(waited), Duration::ZERO).map(|p| p.as_secs())
+        };
+        assert_eq!(pause(1, 0), Some(5));
+        assert_eq!(pause(3, 30), Some(20));
+        assert_eq!(pause(40, 599), Some(60));
+        assert_eq!(pause(12, 600), None);
     }
 }

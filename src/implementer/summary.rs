@@ -112,10 +112,7 @@ pub(crate) fn text(
     too_late: &[String],
 ) -> String {
     let mut out = format!("Background Implementer {}.", ended(status.state, early));
-    out.push_str(&format!(
-        "\nUsed {} of {} tool calls.",
-        status.tool_calls, status.max_tool_calls
-    ));
+    out.push_str(&format!("\nUsed {} tool calls.", status.tool_calls));
     if ledger.applied > 0 {
         out.push_str(&format!(
             "\nApplied {} direction{} from the requester.",

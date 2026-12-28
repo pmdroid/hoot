@@ -675,7 +675,8 @@ pub async fn install(app: &App) -> bool {
     let mut live = Live::new(without_sandboxes(app), qemu, Timing::default(), runtimes);
     live.provisioning = provisioning;
     let installed = app.sandboxes.install(Arc::new(live));
-    if installed {
+    let opted_in = cfg!(test) || std::env::var_os("HOOT_BACKGROUND_IMPLEMENTER").is_some();
+    if installed && opted_in {
         // Implementer jobs bind their VMs to their own lease through the same
         // supervisor, so the runner starts only with it.
         app.implementer.enable();

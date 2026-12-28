@@ -458,7 +458,7 @@ async fn sandbox_length_retry_keeps_tools_and_discards_incomplete_text(db: PgPoo
     let retry = &prompts[4];
     assert!(retry["tools"] == prompts[3]["tools"]);
     assert_ne!(retry["tool_choice"], "none");
-    assert!(retry["max_tokens"].as_u64() > prompts[3]["max_tokens"].as_u64());
+    assert!(retry["max_tokens"].as_u64() >= prompts[3]["max_tokens"].as_u64());
     assert!(!retry.to_string().contains("PLANTED-TRUNCATED"));
     assert_eq!(vms.running(), 0);
     let shared = p.slack.shared.lock().unwrap();
@@ -706,7 +706,7 @@ async fn a_chat_turn_queues_a_job_that_runs_commands_and_posts_their_outcomes(
         "Command 1 → exit 0",
         "Command 2 → exit 3",
         "added notes.txt",
-        "Used 3 of 400 tool calls.",
+        "Used 3 tool calls.",
         "The workspace was deleted.",
     ] {
         assert!(result.contains(part), "{part}: {result}");
@@ -1327,23 +1327,19 @@ async fn repository_results_follow_the_requester_and_the_child_lease(db: PgPool)
             let args = crate::tools::ProposePr {
                 result: result.id,
                 title: "Improve README".into(),
+                body: "Clarifies the README.".into(),
+                labels: None,
+                assignees: None,
             };
-            let target = crate::proposals::prepare(app, &read, &args).await?;
-            let card =
-                crate::actions::stage(app, &read, crate::tools::Action::ProposePr(args), target)
-                    .await?;
-            queue::complete(app, &read, &card).await?;
-            let send = p.take(Stage::Send).await?;
-            let preview = crate::proposals::preview(app, &send).await?.unwrap();
-            assert!(preview.contains("private edit"));
-            worker::process(app, &send).await?;
-            assert_eq!(writes(), 0);
-            let mut confirm = question(3, "U2", &format!("confirm {}", read.id));
-            confirm.mention = true;
-            assert!(queue::admit(app, &confirm).await?);
-            p.step(Stage::Read).await?;
-            assert_eq!(writes(), 4);
-            assert!(results::load(app, &read, result.id).await.is_err());
+            let url = crate::proposals::open_pull_request(app, &read, &args).await?;
+            assert_eq!(url, "https://github.com/owner/repo/pull/19");
+            assert_eq!(writes(), 5);
+            assert!(
+                crate::proposals::open_pull_request(app, &read, &args)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(writes(), 5);
             let number: i64 = sqlx::query_scalar(
                 "SELECT pr_number FROM sandbox_publications WHERE proposal_id=$1",
             )
@@ -1427,6 +1423,10 @@ async fn a_job_retries_a_busy_model_and_names_it_when_it_gives_up(db: PgPool) ->
         .lock()
         .unwrap()
         .extend([busy(), busy(), busy()]);
+    sqlx::query("UPDATE implementer_jobs SET deadline=now()+interval '4 seconds' WHERE id=$1")
+        .bind(id)
+        .execute(&p.app.db)
+        .await?;
     claim_and_run(&p.app).await?;
     assert_eq!(state(&p.app, id).await?, State::Failed);
     let posted = results(&p.slack);
@@ -1437,5 +1437,24 @@ async fn a_job_retries_a_busy_model_and_names_it_when_it_gives_up(db: PgPool) ->
             .contains("rate-limited or unavailable"),
         "{posted:?}"
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_job_survives_an_unusable_reply(db: PgPool) -> Result<()> {
+    let Setup { p, .. } = setup(db).await?;
+    let host = tools::host(turn(&p.app, "100.000192", "U2").await?, 1);
+    let id = job_id(&start(&host, "Task").await);
+    let mut cut = call("cut", run::EXEC, json!({}));
+    cut["message"]["tool_calls"][0]["function"]["arguments"] = json!("{\"command\":");
+    let failed = json!({"finish_reason":"error","message":{"role":"assistant","content":""}});
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend([failed, cut, answer("Done.")]);
+    claim_and_run(&p.app).await?;
+    assert_eq!(state(&p.app, id).await?, State::Succeeded);
     Ok(())
 }

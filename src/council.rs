@@ -290,7 +290,7 @@ mod tests {
         assert_eq!(tasks.len(), 3);
         for body in bodies.iter() {
             assert_eq!(body["model"], "example/reviewer");
-            assert_eq!(body["provider"]["allow_fallbacks"], false);
+            assert_eq!(body["provider"]["allow_fallbacks"], true);
             assert_eq!(body["provider"]["data_collection"], "deny");
             assert!(body.get("tools").is_none() && body.get("models").is_none());
             assert!(body["messages"][1].to_string().contains("pool exhausted"));

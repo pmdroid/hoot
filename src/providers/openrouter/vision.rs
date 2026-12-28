@@ -12,7 +12,7 @@ use rig_core::{
 pub(crate) const VIEW: &str = "view_image";
 pub(crate) const UNAVAILABLE: &str = "Visual inspection unavailable. Use DOM or test evidence instead and disclose that you could not inspect the image.";
 pub(crate) const OMITTED: &str = "Private image omitted from history.";
-pub(crate) const MAX_VIEWS: usize = 4;
+pub(crate) const MAX_VIEWS: usize = crate::limits::UNBOUNDED;
 // Reserve for a preview of at most 1600 pixels per side. Compressed
 // bytes cannot be used to estimate a model's visual token count.
 pub(crate) const TOKENS: usize = 8192;
@@ -232,7 +232,7 @@ mod tests {
             assert_eq!(sent.len(), if reject { 3 } else { 2 });
             let body = &sent[1];
             assert_eq!(body["model"], MODEL);
-            assert_eq!(body["provider"]["allow_fallbacks"], false);
+            assert_eq!(body["provider"]["allow_fallbacks"], true);
             let result = body["messages"].as_array().unwrap().last().unwrap();
             assert_eq!(result["role"], "tool");
             assert_eq!(result["tool_call_id"], "look-1");

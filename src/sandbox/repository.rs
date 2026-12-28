@@ -209,7 +209,15 @@ pub(super) async fn collect<G: Guest>(
                 .any(|e| e.path.starts_with(&prefix))
         })
         .collect();
-    let request = json!({"skip": skip});
+    let tracked = binding.manifest.entries.iter().any(|e| {
+        let folders = e.path.rsplit_once('/').map_or("", |(folders, _)| folders);
+        folders
+            .split('/')
+            .skip(1)
+            .any(|part| part == "node_modules")
+    });
+    let anywhere: &[&str] = if tracked { &[] } else { &["node_modules"] };
+    let request = json!({"skip": skip, "anywhere": anywhere});
     let index = decode(&helper(session, gate, request.clone(), MAX_RETAINED_OUTPUT).await?)?;
     let mut intended = Collected::default();
     let mut reads = 0;
@@ -233,13 +241,20 @@ pub(super) async fn collect<G: Guest>(
                         if reads > verify::MAX_FILES {
                             return Err(Refusal::PatchTooLarge);
                         }
-                        let content = helper(
-                            session,
-                            gate,
-                            json!({"path":path,"limit":remaining}),
-                            remaining.max(1) as u32,
-                        )
-                        .await?;
+                        let content = if *file == tree::sha256(b"") {
+                            Vec::new()
+                        } else {
+                            let limit = remaining.min(tree::FILE_BYTES as usize);
+                            attachment(session, gate, path, limit)
+                                .await
+                                .map_err(|reason| match reason {
+                                    "workspace access expired" => Refusal::Revoked,
+                                    "incomplete file" | "file changed during transfer" => {
+                                        Refusal::ResultMismatch
+                                    }
+                                    _ => Refusal::PatchTooLarge,
+                                })?
+                        };
                         if content.len() > remaining || tree::sha256(&content) != *file {
                             return Err(Refusal::ResultMismatch);
                         }

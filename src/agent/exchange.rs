@@ -28,6 +28,9 @@ pub(super) fn kept(name: &str) -> bool {
             || extra::retired(name)
             || super::sandbox::owned(name)
             || super::implementer::owned(name)
+            || name == super::ask::NAME
+            || name == super::reply::POST
+            || name == super::reply::EDIT
             || name == super::LOAD_SKILL
             || name == plugin::LOAD_IMPORTED_SKILL
             || name == plugin::TOOL_SEARCH

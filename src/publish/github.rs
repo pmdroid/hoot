@@ -16,7 +16,7 @@ pub(super) enum Scope<'a> {
 pub(super) struct Client<'a> {
     pub(super) scope: Scope<'a>,
     pub(super) http: &'a reqwest::Client,
-    pub(super) token: &'a str,
+    pub(super) token: Zeroizing<String>,
     pub(super) repository: &'a str,
     pub(super) endpoint: String,
 }
@@ -28,6 +28,26 @@ pub(super) struct Review<'a> {
     pub target: &'a str,
     pub branch: &'a str,
     pub title: &'a str,
+    pub body: &'a str,
+}
+
+fn description(r: &Review<'_>) -> String {
+    let text = r.body.replace("\r\n", "\n");
+    let balanced = text.matches('`').count().is_multiple_of(2);
+    let text = text
+        .split('`')
+        .enumerate()
+        .map(|(at, part)| match balanced && at % 2 == 1 {
+            true => part.to_owned(),
+            false => part.replace('@', "@\u{200b}"),
+        })
+        .collect::<Vec<_>>()
+        .join("`");
+    format!(
+        "{}\n\nWritten by Hoot, an AI agent, for a request in Slack.\n\n<!-- hoot-proposal:{} -->",
+        text.trim(),
+        r.id
+    )
 }
 
 pub(super) const ORIGIN: &str = "https://api.github.com";
@@ -51,30 +71,33 @@ async fn body(mut response: reqwest::Response) -> Result<Value> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+async fn ensure_ok(response: reqwest::Response) -> Option<Value> {
+    match response.status().is_success() {
+        true => body(response).await.ok(),
+        false => None,
+    }
+}
+
 impl<'a> Client<'a> {
-    pub(super) fn new(
+    pub(super) async fn new(
         app: &'a App,
         job: &'a Job,
+        provider: &str,
         repository: &'a str,
         grant: &str,
         approved: Option<&'a Approved>,
     ) -> Result<Self> {
-        let connection = app
-            .config
-            .github_writes
-            .as_ref()
+        let (token, revision) = access(app, job, provider, repository)
+            .await
             .context("GitHub writes disabled")?;
-        ensure!(
-            connection.revision == grant && connection.allows(&job.channel, repository),
-            "GitHub write grant changed"
-        );
+        ensure!(revision == grant, "GitHub write grant changed");
         let origin = ORIGIN;
         #[cfg(test)]
         let origin = app.broker_endpoint.as_deref().unwrap_or(origin);
         Ok(Self {
             scope: Scope::Channel(app, job, approved),
             http: &app.egress,
-            token: &connection.token,
+            token,
             repository,
             endpoint: format!("{origin}/repos/{repository}"),
         })
@@ -112,7 +135,7 @@ impl<'a> Client<'a> {
         Ok(self
             .http
             .get(format!("{}{path}", self.endpoint))
-            .bearer_auth(self.token)
+            .bearer_auth(self.token.as_str())
             .timeout(Duration::from_secs(8)))
     }
 
@@ -121,7 +144,7 @@ impl<'a> Client<'a> {
         Ok(self
             .http
             .post(format!("{}{path}", self.endpoint))
-            .bearer_auth(self.token)
+            .bearer_auth(self.token.as_str())
             .timeout(Duration::from_secs(8))
             .json(data))
     }
@@ -160,6 +183,91 @@ impl<'a> Client<'a> {
             "unexpected GitHub ref"
         );
         Ok(Some(sha(&data["object"])?.to_owned()))
+    }
+
+    pub(super) async fn known_labels(&self, wanted: &[String]) -> Result<()> {
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let data = self.read("/labels?per_page=100").await?;
+        let known: Vec<&str> = data
+            .as_array()
+            .context("invalid GitHub label list")?
+            .iter()
+            .filter_map(|label| label["name"].as_str())
+            .collect();
+        for label in wanted {
+            ensure!(
+                known.iter().any(|name| name.eq_ignore_ascii_case(label)),
+                "unknown label {label}; this repository has: {}",
+                known.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    async fn login(&self) -> Option<String> {
+        self.check(false).await.ok()?;
+        let origin = self.endpoint.split("/repos/").next()?;
+        let response = self
+            .http
+            .get(format!("{origin}/user"))
+            .bearer_auth(self.token.as_str())
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .ok()?;
+        ensure_ok(response).await?["login"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    async fn add(&self, path: &str, data: Value) -> Option<Value> {
+        let response = self.post(path, &data).await.ok()?.send().await.ok()?;
+        ensure_ok(response).await
+    }
+
+    pub(super) async fn tag(
+        &self,
+        number: u64,
+        labels: &[String],
+        assignees: &[String],
+    ) -> Option<String> {
+        let mut problems = Vec::new();
+        let path = format!("/issues/{number}/labels");
+        if !labels.is_empty() && self.add(&path, json!({"labels":labels})).await.is_none() {
+            problems.push("GitHub did not add the labels.".to_owned());
+        }
+        let assignees = match assignees {
+            [] => self.login().await.into_iter().collect(),
+            named => named.to_vec(),
+        };
+        let path = format!("/issues/{number}/assignees");
+        let added = match assignees.is_empty() {
+            true => None,
+            false => self.add(&path, json!({"assignees":assignees})).await,
+        };
+        let missing: Vec<&str> = assignees
+            .iter()
+            .filter(|login| {
+                !added.as_ref().is_some_and(|issue| {
+                    issue["assignees"].as_array().is_some_and(|list| {
+                        list.iter().any(|user| {
+                            user["login"]
+                                .as_str()
+                                .is_some_and(|name| name.eq_ignore_ascii_case(login))
+                        })
+                    })
+                })
+            })
+            .map(String::as_str)
+            .collect();
+        if assignees.is_empty() {
+            problems.push("GitHub did not name an owner to assign.".to_owned());
+        } else if !missing.is_empty() {
+            problems.push(format!("GitHub did not assign {}.", missing.join(", ")));
+        }
+        (!problems.is_empty()).then(|| problems.join(" "))
     }
 
     pub(super) async fn target(&self, base: &str) -> Result<(String, u64)> {
@@ -204,7 +312,8 @@ impl<'a> Client<'a> {
         let response = self.post("/git/trees", &data).await?.send().await?;
         ensure!(
             response.status() == StatusCode::CREATED,
-            "GitHub tree refused"
+            "GitHub tree refused with HTTP {}",
+            response.status().as_u16()
         );
         let tree = body(response).await?;
         let tree_id = sha(&tree)?;
@@ -231,7 +340,12 @@ impl<'a> Client<'a> {
 
     /// Search *all* states so a closed, replaced, retargeted or otherwise
     /// divergent proposal can never cause a second PR.
-    async fn existing(&self, r: &Review<'_>, commit: &str, marker: &str) -> Result<Option<u64>> {
+    async fn existing(
+        &self,
+        r: &Review<'_>,
+        commit: &str,
+        description: &str,
+    ) -> Result<Option<u64>> {
         let owner = self
             .repository
             .split_once('/')
@@ -257,7 +371,7 @@ impl<'a> Client<'a> {
             pulls.len() == 1
                 && pr["state"] == "open"
                 && pr["title"] == r.title
-                && pr["body"] == marker
+                && pr["body"] == description
                 && pr["head"]["ref"] == r.branch
                 && pr["head"]["sha"] == commit
                 && pr["head"]["repo"]["id"] == r.repository_id
@@ -291,15 +405,16 @@ impl<'a> Client<'a> {
                         | StatusCode::UNPROCESSABLE_ENTITY
                         | StatusCode::REQUEST_TIMEOUT
                 ),
-            "GitHub write refused"
+            "GitHub write refused with HTTP {}",
+            status.as_u16()
         );
         Ok(status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT)
     }
 
     pub(super) async fn open(&self, r: &Review<'_>, commit: &str) -> Result<u64> {
         let reference = json!({"ref":format!("refs/heads/{}", r.branch), "sha":commit});
-        let marker = format!("<!-- hoot-proposal:{} -->", r.id);
-        let pull = json!({"title":r.title, "body":marker, "head":r.branch, "base":r.target});
+        let description = description(r);
+        let pull = json!({"title":r.title, "body":description, "head":r.branch, "base":r.target});
         let mut branch_seen = false;
         // Each create gets one attempt plus at most one retry. The last
         // pass can only observe the resulting PR or fail closed.
@@ -310,7 +425,7 @@ impl<'a> Client<'a> {
             let (step, path, payload) = if let Some(head) = head {
                 ensure!(head == commit, Conflict);
                 branch_seen = true;
-                if let Some(number) = self.existing(r, commit, &marker).await? {
+                if let Some(number) = self.existing(r, commit, &description).await? {
                     return Ok(number);
                 }
                 (1, "/pulls", &pull)

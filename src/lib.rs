@@ -23,6 +23,7 @@ pub mod init;
 pub mod keyring;
 mod limits;
 mod mcp_skill_store;
+mod messages;
 mod notes;
 mod plan;
 mod plugins;
@@ -89,6 +90,7 @@ pub struct App {
     /// Limits sign-in requests before they reach the database.
     pub(crate) sign_in: Arc<auth::SignIn>,
     pub(crate) previews: Arc<sandbox::preview::Manager>,
+    pub(crate) questions: Arc<agent::ask::Questions>,
     /// This worker's open sandboxes. Offered to runs only once a VM
     /// supervisor is installed.
     pub sandboxes: Arc<sandbox::tools::Sandboxes>,
@@ -142,6 +144,7 @@ impl App {
             tools,
             sign_in: Arc::default(),
             previews: Arc::new(sandbox::preview::Manager::from_env(&config)?),
+            questions: Arc::default(),
             sandboxes: Arc::default(),
             sandbox: None,
             vms: Arc::default(),

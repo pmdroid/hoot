@@ -166,7 +166,13 @@ impl Client {
             .try_acquire()
             .map_err(|_| retry::temporary().context(Fault::new(Class::Busy, "provider busy")))?;
         let start = Instant::now();
-        let req = request.bearer_auth(key);
+        let mut req = request.bearer_auth(key);
+        if operation.starts_with("openrouter.") {
+            req = req
+                .header("HTTP-Referer", "https://github.com/pmdroid/hoot")
+                .header("X-OpenRouter-Title", "Hoot")
+                .header("X-OpenRouter-App-Visibility", "hidden");
+        }
         // A chat round and an image request are sent once. Rig retries chat,
         // and a paid image request is never repeated.
         let direct = matches!(
@@ -231,6 +237,15 @@ async fn read_json(mut response: Response, limit: usize, graphql: bool) -> Resul
     let code = status.as_u16();
     let delay = retry::after(&response);
     if retry::status(code.into()) {
+        if code == 429
+            && let Some(upstream) = refused_by(&mut response).await
+        {
+            tracing::warn!(
+                event = "provider.rate_limited",
+                upstream,
+                "upstream rate limit"
+            );
+        }
         let class = if code == 429 {
             Class::RateLimited
         } else {
@@ -289,10 +304,73 @@ async fn read_json(mut response: Response, limit: usize, graphql: bool) -> Resul
     Ok(data)
 }
 
+async fn refused_by(response: &mut Response) -> Option<String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > 16 * 1024 - body.len() {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    upstream_name(&serde_json::from_slice(&body).ok()?)
+}
+
+fn upstream_name(body: &Value) -> Option<String> {
+    let name = body["error"]["metadata"]["provider_name"].as_str()?;
+    let plain = |c: char| c.is_ascii_alphanumeric() || " .-_".contains(c);
+    ((1..=40).contains(&name.len()) && name.chars().all(plain)).then(|| name.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::http;
+
+    #[test]
+    fn only_a_plain_upstream_name_is_logged() {
+        let body = |name: &str| serde_json::json!({"error":{"metadata":{"provider_name":name}}});
+        assert_eq!(upstream_name(&body("Io Net")).as_deref(), Some("Io Net"));
+        assert_eq!(upstream_name(&body("see https://x.test/?k=1")), None);
+        assert_eq!(upstream_name(&serde_json::json!({})), None);
+    }
+
+    #[tokio::test]
+    async fn openrouter_requests_name_hoot() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(|headers: http::HeaderMap| async move {
+                let get = |name| {
+                    headers
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                };
+                serde_json::json!({
+                    "title": get("x-openrouter-title"),
+                    "referer": get("http-referer"),
+                    "visibility": get("x-openrouter-app-visibility"),
+                })
+                .to_string()
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::builder().no_proxy().build()?;
+        let client = new(http.clone());
+        let sent = client
+            .request("openrouter.chat", http.post(&url), "fixture", 1000)
+            .await?;
+        let other = client
+            .request("linear.read", http.post(&url), "fixture", 1000)
+            .await?;
+        server.abort();
+        assert_eq!(sent["title"], "Hoot");
+        assert_eq!(sent["referer"], "https://github.com/pmdroid/hoot");
+        assert_eq!(sent["visibility"], "hidden");
+        assert_eq!(other["title"], "");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn chat_deadline_uses_the_configured_timeout() -> Result<()> {

@@ -62,10 +62,7 @@ pub(crate) fn progress(status: &Status) -> Value {
         }]});
     }
     let plan = crate::plan::PlanSnapshot {
-        title: format!(
-            "Background Implementer · {} of {} tool calls",
-            status.tool_calls, status.max_tool_calls
-        ),
+        title: format!("Background Implementer · {} tool calls", status.tool_calls),
         tasks: super::progress::tasks(status),
     };
     let mut body = crate::plan::body(
