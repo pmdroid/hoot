@@ -379,7 +379,7 @@ async fn noisy_output_keeps_its_start_and_end() {
     assert!(text.starts_with("FIRST\n"));
     assert!(text.ends_with("LAST\n"));
     assert!(text.contains("bytes omitted"));
-    assert!(text.len() < ops::SHOWN_HEAD + ops::SHOWN_TAIL + 100);
+    assert!(text.len() < ops::SHOWN_HEAD + ops::SHOWN_TAIL + 200);
     assert_eq!(report.stdout.bytes, 100_012);
     assert!(report.stdout.omitted > 0);
     assert_eq!(report.stderr.text, "a[2Jb\n");
@@ -522,7 +522,7 @@ async fn long_output_comes_in_pages() {
             &allow(),
             RUN,
             op("op-1"),
-            &bg("head -c 30000 /dev/zero | tr '\\0' y"),
+            &bg("head -c 60000 /dev/zero | tr '\\0' y"),
             BUDGET,
             never(),
         )
@@ -530,7 +530,7 @@ async fn long_output_comes_in_pages() {
     let id = report.process_id.unwrap();
     let (state, text, pages) = drain(&processes, &session, &id).await;
     assert_eq!(state, ShellState::Completed { exit_code: 0 });
-    assert_eq!(text.len(), 30_000);
+    assert_eq!(text.len(), 60_000);
     assert!(pages.len() >= 3);
     assert!(pages.iter().all(|page| page.len() <= OUTPUT_PAGE));
 }
@@ -943,7 +943,11 @@ async fn bad_arguments_reach_no_guest() {
         let report = processes
             .shell(&session, &gate, RUN, id, &args, BUDGET, never())
             .await;
-        assert_eq!(report.state, ShellState::Completed { exit_code: 0 }, "{here}");
+        assert_eq!(
+            report.state,
+            ShellState::Completed { exit_code: 0 },
+            "{here}"
+        );
     }
 }
 

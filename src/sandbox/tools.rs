@@ -196,6 +196,29 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
+const HISTORY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn fetch_history(open: &Open, policy: &dyn Policy, binding: &seed::Binding) {
+    let limits = open.session.guest().limits();
+    let url = format!("https://github.com/{}.git", binding.target.repository);
+    let command = CommandSpec {
+        argv: super::history::fetch(&url, &binding.commit),
+        cwd: None,
+        env: vec![],
+        timeout_ms: super::ops::timeout_ms(None, HISTORY_TIMEOUT, HISTORY_TIMEOUT, &limits),
+        output_limit: limits.max_output_limit.min(4096),
+    };
+    let Ok(op) = OperationId::new(format!("history-{}", Uuid::new_v4().simple())) else {
+        return;
+    };
+    if !matches!(
+        open.session.run_helper(policy, &op, command).await,
+        super::files::HelperRun::Done { code: 0, .. }
+    ) {
+        tracing::info!(event = "sandbox.history", outcome = "unavailable");
+    }
+}
+
 /// The host's decisions for one claimed job.
 #[async_trait]
 pub trait Policy: Gate {
@@ -741,6 +764,12 @@ impl Sandboxes {
                     vm: started.vm,
                     disk: start.disk,
                 });
+                if open.outbound
+                    && let Some(binding) = &open.binding
+                    && binding.target.provider.starts_with("github_code")
+                {
+                    fetch_history(&open, policy, binding).await;
+                }
                 *state = State::Open(open.clone());
                 StartOutcome::Started {
                     open,

@@ -8,3 +8,4 @@ You're the coding agent for this request now. When it changes code, the goal is 
 - Copy the structure of the closest existing package or module. Settle open questions by writing code and running it, not by reading more.
 - Run the narrowest check, read the failure, fix it and run it again.
 - Finish the change before you report it.
+- When `git log origin/pinned` works, it has the recent history. Read old or deleted files there with `git show` instead of downloading them.

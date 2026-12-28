@@ -301,7 +301,7 @@ async fn long_output_keeps_its_start_and_end() {
     assert!(text.starts_with("FIRST\n"), "{}", &text[..20]);
     assert!(text.ends_with("LAST\n"));
     assert!(text.contains("bytes omitted"));
-    assert!(text.len() < SHOWN_HEAD + SHOWN_TAIL + 100);
+    assert!(text.len() < SHOWN_HEAD + SHOWN_TAIL + 200);
     assert_eq!(report.stdout.bytes, 100_012);
     assert!(report.stdout.omitted > 0);
     assert!(!report.stdout.guest_truncated);

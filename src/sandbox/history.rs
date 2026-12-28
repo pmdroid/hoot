@@ -1,3 +1,17 @@
+pub(super) fn fetch(url: &str, commit: &str) -> Vec<String> {
+    [
+        "git",
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--depth=200",
+        url,
+        &format!("{commit}:refs/remotes/origin/pinned"),
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
