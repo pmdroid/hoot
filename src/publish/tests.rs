@@ -13,6 +13,7 @@ const TREE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const COMMIT: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const REPO: &str = "owner/repo";
 const TITLE: &str = "Improve the greeting";
+const BODY: &str = "Ask @octocat or `@types/node`.\r\n\nPart of PAS-1";
 
 fn changes() -> (Tree, Binding, Patch) {
     let baseline = Tree {
@@ -202,6 +203,7 @@ async fn one_commit_branch_and_pr_even_when_both_responses_are_lost() -> Result<
             target: "main",
             branch: &name,
             title: TITLE,
+            body: BODY,
         };
         let (tree, binding, patch) = changes();
         let updates = entries(&patch, &tree, &binding)?;
@@ -229,6 +231,15 @@ async fn one_commit_branch_and_pr_even_when_both_responses_are_lost() -> Result<
         assert_eq!(writes[3].1["title"], TITLE);
         assert_eq!(writes[3].1["base"], "main");
         assert_eq!(writes[3].1["head"], name);
+        assert_eq!(
+            writes[3].1["body"],
+            format!(
+                "Ask @\u{200b}octocat or `@types/node`.\n\nPart of PAS-1\n\n\
+                 Written by Hoot, an AI agent, for a request in Slack.\n\n\
+                 <!-- hoot-proposal:{} -->",
+                Uuid::nil()
+            )
+        );
     }
     Ok(())
 }
@@ -254,6 +265,7 @@ async fn changed_base_revocation_and_divergent_refs_fail_closed() -> Result<()> 
         target: "main",
         branch: &name,
         title: TITLE,
+        body: BODY,
     };
     assert!(conflict(&api.open(&review, COMMIT).await.unwrap_err()));
     review.base = BASE;
@@ -281,6 +293,7 @@ async fn concurrent_callbacks_cannot_publish_twice(db: sqlx::PgPool) -> Result<(
         target: "main",
         branch: &name,
         title: TITLE,
+        body: BODY,
     };
     let result = Uuid::new_v4();
     let digest = changes().2.digest()?;

@@ -501,6 +501,22 @@ impl Action {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pull_request_needs_a_description_of_reasonable_size() {
+        let valid = |body: &str| {
+            super::Action::ProposePr(super::ProposePr {
+                result: uuid::Uuid::new_v4(),
+                title: "Fix date parsing".into(),
+                body: body.into(),
+            })
+            .valid()
+        };
+        assert!(valid("What changed.\n\n- why\r\n\t- how"));
+        for bad in ["", "  \n", "a\0b", &"x".repeat(16 * 1024 + 1)] {
+            assert!(!valid(bad), "{} bytes", bad.len());
+        }
+    }
+
     use super::*;
     use serde_json::{Value, json};
 
