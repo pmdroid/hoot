@@ -30,6 +30,7 @@ impl std::fmt::Display for Conflict {
 
 impl std::error::Error for Conflict {}
 
+#[cfg(test)]
 pub(crate) fn conflict(error: &anyhow::Error) -> bool {
     error.is::<Conflict>()
 }

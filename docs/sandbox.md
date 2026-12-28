@@ -1002,13 +1002,10 @@ encrypted for up to 30 minutes. Only the latest result per requester and
 thread is reviewable. A result verifies the changed bytes. The user still
 needs the agent's report of which checks ran and what passed.
 
-The main agent can request private review with `sandbox_propose_pr` when
+The main agent opens a pull request with `sandbox_propose_pr` when
 [GitHub writes are configured](installation.md#optional-github-pull-requests-from-sandboxes).
-The requester reviews the exact text changes and confirms within ten minutes
-or before the result expires, whichever comes first. A job start, direction
-or completion never grants permission to create a branch. The host verifies
-the base and authorizations again before publishing. Neither the guest nor
-the background agent has a write token.
+No approval is asked. The host verifies the base and authorizations before
+publishing. The guest has no write token.
 
 ## Background Implementer jobs
 

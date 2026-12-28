@@ -956,9 +956,9 @@ Hoot offers `clone_repo`, `grep`, `list_dir`, and `read_file` when a repository 
 Publishing is off by default. Keep the GitHub Code connection read-only. To enable publication, apply the migrations and runtime grants above, then set both variables on every Hoot worker and restart the service.
 
 - Store a **separate** fine-grained GitHub token in `HOOT_GITHUB_WRITE_TOKEN` through your service's secret manager. Limit it to the selected repositories with **Contents** and **Pull requests** read and write permissions. Leave **Workflows** disabled.
-- Set `HOOT_GITHUB_WRITE_GRANTS` to a JSON object such as `{"C012345":["owner/project"]}`. Each key is an exact Slack channel ID. Every authorized requester in that channel can approve their own verified changes to the listed repositories. Wildcards are refused. Channel sandbox access, repository read access and outbound network policy still apply.
+- Set `HOOT_GITHUB_WRITE_GRANTS` to a JSON object such as `{"C012345":["owner/project"]}`. Each key is an exact Slack channel ID. Anyone who can ask Hoot in that channel can have it open a pull request on the listed repositories, without an approval step. Wildcards are refused. Channel sandbox access, repository read access and outbound network policy still apply.
 
-**To disable writes**, remove both variables and restart every worker. Revoke the token in GitHub for an immediate stop. Existing sandbox and repository read settings are independent. Changing the token or grants invalidates outstanding approvals.
+**To disable writes**, remove both variables and restart every worker. Revoke the token in GitHub for an immediate stop. Existing sandbox and repository read settings are independent. 
 
 Only a reviewed text patch against the current default branch can publish. The host checks the GitHub repository ID and head commit and creates a fresh `hoot/<proposal UUID without hyphens>` branch. It never force-pushes, updates a branch, merges a PR or deletes a ref. The review excludes binary files, symlinks, `.github`, CI definitions, Git hooks and other protected paths. **Branch creation alone can trigger CI.** Restrict access to the channel and review your repository's workflows, secret exposure and branch rules before enabling writes. Changes to ordinary code or build scripts can affect CI too.
 

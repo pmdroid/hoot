@@ -1328,22 +1328,15 @@ async fn repository_results_follow_the_requester_and_the_child_lease(db: PgPool)
                 result: result.id,
                 title: "Improve README".into(),
             };
-            let target = crate::proposals::prepare(app, &read, &args).await?;
-            let card =
-                crate::actions::stage(app, &read, crate::tools::Action::ProposePr(args), target)
-                    .await?;
-            queue::complete(app, &read, &card).await?;
-            let send = p.take(Stage::Send).await?;
-            let preview = crate::proposals::preview(app, &send).await?.unwrap();
-            assert!(preview.contains("private edit"));
-            worker::process(app, &send).await?;
-            assert_eq!(writes(), 0);
-            let mut confirm = question(3, "U2", &format!("confirm {}", read.id));
-            confirm.mention = true;
-            assert!(queue::admit(app, &confirm).await?);
-            p.step(Stage::Read).await?;
+            let url = crate::proposals::open_pull_request(app, &read, &args).await?;
+            assert_eq!(url, "https://github.com/owner/repo/pull/19");
             assert_eq!(writes(), 4);
-            assert!(results::load(app, &read, result.id).await.is_err());
+            assert!(
+                crate::proposals::open_pull_request(app, &read, &args)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(writes(), 4);
             let number: i64 = sqlx::query_scalar(
                 "SELECT pr_number FROM sandbox_publications WHERE proposal_id=$1",
             )

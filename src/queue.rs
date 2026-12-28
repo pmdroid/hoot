@@ -887,20 +887,10 @@ pub(crate) async fn dispatch(
 
 /// Post the answer. A proposal goes to the requester alone, in the thread.
 pub(crate) async fn dispatch_reply(app: &App, job: &Job, text: &str) -> Result<crate::Delivery> {
-    let Ok(card) = crate::proposals::preview(app, job).await else {
-        // A revoked or superseded result must never fall back to a card
-        // with working controls but no diff.
-        return Ok(crate::Delivery::Rejected);
-    };
     if job.proposal.is_some() {
         crate::waiting::announce(app, job).await?;
     }
-    dispatch(
-        app,
-        job,
-        app.slack.post(job, card.as_deref().unwrap_or(text)),
-    )
-    .await
+    dispatch(app, job, app.slack.post(job, text)).await
 }
 
 pub async fn confirm(app: &App, job: &Job, reply_ts: &str) -> Result<()> {
@@ -1098,13 +1088,6 @@ pub(crate) async fn audience_limited(app: &App, job: &Job) -> Result<()> {
 
 pub async fn cancel(app: &App, job: &Job) -> Result<()> {
     release(app, job, "cancelled").await?;
-    if job
-        .proposal
-        .as_ref()
-        .is_some_and(|p| p["action"].get("ProposePr").is_some())
-    {
-        crate::proposals::discard(app, job.id).await?;
-    }
     if job.edit_of.is_none() && !job.unattended() && !job.ts.starts_with("button:") {
         let _ = tokio::join!(
             tokio::time::timeout(
@@ -1230,7 +1213,6 @@ pub(crate) async fn claim_exhausted(app: &App) -> Result<Option<Job>> {
 
 /// Conversation content has a shorter lifetime than delivery deduplication.
 pub async fn cleanup(app: &App) -> Result<()> {
-    crate::proposals::cleanup(app).await?;
     sqlx::query("DELETE FROM sandbox_results WHERE team_id=$1 AND expires_at<=clock_timestamp()")
         .bind(&app.config.team_id)
         .execute(&app.db)
