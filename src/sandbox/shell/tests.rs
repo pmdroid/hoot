@@ -383,6 +383,36 @@ async fn noisy_output_keeps_its_start_and_end() {
     assert_eq!(report.stdout.bytes, 100_012);
     assert!(report.stdout.omitted > 0);
     assert_eq!(report.stderr.text, "a[2Jb\n");
+    let id = report.process_id.expect("a cut result can still be read");
+    let page = processes
+        .output(
+            &session,
+            &allow(),
+            RUN,
+            &read(&id, 0, report.cursor.as_deref()),
+            BUDGET,
+            never(),
+        )
+        .await;
+    assert!(page.stdout.text.starts_with("FIRST\nxxx"));
+}
+
+#[tokio::test]
+async fn a_long_source_listing_comes_back_whole() {
+    let session = sandbox().await;
+    let report = Processes::new()
+        .shell(
+            &session,
+            &allow(),
+            RUN,
+            op("op-1"),
+            &fg("head -c 40000 /dev/zero | tr '\\0' x"),
+            BUDGET,
+            never(),
+        )
+        .await;
+    assert_eq!(report.stdout.omitted, 0);
+    assert_eq!(report.stdout.text.len(), 40_000);
 }
 
 #[tokio::test]
@@ -907,6 +937,14 @@ async fn bad_arguments_reach_no_guest() {
         .shell(&session, &gate, RUN, op("op-1"), &args, BUDGET, never())
         .await;
     assert!(report.stdout.text.trim_end().ends_with("/sub"));
+    for (number, here) in [".", "./sub"].into_iter().enumerate() {
+        args.workdir = Some(here.into());
+        let id = op(&format!("op-{}", number + 2));
+        let report = processes
+            .shell(&session, &gate, RUN, id, &args, BUDGET, never())
+            .await;
+        assert_eq!(report.state, ShellState::Completed { exit_code: 0 }, "{here}");
+    }
 }
 
 #[tokio::test]
