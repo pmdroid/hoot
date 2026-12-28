@@ -756,7 +756,7 @@ pub async fn recheck(app: &App, job: &Job, action: Action) -> Decision {
         request.mode = Mode::Repository;
         request.repository = Some(target);
     }
-    if action == Action::Deliver && !repositories_readable(app, job).await {
+    if action == Action::Deliver && !Box::pin(repositories_readable(app, job)).await {
         return deny_repository(app, &request, "repository_access_changed").await;
     }
     check(app, &request).await

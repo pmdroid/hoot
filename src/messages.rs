@@ -50,7 +50,7 @@ pub(crate) async fn post(app: &App, job: &Job, text: &str) -> Result<Outcome> {
         return Ok(Outcome::Refused("text must be 1 to 3000 characters"));
     }
     crate::worker::authorized(app, job, &[Operation::Deliver]).await?;
-    if !crate::sandbox::policy::repositories_readable(app, job).await {
+    if !Box::pin(crate::sandbox::policy::repositories_readable(app, job)).await {
         return Ok(Outcome::Refused("repository access changed"));
     }
     pace(app, &job.channel).await?;
@@ -134,7 +134,7 @@ pub(crate) async fn edit(
         return Ok(Outcome::Refused("was must be at most 300 characters"));
     }
     crate::worker::authorized(app, job, &[Operation::Deliver]).await?;
-    if !crate::sandbox::policy::repositories_readable(app, job).await {
+    if !Box::pin(crate::sandbox::policy::repositories_readable(app, job)).await {
         return Ok(Outcome::Refused("repository access changed"));
     }
     pace(app, &job.channel).await?;
