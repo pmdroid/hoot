@@ -23,6 +23,7 @@ pub mod init;
 pub mod keyring;
 mod limits;
 mod mcp_skill_store;
+mod messages;
 mod notes;
 mod plan;
 mod plugins;

@@ -762,7 +762,7 @@ fn overheard(reason: &str) -> Option<bool> {
     }
 }
 
-fn quiet(job: &Job) -> bool {
+pub(crate) fn quiet(job: &Job) -> bool {
     job.quiet.load(std::sync::atomic::Ordering::Relaxed)
 }
 

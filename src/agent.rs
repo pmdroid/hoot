@@ -7,6 +7,7 @@ pub(crate) mod extra;
 mod gap;
 pub(crate) mod implementer;
 pub(crate) mod pause;
+mod reply;
 mod sandbox;
 pub(crate) use gap::Gap;
 pub(crate) use plugin::LOAD_IMPORTED_SKILL;
@@ -631,6 +632,9 @@ where
             }
             if interactive {
                 builder = ask::register(builder, scope.clone());
+            }
+            if interactive && !crate::worker::quiet(&scope.1) {
+                builder = reply::register(builder, scope.clone());
             }
             let ctx = extra::Context {
                 propose_pr: sandbox_revision.is_some()

@@ -1169,7 +1169,7 @@ impl Offer {
         if super::sandbox::valid(name, raw) {
             return Some(Effect::BoundedLocal(super::sandbox::max_calls(name)));
         }
-        if super::ask::valid(name, raw) {
+        if super::ask::valid(name, raw) || super::reply::valid(name, raw) {
             return Some(Effect::BoundedLocal(crate::limits::UNBOUNDED));
         }
         if super::implementer::valid(name, raw) {
