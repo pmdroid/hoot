@@ -1,4 +1,5 @@
 import {
+  ChevronRight,
   SlidersHorizontal,
   Sparkles,
   ChartNoAxesCombined,
@@ -32,7 +33,7 @@ export type SettingsSection =
   | "sandboxes"
   | "advanced";
 
-const sections: [SettingsSection, string, LucideIcon][] = [
+export const sections: [SettingsSection, string, LucideIcon][] = [
   ["settings", "General", SlidersHorizontal],
   ["intelligence", "Intelligence", Sparkles],
   ["costs", "Costs", ChartNoAxesCombined],
@@ -71,21 +72,23 @@ export function SettingsPage({ section }: { section: SettingsSection }) {
           </a>
         ))}
       </nav>
-      {section === "settings" && <GeneralSettings />}
-      {section === "intelligence" && <OpenRouter inSettings />}
-      {section === "costs" && <Costs />}
-      {section === "administrators" &&
-        (session.role === "owner" ? (
-          <Admins inSettings />
-        ) : (
-          <section className="panel pad stack" aria-label="Administrators">
-            <h2>Administrators</h2>
-            <p>Only the workspace owner can manage administrators.</p>
-          </section>
-        ))}
-      {section === "security" && <SecuritySettings />}
-      {section === "sandboxes" && <Sandboxes />}
-      {section === "advanced" && <AdvancedSettings />}
+      <div className="settings-panels stack">
+        {section === "settings" && <GeneralSettings />}
+        {section === "intelligence" && <OpenRouter inSettings />}
+        {section === "costs" && <Costs />}
+        {section === "administrators" &&
+          (session.role === "owner" ? (
+            <Admins inSettings />
+          ) : (
+            <section className="panel pad stack" aria-label="Administrators">
+              <h2>Administrators</h2>
+              <p>Only the workspace owner can manage administrators.</p>
+            </section>
+          ))}
+        {section === "security" && <SecuritySettings />}
+        {section === "sandboxes" && <Sandboxes />}
+        {section === "advanced" && <AdvancedSettings />}
+      </div>
     </div>
   );
 }
@@ -117,9 +120,9 @@ function GeneralSettings() {
     <div className="stack">
       <section className="panel pad stack" aria-label="Workspace defaults">
         <h2>Channel defaults</h2>
-        <p>New channels start with these settings. Existing channels keep their own.</p>
         <SelectRow
           label="Default participation"
+          help="Only Hoot admins can change a channel’s participation. Defaults apply to new channels."
           value={draft.draft.mode}
           options={[
             { value: "mentions", label: "Mentions only" },
@@ -139,7 +142,16 @@ function GeneralSettings() {
           disabled={busy || !defaults}
           onChange={(writes) => draft.setDraft({ ...draft.draft, writes: writes as Writes })}
         />
-        <p>Only Hoot admins can change a channel’s participation, in the dashboard and in Slack.</p>
+        <a
+          className="between settings-budget"
+          href={workspaceUrl("costs")}
+          onClick={(event) => {
+            event.preventDefault();
+            if (!busy) navigate("costs");
+          }}
+        >
+          Monthly budgets <ChevronRight size={16} />
+        </a>
         <Notice error={error} />
         {defaults && (
           <SaveBar
@@ -162,22 +174,6 @@ function SecuritySettings() {
   const network = settings.workspace_network ?? settings.network_policy;
   return (
     <div className="stack">
-      <section className="panel pad stack" aria-label="Workspace security">
-        <div className="between">
-          <h2>Tool permissions</h2>
-        </div>
-        <div className="tight">
-          <strong>Each channel decides about writes</strong>
-          <p>
-            Writes are off, ask first or are allowed. New channels start with the default under
-            General.
-          </p>
-        </div>
-        <div className="tight">
-          <strong>New connections aren’t shared by default</strong>
-          <p>An admin shares each connection with the channels that may use it.</p>
-        </div>
-      </section>
       {network?.available_origins ? (
         <section className="panel pad stack" aria-label="Network restrictions">
           <h2>Network restrictions</h2>
@@ -195,6 +191,22 @@ function SecuritySettings() {
           <p>Network rules are unavailable right now. Reload to check the workspace policy.</p>
         </section>
       )}
+      <section className="panel pad stack" aria-label="Workspace security">
+        <div className="between">
+          <h2>Tool permissions</h2>
+        </div>
+        <div className="tight">
+          <strong>Each channel decides about writes</strong>
+          <p>
+            Writes are off, ask first or are allowed. New channels start with the default under
+            General.
+          </p>
+        </div>
+        <div className="tight">
+          <strong>New connections aren’t shared by default</strong>
+          <p>An admin shares each connection with the channels that may use it.</p>
+        </div>
+      </section>
       <GitHubWebhookSettings csrf={session.csrf} />
     </div>
   );

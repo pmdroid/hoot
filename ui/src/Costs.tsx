@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { client } from "./api";
+import type { client } from "./api";
 import { Section, SelectRow } from "./controls";
 import { Notice, useDashboard } from "./shared";
 
@@ -30,7 +30,7 @@ export function dollars(micros: number) {
   return (micros / DOLLAR).toLocaleString("en-US", { style: "currency", currency: "USD" });
 }
 const whole = (micros: number) => "$" + (micros / DOLLAR).toLocaleString("en-US");
-const limit = (micros: number | null) => (micros ? whole(micros) : "No limit");
+export const limit = (micros: number | null) => (micros ? whole(micros) : "No limit");
 
 function available(row: ChannelCost, budget: Budget) {
   const cap = row.month_budget ?? budget.channel_month_micros;
@@ -47,13 +47,14 @@ function choices(values: number[], stored: number | null, label: (n: number) => 
     .map((n) => ({ value: String(n), label: label(n) }));
 }
 
-function useCosts(request: ReturnType<typeof client>) {
+export function useCosts(request?: ReturnType<typeof client>) {
   const [view, setView] = useState<CostView>();
   const [failure, setFailure] = useState<unknown>();
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState("");
   const [reload, setReload] = useState(0);
   useEffect(() => {
+    if (!request) return;
     const abort = new AbortController();
     request<CostView>(endpoint, undefined, abort.signal)
       .then((result) => {
@@ -68,7 +69,7 @@ function useCosts(request: ReturnType<typeof client>) {
   }, [request, reload]);
 
   async function save(path: string, body: object) {
-    if (saving) return;
+    if (saving || !request) return;
     setSaving(true);
     setFailure(undefined);
     setNotice("");
@@ -185,9 +186,14 @@ export function Costs() {
 }
 
 /** One channel's costs and its own budgets, for Hoot admins. */
-export function ChannelCosts({ csrf, channel }: { csrf: string; channel: string }) {
-  const [request] = useState(() => client(new AbortController().signal, csrf));
-  const { view, failure, saving, notice, save } = useCosts(request);
+export function ChannelCosts({
+  costs,
+  channel,
+}: {
+  costs: ReturnType<typeof useCosts>;
+  channel: string;
+}) {
+  const { view, failure, saving, notice, save } = costs;
   const row = view?.channels.find((entry) => entry.channel === channel);
   const change = (month_micros: number | null) =>
     void save("channels/" + encodeURIComponent(channel) + "/budget", { month_micros });
@@ -195,6 +201,7 @@ export function ChannelCosts({ csrf, channel }: { csrf: string; channel: string 
     <Section title="Costs">
       {!!failure && <Notice error={failure} />}
       {!view && !failure && <p role="status">Loading costs…</p>}
+      {view && !row && <p>No costs recorded for this channel this month.</p>}
       {view && row && (
         <>
           <p>

@@ -1548,3 +1548,26 @@ test("the compact overview keeps the 24-hour user count separate from period tot
   await page.getByRole("button", { name: /Maya Chen, Workspace owner/i }).click();
   await expect(dialog.getByRole("button", { name: "Sign out" })).toBeVisible();
 });
+
+test("settings navigation precedes the editor on phones and stays compact on desktop", async ({
+  page,
+  api,
+}) => {
+  api.settings = live;
+  await page.goto("/?settings=general");
+  const nav = page.getByRole("navigation", { name: "Settings sections" });
+  const defaults = page.getByRole("region", { name: "Workspace defaults" });
+  await expect(defaults).toBeVisible();
+  await page.setViewportSize({ width: 1440, height: 960 });
+  expect(await nav.evaluate((el) => el.clientHeight)).toBeLessThan(360);
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 720 });
+    expect(await nav.evaluate((el) => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(
+      await defaults.evaluate((el) => el.getBoundingClientRect().top),
+    );
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+  }
+  await nav.getByRole("link", { name: "Security" }).click();
+  await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toContainText("Security");
+  await expect(page.getByRole("region", { name: "Network restrictions" })).toBeVisible();
+});

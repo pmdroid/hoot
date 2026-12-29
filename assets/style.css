@@ -263,7 +263,7 @@ input::placeholder { color: #786c89; font-family: Arial, sans-serif }
   .brand { font-size: 21px }
   .account { max-width: 62% }
   .account small { font-size: 11px }
-  nav { order: 3; width: 100%; justify-content: space-between; height: 44px }
+  nav:not(.channel-tabs, .settings-tabs) { order: 3; width: 100%; justify-content: space-between; height: 44px }
   .banner {
     background-image: linear-gradient(90deg, #281549aa 0%, #28154994 50%, transparent 67%), url('/assets/forest.png');
     background-position: 78% center;
@@ -417,47 +417,21 @@ input[type=file] { padding: 8px }
 }
 
 /* Channels */
-.channel-page {
-  width: 92%;
-  max-width: 1100px;
-  margin-inline: auto;
-  padding: 32px 0 48px;
-  gap: 24px;
+.channel-header.channel-page { padding-bottom:0 }
+.channel-header h1, .workspace-settings-heading h1 { font-size:30px; line-height:1.25; font-weight:690; letter-spacing:-.035em }
+.channel-header, .stream-heading { flex-wrap:wrap }
+.channel-header .row { max-width:100% }
+.channel-header .usage-status { white-space:nowrap }
+.channel-controls .button, .guidance-card .button:not(.primary), .settings-page [aria-label="Workspace guidance"] .between .button {
+  min-height:36px; font-size:13px; padding:7px 13px; gap:7px; border-radius:9px;
 }
-.channel-header.channel-page { padding-bottom: 0 }
-.channel-header .row { align-items: center; gap: 11px }
-.channel-header h1 { font-size: 30px; color: #221e32; letter-spacing: -1px }
-.channel-header .channel-state { white-space: nowrap }
-.channel-header .channel-state[data-state="active"] { background: #e0f4ed; color: #116443 }
-.channels.channel-page .channel-tabs { gap: 24px; padding-bottom: 0; align-self: auto }
-.channel-page .channel-tabs a { flex: none; border-radius: 0; padding: 8px 0 10px; color: #706c82 }
-.channel-page .channel-tabs a[aria-current="page"] {
-  background: transparent;
-  color: #6941cb;
-  box-shadow: inset 0 -2px #6941cb;
-}
-@media (max-width: 800px) {
-  .channel-page { padding-top: 20px; gap: 20px }
-  .channel-header h1 { font-size: 22px }
-  .channels.channel-page .channel-tabs { flex-wrap: nowrap; overflow-x: auto; gap: 16px; order: 0; height: auto; justify-content: flex-start }
-}
-.channels .channel-tabs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem;
-  border-bottom: 1px solid var(--line, #d9d5e6);
-  padding-bottom: 0.5rem;
-}
+.channel-tabs { display:flex; flex-wrap:wrap; gap:0 25px; border-bottom:1px solid var(--line) }
 .channel-tabs a {
-  padding: 0.45rem 0.7rem;
-  border-radius: 0.55rem;
-  text-decoration: none;
-  color: inherit;
+  padding:12px 0; text-decoration:none; color:var(--muted); border-bottom:2px solid transparent;
+  font-size:13.5px; font-weight:540;
 }
-.channel-tabs a[aria-current="page"] {
-  background: var(--accent-soft, #ece7fb);
-  font-weight: 650;
-}
+.channel-tabs a:is([aria-current=page],:hover) { color:var(--accent); border-color:var(--accent) }
+.channel-tabs svg { display:none }
 .channel-tabs a:focus-visible,
 .channels a:focus-visible,
 .channels button:focus-visible,
@@ -493,9 +467,6 @@ input[type=file] { padding: 8px }
 .channels .muted { opacity: 0.8; }
 .access-list, .artifact-grid { list-style: none; padding: 0; margin: 0; }
 .artifact-grid img { max-width: 100%; height: auto; border-radius: 0.5rem; }
-@media (max-width: 640px) {
-  .channel-tabs a { flex: 1 1 calc(50% - 0.35rem); text-align: center; }
-}
 
 /* Unified dashboard shell: one sidebar for channel and workspace views. */
 body:has(.app-shell) { padding: 0 }
@@ -746,65 +717,54 @@ body:has(.app-shell) { padding: 0 }
 }
 
 
-/* Mock-matched channel General screen. */
+/* Channel details */
 .mock-general {
-  display: grid;
-  grid-template-columns: minmax(0, 1.95fr) minmax(0, 1fr);
-  gap: 22px;
-  align-items: start;
+  display:grid; grid-template-columns:minmax(0,1.75fr) minmax(0,1fr);
+  gap:var(--gap); align-items:start;
 }
-.mock-general-main { grid-area: 1 / 1 }
-.mock-general-side { grid-area: 1 / 2 }
-.mock-general .mock-general-card { padding: 22px; border-radius: 15px; border-color: #e6e3ed }
-.mock-general h2, .mock-card-title { font-size: 17px; letter-spacing: -.02em; font-weight: 690 }
-.mock-general-guidance { background: #f0ebfa; color: #4a3c70; border-color: transparent; border-radius: 15px }
-.mock-general-apps li { padding: 14px 0; display:flex; align-items:center; gap: 12px; border-top: 1px solid #e6e3ed }
-.mock-general-side .link { justify-self: start }
-.mock-general .mock-choice {
-  display: flex; align-items: center; gap: 14px;
-  padding: 12px 15px; min-height: 64px; border: 1px solid #e6e3ed; border-radius: 10px;
-  cursor: pointer;
+.mock-general .stack, .channel-tools, .settings-panels, .settings-panels > .stack:not(.panel) { gap:var(--gap) }
+.channel-extras { grid-column:1/-1 }
+.channel-page h2, .settings-page .panel h2 { font-size:17px; letter-spacing:-.023em; font-weight:690; line-height:1.25 }
+.channel-page .panel, .settings-page .panel { min-width:0; border-radius:15px; box-shadow:0 2px 4px #20133b04 }
+.channel-page .detail-title { display:flex; align-items:center; padding:14px var(--pad); min-height:63px }
+.mock-general .reply-options fieldset { gap:0 }
+.reply-options .mock-choice, .channel-information dl > div, .channel-app-summary li button {
+  display:flex; align-items:center; gap:12px; padding:15px var(--pad);
+  border-top:1px solid #eeebf3; font-size:13.5px;
 }
-.mock-general .mock-choice input { order: 2; margin-left: auto }
-.mock-general .mock-choice small { display: block }
-.mock-general .mock-choice:has(input:checked) { border-color: #8a63ff; background: #f6f2ff }
-.mock-general .mock-choice:has(input:disabled) { cursor: default }
-.channel-workspace-guidance { border-top: 1px solid #ded4f0; padding-top: 12px; margin-top: 4px }
-.channel-workspace-guidance h3 { font-size: 13px }
-.channel-workspace-guidance p { white-space: pre-wrap; overflow-wrap: anywhere }
-.channel-information dl, .channel-information dd { margin: 0 }
-.channel-information dl > div { border-top: 1px solid #e6e3ed; padding-top: 10px }
-.channel-information dl .row { justify-content: space-between }
-.channel-information dt { font-weight: 650 }
-.channel-information dd { color: #706c82 }
-.channel-member-lock { border-top: 1px solid #e6e3ed; margin-top: 6px; padding-top: 12px }
-.mock-visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
-@media (max-width: 1100px) {
-  .mock-general { grid-template-columns: minmax(0, 1fr) }
-  .mock-general-side { grid-area: 2 / 1 }
+.reply-options .mock-choice { cursor:pointer }
+.reply-options .mock-choice:has(input:disabled) { cursor:default }
+.reply-options .mock-choice input { margin:0; width:17px; height:17px; flex:none; accent-color:var(--accent) }
+.reply-options .mock-choice small { opacity:1; font-size:13px; margin-top:3px }
+.reply-options > label, .channel-app-summary > p { padding:0 var(--pad) var(--pad) }
+.reply-options :is(.preview-scope,.locked-reason) { margin:12px var(--pad) }
+.channel-app-summary li button:hover,.mock-choice:has(input:enabled):hover { background:#f8f6fe }
+.channel-app-summary li button { width:100%; text-align:left }
+.channel-app-summary li small { margin-left:auto; white-space:nowrap }
+.channel-app-summary li button > svg { color:#a19baf; flex:none }
+.mock-app-icon { display:grid; place-items:center; flex:none; width:23px; height:23px }
+.channel-information dl, .channel-information dd { margin:0 }
+.channel-information dl > div { justify-content:space-between; min-height:53px }
+.channel-information dt { color:var(--muted); font-size:13px; flex:none }
+.channel-information dd { font-weight:600; overflow-wrap:anywhere; text-align:right }
+.mock-general-side .link { justify-self:start; font-size:13px; gap:6px }
+.channel-workspace-guidance { background:var(--tint); color:var(--accent); border-radius:10px; padding:14px 17px }
+.channel-workspace-guidance h3, .channel-workspace-guidance p { display:inline; color:inherit; font-size:13px; white-space:pre-wrap; overflow-wrap:anywhere }
+.channel-workspace-guidance h3::after { content:" · " }
+.channel-member-lock { font-size:13px }
+.mock-general .guidance-card { padding-top:14px; gap:12px }
+.guidance-card .tight { gap:12px }
+.guidance-card textarea, .settings-page [aria-label="Workspace guidance"] textarea {
+  display:block; width:100%; min-height:24px; field-sizing:content; max-height:360px;
+  border:0; box-shadow:none; padding:0; font:inherit; color:var(--muted); resize:vertical;
 }
-.mock-general-main form, .mock-general-side { gap: 19px }
-.mock-general .mock-general-card { gap: 10px }
-.mock-general .mock-general-card fieldset { gap: 9px }
-.mock-general .mock-choice svg { flex: none; color: #847c96 }
-.mock-general .mock-choice:has(input:checked) svg { color: #6941cb }
-.mock-general .mock-choice input { accent-color: #6941cb }
-.mock-general .mock-app-icon {
-  width: 36px; height: 36px; display: grid; place-items: center;
-  border: 1px solid #e6e3ed; border-radius: 10px;
+.guidance-card textarea:focus,.settings-page [aria-label="Workspace guidance"] textarea:focus {
+  padding:12px; min-height:95px; color:var(--ink); outline:2px solid var(--accent);
 }
-.mock-general-apps li small { margin-left: auto; color: #706c82 }
-.mock-general-guidance h2 { display: flex; align-items: center; gap: 10px }
-.mock-general-guidance .link { justify-self: start }
-.mock-general textarea { min-height: 95px; border-radius: 8px; padding: 12px; line-height: 1.65 }
-.mock-general .save-bar { border: 0; padding-top: 0 }
-.mock-general .save-bar .primary { background: #6941cb; color: #fff }
-.mock-general .save-bar .primary:hover:not(:disabled) { background: #5334a5 }
-.mock-pause-control .button svg { margin-right: 6px; vertical-align: middle }
-@media (min-width: 1101px) {
-  .channel-page:has(.mock-general) { position: relative }
-  .channel-page .mock-pause-control { position: absolute; top: 32px; right: 0; z-index: 1 }
-}
+textarea:not(:focus):placeholder-shown + .instruction-count { display:none }
+.mock-visually-hidden { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
+@media(max-width:1180px){ .mock-general { grid-template-columns:minmax(0,1.65fr) minmax(0,1fr) } }
+@media(max-width:760px){ .mock-general { grid-template-columns:minmax(0,1fr) } }
 .channel-access-card {
   border-radius: 15px;
   gap: 0;
@@ -908,50 +868,29 @@ body:has(.app-shell) { padding: 0 }
   .connections-list .connection-row { grid-template-columns: 36px minmax(0, 1fr) }
 }
 
-.workspace-settings-content {
-  width: min(92%, 830px);
-  margin: 32px auto 48px;
+.settings-page {
+  gap:var(--gap); grid-template-columns:205px minmax(0,1fr); align-items:start;
 }
-.settings-page { gap: 20px; color: #221e32 }
-.workspace-settings-heading h1 { font-size: 30px; letter-spacing: -1px }
-.workspace-settings-heading p { margin-top: 5px; color: #706c82 }
-.settings-page .settings-tabs {
-  display: flex;
-  height: auto;
-  order: unset;
-  justify-content: start;
-  gap: 24px;
-  border-bottom: 1px solid #e6e3ed;
+.workspace-settings-heading { grid-column:1/-1 }
+.workspace-settings-heading p { margin-top:6px }
+.settings-tabs { display:flex; flex-direction:column; gap:3px; position:sticky; top:84px; align-self:start }
+.settings-tabs a {
+  display:flex; align-items:center; gap:12px; padding:11px 14px;
+  color:var(--muted); border-radius:9px; font-size:13.5px; font-weight:540; text-decoration:none;
 }
-.settings-page .settings-tabs a {
-  border-radius: 0;
-  border-bottom: 2px solid transparent;
-  color: #706c82;
-  padding: 10px 0;
-  text-decoration: none;
-  font-weight: 550;
-}
-.settings-page .settings-tabs a[aria-current="page"] {
-  background: transparent;
-  border-color: #6941cb;
-  color: #6941cb;
-}
-.settings-page .panel {
-  padding: 24px 27px;
-  border: 1px solid #e6e3ed;
-  border-radius: 15px;
-  box-shadow: 0 2px 4px #20133b04;
-}
-.settings-page .panel h2 { font-size: 17px; letter-spacing: -.02em }
+.settings-tabs a:is([aria-current],:hover) { background:var(--tint); color:var(--accent) }
 .settings-page .select-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 245px;
-  align-items: center;
-  gap: 7px 20px;
-  padding: 14px 0;
-  border-top: 1px solid #e6e3ed;
+  display:grid; grid-template-columns:minmax(0,1fr) minmax(140px, 32%); align-items:center;
+  gap:7px 20px; padding:15px 0; border-top:1px solid #eeebf3;
 }
-.settings-page .select-row small { grid-column: 1 / -1 }
+.settings-page .select-row select { min-width:0; max-width:100%; min-height:36px; font-size:13px }
+.settings-page .select-row small { display:block; margin-top:3px }
+.settings-page .panel:is([aria-label="Workspace defaults"],[aria-label="Advanced workspace settings"]) { gap:0 }
+.settings-page .panel:is([aria-label="Workspace defaults"],[aria-label="Advanced workspace settings"]) > h2 { margin-bottom:18px }
+.settings-budget { font-size:13px; padding-block:15px; border-top:1px solid var(--line); text-decoration:none }
+.settings-page [aria-label="Workspace guidance"] { gap:12px; padding-top:14px }
+.settings-page [aria-label="Workspace guidance"] textarea { padding-top:2px }
+.settings-page .panel, .settings-panels > .stack { grid-template-columns:minmax(0,1fr) }
 
 .settings-page .workspace-role {
   display: grid;
@@ -1139,7 +1078,8 @@ label.mcp-row { cursor: pointer }
 }
 
 /* Workspace summary and activity */
-.workspace-overview, .directory-page {
+.workspace-overview, .directory-page, .channel-page, .workspace-settings-content {
+  width:100%;
   --pad:var(--frame-pad); --gap:var(--frame-gap); --green:#22b380; --good:#137755;
   max-width:1400px; margin:auto; gap:var(--gap); color:var(--ink);
   padding:var(--frame-top) var(--frame-edge) 42px;
@@ -1334,28 +1274,44 @@ button.usage-line:hover, .usage-event:enabled:hover { background:#faf9fc }
 .directory-switch { display: flex; align-items: center; gap: 2px; background: #f4f2f9; padding: 3px; border-radius: 9px }
 .directory-switch button { white-space: nowrap; padding: 6px 13px; border-radius: 7px; color: var(--muted); font-size: 13px }
 .directory-switch button[aria-pressed=true] { color: var(--accent); background: white; box-shadow: 0 1px 4px #2413391a }
-.settings-page .settings-tabs a { display:flex; gap:9px; align-items:center }
-.settings-page .settings-tabs { flex-wrap: wrap; row-gap: 4px }
-@media(min-width:1150px){
-  .workspace-settings-content { width:100%; max-width:1400px; margin:auto; padding:var(--frame-top) var(--frame-edge) 42px }
-  .settings-page { grid-template-columns: 185px minmax(0,1fr); align-items: start }
-  .workspace-settings-heading { grid-column:1/-1 }
-  .settings-page .settings-tabs { display:grid; justify-content:stretch; gap:4px; border:0; position:sticky; top:84px }
-  .settings-page .settings-tabs a { padding:10px 14px; border:0; border-radius:9px }
-  .settings-page .settings-tabs a:hover, .settings-page .settings-tabs a[aria-current] { background:var(--tint) }
+
+.channel-page, .workspace-settings-content { grid-template-columns:minmax(0,1fr) }
+.channel-stream-card { padding:14px var(--pad) var(--pad); gap:0 }
+.stream-heading { min-height:36px; margin-bottom:14px }
+.stream-heading .actions { background:#f4f2f9; border-radius:9px; gap:2px; padding:3px }
+.stream-heading .button { font-size:13px; padding:6px 13px; min-height:31px; border:none; background:none; color:var(--muted) }
+.stream-heading .button[aria-pressed=true] { background:white; color:var(--accent); box-shadow:0 1px 4px #2413391a }
+.channel-page .channel-stream-feed { border-top:1px solid var(--line); padding-top:15px }
+.channel-page .memory-document-header, .channel-page .memory-document-content { padding-inline:var(--pad) }
+.channel-page .memory > .actions:first-child { order:1; justify-self:start }
+@media (max-width:760px) {
+  .channel-header h1, .workspace-settings-heading h1 { font-size:25px }
+  .channel-page .detail-title { min-height:55px }
+  .settings-page { grid-template-columns:minmax(0,1fr) }
+  .settings-tabs { flex-direction:row; flex-wrap:wrap; position:static }
+  .settings-tabs a { padding:8px 10px; font-size:13px; gap:6px }
 }
 @media(max-width:600px){
-  .directory-switch { width:100% }
-  .settings-page .settings-tabs { column-gap: 16px }
-  .settings-page .settings-tabs a { font-size:13px; padding-block:6px }
+  .directory-switch button { flex:1; padding-inline:7px }
+  .workspace-settings-heading p { font-size:13px }
+  .channel-tabs { justify-content:space-between; flex-wrap:nowrap; gap:0 }
+  .channel-tabs a { display:grid; padding:8px .8vw; justify-items:center; gap:6px; font-size:clamp(10px,3vw,12px) }
+  .channel-tabs svg { display:block; width:17px; height:17px }
+  .channel-tabs span { display:none }
+  .channel-tabs a::after { content:attr(data-short) }
+  .settings-page .select-row, .settings-page .workspace-role { grid-template-columns:minmax(0,1fr) }
+  .reply-options .mock-choice, .channel-information dl > div, .channel-app-summary li button { font-size:13px; gap:9px }
+  .reply-options .mock-choice small, .channel-information dt { font-size:12px }
 }
 
-.channel-tabs svg { display:none }
-@media(max-width:600px) {
-  .channels.channel-page .channel-tabs { gap:4px; justify-content:space-between; overflow:visible }
-  .channels.channel-page .channel-tabs a { display:grid; flex:0 1 auto; gap:5px; justify-items:center; font-size:clamp(10px,2.8vw,13px); white-space:nowrap }
-  .channel-tabs svg { display:block }
-  .settings-page .panel { padding:16px }
-  .settings-page .select-row, .settings-page .workspace-role { grid-template-columns:minmax(0,1fr) }
-  .directory-switch button { flex:1; padding-inline:7px }
+.settings-page .between > .button, .channel-page .between > .button { flex:none; max-width:100% }
+.settings-page [aria-label="Workspace guidance"] > .button { justify-self:start }
+.channel-app-summary li strong { font-weight:600 }
+.channel-app-access > .detail-title { padding-inline:0; min-height:36px; padding-block:0 }
+.channel-app-access > .detail-title .link { font-size:13px; gap:6px }
+.channel-app-access .channel-tools-row { border-top:1px solid var(--line); padding-block:14px }
+.channel-app-access .access-list { gap:0 }
+.channel-page .stream-heading .button:hover { background:white; color:var(--accent) }
+@media(max-width:760px){
+  .settings-page .panel .between, .channel-page .panel .between { flex-wrap:wrap }
 }

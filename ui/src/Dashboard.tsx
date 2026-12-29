@@ -10,7 +10,7 @@ import { InstallApps } from "./InstallApps";
 import { WorkspaceOverview } from "./WorkspaceOverview";
 import { Apps, Overview } from "./Overview";
 import { AppSetup } from "./AppSetup";
-import { SettingsPage } from "./Settings";
+import { SettingsPage, sections } from "./Settings";
 import { client } from "./api";
 import { destinationFromSearch, rememberDestination } from "./Channels";
 import type { ChannelDestination } from "./Channels";
@@ -250,12 +250,13 @@ export function Dashboard({
         session={session}
         channels={channels}
         current={current}
+        section={current === "settings" ? sections.find(([id]) => id === page)?.[1] : undefined}
         workspace
         onNavigate={shellNavigate}
         onSignOut={logout}
         notifications={workspaceNotifications(settings)}
         actions={
-          overview && (
+          (overview || workspaceSettings) && (
             <WorkspaceAction
               active={active}
               onPause={() => setConfirmPause(true)}
