@@ -42,9 +42,9 @@ use rig_agent::agent::{
     AgentHook, CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent,
     HookContext,
 };
-use rig_agent::completion::ToolAnnotations;
+use rig_agent::completion::{ToolAnnotations, message::ToolName};
 use rig_agent::run::{InvalidToolCallAction, InvalidToolCallContext, InvalidToolCallReason};
-use rig_agent::tool::{Tool, ToolContext, ToolOutput};
+use rig_agent::tool::{DynamicTool, Tool, ToolContext, ToolExecutionError, ToolOutput};
 use rig_core::http_client::{
     self as http, Bytes, HttpClientExt, LazyBody, MultipartForm, Request, Response,
     StreamingResponse,
@@ -72,7 +72,14 @@ pub(crate) const POLL: &str = "sandbox_poll";
 /// Add, change or delete files in the workspace.
 pub(crate) const EDIT: &str = "sandbox_edit";
 /// Every tool the Implementer may call.
-pub(crate) const TOOLS: [&str; 5] = [EXEC, POLL, EDIT, crate::files::SEND, vision::VIEW];
+pub(crate) const TOOLS: [&str; 6] = [
+    EXEC,
+    POLL,
+    EDIT,
+    crate::files::SEND,
+    vision::VIEW,
+    crate::custom_skills::TOOL_NAME,
+];
 /// How often the lease is renewed. It lasts 30 seconds.
 const RENEW: Duration = Duration::from_secs(10);
 /// The longest a job waits for a chat turn in its thread to stop its VM.
@@ -247,6 +254,8 @@ struct Job {
     progress: super::progress::Progress,
     /// Directions taken so far, in order, shown to the model every turn.
     directions: Mutex<Vec<String>>,
+    /// Enabled workspace and channel custom skills for this job's channel.
+    custom_skills: crate::custom_skills::Run,
 }
 
 impl Job {
@@ -308,6 +317,16 @@ impl Job {
         }
         if let Some(source) = &self.pin.repository {
             text.push_str(&format!("\nThe workspace contains {} at {}. Leave the edits in the workspace. Hoot verifies the final changes for review.",source.target.repository,source.revision));
+        }
+        let custom = self.custom_skills.guidance();
+        if !custom.is_empty() {
+            text.push_str(&custom);
+        }
+        if let Some(binding) = &open.binding {
+            let repo = binding.guidance.to_prompt_section();
+            if !repo.is_empty() {
+                text.push_str(&repo);
+            }
         }
         text
     }
@@ -385,6 +404,9 @@ pub(crate) async fn run(app: &App, lease: Lease) {
     } else {
         None
     };
+    let custom_skills = crate::custom_skills::Run::load(app, &lease.channel)
+        .await
+        .unwrap_or_default();
     let sandbox = JobLease {
         origin,
         job: lease.id,
@@ -413,6 +435,7 @@ pub(crate) async fn run(app: &App, lease: Lease) {
         ledger: Mutex::default(),
         progress: super::progress::Progress::new(),
         directions: Mutex::default(),
+        custom_skills,
     });
     let watcher = tokio::spawn(watch_lease(job.clone(), halt_tx));
     let (text, end) = work(&job).await;
@@ -791,6 +814,10 @@ impl Steer {
                 .await
                 .map_err(|_| End::Revoked("repository_unavailable"))?;
         }
+        job.custom_skills
+            .check_loaded(&job.app)
+            .await
+            .map_err(|_| End::Revoked("custom_skill_revoked"))?;
         model::recheck(&job.app, &job.key, &job.pin)
             .await
             .map_err(|refusal| End::Revoked(refusal.reason()))?;
@@ -847,6 +874,7 @@ impl AgentHook for Steer {
                     EDIT => "Editing workspace files",
                     vision::VIEW => "Inspecting an image",
                     crate::files::SEND => "Preparing an attachment",
+                    crate::custom_skills::TOOL_NAME => "Loading a custom skill",
                     _ => return DispatchAction::skip(REFUSED),
                 };
                 job.progress.start(usage.tool_calls, title);
@@ -898,7 +926,7 @@ fn agent(job: &Arc<Job>, open: Arc<Open>) -> rig_agent::Agent {
         job: job.clone(),
         open,
     };
-    let builder = rig_agent::AgentBuilder::new(rig_core::Model::new(
+    let mut builder = rig_agent::AgentBuilder::new(rig_core::Model::new(
         wire,
         http::DynHttpClient::new(transport),
     ))
@@ -909,6 +937,29 @@ fn agent(job: &Arc<Job>, open: Arc<Open>) -> rig_agent::Agent {
     .tool(PollTool(tools.clone()))
     .tool(EditTool(tools.clone()))
     .tool(SendTool(tools.clone()));
+    if !job.custom_skills.is_empty() {
+        let skill_job = job.clone();
+        builder = builder.dynamic_tools(vec![DynamicTool::new(
+            ToolName::new(crate::custom_skills::TOOL_NAME).unwrap(),
+            "Load an enabled workspace or channel custom skill by name or id, or search with query.",
+            crate::custom_skills::selection_schema(),
+            move |args| {
+                let skill_job = skill_job.clone();
+                Box::pin(async move {
+                    skill_job
+                        .custom_skills
+                        .execute(&skill_job.app, args)
+                        .await
+                        .map(ToolOutput::text)
+                        .map_err(ToolExecutionError::from_error)
+                })
+            },
+        )
+        .with_annotations(ToolAnnotations {
+            read_only_hint: Some(true),
+            ..Default::default()
+        })]);
+    }
     if job.pin.vision {
         builder.tool(vision::View(tools)).build()
     } else {

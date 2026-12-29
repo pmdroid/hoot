@@ -109,7 +109,7 @@ export type Request = <T = void>(
   path: string,
   body?: object | null,
   signal?: AbortSignal,
-  method?: "PUT",
+  method?: "PUT" | "DELETE",
 ) => Promise<T>;
 export type Dashboard = {
   session: Session;

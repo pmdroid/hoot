@@ -33,6 +33,7 @@ pub(super) fn kept(name: &str) -> bool {
             || name == super::reply::EDIT
             || name == super::LOAD_SKILL
             || name == plugin::LOAD_IMPORTED_SKILL
+            || name == crate::custom_skills::TOOL_NAME
             || name == plugin::TOOL_SEARCH
             || name == super::probe::NAME
             || super::tool_alias(name).is_some()

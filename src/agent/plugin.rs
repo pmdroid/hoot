@@ -773,6 +773,7 @@ impl Catalog {
         Offer {
             skills: Default::default(),
             imports: Default::default(),
+            custom_skills: Default::default(),
             remote: Default::default(),
             remote_selected: Default::default(),
             native: Default::default(),
@@ -1058,6 +1059,7 @@ fn declare(
 pub(crate) struct Offer {
     imports: imports::Run,
     skills: skills::Run,
+    custom_skills: crate::custom_skills::Run,
     remote: Mutex<HashMap<String, Arc<remote::Route>>>,
     remote_selected: Mutex<HashMap<String, f64>>,
     native: Mutex<HashMap<String, Arc<native::Native>>>,
@@ -1070,6 +1072,66 @@ pub(crate) struct Offer {
 }
 
 impl Offer {
+    pub(crate) async fn add_custom_skills(
+        &mut self,
+        app: &crate::App,
+        channel: &str,
+    ) -> anyhow::Result<()> {
+        let run = crate::custom_skills::Run::load(app, channel).await?;
+        let text = run.guidance();
+        if !text.is_empty() {
+            self.guidance.push_str(&text);
+        }
+        self.custom_skills = run;
+        Ok(())
+    }
+
+    pub(in crate::agent) async fn check_custom_skills(
+        &self,
+        dispatch: &Dispatch,
+    ) -> Result<(), Failure> {
+        let Dispatch::Host(ctx) = dispatch else {
+            return Ok(());
+        };
+        self.custom_skills.check_loaded(&ctx.scope.0).await
+    }
+
+    fn custom_skill_loader(self: &Arc<Self>, dispatch: Dispatch) -> Option<DynamicTool> {
+        if self.custom_skills.is_empty() || !matches!(dispatch, Dispatch::Host(_)) {
+            return None;
+        }
+        let offer = self.clone();
+        Some(
+            DynamicTool::new(
+                ToolName::new(crate::custom_skills::TOOL_NAME).unwrap(),
+                "Load an enabled workspace or channel custom skill by name or id, or search available custom skills with query and optional page (starting at 1). Empty query lists them. Never unlocks tools.",
+                crate::custom_skills::selection_schema(),
+                move |args| {
+                    let offer = offer.clone();
+                    let dispatch = dispatch.clone();
+                    Box::pin(async move {
+                        let Dispatch::Host(ctx) = &dispatch else {
+                            return Err(ToolExecutionError::from_error(Failure::Revoked));
+                        };
+                        offer
+                            .custom_skills
+                            .execute(&ctx.scope.0, args)
+                            .await
+                            .map(ToolOutput::text)
+                            .inspect_err(|error| {
+                                let _ = dispatch.failure().set(*error);
+                            })
+                            .map_err(ToolExecutionError::from_error)
+                    })
+                },
+            )
+            .with_annotations(ToolAnnotations {
+                read_only_hint: Some(true),
+                ..Default::default()
+            }),
+        )
+    }
+
     fn get(&self, name: &str) -> Option<&Declared> {
         self.tools.iter().find(|t| t.name == name)
     }
@@ -1097,6 +1159,12 @@ impl Offer {
         }
         if name == imports::NAME {
             return self.import_effect(raw);
+        }
+        if name == crate::custom_skills::TOOL_NAME {
+            return self
+                .custom_skills
+                .valid(raw)
+                .then_some(Effect::BoundedLocal(crate::limits::UNBOUNDED));
         }
         if name == skills::NAME {
             return self
@@ -1172,9 +1240,11 @@ impl Offer {
     fn host_definitions(self: &Arc<Self>, dispatch: Dispatch) -> Vec<DynamicTool> {
         let loader = self.has_guides().then(|| self.loader(dispatch.clone()));
         let imported = self.import_loader(dispatch.clone());
+        let custom = self.custom_skill_loader(dispatch.clone());
         loader
             .into_iter()
             .chain(imported)
+            .chain(custom)
             .chain([self.remote_search(dispatch)])
             .collect()
     }

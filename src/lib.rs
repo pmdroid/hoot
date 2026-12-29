@@ -13,6 +13,7 @@ mod channels;
 pub mod config;
 mod costs;
 mod council;
+mod custom_skills;
 pub(crate) mod diag;
 mod egress;
 mod files;
