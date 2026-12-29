@@ -1,0 +1,23 @@
+#!/bin/sh
+set -f
+zero=0000000000000000000000000000000000000000
+refuse() {
+    echo "hoot: $1" >&2
+    exit 1
+}
+updates=
+while read -r old new ref; do
+    case $ref in refs/heads/*) ;; *) refuse "only branches can be pushed, not $ref" ;; esac
+    [ "$ref" != "$HOOT_DEFAULT_REF" ] || refuse "push to another branch and open a pull request"
+    [ "$new" != "$zero" ] || refuse "branches cannot be deleted"
+    base=$old
+    if [ "$old" = "$zero" ]; then
+        base=$(git merge-base "$new" "$HOOT_DEFAULT_REF") || refuse "$ref does not start from the repository"
+    else
+        git merge-base --is-ancestor "$old" "$new" || refuse "force-push is not allowed"
+    fi
+    changed=$(git diff --name-only --no-renames "$base" "$new" -- $HOOT_PROTECTED) || refuse "cannot read the changes"
+    [ -z "$changed" ] || refuse "CI and automation files cannot be pushed: $changed"
+    updates="$updates $new:$ref"
+done
+env -u GIT_QUARANTINE_PATH git push --quiet --atomic "$HOOT_UPSTREAM" $updates || refuse "GitHub refused the push"

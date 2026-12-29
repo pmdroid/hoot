@@ -100,35 +100,36 @@ pub(crate) fn branch(id: Uuid) -> String {
 
 // Check both sides of moves. A protected path cannot be introduced via a
 // rename, casing change, symlink or a Git metadata alias.
+pub(crate) const PROTECTED: [&str; 23] = [
+    ".git",
+    ".github",
+    ".gitlab",
+    ".circleci",
+    ".buildkite",
+    ".ci",
+    "ci",
+    ".githooks",
+    ".husky",
+    ".gitmodules",
+    ".gitattributes",
+    "codeowners",
+    ".travis.yml",
+    "bitbucket-pipelines.yml",
+    "azure-pipelines.yml",
+    "azure-pipelines.yaml",
+    ".drone.yml",
+    ".drone.yaml",
+    ".woodpecker.yml",
+    ".woodpecker",
+    ".teamcity",
+    ".gitlab-ci.yml",
+    ".gitlab-ci.yaml",
+];
+
 fn protected(path: &str) -> bool {
     path.split('/').any(|part| {
         let name = part.trim_end_matches([' ', '.']).to_ascii_lowercase();
-        matches!(
-            name.as_str(),
-            ".git"
-                | ".github"
-                | ".gitlab"
-                | ".circleci"
-                | ".buildkite"
-                | ".ci"
-                | "ci"
-                | ".githooks"
-                | ".husky"
-                | ".gitmodules"
-                | ".gitattributes"
-                | "codeowners"
-                | ".travis.yml"
-                | "bitbucket-pipelines.yml"
-                | "azure-pipelines.yml"
-                | "azure-pipelines.yaml"
-                | ".drone.yml"
-                | ".drone.yaml"
-                | ".woodpecker.yml"
-                | ".woodpecker"
-                | ".teamcity"
-                | ".gitlab-ci.yml"
-                | ".gitlab-ci.yaml"
-        ) || name.starts_with("jenkinsfile")
+        PROTECTED.contains(&name.as_str()) || name.starts_with("jenkinsfile")
     })
 }
 
