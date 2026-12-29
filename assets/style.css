@@ -263,7 +263,7 @@ input::placeholder { color: #786c89; font-family: Arial, sans-serif }
   .brand { font-size: 21px }
   .account { max-width: 62% }
   .account small { font-size: 11px }
-  nav:not(.channel-tabs, .settings-tabs) { order: 3; width: 100%; justify-content: space-between; height: 44px }
+  nav { order: 3; width: 100%; justify-content: space-between; height: 44px }
   .banner {
     background-image: linear-gradient(90deg, #281549aa 0%, #28154994 50%, transparent 67%), url('/assets/forest.png');
     background-position: 78% center;
@@ -425,6 +425,7 @@ input[type=file] { padding: 8px }
 .channel-controls .button, .guidance-card .button:not(.primary), .settings-page [aria-label="Workspace guidance"] .between .button {
   min-height:36px; font-size:13px; padding:7px 13px; gap:7px; border-radius:9px;
 }
+.channel-tabs, .settings-tabs { order:0; height:auto; justify-content:flex-start }
 .channel-tabs { display:flex; flex-wrap:wrap; gap:0 25px; border-bottom:1px solid var(--line) }
 .channel-tabs a {
   padding:12px 0; text-decoration:none; color:var(--muted); border-bottom:2px solid transparent;
@@ -759,9 +760,9 @@ body:has(.app-shell) { padding: 0 }
   border:0; box-shadow:none; padding:0; font:inherit; color:var(--muted); resize:vertical;
 }
 .guidance-card textarea:focus,.settings-page [aria-label="Workspace guidance"] textarea:focus {
-  padding:12px; min-height:95px; color:var(--ink); outline:2px solid var(--accent);
+  color:var(--ink); outline:2px solid var(--accent); outline-offset:4px;
 }
-textarea:not(:focus):placeholder-shown + .instruction-count { display:none }
+textarea:placeholder-shown + .instruction-count { display:none }
 .mock-visually-hidden { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
 @media(max-width:1180px){ .mock-general { grid-template-columns:minmax(0,1.65fr) minmax(0,1fr) } }
 @media(max-width:760px){ .mock-general { grid-template-columns:minmax(0,1fr) } }
@@ -1282,7 +1283,11 @@ button.usage-line:hover, .usage-event:enabled:hover { background:#faf9fc }
 .stream-heading .button { font-size:13px; padding:6px 13px; min-height:31px; border:none; background:none; color:var(--muted) }
 .stream-heading .button[aria-pressed=true] { background:white; color:var(--accent); box-shadow:0 1px 4px #2413391a }
 .channel-page .channel-stream-feed { border-top:1px solid var(--line); padding-top:15px }
-.channel-page .memory-document-header, .channel-page .memory-document-content { padding-inline:var(--pad) }
+.channel-page .memory-document-header { padding:14px var(--pad); border:0 }
+.channel-page .memory-document-header h2 { font-family:inherit }
+.channel-page .memory-document-header .button { min-height:36px; padding:7px 13px }
+.channel-page .memory-document-content { padding:0 var(--pad) var(--pad); min-height:0 }
+.channel-page .memory-body p { color:var(--muted); line-height:1.5 }
 .channel-page .memory > .actions:first-child { order:1; justify-self:start }
 @media (max-width:760px) {
   .channel-header h1, .workspace-settings-heading h1 { font-size:25px }

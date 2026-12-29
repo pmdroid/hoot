@@ -2476,7 +2476,7 @@ function AutomationsTab({
   return (
     <section className="panel pad stack channel-stream-card" aria-label="Automations">
       <div className="between wrap stream-heading">
-        <h2>Automations</h2>{" "}
+        <h2>{view === "schedules" ? "Schedules" : "Event watches"}</h2>
         <div className="actions" role="group" aria-label="Automation type">
           <button
             type="button"
@@ -2525,7 +2525,7 @@ function ActivityHub({
   return (
     <section className="panel pad stack channel-stream-card" aria-label="Activity">
       <div className="between wrap stream-heading">
-        <h2>Activity</h2>{" "}
+        <h2>{view === "runs" ? "Recent activity" : "Artifacts"}</h2>
         <div className="actions" role="group" aria-label="Activity type">
           <button
             type="button"
@@ -2580,7 +2580,6 @@ function ScheduledTab({
   const items = data?.items ?? [];
   return (
     <section className="stack channel-stream-feed" aria-label="Scheduled tasks">
-      <h2>Scheduled tasks</h2>
       {items.length === 0 ? (
         <p>No scheduled tasks are set for this channel.</p>
       ) : (
@@ -2644,7 +2643,6 @@ function TriggersTab({
   const items = data?.items ?? [];
   return (
     <section className="stack channel-stream-feed" aria-label="Triggers">
-      <h2>Triggers</h2>
       {items.length === 0 ? (
         <p>No active triggers are watching this channel.</p>
       ) : (
@@ -2724,7 +2722,6 @@ function ArtifactsTab({
   const items = resource.data?.items ?? [];
   return (
     <section className="stack channel-stream-feed" aria-label="Artifacts">
-      <h2>Artifacts</h2>
       {items.length === 0 ? (
         <p>No delivered artifacts are retained for this channel.</p>
       ) : (

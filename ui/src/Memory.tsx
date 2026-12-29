@@ -1,3 +1,4 @@
+import { Pencil } from "lucide-react";
 import { useLocation, useNavigate } from "react-router";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError } from "./api";
@@ -220,6 +221,7 @@ export function Memory({
       {doc ? (
         <>
           <Document
+            inChannel={!!lockedChannel}
             key={selected + ":" + doc.can_edit}
             doc={doc}
             save={async (markdown, revision, signal) => {
@@ -358,9 +360,11 @@ function Changes({
 }
 
 function Document({
+  inChannel,
   doc,
   save,
 }: {
+  inChannel: boolean;
   doc: MemoryDocument;
   save: (markdown: string, revision: number, signal: AbortSignal) => Promise<void>;
 }) {
@@ -412,8 +416,8 @@ function Document({
     <article className="panel memory-document" aria-label="MEMORY.md">
       <header className="memory-document-header">
         <div className="tight">
-          <h2>MEMORY.md</h2>
-          <p>{channelLabel(doc.channel_name, doc.channel)}</p>
+          <h2>{inChannel ? "Channel memory" : "MEMORY.md"}</h2>
+          {!inChannel && <p>{channelLabel(doc.channel_name, doc.channel)}</p>}
         </div>
         {doc.can_edit && !editing && (
           <button
@@ -422,7 +426,7 @@ function Document({
             ref={button}
             onClick={() => setDraft({ markdown: doc.markdown, revision: doc.revision })}
           >
-            Edit
+            {inChannel && <Pencil size={14} />} Edit
           </button>
         )}
       </header>
