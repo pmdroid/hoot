@@ -122,6 +122,14 @@ async fn channel_behavior_http_roundtrip_and_locks(db: PgPool) -> Result<()> {
     assert_eq!(status, StatusCode::OK, "{list}");
     assert_eq!(list["channels"][0]["id"], "C1");
     assert_eq!(list["channels"][0]["locks"]["mode"], false);
+    for (active, count) in [(true, 1), (false, 0)] {
+        let path = format!("/api/channels?q=C1&active={active}&limit=1");
+        let (status, filtered, _) = call(&p.app, &u2, Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{filtered}");
+        assert_eq!(filtered["total"], count);
+        assert_eq!(filtered["channels"].as_array().unwrap().len(), count);
+        assert!(filtered["next_cursor"].is_null());
+    }
     let (status, detail, _) = call(&p.app, &u2, Method::GET, "/api/channels/C1", None).await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     let rev = detail["behavior_revision"].as_i64().unwrap();

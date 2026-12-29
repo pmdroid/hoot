@@ -172,6 +172,8 @@ const test = base.extend<{ api: Api }>({
         });
       }
       if (api.role !== "owner" && api.role !== "admin") return reject();
+      if (path === "/api/workspace/usage" && route.request().method() === "GET")
+        return route.fulfill({ json: { today: "2026-12-20", days: [] } });
       if (path === "/api/settings") return route.fulfill({ json: api.settings });
       if (path === "/api/workspace/costs")
         return route.fulfill({
@@ -976,11 +978,15 @@ test("historical workspace links refresh to a safe page", async ({ page, api }) 
     ["/?activation", /Team replies/],
   ];
   for (const [url, text] of routes) {
-    if (url.includes("intelligence")) api.expectPost("models", {}, { models: [] });
+    const catalog = url.includes("intelligence")
+      ? page.waitForResponse("**/api/models")
+      : undefined;
+    if (catalog) api.expectPost("models", {}, { models: [] });
     if (url.includes("activation")) {
       await page.route("**/api/channel", (route) => route.fulfill({ json: channel }));
     }
     await page.goto(url);
+    await catalog;
     await expect(page.getByText(text).first()).toBeVisible();
   }
 });
@@ -1358,4 +1364,124 @@ test("workspace admins can turn the council off and choose its model", async ({ 
     await council.scrollIntoViewIfNeeded();
     await page.screenshot({ path: process.env.HOOT_COUNCIL_SCREENSHOT });
   }
+});
+
+test("workspace overview measures the selected UTC window and opens real destinations", async ({
+  page,
+  api,
+}) => {
+  api.settings = {
+    ...live,
+    channels: [{ ...channel, active: true, reply_mode: "mentions", pending_sources: [] }],
+  };
+  const daily = {
+    channel: channel.id,
+    day: "2026-12-20",
+    questions: 3,
+    requests: 5,
+    micros: 450000,
+    unpriced: 0,
+  };
+  await page.route("**/api/workspace/usage", (route) =>
+    route.fulfill({
+      json: {
+        today: daily.day,
+        days: [
+          daily,
+          { ...daily, day: "2026-12-14", unpriced: 1 },
+          { ...daily, day: "2026-12-13" },
+        ],
+      },
+    }),
+  );
+  await page.goto("/");
+  await expectPlainDashboard(page);
+  await expect(page.getByRole("heading", { name: "Workspace overview" })).toBeVisible();
+  const nav = page.getByRole("navigation", { name: "Primary" });
+  await expect(nav.getByRole("link", { name: "Overview" })).toHaveAttribute("aria-current", "page");
+  await expect(page.locator(".metric-questions strong")).toHaveText("6");
+  await expect(page.locator(".metric-requests strong")).toHaveText("10");
+  await expect(page.locator(".metric-micros strong")).toHaveText("$0.90");
+  await expect(page.getByText(/estimated or missing prices/)).toBeVisible();
+  await page.getByLabel("Reporting period").selectOption("1");
+  await expect(page.locator(".metric-micros strong")).toHaveText("$0.45");
+  await expect(page.getByText(/estimated or missing prices/)).toHaveCount(0);
+  await page.locator(".metric-questions").click();
+  await expect(page).toHaveURL(/\?activity/);
+  await expect(page.locator(".usage-event")).toHaveCount(1);
+  await page.getByLabel("Filter by channel").selectOption(channel.id);
+  await expect(page.locator(".usage-event")).toContainText("3 questions");
+  await page.getByRole("button", { name: "Toggle sidebar" }).click();
+  await nav.getByRole("link", { name: "Usage & costs" }).click();
+  await expect(page.getByRole("region", { name: "Costs by channel" })).toBeVisible();
+  await page.getByRole("button", { name: "Toggle sidebar" }).click();
+  await page.getByRole("button", { name: "Manage pinned channels" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "#engineering" }).click();
+  await page.getByRole("button", { name: "Done", exact: true }).click();
+  await page.reload();
+  await expect(nav.getByText("Pinned channels")).toBeVisible();
+  await page.keyboard.press("Control+k");
+  await page.getByRole("searchbox").fill("network");
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/settings=security/);
+});
+
+test("usage failure leaves navigation usable and retries without manufacturing totals", async ({
+  page,
+  api,
+}) => {
+  api.settings = live;
+  await page.route(
+    "**/api/workspace/usage",
+    (route) => route.fulfill({ status: 503, json: { error: "Unavailable" } }),
+    { times: 1 },
+  );
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.goto("/");
+  await expect(page.getByRole("alert")).toContainText("Usage data is unavailable");
+  await expect(page.locator(".usage-metric")).toHaveCount(0);
+  await page.getByRole("button", { name: "Retry" }).click();
+  await expect(page.locator(".metric-requests strong")).toHaveText("0");
+  await expect(page.getByText("No usage in this period.")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
+    true,
+  );
+  await page.getByRole("button", { name: "Menu", exact: true }).click();
+  await page.getByRole("link", { name: "Connections", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Connections", exact: true })).toBeVisible();
+});
+
+test("a connected app opens its own drawer from the overview and survives refresh", async ({
+  page,
+  api,
+}) => {
+  const plugin = {
+    plugin: "incident_reports",
+    name: "Incident reports",
+    connection: 42,
+    revision: 1,
+    channels: [],
+    write_channels: [],
+    writes: false,
+    oauth: false,
+  };
+  api.settings = { ...live, plugins: [plugin] };
+  await page.route("**/api/apps/installs", (route) =>
+    route.fulfill({
+      json: {
+        installed: [{ ...plugin, state: "enabled", version: "1.0.0" }],
+        pending: [],
+        workers: [],
+      },
+    }),
+  );
+  await page.goto("/");
+  await page.getByRole("button", { name: /Incident reports/ }).click();
+  const drawer = page.getByRole("dialog", { name: "Manage Incident reports" });
+  await expect(drawer).toBeVisible();
+  await page.reload();
+  await expect(drawer).toBeVisible();
+  await drawer.getByRole("button", { name: "Close", exact: true }).click();
+  await page.getByRole("link", { name: "Overview", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Workspace overview" })).toBeVisible();
 });

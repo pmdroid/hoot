@@ -7,6 +7,7 @@ import type { Page } from "./types";
  */
 export function workspacePageFromSearch(search: string): Page {
   const query = new URLSearchParams(search);
+  if (query.has("activity")) return "activity";
   if (query.has("connections")) return "apps";
   if (query.has("activation")) return "activation";
   const settings = query.get("settings");
@@ -25,6 +26,7 @@ export function workspacePageFromSearch(search: string): Page {
 
 /** Canonical workspace URL for a page. Memory keeps its own. */
 export function workspaceUrl(page: Page): string | undefined {
+  if (page === "activity") return "/?activity";
   if (page === "memory") return "/?memory";
   if (page.startsWith("app:")) return "/?app=" + encodeURIComponent(page.slice(4));
   if (page === "apps" || page === "plugins") return "/?connections";

@@ -2,7 +2,7 @@ import { ChannelCosts } from "./Costs";
 import { CustomSkills } from "./CustomSkills";
 import { ChannelCiAutofix } from "./GitHubCiAutofix";
 import { useBrowserTraversal } from "./navigation";
-import { useNavigate } from "react-router";
+import { useNavigate, useLocation } from "react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { ApiError, client } from "./api";
@@ -13,7 +13,7 @@ import { ImageGeneration, type ImageGenerationState } from "./ImageGeneration";
 import { Sandbox, type SandboxState } from "./Sandbox";
 import { GitHubCache, type GitHubCacheState } from "./GitHubCache";
 import { Heading, PluginMark } from "./shared";
-import { Shell, rememberChannel, rememberedChannels, type ShellChannel } from "./Shell";
+import { Shell, ShellIcon, rememberChannel, rememberedChannels, type ShellChannel } from "./Shell";
 import { SaveBar, useDraft } from "./controls";
 import { useUnsavedChanges } from "./guard";
 import type { ChannelPlugin, Session, Settings } from "./types";
@@ -248,7 +248,24 @@ function ChannelsDirectory({
 }) {
   const admin = session.role === "owner" || session.role === "admin";
   const [adding, setAdding] = useState(false);
-  const [query, setQuery] = useState("");
+  const route = useNavigate();
+  const location = useLocation();
+  const saved = location.state?.directory;
+  const query: string = typeof saved?.query === "string" ? saved.query : "";
+  const status: string =
+    saved?.status === "active" || saved?.status === "paused" ? saved.status : "all";
+  function filter(query: string, status: string) {
+    void route(location.pathname + location.search, {
+      replace: true,
+      state: { directory: { query, status } },
+    });
+  }
+  const filters = new URLSearchParams();
+  if (query.trim()) filters.set("q", query.trim().replace(/^#/, ""));
+  if (status !== "all") filters.set("active", String(status === "active"));
+  const search = filters.toString();
+  const paging = useRef<AbortController | null>(null);
+
   const [rows, setRows] = useState<Summary[]>();
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -263,9 +280,7 @@ function ChannelsDirectory({
     // oxlint-disable-next-line react/set-state-in-effect -- Clearing the prior query error is the external sync.
     setError(undefined);
     const timer = window.setTimeout(() => {
-      const params = new URLSearchParams();
-      if (query.trim()) params.set("q", query.trim());
-      request<{ channels: Summary[]; next_cursor?: string | null }>("channels?" + params)
+      request<{ channels: Summary[]; next_cursor?: string | null }>("channels?" + search)
         .then((data) => {
           if (controller.signal.aborted) return;
           setRows(data.channels);
@@ -283,32 +298,37 @@ function ChannelsDirectory({
     }, 200);
     return () => {
       controller.abort();
+      paging.current?.abort();
       window.clearTimeout(timer);
     };
-  }, [csrf, query]);
+  }, [csrf, search]);
 
   async function more() {
-    if (!nextCursor || append) return;
+    if (!nextCursor || loading || append) return;
+    const controller = new AbortController();
+    paging.current = controller;
     setAppend(true);
     try {
-      const params = new URLSearchParams({ cursor: nextCursor });
-      if (query.trim()) params.set("q", query.trim());
+      const params = new URLSearchParams(search);
+      params.set("cursor", nextCursor);
       const data = await client(
-        new AbortController().signal,
+        controller.signal,
         csrf,
       )<{
         channels: Summary[];
         next_cursor?: string | null;
       }>("channels?" + params);
+      if (controller.signal.aborted) return;
       setRows((current) => {
         const seen = new Set((current ?? []).map((row) => row.id));
         return [...(current ?? []), ...data.channels.filter((row) => !seen.has(row.id))];
       });
       setNextCursor(data.next_cursor ?? null);
     } catch (e) {
+      if (controller.signal.aborted) return;
       setError(message(e, "Could not load more channels."));
     } finally {
-      setAppend(false);
+      if (!controller.signal.aborted) setAppend(false);
     }
   }
 
@@ -339,16 +359,30 @@ function ChannelsDirectory({
               onGlobal={onGlobal}
             />
           )}
-          <label className="tight">
-            Search channels
-            <input
-              type="search"
-              autoComplete="off"
-              placeholder="Search by channel name or ID"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-            />
-          </label>
+          <div className="directory-filters">
+            <label className="tight">
+              Search channels
+              <input
+                type="search"
+                autoComplete="off"
+                placeholder="Search by channel name or ID"
+                value={query}
+                onChange={(event) => filter(event.target.value, status)}
+              />
+            </label>
+            <div className="directory-switch" role="group" aria-label="Channel status">
+              {["All", "Active", "Paused"].map((label) => (
+                <button
+                  type="button"
+                  key={label}
+                  aria-pressed={status === label.toLowerCase()}
+                  onClick={() => filter(query, label.toLowerCase())}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
           {error ? (
             <p role="alert">{error}</p>
           ) : rows === undefined || (loading && !append) ? (
@@ -388,7 +422,7 @@ function ChannelsDirectory({
               })}
             </ul>
           )}
-          {nextCursor ? (
+          {nextCursor && !loading ? (
             <button className="button" disabled={append} onClick={more}>
               {append ? "Loading…" : "More channels"}
             </button>
@@ -799,13 +833,19 @@ function ChannelPage({
       </>
     );
 
-  const labels: [Tab, string][] = [
-    ["general", "General"],
-    ["access", "Tools & access"],
-    ["automations", "Automations"],
-    ["memory", "Memory"],
-    ["activity", "Activity"],
-  ];
+  const labels = [
+    ["general", "General", "settings"],
+    ["access", "Tools & access", "plug"],
+    ["automations", "Automations", "clock"],
+    ["memory", "Memory", "memory"],
+    ["activity", "Activity", "activity"],
+  ] as const;
+  const selectedTab =
+    tab === "artifacts"
+      ? "activity"
+      : tab === "scheduled" || tab === "triggers"
+        ? "automations"
+        : tab;
   return (
     <>
       <div className="content stack channels channel-page">
@@ -820,17 +860,19 @@ function ChannelPage({
           {error ? <p role="alert">{error}</p> : null}
         </div>
         <nav className="channel-tabs" aria-label="Channel tabs">
-          {labels.map(([id, label]) => (
+          {labels.map(([id, label, icon]) => (
             <a
               key={id}
+              aria-label={label}
               href={destinationUrl({ kind: "channel", channel, tab: id })}
-              aria-current={tab === id ? "page" : undefined}
+              aria-current={selectedTab === id ? "page" : undefined}
               onClick={(event) => {
                 event.preventDefault();
                 onNavigate(id);
               }}
             >
-              {label}
+              <ShellIcon name={icon} />
+              <span>{label}</span>
             </a>
           ))}
         </nav>

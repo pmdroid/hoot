@@ -25,7 +25,7 @@ const endpoint = "workspace/costs";
 const DOLLAR = 1_000_000;
 const monthChoices = [10, 25, 50, 100, 250, 500, 1000, 5000].map((n) => n * DOLLAR);
 
-function dollars(micros: number) {
+export function dollars(micros: number) {
   if (micros > 0 && micros < DOLLAR / 100) return "under $0.01";
   return (micros / DOLLAR).toLocaleString("en-US", { style: "currency", currency: "USD" });
 }

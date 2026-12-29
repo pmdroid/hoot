@@ -85,6 +85,38 @@ pub(super) async fn overview(
     view(&app).await.map(Json)
 }
 
+/// Two 30-day windows, including today. Use the same UTC ledger as budgets,
+/// never queue messages, user identities or channel transcripts.
+pub(super) async fn usage(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    admin(&app, &headers, false).await?;
+    #[derive(FromRow, serde::Serialize)]
+    struct Daily {
+        channel: String,
+        day: chrono::NaiveDate,
+        questions: i64,
+        requests: i64,
+        micros: i64,
+        unpriced: i64,
+    }
+    let today = Utc::now().date_naive();
+    let days: Vec<Daily> = sqlx::query_as(
+        "SELECT channel,day,questions,requests,micros,unpriced
+         FROM channel_costs WHERE team_id=$1 AND generation=$2
+         AND day BETWEEN ($3::date - 59) AND $3
+         AND (questions>0 OR requests>0 OR micros>0)
+         ORDER BY day DESC, channel",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(today)
+    .fetch_all(&app.db)
+    .await?;
+    Ok(Json(json!({"today": today, "days": days})))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Workspace {
