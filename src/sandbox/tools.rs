@@ -200,9 +200,11 @@ const HISTORY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 async fn fetch_history(open: &Open, policy: &dyn Policy, binding: &seed::Binding) {
     let limits = open.session.guest().limits();
-    let url = format!("https://github.com/{}.git", binding.target.repository);
+    let repository = &binding.target.repository;
+    let public = format!("{}/{repository}.git", super::git::ORIGIN);
+    let guarded = format!("{}{repository}.git", super::git::HOST);
     let command = CommandSpec {
-        argv: super::history::fetch(&url, &binding.commit),
+        argv: super::history::fetch(&public, &guarded, &binding.commit),
         cwd: None,
         env: vec![],
         timeout_ms: super::ops::timeout_ms(None, HISTORY_TIMEOUT, HISTORY_TIMEOUT, &limits),

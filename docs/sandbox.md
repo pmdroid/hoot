@@ -962,6 +962,20 @@ links) and refuses the seed otherwise; the VM is then stopped and its disk
 is never used again. The guest's Git is a convenience for the model:
 verification always compares against the host's manifest.
 
+## Git in a repository sandbox
+
+When the run may open pull requests and the channel allows `https://github.com`,
+the sandbox's `origin` remote points at a temporary bare copy that Hoot keeps on
+the host. Hoot fetches into it with the saved GitHub token, which never enters
+the sandbox, and the server needs `git` installed for this.
+
+A push is checked before it is forwarded to GitHub. Hoot refuses pushes to the
+default branch, force-pushes, deletions, anything other than a branch, and
+changes to CI and automation files. A push with one refused branch forwards
+nothing. Other file contents are not inspected, and code running in the sandbox,
+including a dependency's install script, can push within these rules. A pushed
+branch can start CI, so review which secrets your workflows expose to branches.
+
 ## Verifying repository changes
 
 Before shutdown, Hoot collects a bounded digest listing through the guest

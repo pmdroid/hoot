@@ -1302,7 +1302,9 @@ async fn repository_results_follow_the_requester_and_the_child_lease(db: PgPool)
         assert!(results::load(app, &wrong, result.id).await.is_err());
         if background {
             let args = crate::tools::ProposePr {
-                result: result.id,
+                result: Some(result.id),
+                repository: None,
+                branch: None,
                 title: "Improve README".into(),
                 body: "Clarifies the README.".into(),
                 labels: None,
@@ -1332,19 +1334,49 @@ async fn repository_results_follow_the_requester_and_the_child_lease(db: PgPool)
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn a_direct_request_can_start_a_sandbox_without_a_public_plan(db: PgPool) -> Result<()> {
+async fn sandbox_requires_the_agents_own_plan_before_booting(db: PgPool) -> Result<()> {
     let Setup { p, vms } = setup(db).await?;
-    p.providers
-        .choices
-        .lock()
-        .unwrap()
-        .extend([call("start", "sandbox_start", json!({})), answer("Ready.")]);
+    p.providers.choices.lock().unwrap().extend([
+        call("early", "sandbox_start", json!({})),
+        sandbox_plan(),
+        call("start", "sandbox_start", json!({})),
+        answer("Ready."),
+    ]);
     let run = p.ask(1, "U2", "Run this in a sandbox").await?;
     p.app.sandboxes.finish(run).await;
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 2);
+    let reply = prompts[1]["messages"].as_array().unwrap().last().unwrap();
+    assert!(reply.to_string().contains("plan_required"), "{reply}");
+    assert!(reply.to_string().contains("update_plan"));
     assert_eq!(vms.starts(), 1);
     assert_eq!(vms.stops(), 1);
+    let ack = prompts[2]["messages"].as_array().unwrap().last().unwrap();
+    assert!(ack.to_string().contains("accepted"), "{ack}");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_checklist_left_alone_is_followed_by_a_reminder(db: PgPool) -> Result<()> {
+    let Setup { p, vms: _vms } = setup(db).await?;
+    let searches = (0..15).map(|n| {
+        call(
+            &format!("m{n}"),
+            "memory_search",
+            json!({"query": format!("toy {n}")}),
+        )
+    });
+    p.providers.choices.lock().unwrap().extend(
+        [sandbox_plan()]
+            .into_iter()
+            .chain(searches)
+            .chain([answer("Done.")]),
+    );
+    p.ask(1, "U2", "Search the memory").await?;
+    let prompts = p.providers.prompts.lock().unwrap();
+    let reminded = |prompt: &Value| prompt.to_string().matches("checklist_reminder").count();
+    assert_eq!(reminded(&prompts[prompts.len() - 2]), 0);
+    assert_eq!(reminded(&prompts[prompts.len() - 1]), 1);
     Ok(())
 }
 

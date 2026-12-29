@@ -155,7 +155,9 @@ impl Ledger {
             } else if effect == Effect::Draft {
                 // Drafts are previews. The host stages only the first and
                 // returns explicit deferred feedback for subsequent proposals.
-                effects.insert(effect);
+                if name != crate::proposals::TOOL {
+                    effects.insert(effect);
+                }
             } else if effect == Effect::Image {
                 // A picture is asked for at most twice per run; the host
                 // answers a second call with data. The count is part of the
@@ -323,6 +325,27 @@ mod tests {
             let mut batch = vec![json!({"id":format!("call-{id}"),"type":"function",
                 "function":{"name":"read","arguments":args}})];
             assert!(ledger.prepare(&mut batch, &["read"], &check).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_pull_request_can_follow_an_imported_reference() {
+        let load = agent::LOAD_IMPORTED_SKILL;
+        let open = crate::proposals::TOOL;
+        let check = |name: &str, _: &str| {
+            Some(if name == agent::LOAD_IMPORTED_SKILL {
+                Effect::BoundedLocal(3)
+            } else {
+                Effect::Draft
+            })
+        };
+        let call = |id: &str, name: &str| json!({"id":id,"type":"function","function":{"name":name,"arguments":"{}"}});
+        let mut ledger = Ledger::default();
+        for (id, name) in [("a", load), ("b", open)] {
+            assert!(matches!(
+                ledger.prepare(&mut vec![call(id, name)], &[load, open], &check),
+                Ok(Decision::Dispatch)
+            ));
         }
     }
 

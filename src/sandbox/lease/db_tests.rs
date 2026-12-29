@@ -975,6 +975,66 @@ mod stats_test;
 mod volumes_test;
 
 #[sqlx::test(migrations = "./migrations")]
+async fn git_requests_are_served_only_while_github_is_allowed(
+    db: sqlx::PgPool,
+) -> anyhow::Result<()> {
+    use super::super::{outbound::Grant, testing::Dir};
+    use hoot_sandbox_protocol::outbound;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UnixListener,
+        time::timeout,
+    };
+
+    let app = setup(db).await?;
+    let revision = toggle(&app, true).await?;
+    sqlx::query("UPDATE channel_settings SET sandbox_outbound=true WHERE channel='C1'")
+        .execute(&app.db)
+        .await?;
+    let job = claim(&app, "500.300002").await?;
+    let mut session = open(&app, &Arc::new(Fake::default()), &job).await.unwrap();
+    let grant = Grant::new(
+        app.clone(),
+        session.binding.clone(),
+        revision,
+        None,
+        Arc::new((1 << 20).into()),
+        Some(axum::Router::new().fallback(|| async { "mirror" })),
+    );
+    let dir = Dir::new("git-proxy");
+    let socket = dir.0.join("https");
+    let listener = UnixListener::bind(&socket)?;
+    let mut env = Vec::new();
+    let (started, link) = tokio::join!(
+        grant.connect(socket, session.deadline, &mut session.tunnels, &mut env),
+        async {
+            let (io, _) = listener.accept().await?;
+            outbound::guest(io).await
+        }
+    );
+    assert!(started);
+    assert!(env.iter().any(|(name, _)| name == "GIT_CONFIG_KEY_0"));
+    let link = link?;
+    let request = || async {
+        let mut stream = link.open().await.unwrap();
+        stream
+            .write_all(b"GET http://git.hoot/a/b.git/info/refs HTTP/1.1\r\nHost: git.hoot\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply).await;
+        String::from_utf8_lossy(&reply).into_owned()
+    };
+    let limit = Duration::from_secs(4);
+    let first = timeout(limit, request()).await?;
+    assert!(first.ends_with("mirror"), "reply: {first:?}");
+    sqlx::query("INSERT INTO channel_network_rules(team_id,generation,channel,origin) VALUES ('T1',1,'C1','https://other.test')").execute(&app.db).await?;
+    assert_eq!(timeout(limit, request()).await?, "");
+    session.close().await;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn outbound_rechecks_each_destination_before_dns_and_drops_the_link(
     db: sqlx::PgPool,
@@ -1003,6 +1063,7 @@ async fn outbound_rechecks_each_destination_before_dns_and_drops_the_link(
         revision,
         None,
         Arc::new(1024.into()),
+        None,
     );
     let dir = Dir::new("outbound");
     let socket = dir.0.join("https");

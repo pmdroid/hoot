@@ -68,7 +68,7 @@ pub(crate) async fn enabled(app: &App) -> bool {
     false
 }
 
-async fn access(
+pub(crate) async fn access(
     app: &App,
     job: &Job,
     provider: &str,
@@ -100,35 +100,36 @@ pub(crate) fn branch(id: Uuid) -> String {
 
 // Check both sides of moves. A protected path cannot be introduced via a
 // rename, casing change, symlink or a Git metadata alias.
+pub(crate) const PROTECTED: [&str; 23] = [
+    ".git",
+    ".github",
+    ".gitlab",
+    ".circleci",
+    ".buildkite",
+    ".ci",
+    "ci",
+    ".githooks",
+    ".husky",
+    ".gitmodules",
+    ".gitattributes",
+    "codeowners",
+    ".travis.yml",
+    "bitbucket-pipelines.yml",
+    "azure-pipelines.yml",
+    "azure-pipelines.yaml",
+    ".drone.yml",
+    ".drone.yaml",
+    ".woodpecker.yml",
+    ".woodpecker",
+    ".teamcity",
+    ".gitlab-ci.yml",
+    ".gitlab-ci.yaml",
+];
+
 fn protected(path: &str) -> bool {
     path.split('/').any(|part| {
         let name = part.trim_end_matches([' ', '.']).to_ascii_lowercase();
-        matches!(
-            name.as_str(),
-            ".git"
-                | ".github"
-                | ".gitlab"
-                | ".circleci"
-                | ".buildkite"
-                | ".ci"
-                | "ci"
-                | ".githooks"
-                | ".husky"
-                | ".gitmodules"
-                | ".gitattributes"
-                | "codeowners"
-                | ".travis.yml"
-                | "bitbucket-pipelines.yml"
-                | "azure-pipelines.yml"
-                | "azure-pipelines.yaml"
-                | ".drone.yml"
-                | ".drone.yaml"
-                | ".woodpecker.yml"
-                | ".woodpecker"
-                | ".teamcity"
-                | ".gitlab-ci.yml"
-                | ".gitlab-ci.yaml"
-        ) || name.starts_with("jenkinsfile")
+        PROTECTED.contains(&name.as_str()) || name.starts_with("jenkinsfile")
     })
 }
 
@@ -168,6 +169,48 @@ pub(crate) async fn target(
     let api = github::Client::new(app, job, provider, repository, grant, None).await?;
     api.known_labels(labels).await?;
     api.target(base_sha).await
+}
+
+async fn requester(app: &App, job: &Job) -> Option<String> {
+    app.slack
+        .member(&job.actor)
+        .await
+        .ok()
+        .map(|member| member.name)
+}
+
+pub(crate) async fn open_branch(
+    app: &App,
+    job: &Job,
+    request: &crate::tools::ProposePr,
+) -> Result<String> {
+    let (Some(repository), Some(branch)) = (&request.repository, &request.branch) else {
+        anyhow::bail!("no branch");
+    };
+    let labels = request.labels.as_deref().unwrap_or_default();
+    let assignees = request.assignees.as_deref().unwrap_or_default();
+    let registry = broker::Registry::bundled();
+    let mut found = None;
+    for provider in registry.ids().filter(|id| hosted(id)) {
+        if let Some(revision) = grant(app, job, provider, repository).await {
+            found = Some((provider.to_owned(), revision));
+            break;
+        }
+    }
+    let (provider, revision) = found.context("no write grant")?;
+    let mut api = github::Client::new(app, job, &provider, repository, &revision, None).await?;
+    api.scope = github::Scope::Branch(app, job);
+    api.known_labels(labels).await?;
+    let by = requester(app, job).await;
+    let number = api
+        .open_branch(job.id, branch, &request.title, &request.body, by.as_deref())
+        .await?;
+    let note = api.tag(number, labels, assignees).await;
+    let url = format!("https://github.com/{repository}/pull/{number}");
+    Ok(match note {
+        Some(note) => format!("{url}\n{note}"),
+        None => url,
+    })
 }
 
 /// Build the Git Data tree entries from a clean host-only reapplication.
@@ -213,7 +256,9 @@ pub(crate) async fn publish(app: &App, job: &Job, approved: &Approved) -> Result
     proposals::recheck(app, job, a).await?;
     let updates = entries(&a.patch, &a.baseline, &a.binding)?;
     let api = github::Client::new(app, job, &a.provider, &a.repository, &a.grant, Some(a)).await?;
+    let by = requester(app, job).await;
     let review = github::Review {
+        requester: by.as_deref(),
         id: a.id,
         repository_id: a.repository_id,
         base: &a.base,

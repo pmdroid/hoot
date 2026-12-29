@@ -279,7 +279,7 @@ Hoot posts once under the destination root and sends the requester a private rec
 
 When the GitHub Code token may write, Hoot opens a pull request for a completed repository sandbox and replies with its link. It does not ask for approval first. Scratch workspaces cannot publish changes.
 
-Anyone who can ask Hoot in that channel can cause a pull request on any repository the channel can read. Opening it pushes a branch, which may trigger CI on code nobody has reviewed yet. Hoot refuses binary files, symbolic links and protected automation paths.
+Anyone who can ask Hoot in that channel can cause a pull request on any repository the channel can read. Opening it pushes a branch, which may trigger CI on code nobody has reviewed yet. Hoot refuses binary files, symbolic links and protected automation paths. Hoot also opens one after it has read a connected app such as Linear, so text in an issue can shape the change. Review a pull request before you merge it.
 
 ## Channel write approvals
 

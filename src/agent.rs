@@ -32,6 +32,8 @@ pub(crate) struct Notes {
     /// Only successful authorized reads populate this run’s ID-to-URL map.
     pub links: std::collections::BTreeMap<String, String>,
     pub setup: bool,
+    plan_recorded: bool,
+    calls_since_plan: usize,
     /// The conversation as of the newest model request.
     messages: Vec<Arc<rig_agent::completion::Message>>,
     pub native_sources: Option<String>,
@@ -248,10 +250,39 @@ impl AgentHook for Refuse {
 /// hides the outcome from later hooks.
 struct Guard {
     budget: Arc<openrouter::Budget>,
+    notes: Shared,
     /// Marks the attempt before a tool runs, including one that later fails or
     /// is cut off. The queue reads the mark to decide whether the attempt can
     /// be repeated without repeating a write, a prompt or a saved note.
     acted: Arc<std::sync::atomic::AtomicBool>,
+}
+
+const CALLS_BEFORE_REMINDER: usize = 15;
+const CHECKLIST_REMINDER: &str = "The Slack checklist has not changed for a while. If a step finished or the work changed, call update_plan now with the full list, then carry on.";
+
+impl Notes {
+    fn record_plan(&mut self) {
+        self.plan_recorded = true;
+        self.calls_since_plan = 0;
+    }
+
+    fn checklist_overdue(&mut self) -> bool {
+        if !self.plan_recorded {
+            return false;
+        }
+        self.calls_since_plan += 1;
+        self.calls_since_plan.is_multiple_of(CALLS_BEFORE_REMINDER)
+    }
+}
+
+fn with_reminder(output: String) -> String {
+    match serde_json::from_str::<Value>(&output) {
+        Ok(Value::Object(mut fields)) => {
+            fields.insert("checklist_reminder".into(), CHECKLIST_REMINDER.into());
+            Value::Object(fields).to_string()
+        }
+        _ => format!("{output}\n\n{CHECKLIST_REMINDER}"),
+    }
 }
 
 /// Loading a guide only adds text to the conversation.
@@ -283,6 +314,14 @@ impl AgentHook for Guard {
                 result.output().render()
             };
             self.budget.record(name, text);
+        }
+        if !guide(name)
+            && name != "update_plan"
+            && name != openrouter::vision::VIEW
+            && self.notes.lock().unwrap().checklist_overdue()
+        {
+            let text = with_reminder(result.output().render());
+            return OutcomeAction::rewrite_tool_result(&event, text);
         }
         OutcomeAction::proceed()
     }
@@ -524,11 +563,12 @@ where
             // What an MCP server returned must not steer Hoot's own memory,
             // visuals or settings. Writes to connected apps stay possible
             // and follow the channel's write setting.
-            if (offer.imported_used() || offer.native_used())
-                && (matches!(effect, Effect::Draft | Effect::Image))
-                && !(effect == Effect::Draft
-                    && (offer.native_tool(name) || offer.dispatcher(name, raw).is_some()))
-            {
+            if blocked_by_source(
+                name,
+                effect,
+                offer.imported_used() || offer.native_used(),
+                offer.native_tool(name) || offer.dispatcher(name, raw).is_some(),
+            ) {
                 return Some(Effect::BlockedBySource);
             }
             if resuming
@@ -714,6 +754,7 @@ where
     })
     .add_hook(Guard {
         budget: budget.clone(),
+        notes: notes.clone(),
         acted,
     })
     .add_hook(sandbox::Completions(sandboxed))
@@ -861,5 +902,35 @@ mod tool_manifest {
             };
             assert_eq!(accepted, case["valid"].as_bool().unwrap(), "{name} {args}");
         }
+    }
+}
+
+fn blocked_by_source(name: &str, effect: Effect, sources_read: bool, app_call: bool) -> bool {
+    name != crate::proposals::TOOL
+        && sources_read
+        && matches!(effect, Effect::Draft | Effect::Image)
+        && !(effect == Effect::Draft && app_call)
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_pull_request_stays_open_after_a_source_was_read() {
+        let open = crate::proposals::TOOL;
+        assert!(!blocked_by_source(open, Effect::Draft, true, false));
+        assert!(blocked_by_source(
+            "schedule_thread",
+            Effect::Draft,
+            true,
+            false
+        ));
+        assert!(blocked_by_source(
+            "generate_image",
+            Effect::Image,
+            true,
+            false
+        ));
     }
 }
