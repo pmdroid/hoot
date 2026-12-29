@@ -171,6 +171,39 @@ pub(crate) async fn target(
     api.target(base_sha).await
 }
 
+pub(crate) async fn open_branch(
+    app: &App,
+    job: &Job,
+    request: &crate::tools::ProposePr,
+) -> Result<String> {
+    let (Some(repository), Some(branch)) = (&request.repository, &request.branch) else {
+        anyhow::bail!("no branch");
+    };
+    let labels = request.labels.as_deref().unwrap_or_default();
+    let assignees = request.assignees.as_deref().unwrap_or_default();
+    let registry = broker::Registry::bundled();
+    let mut found = None;
+    for provider in registry.ids().filter(|id| hosted(id)) {
+        if let Some(revision) = grant(app, job, provider, repository).await {
+            found = Some((provider.to_owned(), revision));
+            break;
+        }
+    }
+    let (provider, revision) = found.context("no write grant")?;
+    let mut api = github::Client::new(app, job, &provider, repository, &revision, None).await?;
+    api.scope = github::Scope::Branch(app, job);
+    api.known_labels(labels).await?;
+    let number = api
+        .open_branch(job.id, branch, &request.title, &request.body)
+        .await?;
+    let note = api.tag(number, labels, assignees).await;
+    let url = format!("https://github.com/{repository}/pull/{number}");
+    Ok(match note {
+        Some(note) => format!("{url}\n{note}"),
+        None => url,
+    })
+}
+
 /// Build the Git Data tree entries from a clean host-only reapplication.
 /// A rename emits a deletion and the full verified bytes at the new path.
 fn entries(

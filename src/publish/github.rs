@@ -7,6 +7,7 @@ use std::time::Duration;
 
 pub(super) enum Scope<'a> {
     Channel(&'a App, &'a Job, Option<&'a Approved>),
+    Branch(&'a App, &'a Job),
     #[cfg(test)]
     Mock {
         allowed: bool,
@@ -106,6 +107,7 @@ impl<'a> Client<'a> {
     async fn check(&self, write: bool) -> Result<()> {
         let (app, job, approved) = match self.scope {
             Scope::Channel(app, job, approved) => (app, job, approved),
+            Scope::Branch(app, job) => (app, job, None),
             #[cfg(test)]
             Scope::Mock { allowed } => {
                 ensure!(!write || allowed, "write revoked");
@@ -124,7 +126,10 @@ impl<'a> Client<'a> {
             let _ = crate::channels::audit_network_denied(app, job, "destination_restricted").await;
             anyhow::bail!("GitHub destination restricted");
         }
-        if write {
+        if write && matches!(self.scope, Scope::Branch(..)) {
+            ensure!(proposals::offered(app, job).await, "not available");
+            crate::worker::authorized(app, job, &[crate::policy::Operation::Deliver]).await?;
+        } else if write {
             proposals::recheck(app, job, approved.context("missing approval")?).await?;
         }
         Ok(())
@@ -336,6 +341,67 @@ impl<'a> Client<'a> {
             "GitHub commit mismatch"
         );
         Ok(sha(&created)?.to_owned())
+    }
+
+    async fn open_for(&self, branch: &str) -> Result<Option<u64>> {
+        let owner = self
+            .repository
+            .split_once('/')
+            .context("invalid repository")?
+            .0;
+        let response = self
+            .get("/pulls")
+            .await?
+            .query(&[("state", "all"), ("head", &format!("{owner}:{branch}"))])
+            .send()
+            .await?;
+        ensure!(
+            response.status() == StatusCode::OK,
+            "GitHub PR lookup refused"
+        );
+        let data = body(response).await?;
+        Ok(data
+            .as_array()
+            .context("invalid GitHub PR list")?
+            .iter()
+            .find(|pr| pr["state"] == "open")
+            .and_then(|pr| pr["number"].as_u64()))
+    }
+
+    pub(super) async fn open_branch(
+        &self,
+        id: Uuid,
+        branch: &str,
+        title: &str,
+        text: &str,
+    ) -> Result<u64> {
+        let repo = self.read("").await?;
+        let target = repo["default_branch"]
+            .as_str()
+            .context("missing GitHub default branch")?;
+        ensure!(branch != target, "push to another branch first");
+        ensure!(
+            self.head(branch).await?.is_some(),
+            "the branch is not on GitHub; push it first"
+        );
+        if let Some(number) = self.open_for(branch).await? {
+            return Ok(number);
+        }
+        let review = Review {
+            id,
+            repository_id: 0,
+            base: "",
+            target,
+            branch,
+            title,
+            body: text,
+        };
+        let pull =
+            json!({"title":title, "body":description(&review), "head":branch, "base":target});
+        self.create("/pulls", &pull).await?;
+        self.open_for(branch)
+            .await?
+            .context("GitHub did not open the pull request")
     }
 
     /// Search *all* states so a closed, replaced, retargeted or otherwise

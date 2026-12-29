@@ -362,3 +362,38 @@ async fn concurrent_callbacks_cannot_publish_twice(db: sqlx::PgPool) -> Result<(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_pushed_branch_opens_one_pull_request_against_the_default_branch() -> Result<()> {
+    let state = Shared::default();
+    let api = github::Client {
+        scope: github::Scope::Mock { allowed: true },
+        http: &reqwest::Client::new(),
+        token: zeroize::Zeroizing::new("fixture_repository_token".into()),
+        repository: REPO,
+        endpoint: mock(state.clone()).await,
+    };
+    assert!(
+        api.open_branch(Uuid::nil(), "hoot/typo", TITLE, BODY)
+            .await
+            .is_err()
+    );
+    assert!(
+        api.open_branch(Uuid::nil(), "main", TITLE, BODY)
+            .await
+            .is_err()
+    );
+    state.lock().unwrap().head = Some(COMMIT.into());
+    for _ in 0..2 {
+        assert_eq!(
+            api.open_branch(Uuid::nil(), "hoot/typo", TITLE, BODY)
+                .await?,
+            19
+        );
+    }
+    let provider = state.lock().unwrap();
+    assert_eq!(provider.writes.len(), 1);
+    assert_eq!(provider.writes[0].1["head"], "hoot/typo");
+    assert_eq!(provider.writes[0].1["base"], "main");
+    Ok(())
+}

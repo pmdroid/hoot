@@ -1302,7 +1302,9 @@ async fn repository_results_follow_the_requester_and_the_child_lease(db: PgPool)
         assert!(results::load(app, &wrong, result.id).await.is_err());
         if background {
             let args = crate::tools::ProposePr {
-                result: result.id,
+                result: Some(result.id),
+                repository: None,
+                branch: None,
                 title: "Improve README".into(),
                 body: "Clarifies the README.".into(),
                 labels: None,

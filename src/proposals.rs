@@ -122,7 +122,10 @@ pub(crate) async fn open_pull_request(app: &App, job: &Job, request: &ProposePr)
         "not available"
     );
     worker::authorized(app, job, &[Operation::Deliver]).await?;
-    let result = results::load(app, job, request.result).await?;
+    if request.branch.is_some() {
+        return publish::open_branch(app, job, request).await;
+    }
+    let result = results::load(app, job, request.result.context("no result")?).await?;
     publish::check_patch(&result.patch)?;
     let repo = &result.binding.target;
     let grant = publish::grant(app, job, &repo.provider, &repo.repository)

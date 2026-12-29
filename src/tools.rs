@@ -27,9 +27,14 @@ macro_rules! args {
 }
 args!(Empty {});
 args!(ProposePr {
+    /// Branch you pushed with git push from the repository sandbox. Set with repository, without result.
+    #[schemars(length(max = 200))]
+    branch: Option<String>,
+    /// owner/name of the repository the branch is in.
+    repository: Option<String>,
     /// Opaque verified result returned by sandbox_diff or implementation_status.
-    #[schemars(with = "String")]
-    result: uuid::Uuid,
+    #[schemars(with = "Option<String>")]
+    result: Option<uuid::Uuid>,
     /// Plain, single-line title for the pull request.
     #[schemars(length(min = 1, max = 120))]
     title: String,
@@ -463,7 +468,7 @@ impl Action {
             Self::Native(w) => w.valid(),
             Self::Handoff(h) => h.valid(),
             Self::ProposePr(p) => {
-                !p.result.is_nil()
+                p.source_valid()
                     && !p.title.trim().is_empty()
                     && p.title.trim() == p.title
                     && p.title.len() <= 120
@@ -526,13 +531,63 @@ impl Action {
     }
 }
 
+impl ProposePr {
+    fn source_valid(&self) -> bool {
+        match (&self.result, &self.repository, &self.branch) {
+            (Some(result), None, None) => !result.is_nil(),
+            (None, Some(repository), Some(branch)) => {
+                crate::repositories::valid_target(repository, None)
+                    && (1..=200).contains(&branch.len())
+                    && !branch.starts_with(['-', '/'])
+                    && !branch.contains("..")
+                    && branch
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+            }
+            _ => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pull_request_takes_either_a_result_or_a_pushed_branch() {
+        let valid = |result: bool, repository: Option<&str>, branch: Option<&str>| {
+            super::Action::ProposePr(super::ProposePr {
+                result: result.then(uuid::Uuid::new_v4),
+                repository: repository.map(str::to_owned),
+                branch: branch.map(str::to_owned),
+                title: "Fix date parsing".into(),
+                body: "Why".into(),
+                labels: None,
+                assignees: None,
+            })
+            .valid()
+        };
+        assert!(valid(true, None, None));
+        assert!(valid(false, Some("acme/app"), Some("fix/date-parsing")));
+        for (result, repository, branch) in [
+            (false, None, None),
+            (false, Some("acme/app"), None),
+            (true, Some("acme/app"), Some("fix")),
+            (false, Some("acme/app"), Some("a..b")),
+            (false, Some("acme/app"), Some("-x")),
+        ] {
+            assert!(
+                !valid(result, repository, branch),
+                "{repository:?} {branch:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_pull_request_needs_a_description_of_reasonable_size() {
         let valid = |body: &str| {
             super::Action::ProposePr(super::ProposePr {
-                result: uuid::Uuid::new_v4(),
+                result: Some(uuid::Uuid::new_v4()),
+                repository: None,
+                branch: None,
                 title: "Fix date parsing".into(),
                 body: body.into(),
                 labels: None,
@@ -547,7 +602,9 @@ mod tests {
         let tagged = |labels: &[&str], assignees: &[&str]| {
             let owned = |list: &[&str]| Some(list.iter().map(|s| s.to_string()).collect());
             super::Action::ProposePr(super::ProposePr {
-                result: uuid::Uuid::new_v4(),
+                result: Some(uuid::Uuid::new_v4()),
+                repository: None,
+                branch: None,
                 title: "Fix date parsing".into(),
                 body: "Why".into(),
                 labels: owned(labels),
