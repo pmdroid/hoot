@@ -85,8 +85,8 @@ pub(super) async fn overview(
     view(&app).await.map(Json)
 }
 
-/// Two 30-day windows, including today. Use the same UTC ledger as budgets,
-/// never queue messages, user identities or channel transcripts.
+/// Two 30-day UTC windows from the cost ledger and aggregate activity from
+/// the last 24 hours. Never return identities, messages or thread references.
 pub(super) async fn usage(
     State(app): State<App>,
     headers: HeaderMap,
@@ -114,7 +114,38 @@ pub(super) async fn usage(
     .bind(today)
     .fetch_all(&app.db)
     .await?;
-    Ok(Json(json!({"today": today, "days": days})))
+    // Queue records expire after 24 hours. Count each person once across all
+    // channels without retaining any new identifiers or extending that window.
+    let activity: Value = sqlx::query_scalar(
+        "WITH recent AS (
+            SELECT r.channel, r.actor, r.received_at,
+                   floor(extract(epoch FROM now() - r.received_at) / 3600)::int AS age
+              FROM queue_runs r
+              JOIN channel_settings c USING(team_id, generation, channel, scope_revision)
+             WHERE r.team_id=$1 AND r.generation=$2 AND r.expires_at > now()
+               AND r.received_at > now() - interval '24 hours' AND r.received_at <= now()
+               AND r.admitted AND NOT r.scheduled AND r.actor NOT LIKE 'B%'
+               AND r.edit_of IS NULL AND r.watch_parent IS NULL AND r.ts NOT LIKE 'button:%'
+         ), hourly AS (
+            SELECT age, count(DISTINCT actor) AS users FROM recent GROUP BY age
+         ), latest AS (
+            SELECT channel, max(received_at) AS last_at FROM recent GROUP BY channel
+         )
+         SELECT jsonb_build_object(
+            'users', (SELECT count(DISTINCT actor) FROM recent),
+            'hourly', (SELECT jsonb_agg(coalesce(users,0) ORDER BY age)
+                         FROM generate_series(0,23) AS hours(age) LEFT JOIN hourly USING(age)),
+            'last', coalesce((SELECT jsonb_object_agg(channel, last_at) FROM latest), '{}'::jsonb),
+            'as_of', now()
+         )",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .fetch_one(&app.db)
+    .await?;
+    Ok(Json(
+        json!({"today": today, "days": days, "activity": activity}),
+    ))
 }
 
 #[derive(Deserialize)]

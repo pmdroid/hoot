@@ -87,7 +87,7 @@ const test = base.extend<{
       const url = new URL(req.url());
       const path = url.pathname;
       if (url.origin !== origin) return route.abort();
-      if (path === "/" || /^\/assets\/[\w-]+\.(js|css|png)$/.test(path)) {
+      if (path === "/" || /^\/assets\/[\w-]+\.(js|css|png|woff2)$/.test(path)) {
         if (path === "/") {
           const forced = url.searchParams.get("test-mode");
           if (forced === "locked" || forced === "unauthorized" || forced === "admin")
@@ -1873,4 +1873,24 @@ test("directory preserves search and status when returning from a channel", asyn
     "aria-pressed",
     "true",
   );
+});
+
+test("the admin directory keeps workspace actions and status filters on one line", async ({
+  page,
+}) => {
+  await page.goto("/?channels&test-mode=admin");
+  await page.getByRole("button", { name: "Pause Hoot" }).click();
+  const dialog = page.getByRole("dialog", { name: "Pause Hoot everywhere?" });
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("button", { name: "Notifications" })).toBeVisible();
+  const filters = page.getByRole("group", { name: "Channel status" });
+  for (const width of [1440, 390, 320]) {
+    await page.setViewportSize({ width, height: 860 });
+    await expect(filters).toBeVisible();
+    expect(await filters.evaluate((el) => el.clientHeight)).toBeLessThanOrEqual(44);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+      width,
+    );
+  }
 });

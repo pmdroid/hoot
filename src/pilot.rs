@@ -608,6 +608,7 @@ async fn embedded_dashboard_starts_at_slack_sign_in(db: PgPool) -> Result<()> {
         ("/", "text/html"),
         ("/assets/app.js", "text/javascript"),
         ("/assets/style.css", "text/css"),
+        ("/assets/inter-latin.woff2", "font/woff2"),
         ("/assets/owl.png", "image/png"),
     ] {
         let response = router

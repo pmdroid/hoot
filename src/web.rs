@@ -162,6 +162,8 @@ async fn asset(Path(name): Path<String>) -> Response {
         )
             .into_response(),
         "style.css" => serve!("text/css; charset=utf-8", "style.css"),
+        "inter-latin.woff2" => serve!("font/woff2", "inter-latin.woff2"),
+        "inter-LICENSE.txt" => serve!("text/plain; charset=utf-8", "inter-LICENSE.txt"),
         "owl.png" => serve!("image/png", "owl.png"),
         "portrait.png" => serve!("image/png", "portrait.png"),
         "forest.png" => serve!("image/png", "forest.png"),

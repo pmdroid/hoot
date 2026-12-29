@@ -1,3 +1,6 @@
+import { WorkspaceAction, ConfirmPause, Pause, workspaceNotifications } from "./WorkspaceControls";
+import { PeriodPicker, useWorkspaceUsage, ChannelLabels, ChannelCells } from "./WorkspaceUsage";
+import { Search } from "lucide-react";
 import { ChannelCosts } from "./Costs";
 import { CustomSkills } from "./CustomSkills";
 import { ChannelCiAutofix } from "./GitHubCiAutofix";
@@ -180,6 +183,32 @@ export function ChannelApp({
   const [destination, setDestination] = useState(initial);
   const [known, setKnown] = useState<ShellChannel[]>([]);
   const csrf = session.csrf;
+  const admin = session.role === "owner" || session.role === "admin";
+  const directory = destination.kind === "channels";
+  const [workspace, setWorkspace] = useState<Settings>();
+  const [confirmPause, setConfirmPause] = useState(false);
+  const [pausing, setPausing] = useState(false);
+  useEffect(() => {
+    if (!admin || !directory) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    client(
+      signal,
+      csrf,
+    )<Settings>("settings").then(
+      (settings) => {
+        if (!signal.aborted) setWorkspace(settings);
+      },
+      () => {
+        /* The channel directory works independently of workspace settings. */
+      },
+    );
+    return () => {
+      controller.abort();
+      setWorkspace(undefined);
+      setConfirmPause(false);
+    };
+  }, [admin, directory, csrf]);
   useBrowserTraversal(() => {
     const next = destinationFromSearch();
     if (next) setDestination(next);
@@ -198,15 +227,31 @@ export function ChannelApp({
     (row, index, rows) => rows.findIndex((other) => other.id === row.id) === index,
   );
   const current = destination.kind === "channels" ? "channels" : "channel:" + destination.channel;
+  if (pausing)
+    return <Pause session={session} reload={() => onGlobal("/")} onSuccess={() => onGlobal("/")} />;
+  const controls = admin && directory ? workspace : undefined;
   return (
     <Shell
       session={session}
       channels={channels}
       current={current}
-      workspace={session.role === "owner" || session.role === "admin"}
+      workspace={admin}
+      notifications={controls && workspaceNotifications(controls)}
+      actions={
+        controls && (
+          <WorkspaceAction
+            active={controls.active}
+            onPause={() => setConfirmPause(true)}
+            onResume={() => onGlobal("/?activation")}
+          />
+        )
+      }
       onNavigate={shellNavigate}
       onSignOut={onSignOut}
     >
+      {controls && confirmPause && (
+        <ConfirmPause onClose={() => setConfirmPause(false)} onConfirm={() => setPausing(true)} />
+      )}
       {destination.kind === "channels" ? (
         <ChannelsDirectory
           csrf={csrf}
@@ -248,6 +293,11 @@ function ChannelsDirectory({
 }) {
   const admin = session.role === "owner" || session.role === "admin";
   const [adding, setAdding] = useState(false);
+  const usageRequest = useMemo(
+    () => (admin ? client(new AbortController().signal, csrf) : undefined),
+    [admin, csrf],
+  );
+  const usage = useWorkspaceUsage(usageRequest);
   const route = useNavigate();
   const location = useLocation();
   // Router transitions can lag a keystroke. Keep the controlled input synchronous
@@ -340,16 +390,19 @@ function ChannelsDirectory({
   return (
     <>
       <div className="content stack channels directory-page">
-        <div className="directory-heading stack">
-          <Heading>Channels</Heading>
-          <p>Select a Slack channel to manage Hoot.</p>
+        <div className="between directory-heading">
+          <div className="tight">
+            <Heading>Channels</Heading>
+            <p>Manage where Hoot replies and what it can access.</p>
+          </div>
+          {admin && <PeriodPicker period={usage.period} onChange={usage.changePeriod} />}
         </div>
-        <section className="panel pad stack directory-card" aria-label="Channel directory">
-          {admin && (
-            <div className="between actions">
-              <p>You can review any channel you belong to, or add one Hoot was invited to.</p>
-              <button className="button primary" onClick={() => setAdding(!adding)}>
-                {adding ? "Close add channel" : "Add channel"}
+        <section className="panel directory-card" aria-label="Channel directory">
+          {admin && usage.failed && (
+            <div className="notice between" role="alert">
+              Usage data is unavailable.
+              <button className="button" onClick={usage.retry}>
+                Retry
               </button>
             </div>
           )}
@@ -365,12 +418,13 @@ function ChannelsDirectory({
             />
           )}
           <div className="directory-filters">
-            <label className="tight">
-              Search channels
+            <label className="row">
+              <Search size={17} />
               <input
                 type="search"
+                aria-label="Search channels"
                 autoComplete="off"
-                placeholder="Search by channel name or ID"
+                placeholder="Search channels"
                 value={query}
                 onChange={(event) => filter(event.target.value, status)}
               />
@@ -387,6 +441,11 @@ function ChannelsDirectory({
                 </button>
               ))}
             </div>
+            {admin && (
+              <button className="button" onClick={() => setAdding(!adding)}>
+                {adding ? "Close add channel" : "Add channel"}
+              </button>
+            )}
           </div>
           {error ? (
             <p role="alert">{error}</p>
@@ -395,37 +454,38 @@ function ChannelsDirectory({
           ) : rows.length === 0 ? (
             <p>No authorized channels match.</p>
           ) : (
-            <ul className="plain stack channel-list">
+            <div className={admin ? "directory-rows" : "directory-rows member-rows"}>
+              <ChannelLabels stats={admin} />
               {rows.map((row) => {
                 const state = stateOf(row);
                 const locked = !!row.locks?.instructions;
                 return (
-                  <li key={row.id}>
-                    <a
-                      href={destinationUrl({ kind: "channel", channel: row.id, tab: "general" })}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        onOpen(row.id);
-                      }}
-                    >
-                      <strong>
-                        <span>#</span>
-                        {row.name}
-                      </strong>
-                      <span className="badge directory-state" data-state={state}>
-                        {stateLabels[state] ?? state}
-                      </span>
-                      {locked && state !== "locked" ? (
-                        <span className="badge">Locked fields</span>
-                      ) : null}
-                      <span aria-hidden="true" className="directory-chevron">
-                        ›
-                      </span>
-                    </a>
-                  </li>
+                  <a
+                    key={row.id}
+                    className="usage-line"
+                    aria-label={
+                      "#" +
+                      row.name +
+                      ", " +
+                      (stateLabels[state] ?? state) +
+                      (locked ? ", Locked fields" : "")
+                    }
+                    href={destinationUrl({ kind: "channel", channel: row.id, tab: "general" })}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      onOpen(row.id);
+                    }}
+                  >
+                    <ChannelCells
+                      channel={row}
+                      state={stateLabels[state] ?? state}
+                      locked={locked && state !== "locked"}
+                      usage={admin ? usage : undefined}
+                    />
+                  </a>
                 );
               })}
-            </ul>
+            </div>
           )}
           {nextCursor && !loading ? (
             <button className="button" disabled={append} onClick={more}>

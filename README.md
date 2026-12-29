@@ -74,7 +74,7 @@ Hoot starts paused. Sign in as an active Slack workspace owner or admin and conf
 
 Use **Browse channels** to search by name or ID and filter by active or paused status. Pin frequently used channels from the sidebar. Pins are saved on this device for your workspace and account until you sign out. Press **Ctrl+K** or **⌘K** to jump to a page, channel or channel tab.
 
-Admins can open **Overview** to compare questions, model requests and spend for today, the last 7 days or the last 30 days with the preceding period. Days use UTC and include today. **Recent activity** shows daily totals by channel. Opening a channel’s threads still requires channel access. **Usage & costs** has the monthly breakdown and budgets.
+Admins can open **Overview** to compare questions and spend for today, the last 7 days or the last 30 days with the preceding period. Days use UTC and include today. **Active users** counts distinct people with admitted questions across channels in the last 24 hours. The hourly chart uses the same rolling window. The dashboard receives counts and channel timestamps without names or message text. **Recent activity** shows daily totals by channel. Opening a channel’s threads still requires channel access. **Usage & costs** has the monthly breakdown and budgets.
 
 Each app has a row under **Connections** with **Set up** or **Manage**. **Add connection** lists the same apps, **MCP server** for a hosted MCP server and **Manage plugins**. **Settings** has the sections General, Intelligence, Costs, Administrators, Security, Sandboxes and Advanced.
 
