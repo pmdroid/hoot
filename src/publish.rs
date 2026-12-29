@@ -171,6 +171,14 @@ pub(crate) async fn target(
     api.target(base_sha).await
 }
 
+async fn requester(app: &App, job: &Job) -> Option<String> {
+    app.slack
+        .member(&job.actor)
+        .await
+        .ok()
+        .map(|member| member.name)
+}
+
 pub(crate) async fn open_branch(
     app: &App,
     job: &Job,
@@ -193,8 +201,9 @@ pub(crate) async fn open_branch(
     let mut api = github::Client::new(app, job, &provider, repository, &revision, None).await?;
     api.scope = github::Scope::Branch(app, job);
     api.known_labels(labels).await?;
+    let by = requester(app, job).await;
     let number = api
-        .open_branch(job.id, branch, &request.title, &request.body)
+        .open_branch(job.id, branch, &request.title, &request.body, by.as_deref())
         .await?;
     let note = api.tag(number, labels, assignees).await;
     let url = format!("https://github.com/{repository}/pull/{number}");
@@ -247,7 +256,9 @@ pub(crate) async fn publish(app: &App, job: &Job, approved: &Approved) -> Result
     proposals::recheck(app, job, a).await?;
     let updates = entries(&a.patch, &a.baseline, &a.binding)?;
     let api = github::Client::new(app, job, &a.provider, &a.repository, &a.grant, Some(a)).await?;
+    let by = requester(app, job).await;
     let review = github::Review {
+        requester: by.as_deref(),
         id: a.id,
         repository_id: a.repository_id,
         base: &a.base,

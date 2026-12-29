@@ -30,6 +30,7 @@ pub(super) struct Review<'a> {
     pub branch: &'a str,
     pub title: &'a str,
     pub body: &'a str,
+    pub requester: Option<&'a str>,
 }
 
 fn description(r: &Review<'_>) -> String {
@@ -44,11 +45,22 @@ fn description(r: &Review<'_>) -> String {
         })
         .collect::<Vec<_>>()
         .join("`");
+    let by = r.requester.map(plain_name).filter(|name| !name.is_empty());
+    let by = by.map(|name| format!(" by {name}")).unwrap_or_default();
     format!(
-        "{}\n\nWritten by Hoot, an AI agent, for a request in Slack.\n\n<!-- hoot-proposal:{} -->",
+        "{}\n\nWritten by Hoot, an AI agent, for a request{by} in Slack.\n\n<!-- hoot-proposal:{} -->",
         text.trim(),
         r.id
     )
+}
+
+fn plain_name(name: &str) -> String {
+    let kept: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric() || " .-'".contains(*c))
+        .take(80)
+        .collect();
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub(super) const ORIGIN: &str = "https://api.github.com";
@@ -374,6 +386,7 @@ impl<'a> Client<'a> {
         branch: &str,
         title: &str,
         text: &str,
+        requester: Option<&str>,
     ) -> Result<u64> {
         let repo = self.read("").await?;
         let target = repo["default_branch"]
@@ -395,6 +408,7 @@ impl<'a> Client<'a> {
             branch,
             title,
             body: text,
+            requester,
         };
         let pull =
             json!({"title":title, "body":description(&review), "head":branch, "base":target});

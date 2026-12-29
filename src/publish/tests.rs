@@ -222,6 +222,7 @@ async fn one_commit_branch_and_pr_even_when_both_responses_are_lost() -> Result<
             branch: &name,
             title: TITLE,
             body: BODY,
+            requester: None,
         };
         let (tree, binding, patch) = changes();
         let updates = entries(&patch, &tree, &binding)?;
@@ -319,6 +320,7 @@ async fn changed_base_revocation_and_divergent_refs_fail_closed() -> Result<()> 
         branch: &name,
         title: TITLE,
         body: BODY,
+        requester: None,
     };
     assert!(conflict(&api.open(&review, COMMIT).await.unwrap_err()));
     review.base = BASE;
@@ -347,6 +349,7 @@ async fn concurrent_callbacks_cannot_publish_twice(db: sqlx::PgPool) -> Result<(
         branch: &name,
         title: TITLE,
         body: BODY,
+        requester: None,
     };
     let result = Uuid::new_v4();
     let digest = changes().2.digest()?;
@@ -374,20 +377,26 @@ async fn a_pushed_branch_opens_one_pull_request_against_the_default_branch() -> 
         endpoint: mock(state.clone()).await,
     };
     assert!(
-        api.open_branch(Uuid::nil(), "hoot/typo", TITLE, BODY)
+        api.open_branch(Uuid::nil(), "hoot/typo", TITLE, BODY, None)
             .await
             .is_err()
     );
     assert!(
-        api.open_branch(Uuid::nil(), "main", TITLE, BODY)
+        api.open_branch(Uuid::nil(), "main", TITLE, BODY, Some("Ada @x [L](u)\nB"))
             .await
             .is_err()
     );
     state.lock().unwrap().head = Some(COMMIT.into());
     for _ in 0..2 {
         assert_eq!(
-            api.open_branch(Uuid::nil(), "hoot/typo", TITLE, BODY)
-                .await?,
+            api.open_branch(
+                Uuid::nil(),
+                "hoot/typo",
+                TITLE,
+                BODY,
+                Some("Ada @x [L](u)\nB")
+            )
+            .await?,
             19
         );
     }
@@ -395,5 +404,10 @@ async fn a_pushed_branch_opens_one_pull_request_against_the_default_branch() -> 
     assert_eq!(provider.writes.len(), 1);
     assert_eq!(provider.writes[0].1["head"], "hoot/typo");
     assert_eq!(provider.writes[0].1["base"], "main");
+    let body = provider.writes[0].1["body"].as_str().unwrap();
+    assert!(
+        body.contains("for a request by Ada x LuB in Slack."),
+        "{body}"
+    );
     Ok(())
 }
