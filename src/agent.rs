@@ -905,8 +905,9 @@ mod tool_manifest {
     }
 }
 
-fn blocked_by_source(_name: &str, effect: Effect, sources_read: bool, app_call: bool) -> bool {
-    sources_read
+fn blocked_by_source(name: &str, effect: Effect, sources_read: bool, app_call: bool) -> bool {
+    name != crate::proposals::TOOL
+        && sources_read
         && matches!(effect, Effect::Draft | Effect::Image)
         && !(effect == Effect::Draft && app_call)
 }

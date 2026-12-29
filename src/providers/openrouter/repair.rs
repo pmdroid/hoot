@@ -155,7 +155,9 @@ impl Ledger {
             } else if effect == Effect::Draft {
                 // Drafts are previews. The host stages only the first and
                 // returns explicit deferred feedback for subsequent proposals.
-                effects.insert(effect);
+                if name != crate::proposals::TOOL {
+                    effects.insert(effect);
+                }
             } else if effect == Effect::Image {
                 // A picture is asked for at most twice per run; the host
                 // answers a second call with data. The count is part of the
