@@ -910,3 +910,26 @@ fn blocked_by_source(_name: &str, effect: Effect, sources_read: bool, app_call: 
         && matches!(effect, Effect::Draft | Effect::Image)
         && !(effect == Effect::Draft && app_call)
 }
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_pull_request_stays_open_after_a_source_was_read() {
+        let open = crate::proposals::TOOL;
+        assert!(!blocked_by_source(open, Effect::Draft, true, false));
+        assert!(blocked_by_source(
+            "schedule_thread",
+            Effect::Draft,
+            true,
+            false
+        ));
+        assert!(blocked_by_source(
+            "generate_image",
+            Effect::Image,
+            true,
+            false
+        ));
+    }
+}

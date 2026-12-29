@@ -327,6 +327,27 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_request_can_follow_an_imported_reference() {
+        let load = agent::LOAD_IMPORTED_SKILL;
+        let open = crate::proposals::TOOL;
+        let check = |name: &str, _: &str| {
+            Some(if name == agent::LOAD_IMPORTED_SKILL {
+                Effect::BoundedLocal(3)
+            } else {
+                Effect::Draft
+            })
+        };
+        let call = |id: &str, name: &str| json!({"id":id,"type":"function","function":{"name":name,"arguments":"{}"}});
+        let mut ledger = Ledger::default();
+        for (id, name) in [("a", load), ("b", open)] {
+            assert!(matches!(
+                ledger.prepare(&mut vec![call(id, name)], &[load, open], &check),
+                Ok(Decision::Dispatch)
+            ));
+        }
+    }
+
+    #[test]
     fn imported_references_and_side_effects_cannot_share_a_run() {
         let load = agent::LOAD_IMPORTED_SKILL;
         let write = "draft";
