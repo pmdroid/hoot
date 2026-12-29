@@ -179,6 +179,8 @@ const test = base.extend<{ api: Api }>({
             admins: [],
           },
         });
+      if (path === "/api/workspace/usage" && route.request().method() === "GET")
+        return route.fulfill({ json: { today: "2026-12-20", days: [] } });
       if (path === "/api/settings")
         return route.fulfill({
           json: {

@@ -6,6 +6,7 @@ import { Activation } from "./Activation";
 import { Admins } from "./Admins";
 import { OpenRouter } from "./OpenRouter";
 import { InstallApps } from "./InstallApps";
+import { WorkspaceOverview } from "./WorkspaceOverview";
 import { Apps, Overview } from "./Overview";
 import { AppSetup } from "./AppSetup";
 import { SettingsPage } from "./Settings";
@@ -23,7 +24,11 @@ const appId = (page: Page) => (page.startsWith("app:") ? page.slice(4) : undefin
 // Every workspace destination keeps a shareable address. Memory maintains its
 // own deeper query routes, so the shell leaves it alone.
 function address(route: ReturnType<typeof useNavigate>, page: Page) {
-  if (page === "memory") return;
+  if (
+    page === "memory" ||
+    (page === "apps" && new URLSearchParams(location.search).has("connection"))
+  )
+    return;
   const next = workspaceUrl(page);
   if (next && location.pathname + location.search !== next) void route(next, { replace: true });
 }
@@ -34,6 +39,8 @@ function content(page: Page) {
   switch (page) {
     case "openrouter":
       return <OpenRouter />;
+    case "activity":
+      return <WorkspaceOverview activityOnly />;
     case "home":
       return <Overview />;
     case "plugins":
@@ -105,6 +112,7 @@ export function Dashboard({
     home: active
       ? ["Hoot is live", "Your team can ask @Hoot in Slack."]
       : ["Welcome, " + session.name.split(" ")[0], "Set up Hoot for " + session.team + "."],
+    activity: ["Recent activity", "Daily channel usage"],
     memory: ["Memory", description],
     plugins: ["Plugins", session.team + " · Installation and channel access"],
     apps: ["Connections", session.team + " · Shared workspace connections"],
@@ -125,19 +133,25 @@ export function Dashboard({
   const route = useNavigate();
   useEffect(() => address(route, page), [page, route]);
 
-  const current = page === "memory" ? "memory" : selected === "apps" ? "connections" : "settings";
+  const overview = page === "home" && (active || !!settings.channels?.length);
+  const current =
+    selected === "apps"
+      ? "connections"
+      : (workspaceSettings && page !== "costs") || page === "admins"
+        ? "settings"
+        : selected;
+  const configured = settings.channels ?? [];
+  const channelIds = new Set(configured.map((channel) => channel.id));
   const channels = [
-    ...(settings.channels ?? []).map((channel) => ({ id: channel.id, name: channel.name })),
-    ...rememberedChannels(session),
-  ]
-    .filter((row, index, rows) => rows.findIndex((other) => other.id === row.id) === index)
-    .slice(0, 12);
+    ...configured.map(({ id, name }) => ({ id, name })),
+    ...rememberedChannels(session).filter((channel) => !channelIds.has(channel.id)),
+  ];
 
   // Retire the previous page's requests and secrets together. A pause can
   // preempt any write, including an activation waiting on provider checks.
-  const navigate: Actions["navigate"] = (next, notice, updated = settings) => {
+  const navigate = (next: Page, notice?: string, updated = settings, url = workspaceUrl(next)) => {
     if (signal.aborted || writing.current) return;
-    const url = workspaceUrl(next);
+
     if (url && location.pathname + location.search !== url) void route(url);
     else if (next === "memory") void route("/?memory");
     controller.abort();
@@ -152,7 +166,12 @@ export function Dashboard({
       onChannel(channel);
       return;
     }
-    navigate(workspacePageFromSearch(new URL(href, location.origin).search));
+    const query = new URL(href, location.origin).searchParams;
+    if (query.has("connections") && query.has("connection")) {
+      navigate("apps", undefined, settings, "/?" + query);
+      return;
+    }
+    navigate(workspacePageFromSearch(query.toString()));
   }
   useBrowserTraversal(() => {
     const channel = destinationFromSearch();
@@ -234,9 +253,19 @@ export function Dashboard({
         workspace
         onNavigate={shellNavigate}
         onSignOut={logout}
+        actions={
+          overview && active ? (
+            <button className="button workspace-pause" onClick={() => setConfirmPause(true)}>
+              <svg aria-hidden="true" width="14" height="14" viewBox="0 0 14 14">
+                <path d="M5 2v10m4-10v10" stroke="currentColor" strokeWidth="2" />
+              </svg>
+              Pause Hoot
+            </button>
+          ) : undefined
+        }
       >
         <main key={view.key}>
-          {page !== "apps" && !workspaceSettings && (
+          {!overview && page !== "activity" && page !== "apps" && !workspaceSettings && (
             <div className="dashboard-page-heading">
               <div className="row">
                 {selected !== page && page !== "plugins" && !appId(page) && (
@@ -254,15 +283,19 @@ export function Dashboard({
           )}
           <div
             className={
-              page === "apps"
-                ? "content stack connections-content"
-                : workspaceSettings
-                  ? "workspace-settings-content stack"
-                  : "content stack"
+              overview || page === "activity"
+                ? "workspace-overview stack"
+                : page === "apps"
+                  ? "content stack connections-content"
+                  : workspaceSettings
+                    ? "workspace-settings-content stack"
+                    : "content stack"
             }
           >
             <Notice message={message} error={error} good />
-            {page === "memory" ? (
+            {overview ? (
+              <WorkspaceOverview />
+            ) : page === "memory" ? (
               <Memory
                 request={request}
                 admin={session.role === "owner" || session.role === "admin"}

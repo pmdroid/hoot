@@ -128,6 +128,8 @@ const test = base.extend<{
                 slack_role: "Workspace member",
               },
         });
+      if (path === "/api/workspace/usage" && route.request().method() === "GET")
+        return route.fulfill({ json: { today: "2026-12-20", days: [] } });
       if (path === "/api/settings") {
         if (currentMode !== "admin") return route.abort();
         return route.fulfill({
@@ -878,7 +880,7 @@ test("an authenticated workspace root does not reopen a consumed channel address
     .poll(() => page.evaluate(() => sessionStorage.getItem("hoot-channel-destination")))
     .toBeNull();
   await page.goto("/");
-  await expect(page.getByRole("heading", { name: "Workspace settings" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Workspace overview" })).toBeVisible();
   expect(new URL(page.url()).search).toBe("");
 });
 
@@ -1213,7 +1215,7 @@ test("changing channels discards in-flight results", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "#ops" })).toBeVisible();
   await page.goto("/?channel=C123&tab=general&test-mode=admin");
   await page.getByRole("link", { name: "#ops" }).click();
-  await page.getByRole("link", { name: "Activity" }).click();
+  await page.getByRole("link", { name: "Activity", exact: true }).click();
   await page.getByRole("link", { name: "#engineering" }).click();
   await page.waitForTimeout(1500);
   await expect(page.getByText("C456-SECRET")).toHaveCount(0);
@@ -1852,4 +1854,23 @@ test("a member does not see channel costs", async ({ page }) => {
   await page.goto("/?channel=C123");
   await expect(page.getByLabel("Channel instructions", { exact: true })).toBeVisible();
   await expect(page.getByRole("region", { name: "Costs", exact: true })).toHaveCount(0);
+});
+
+test("directory preserves search and status when returning from a channel", async ({ page }) => {
+  await page.goto("/?channels");
+  const directory = page.getByRole("region", { name: "Channel directory" });
+  await directory.getByRole("searchbox").pressSequentially("#engine");
+  const filtered = page.waitForRequest(
+    (req) => new URL(req.url()).searchParams.get("active") === "true",
+  );
+  await directory.getByRole("button", { name: "Active", exact: true }).click();
+  expect(new URL((await filtered).url()).searchParams.get("q")).toBe("engine");
+  await directory.getByRole("link", { name: /engineering/ }).click();
+  await expect(page.locator("h1")).toHaveText("#engineering");
+  await page.goBack();
+  await expect(directory.getByRole("searchbox")).toHaveValue("#engine");
+  await expect(directory.getByRole("button", { name: "Active", exact: true })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
 });

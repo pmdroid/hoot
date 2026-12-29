@@ -115,6 +115,8 @@ async function dashboard(
           admins: [],
         },
       });
+    if (pathname === "/api/workspace/usage" && route.request().method() === "GET")
+      return route.fulfill({ json: { today: "2026-12-20", days: [] } });
     if (pathname === "/api/settings")
       return route.fulfill({
         json: {

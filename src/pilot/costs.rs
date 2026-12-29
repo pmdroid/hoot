@@ -10,7 +10,11 @@ async fn admin_post(p: &Pilot, path: &str, body: Value) -> Result<StatusCode> {
 }
 
 async fn costs(p: &Pilot) -> Result<Value> {
-    let mut request = Request::get("/api/workspace/costs").body(Body::empty())?;
+    read_report(p, "/api/workspace/costs").await
+}
+
+async fn read_report(p: &Pilot, path: &str) -> Result<Value> {
+    let mut request = Request::get(path).body(Body::empty())?;
     request.headers_mut().extend(p.headers.clone());
     let reply = web::router(p.app.clone()).oneshot(request).await?;
     assert_eq!(reply.status(), StatusCode::OK);
@@ -260,5 +264,36 @@ async fn overage_pauses_paid_work_but_an_admin_can_still_opt_out(db: PgPool) -> 
     worker::process(&p.app, &job).await?;
     assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
     assert!(p.providers.arrived_at.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn dashboard_usage_is_limited_to_two_utc_windows_and_the_current_workspace(
+    db: PgPool,
+) -> Result<()> {
+    let p = Pilot::fresh(db).await?;
+    sqlx::query(
+        "INSERT INTO channel_costs (team_id,generation,channel,day,questions,requests,micros)
+         SELECT $1::text,$2::bigint+generation,'C123',(now() AT TIME ZONE 'UTC')::date - age,1,2,4300
+         FROM (VALUES (0,0),(0,59),(0,60),(1,0)) d(generation,age)",
+    )
+    .bind(&p.app.config.team_id)
+    .bind(p.app.config.generation)
+    .execute(&p.app.db)
+    .await?;
+    let mut request = Request::get("/api/workspace/usage").body(Body::empty())?;
+    request
+        .headers_mut()
+        .extend(crate::auth::test_headers(&p.app, "U2").await);
+    let denied = web::router(p.app.clone()).oneshot(request).await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let report = read_report(&p, "/api/workspace/usage").await?;
+    let days = report["days"].as_array().unwrap();
+    assert_eq!(days.len(), 2);
+    assert_eq!(days[0]["day"], report["today"]);
+    assert_eq!(days[0]["questions"], 1);
+    assert_eq!(days[0]["requests"], 2);
+    assert_eq!(days[0]["micros"], 4300);
     Ok(())
 }

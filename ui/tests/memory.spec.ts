@@ -98,6 +98,8 @@ const test = base.extend<{ api: Api }>({
           csrf: "test",
           slack_role: "Workspace member",
         });
+      if (path === "/api/workspace/usage" && route.request().method() === "GET")
+        return route.fulfill({ json: { today: "2026-12-20", days: [] } });
       if (path === "/api/settings" && api.role === "admin")
         return json({
           active: true,

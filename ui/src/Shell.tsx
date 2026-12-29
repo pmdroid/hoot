@@ -12,6 +12,16 @@ import type { Session } from "./types";
 export type ShellChannel = { id: string; name: string };
 
 const iconPaths = {
+  questions: "M4 4h16v12H9l-5 4zM8 8h8m-8 4h5",
+  clock: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l3 2",
+  home: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z",
+  costs: "M4 20V13M10 20V9M16 20V12M4 9l6-5 6 3 5-5",
+  memory: "M12 6c-3-3-6-3-10-2v14c4-1 7-1 10 2 3-3 6-3 10-2V4c-4-1-7-1-10 2v14",
+  activity: "M2 12h5l3-9 4 18 3-9h5",
+  pin: "M15 3l6 6-4 1-5 5-1 5-7-7 5-1 5-5zM8 16l-5 5",
+  close: "M5 5l14 14M19 5 5 19",
+  logout: "M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5",
+  help: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M9 9a3 3 0 1 1 4 3c-1 .5-1 1-1 2m0 3v.01",
   search: "M20 20l-4.3-4.3M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0",
   hash: "M5 9h14M4 15h14M11 4 7 20M17 4l-4 16",
   list: "M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01",
@@ -21,7 +31,7 @@ const iconPaths = {
   menu: "M4 6h16M4 12h16M4 18h16",
 } as const;
 
-function ShellIcon({ name }: { name: keyof typeof iconPaths }) {
+export function ShellIcon({ name }: { name: keyof typeof iconPaths }) {
   return (
     <svg
       aria-hidden="true"
@@ -45,9 +55,9 @@ function channelStoreKey(session: Session) {
   return CHANNEL_KEY + ":" + session.team_id + ":" + session.actor;
 }
 
-export function rememberedChannels(session: Session): ShellChannel[] {
+function loadChannels(session: Session, suffix = ""): ShellChannel[] {
   try {
-    const raw = localStorage.getItem(channelStoreKey(session));
+    const raw = localStorage.getItem(channelStoreKey(session) + suffix);
     if (!raw) return [];
     const value = JSON.parse(raw) as ShellChannel[];
     if (!Array.isArray(value)) return [];
@@ -60,6 +70,10 @@ export function rememberedChannels(session: Session): ShellChannel[] {
   } catch {
     return [];
   }
+}
+
+export function rememberedChannels(session: Session) {
+  return loadChannels(session);
 }
 
 export function rememberChannel(session: Session, channel: ShellChannel) {
@@ -75,6 +89,7 @@ export function rememberChannel(session: Session, channel: ShellChannel) {
 export function forgetChannels(session: Session) {
   try {
     localStorage.removeItem(channelStoreKey(session));
+    localStorage.removeItem(channelStoreKey(session) + ":pins");
   } catch {
     /* ignore */
   }
@@ -87,8 +102,7 @@ type Props = {
   current?: string;
   /** Connections and Settings are workspace destinations for admins. */
   workspace?: boolean;
-  /** Remaining legacy destinations, kept reachable until their replacement. */
-  more?: { id: string; label: string; href: string }[];
+  actions?: ReactNode;
   children: ReactNode;
   onNavigate: (href: string) => void;
   onSignOut?: () => void;
@@ -103,12 +117,41 @@ export function Shell({
   channels,
   current,
   workspace = false,
-  more = [],
+  actions,
   children,
   onNavigate,
   onSignOut,
 }: Props) {
   const [open, setOpen] = useState(false);
+  const [compact, setCompact] = useState(() => {
+    try {
+      return sessionStorage.getItem("hoot-compact") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [pins, setPins] = useState(() => loadChannels(session, ":pins"));
+  const [manage, setManage] = useState(false);
+  const closeMenu = useRef<HTMLButtonElement>(null);
+  function togglePin(row: ShellChannel) {
+    const next = pins.some((c) => c.id === row.id)
+      ? pins.filter((c) => c.id !== row.id)
+      : [...pins, row];
+    setPins(next);
+    try {
+      localStorage.setItem(channelStoreKey(session) + ":pins", JSON.stringify(next));
+    } catch {
+      /* Browser storage may be disabled. */
+    }
+  }
+  function toggleSidebar() {
+    setCompact(!compact);
+    try {
+      sessionStorage.setItem("hoot-compact", compact ? "0" : "1");
+    } catch {
+      /* Keep the in-memory preference. */
+    }
+  }
   const [dirty, setDirty] = useState<Record<string, boolean>>({});
   const [pending, setPending] = useState<string>();
   const [search, setSearch] = useState<string>();
@@ -148,20 +191,34 @@ export function Shell({
 
   useEffect(() => {
     if (!open) return;
+    const desktop = matchMedia("(min-width:801px)");
+    function reset() {
+      setOpen(false);
+    }
+    desktop.addEventListener("change", reset);
+    closeMenu.current?.focus();
     function escape(event: KeyboardEvent) {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !event.defaultPrevented) {
         setOpen(false);
-        menu.current?.focus();
+        requestAnimationFrame(() => menu.current?.focus());
       }
     }
     window.addEventListener("keydown", escape);
-    return () => window.removeEventListener("keydown", escape);
+    return () => {
+      desktop.removeEventListener("change", reset);
+      window.removeEventListener("keydown", escape);
+    };
   }, [open]);
 
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+      if (
+        !document.querySelector('[role="dialog"]') &&
+        (event.metaKey || event.ctrlKey) &&
+        event.key.toLowerCase() === "k"
+      ) {
         event.preventDefault();
+        setOpen(false);
         setSearch("");
       }
     }
@@ -169,41 +226,129 @@ export function Shell({
     return () => window.removeEventListener("keydown", shortcut);
   }, []);
 
-  const channelHref = (id: string) => "/?" + new URLSearchParams({ channel: id, tab: "general" });
-  const destinations = [
-    ...channels.map((channel) => ({
-      id: "channel:" + channel.id,
-      label: "#" + channel.name,
-      href: channelHref(channel.id),
-    })),
-    { id: "channels", label: "Browse channels", href: "/?channels" },
-    ...(workspace
-      ? [
-          { id: "connections", label: "Connections", href: "/?connections" },
-          { id: "settings", label: "Settings", href: "/?settings=general" },
-          ...more,
-        ]
-      : []),
+  const channelHref = (id: string, tab = "general") =>
+    "/?" + new URLSearchParams({ channel: id, tab });
+  const unique = new Map([...pins, ...channels].map((c) => [c.id, c]));
+  const pinned = pins.map((c) => unique.get(c.id)!);
+  const recent = [...unique.values()].filter((c) => !pins.some((pin) => pin.id === c.id));
+  type Destination = {
+    id: string;
+    label: string;
+    href: string;
+    icon: keyof typeof iconPaths;
+    keywords?: string;
+  };
+  const primary: Destination[] = [
+    { id: "channels", label: "Browse channels", href: "/?channels", icon: "hash" },
   ];
-  const active = destinations.find((destination) => destination.id === current);
-  const channelSection = !current || current === "channels" || current.startsWith("channel:");
-
-  const link = (href: string, label: string, id: string, icon?: keyof typeof iconPaths) => (
-    <a
-      key={id}
-      href={href}
-      aria-label={icon === "hash" ? "#" + label : undefined}
-      aria-current={current === id ? "page" : undefined}
-      onClick={(event) => go(href, event)}
-    >
-      {icon && <ShellIcon name={icon} />}
-      <span>{label}</span>
-    </a>
-  );
-
+  const extras: Destination[] = [];
+  if (workspace) {
+    primary.unshift({ id: "home", label: "Overview", href: "/", icon: "home" });
+    primary.push(
+      {
+        id: "connections",
+        label: "Connections",
+        href: "/?connections",
+        icon: "plug",
+        keywords: "apps",
+      },
+      { id: "memory", label: "Memory", href: "/?memory", icon: "memory" },
+      { id: "activity", label: "Recent activity", href: "/?activity", icon: "activity" },
+      {
+        id: "costs",
+        label: "Usage & costs",
+        href: "/?settings=costs",
+        icon: "costs",
+        keywords: "budget spend",
+      },
+      {
+        id: "settings",
+        label: "Settings",
+        href: "/?settings=general",
+        icon: "settings",
+        keywords: "general channel defaults guidance",
+      },
+    );
+    extras.push({
+      id: "activation",
+      label: "Team replies",
+      href: "/?activation",
+      icon: "list",
+      keywords: "activate pause",
+    });
+    for (const [name, keywords] of [
+      ["Intelligence", "model OpenRouter"],
+      ["Security", "network restrictions"],
+      ["Administrators", "roles"],
+      ["Sandboxes", "virtual machines"],
+      ["Advanced", "queue diagnostics"],
+    ]) {
+      extras.push({
+        id: name,
+        label: "Settings / " + name,
+        href: "/?settings=" + name.toLowerCase(),
+        icon: "settings",
+        keywords,
+      });
+    }
+  }
+  const channelLink = (c: ShellChannel): Destination => ({
+    id: "channel:" + c.id,
+    label: "#" + c.name,
+    href: channelHref(c.id),
+    icon: "hash",
+  });
+  const destinations = [...primary, ...extras, ...[...unique.values()].map(channelLink)];
+  const active = destinations.find((d) => d.id === current);
+  const matches =
+    search === undefined
+      ? []
+      : [
+          ...destinations,
+          ...[...unique.values()].flatMap((c) =>
+            ["access", "automations", "memory", "activity"].map((tab) => ({
+              id: c.id + ":" + tab,
+              label:
+                "#" +
+                c.name +
+                " / " +
+                (tab === "access" ? "Tools & access" : tab[0].toUpperCase() + tab.slice(1)),
+              href: channelHref(c.id, tab),
+              keywords: tab === "automations" ? "schedules watches" : "",
+            })),
+          ),
+        ].filter((d) =>
+          search
+            .trim()
+            .toLowerCase()
+            .split(/\s+/)
+            .every((word) => (d.label + " " + (d.keywords ?? "")).toLowerCase().includes(word)),
+        );
+  function link({ id, label, href, icon }: Destination) {
+    const channel = id.startsWith("channel:");
+    return (
+      <a
+        key={id}
+        href={href}
+        title={label}
+        aria-label={label}
+        aria-current={current === id ? "page" : undefined}
+        onClick={(event) => go(href, event)}
+      >
+        <ShellIcon name={icon} />
+        <span>{channel ? label.slice(1) : label}</span>
+        {channel && <b aria-hidden="true">{label.slice(1, 4)}</b>}
+      </a>
+    );
+  }
+  function dismissMenu() {
+    setOpen(false);
+    requestAnimationFrame(() => menu.current?.focus());
+  }
+  const home = workspace ? "/" : "/?channels";
   return (
     <GuardContext.Provider value={{ dirty: isDirty, register }}>
-      <div className="app-shell">
+      <div className={"app-shell" + (compact ? " compact" : "")}>
         <header className="app-header">
           <button
             ref={menu}
@@ -212,61 +357,160 @@ export function Shell({
             aria-label="Menu"
             aria-expanded={open}
             aria-controls="app-sidebar"
-            onClick={() => setOpen((value) => !value)}
+            onClick={() => setOpen(!open)}
           >
             <ShellIcon name="menu" />
           </button>
-          <nav className="shell-crumbs" aria-label="Breadcrumb">
+          <button
+            type="button"
+            className="desktop-toggle"
+            aria-label="Toggle sidebar"
+            title={compact ? "Expand sidebar" : "Collapse sidebar"}
+            aria-expanded={!compact}
+            aria-controls="app-sidebar"
+            onClick={toggleSidebar}
+          >
             <ShellIcon name="panel" />
+          </button>
+          <nav className="shell-crumbs" aria-label="Breadcrumb">
+            <Mark name="slack" size={18} />
             <span>{session.team}</span>
             <span aria-hidden="true">›</span>
-            <span>{channelSection ? "Channels" : "Workspace"}</span>
-            {active && (
-              <>
-                <span aria-hidden="true">›</span>
-                <strong>{active.label}</strong>
-              </>
-            )}
+            <strong>{active?.label ?? "Channels"}</strong>
           </nav>
+          {actions}
         </header>
         <div className="app-body">
+          {open && (
+            <button
+              type="button"
+              tabIndex={-1}
+              className="sidebar-scrim"
+              aria-label="Dismiss navigation"
+              onClick={dismissMenu}
+            />
+          )}
           <aside id="app-sidebar" className={open ? "sidebar open" : "sidebar"}>
-            <a className="brand app-brand" href="/" onClick={(event) => go("/", event)}>
-              <Mark name="owl" size={33} />
-              Hoot
-            </a>
-            <button className="shell-search" type="button" onClick={() => setSearch("")}>
+            <div className="between">
+              <a
+                className="brand app-brand"
+                href={home}
+                aria-label="Hoot"
+                onClick={(event) => go(home, event)}
+              >
+                <Mark name="owl" size={35} />
+                <span>Hoot</span>
+              </a>
+              <button
+                ref={closeMenu}
+                type="button"
+                aria-label="Close navigation"
+                className="drawer-close"
+                onClick={dismissMenu}
+              >
+                <ShellIcon name="close" />
+              </button>
+            </div>
+            <button
+              className="shell-search"
+              type="button"
+              title="Search"
+              aria-label="Search"
+              onClick={() => {
+                setOpen(false);
+                setSearch("");
+              }}
+            >
               <ShellIcon name="search" />
-              Search
-              <kbd aria-hidden="true">⌘ K</kbd>
+              <span>Search</span>
+              <kbd aria-hidden="true">
+                {/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K"}
+              </kbd>
             </button>
             <nav aria-label="Primary">
-              <p className="sidebar-label">Channels</p>
-              {channels.map((channel) =>
-                link(channelHref(channel.id), channel.name, "channel:" + channel.id, "hash"),
-              )}
-              {link("/?channels", "Browse channels", "channels", "list")}
-              {workspace && (
+              {workspace && <p className="sidebar-label">Workspace</p>}
+              {primary.map(link)}
+              {unique.size > 0 && (
                 <>
-                  <p className="sidebar-label">Workspace</p>
-                  {link("/?connections", "Connections", "connections", "plug")}
-                  {link("/?settings=general", "Settings", "settings", "settings")}
-                  {more.map((item) => link(item.href, item.label, item.id))}
+                  <div className="sidebar-label between">
+                    {pinned.length ? "Pinned channels" : "Channels"}
+                    <button
+                      type="button"
+                      aria-label="Manage pinned channels"
+                      title="Manage pinned channels"
+                      onClick={() => {
+                        setOpen(false);
+                        setManage(true);
+                      }}
+                    >
+                      <ShellIcon name="pin" />
+                    </button>
+                  </div>
+                  {pinned.map((c) => link(channelLink(c)))}
+                  {pinned.length > 0 && recent.length > 0 && (
+                    <p className="sidebar-label">Channels</p>
+                  )}
+                  {recent
+                    .filter((c, i) => i < 5 || "channel:" + c.id === current)
+                    .map((c) => link(channelLink(c)))}
                 </>
               )}
             </nav>
             <div className="sidebar-account">
+              {workspace && (
+                <a
+                  href="/docs/installation"
+                  title="Setup guides"
+                  aria-label="Setup guides"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <ShellIcon name="help" />
+                  <span>Setup guides</span>
+                </a>
+              )}
               <Person user={session} caption={session.team + " · " + session.role} />
               {onSignOut && (
-                <button type="button" className="link" onClick={onSignOut}>
-                  Sign out
+                <button
+                  type="button"
+                  className="link"
+                  aria-label="Sign out"
+                  title="Sign out"
+                  onClick={onSignOut}
+                >
+                  <ShellIcon name="logout" />
+                  <span>Sign out</span>
                 </button>
               )}
             </div>
           </aside>
-          <div className="shell-main">{children}</div>
+          <div className="shell-main" inert={open}>
+            {children}
+          </div>
         </div>
       </div>
+      {manage && (
+        <Dialog title="Pinned channels" onClose={() => setManage(false)}>
+          <p>Pin a channel to keep it in your sidebar on this device.</p>
+          <div className="shell-search-results">
+            {[...unique.values()].map((c) => (
+              <button
+                key={c.id}
+                className="between"
+                type="button"
+                aria-pressed={pins.some((pin) => pin.id === c.id)}
+                onClick={() => togglePin(c)}
+              >
+                #{c.name}
+                <ShellIcon name="pin" />
+              </button>
+            ))}
+          </div>
+          <button type="button" className="button primary" onClick={() => setManage(false)}>
+            Done
+          </button>
+        </Dialog>
+      )}
       {search !== undefined && (
         <Dialog title="Search" onClose={() => setSearch(undefined)}>
           <label htmlFor="shell-destination-search">Channels and workspace</label>
@@ -275,22 +519,27 @@ export function Shell({
             type="search"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && matches.length && !event.nativeEvent.isComposing) {
+                setSearch(undefined);
+                go(matches[0].href, event);
+              }
+            }}
           />
-          <div className="shell-search-results">
-            {destinations
-              .filter(({ label }) => label.toLowerCase().includes(search.trim().toLowerCase()))
-              .map(({ id, label, href }) => (
-                <a
-                  key={id}
-                  href={href}
-                  onClick={(event) => {
-                    setSearch(undefined);
-                    go(href, event);
-                  }}
-                >
-                  {label}
-                </a>
-              ))}
+          <div className="shell-search-results" key={search}>
+            {matches.map(({ id, label, href }) => (
+              <a
+                key={id}
+                href={href}
+                onClick={(event) => {
+                  setSearch(undefined);
+                  go(href, event);
+                }}
+              >
+                {label}
+              </a>
+            ))}
+            {!matches.length && <p>No matching destinations.</p>}
           </div>
         </Dialog>
       )}

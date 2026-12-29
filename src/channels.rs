@@ -32,6 +32,7 @@ pub(crate) fn routes() -> Router<App> {
             get(costs::overview).post(costs::save_workspace),
         )
         .route("/api/channels/{id}/budget", post(costs::save_channel))
+        .route("/api/workspace/usage", get(costs::usage))
         .route("/api/workspace/queue", get(queue::overview))
         .route("/api/workspace/sandboxes", get(sandboxes::overview))
         .route(
@@ -407,6 +408,7 @@ fn detailed(app: &App, row: &ChannelRow, actor: &str, admin: bool, ws: &Value) -
 
 #[derive(Deserialize)]
 struct ListQuery {
+    active: Option<bool>,
     q: Option<String>,
     query: Option<String>,
     search: Option<String>,
@@ -468,6 +470,7 @@ async fn list(
     }
     let filtered: Vec<_> = visible
         .into_iter()
+        .filter(|r| query.active.is_none_or(|active| r.active == active))
         .filter(|r| {
             needle.is_empty()
                 || r.name.to_lowercase().contains(&needle)

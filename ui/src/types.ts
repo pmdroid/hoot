@@ -4,6 +4,7 @@ export type AppPage = `app:${string}`;
 export type Page =
   | "memory"
   | "home"
+  | "activity"
   | "apps"
   | "plugins"
   | "admins"
