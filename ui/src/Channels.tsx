@@ -250,14 +250,19 @@ function ChannelsDirectory({
   const [adding, setAdding] = useState(false);
   const route = useNavigate();
   const location = useLocation();
-  const saved = location.state?.directory;
+  // Router transitions can lag a keystroke. Keep the controlled input synchronous
+  // and use the history entry to restore the filters when returning to this page.
+  const [draft, setDraft] = useState<{ query: string; status: string }>();
+  const saved = draft ?? location.state?.directory;
   const query: string = typeof saved?.query === "string" ? saved.query : "";
   const status: string =
     saved?.status === "active" || saved?.status === "paused" ? saved.status : "all";
   function filter(query: string, status: string) {
+    const directory = { query, status };
+    setDraft(directory);
     void route(location.pathname + location.search, {
       replace: true,
-      state: { directory: { query, status } },
+      state: { directory },
     });
   }
   const filters = new URLSearchParams();

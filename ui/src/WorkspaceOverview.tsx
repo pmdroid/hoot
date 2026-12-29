@@ -294,7 +294,7 @@ export function WorkspaceOverview({ activityOnly = false }: { activityOnly?: boo
                   key={app.connection}
                   onClick={() =>
                     isGitHubCodeMethod(app.plugin)
-                      ? navigate("app:github_code")
+                      ? navigate(`app:${app.plugin}`)
                       : navigateHref("/?connections&connection=connection%3A" + app.connection)
                   }
                 >
@@ -304,7 +304,7 @@ export function WorkspaceOverview({ activityOnly = false }: { activityOnly?: boo
                   <span aria-hidden="true">›</span>
                 </button>
               ))}
-              <button className="overview-service" onClick={() => navigate("intelligence")}>
+              <button className="overview-service" onClick={() => navigate("openrouter")}>
                 <Mark name="openrouter" size={22} />
                 <strong>OpenRouter</strong>
                 <small className={settings.openrouter ? "service-connected" : ""}>
