@@ -374,29 +374,37 @@ impl StartOutcome {
     /// and the runtimes, and never a VM ID, a disk, a host path or an error.
     pub fn to_json(&self) -> Value {
         match self {
-            Self::Started { open, already } => json!({
-                "status": "started",
-                "already_started": already,
-                "workspace": match &open.binding {
-                    Some(binding) => json!({"mode": "repository", "repository": binding.target.repository,
-                        "provider": binding.target.provider, "revision": binding.commit}),
-                    None => json!({"mode": "scratch"}),
-                },
-                "cwd": GUEST_WORKSPACE,
-                "shell": SHELL,
-                "utilities": open.runtimes,
-                "provisioned": {
-                    "runtimes": open.provisioned.runtimes,
-                    "missing": open.provisioned.missing,
-                    "npm": open.provisioned.npm.as_ref().map(|npm| json!({
-                        "packages": npm.packages,
-                        "missing": npm.missing.len(),
-                        "refused": npm.refused,
-                    })),
-                },
-                "offline": !open.outbound,
-                "network": if open.outbound { "https_proxy" } else { "offline" },
-            }),
+            Self::Started { open, already } => {
+                let mut value = json!({
+                    "status": "started",
+                    "already_started": already,
+                    "workspace": match &open.binding {
+                        Some(binding) => json!({"mode": "repository", "repository": binding.target.repository,
+                            "provider": binding.target.provider, "revision": binding.commit}),
+                        None => json!({"mode": "scratch"}),
+                    },
+                    "cwd": GUEST_WORKSPACE,
+                    "shell": SHELL,
+                    "utilities": open.runtimes,
+                    "provisioned": {
+                        "runtimes": open.provisioned.runtimes,
+                        "missing": open.provisioned.missing,
+                        "npm": open.provisioned.npm.as_ref().map(|npm| json!({
+                            "packages": npm.packages,
+                            "missing": npm.missing.len(),
+                            "refused": npm.refused,
+                        })),
+                    },
+                    "offline": !open.outbound,
+                    "network": if open.outbound { "https_proxy" } else { "offline" },
+                });
+                if let Some(binding) = &open.binding
+                    && !binding.guidance.is_empty()
+                {
+                    value["repository_guidance"] = binding.guidance.to_json();
+                }
+                value
+            }
             Self::Refused(reason) => {
                 json!({"status": "refused", "reason": reason, "hint": hint(reason)})
             }

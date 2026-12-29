@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod guest;
+pub mod guidance;
 pub mod tree;
 
 #[cfg(test)]
@@ -198,6 +199,8 @@ pub struct Binding {
     pub archive_sha256: String,
     pub manifest_digest: String,
     pub manifest: tree::Manifest,
+    #[serde(default, skip_serializing_if = "guidance::RepoGuidance::is_empty")]
+    pub guidance: guidance::RepoGuidance,
 }
 
 impl Binding {
@@ -282,6 +285,7 @@ pub async fn seed(
             .map_err(|_| Refusal::Unreadable)??;
     let guest_tar = tree.to_tar().map_err(|_| Refusal::Unreadable)?;
     let manifest = tree.manifest();
+    let guidance = guidance::extract(&tree);
     provider.check(&target).await?;
     Ok(Seeded {
         binding: Binding {
@@ -293,6 +297,7 @@ pub async fn seed(
             archive_sha256,
             manifest_digest: manifest.digest(),
             manifest,
+            guidance,
         },
         tree,
         guest_tar,

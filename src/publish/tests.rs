@@ -43,6 +43,7 @@ fn changes() -> (Tree, Binding, Patch) {
         archive_sha256: String::new(),
         manifest_digest: manifest.digest(),
         manifest,
+        guidance: Default::default(),
     };
     let patch = Patch {
         format: verify::FORMAT,

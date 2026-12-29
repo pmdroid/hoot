@@ -513,6 +513,19 @@ where
             "approved references unavailable"
         );
     }
+    if tools
+        && let (Some(owner), Some(offer)) = (scope.as_ref(), Arc::get_mut(&mut offer))
+        && offer
+            .add_custom_skills(&owner.0, &owner.1.channel)
+            .await
+            .is_err()
+    {
+        tracing::warn!(
+            event = "custom_skill.offer",
+            reason = "unavailable",
+            "custom skills unavailable"
+        );
+    }
     if let Some(w) = &live {
         // Which capabilities the approved grants hold explains a missing
         // tool. Plugin and capability names are host identifiers; anything
@@ -556,7 +569,12 @@ where
             let effect = offer.validate(name, raw)?;
             if read_only
                 && !matches!(effect, Effect::Read | Effect::Discovery)
-                && !matches!(name, plugin::LOAD_IMPORTED_SKILL | plugin::skills::NAME)
+                && !matches!(
+                    name,
+                    plugin::LOAD_IMPORTED_SKILL
+                        | plugin::skills::NAME
+                        | crate::custom_skills::TOOL_NAME
+                )
             {
                 return Some(Effect::BlockedBySource);
             }
@@ -774,6 +792,7 @@ where
     drop(turns);
     if let Some(dispatch) = &remote_dispatch {
         offer.check_imports(dispatch).await?;
+        offer.check_custom_skills(dispatch).await?;
     }
     let paused = notes.lock().unwrap().pending.is_some();
     if let Some(error @ (Failure::Connection { .. } | Failure::Revoked)) = failure.get() {

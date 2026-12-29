@@ -149,6 +149,11 @@ fn labelled() -> Vec<(&'static str, &'static str, &'static str)> {
             "t.team_id=$1 AND t.generation=$2 AND (t.approved_at IS NOT NULL OR t.expires_at>clock_timestamp())",
         ),
         (
+            "custom_skills",
+            "key_id",
+            "t.team_id=$1 AND t.generation=$2",
+        ),
+        (
             "mcp_tool_catalog_approvals",
             "key_id",
             "t.team_id=$1 AND t.generation=$2",
@@ -232,6 +237,16 @@ fn specs() -> Vec<Spec> {
             reseal: |config, row| {
                 let field = crate::mcp_skill_store::PURPOSE;
                 visual(config, row, "markdown", row.try_get("id")?, field)
+            },
+        },
+        Spec {
+            name: "custom_skills",
+            table: "custom_skills",
+            filter: "t.team_id=$1 AND t.generation=$2",
+            columns: "t.id,t.key_id,t.sealed_body",
+            reseal: |config, row| {
+                let field = crate::custom_skills::PURPOSE;
+                visual(config, row, "sealed_body", row.try_get("id")?, field)
             },
         },
         Spec {

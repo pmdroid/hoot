@@ -14,7 +14,12 @@ export class ApiError extends Error {
 // A request belongs to the current page, even if a picker has a shorter
 // lifetime. A late response must never re-enable a channel after a pause.
 export function client(page: AbortSignal, csrf?: string): Request {
-  return async <T>(path: string, body?: object | null, extra?: AbortSignal, method?: "PUT") => {
+  return async <T>(
+    path: string,
+    body?: object | null,
+    extra?: AbortSignal,
+    method?: "PUT" | "DELETE",
+  ) => {
     const headers = new Headers({ Accept: "application/json" });
     const write = method !== undefined || body !== undefined;
     if (write) {

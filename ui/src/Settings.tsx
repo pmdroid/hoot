@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Admins } from "./Admins";
 import { Costs } from "./Costs";
+import { CustomSkills } from "./CustomSkills";
 import { WorkspaceGuidance } from "./Channels";
 import { WorkspaceNetwork } from "./WorkspaceNetwork";
 import { OpenRouter } from "./OpenRouter";
@@ -139,6 +140,7 @@ function GeneralSettings() {
         )}
       </section>
       <WorkspaceGuidance csrf={session.csrf} initial={settings.workspace_guidance} />
+      <CustomSkills csrf={session.csrf} scope="workspace" />
     </div>
   );
 }
