@@ -93,7 +93,7 @@ async function dashboard(
       errors.push("Unexpected external request " + origin);
       return route.abort();
     }
-    if (pathname === "/" || /^\/assets\/[\w-]+\.(css|png|js)$/.test(pathname)) {
+    if (pathname === "/" || /^\/assets\/[\w-]+\.(css|png|js|woff2)$/.test(pathname)) {
       const file =
         pathname === "/"
           ? "../assets/index.html"

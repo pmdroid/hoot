@@ -1,3 +1,4 @@
+import { WorkspaceAction, ConfirmPause, Pause, workspaceNotifications } from "./WorkspaceControls";
 import { useBrowserTraversal } from "./navigation";
 import { useNavigate } from "react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -10,7 +11,6 @@ import { WorkspaceOverview } from "./WorkspaceOverview";
 import { Apps, Overview } from "./Overview";
 import { AppSetup } from "./AppSetup";
 import { SettingsPage } from "./Settings";
-import { Dialog } from "./controls";
 import { client } from "./api";
 import { destinationFromSearch, rememberDestination } from "./Channels";
 import type { ChannelDestination } from "./Channels";
@@ -253,15 +253,15 @@ export function Dashboard({
         workspace
         onNavigate={shellNavigate}
         onSignOut={logout}
+        notifications={workspaceNotifications(settings)}
         actions={
-          overview && active ? (
-            <button className="button workspace-pause" onClick={() => setConfirmPause(true)}>
-              <svg aria-hidden="true" width="14" height="14" viewBox="0 0 14 14">
-                <path d="M5 2v10m4-10v10" stroke="currentColor" strokeWidth="2" />
-              </svg>
-              Pause Hoot
-            </button>
-          ) : undefined
+          overview && (
+            <WorkspaceAction
+              active={active}
+              onPause={() => setConfirmPause(true)}
+              onResume={() => navigate("activation")}
+            />
+          )
         }
       >
         <main key={view.key}>
@@ -305,76 +305,8 @@ export function Dashboard({
             )}
           </div>
         </main>
-        {confirmPause && (
-          <Dialog title="Pause Hoot everywhere?" onClose={() => setConfirmPause(false)}>
-            <p>
-              Pausing stops replies in every channel. Channels that are already paused stay paused,
-              and resuming the workspace later does not resume them.
-            </p>
-            <div className="actions">
-              <button type="button" className="button" onClick={() => setConfirmPause(false)}>
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="button danger"
-                onClick={() => {
-                  setConfirmPause(false);
-                  pause();
-                }}
-              >
-                Pause workspace
-              </button>
-            </div>
-          </Dialog>
-        )}
+        {confirmPause && <ConfirmPause onClose={() => setConfirmPause(false)} onConfirm={pause} />}
       </Shell>
     </DashboardContext.Provider>
-  );
-}
-
-function Pause({
-  session,
-  onSuccess,
-  reload,
-}: {
-  session: Session;
-  onSuccess: (s: Settings) => void;
-  reload: Actions["reload"];
-}) {
-  const [attempt, setAttempt] = useState(0);
-  const [error, setError] = useState<unknown>();
-  const success = useRef(onSuccess);
-  useEffect(() => {
-    const controller = new AbortController();
-    const request = client(controller.signal, session.csrf);
-    request<Settings>("settings/pause", {})
-      .then(success.current)
-      .catch((e) => {
-        if (!controller.signal.aborted) setError(e);
-      });
-    return () => controller.abort();
-  }, [attempt, session.csrf]);
-  return (
-    <main className="loading">
-      <Mark name="owl" size={60} />
-      <Notice message="Pausing replies…" error={error} />
-      {!!error && (
-        <div className="actions">
-          <button
-            className="button primary"
-            onClick={() => {
-              setError(undefined);
-              setAttempt((n) => n + 1);
-            }}
-          >
-            Retry pause
-          </button>
-          <button className="button" onClick={() => reload()}>
-            Reload workspace
-          </button>
-        </div>
-      )}
-    </main>
   );
 }

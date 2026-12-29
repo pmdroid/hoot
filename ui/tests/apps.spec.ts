@@ -134,7 +134,7 @@ const test = base.extend<{ api: Api }>({
         return route.abort();
       };
       if (url.origin !== origin) return reject();
-      if (path === "/" || /^\/assets\/[\w-]+\.(css|png|js)$/.test(path)) {
+      if (path === "/" || /^\/assets\/[\w-]+\.(css|png|js|woff2)$/.test(path)) {
         const file =
           path === "/assets/app.js"
             ? "dist/app.js"

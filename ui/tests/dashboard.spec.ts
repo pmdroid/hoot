@@ -86,7 +86,7 @@ const test = base.extend<{ api: Api }>({
       if (/^\/docs\/(installation|slack|openrouter|linear|datadog|github)$/.test(path)) {
         return route.fulfill({ path: resolve(process.cwd(), "dist", path.slice(6) + ".html") });
       }
-      if (path === "/" || /^\/assets\/[\w-]+\.(css|png|js)$/.test(path)) {
+      if (path === "/" || /^\/assets\/[\w-]+\.(css|png|js|woff2)$/.test(path)) {
         const file =
           path === "/assets/app.js"
             ? "dist/app.js"
@@ -1484,4 +1484,67 @@ test("a connected app opens its own drawer from the overview and survives refres
   await drawer.getByRole("button", { name: "Close", exact: true }).click();
   await page.getByRole("link", { name: "Overview", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Workspace overview" })).toBeVisible();
+});
+
+test("the compact overview keeps the 24-hour user count separate from period totals", async ({
+  page,
+  api,
+}) => {
+  api.settings = {
+    ...live,
+    channels: [{ ...channel, active: true, reply_mode: "mentions", pending_sources: [] }],
+    pending_sources: ["openrouter"],
+  };
+  await page.route("**/api/workspace/usage", (route) =>
+    route.fulfill({
+      json: {
+        today: "2026-12-20",
+        days: [
+          {
+            day: "2026-12-20",
+            channel: channel.id,
+            questions: 8,
+            requests: 12,
+            micros: 123000,
+            unpriced: 0,
+          },
+        ],
+        activity: {
+          users: 3,
+          hourly: [2, 1, 1],
+          last: { C123: "2026-12-20T15:27:00Z" },
+          as_of: "2026-12-20T15:30:00Z",
+        },
+      },
+    }),
+  );
+  await page.goto("/");
+  const people = page.getByRole("button", { name: /Active users/ });
+  await expect(people.locator("strong")).toHaveText("3");
+  await expect(people).toContainText("Last 24 hours");
+  await page.getByLabel("Reporting period").selectOption("30");
+  await expect(people.locator("strong")).toHaveText("3");
+  await expect(page.locator("button.usage-line")).toContainText("3 min ago");
+  for (const width of [1440, 1024, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expectPlainDashboard(page);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+      width,
+    );
+    await expect(page.locator(".app-header")).toHaveCSS("height", width > 760 ? "65px" : "58px");
+    const panels = page.locator(".overview-columns > section");
+    const left = await panels.first().boundingBox();
+    const right = await panels.last().boundingBox();
+    expect(width > 760 ? left!.y === right!.y : left!.y < right!.y).toBe(true);
+  }
+  await page.getByRole("button", { name: "Notifications" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("waiting for channel approval");
+  await page.keyboard.press("Escape");
+  await page.setViewportSize(desktopViewport);
+  await page.getByRole("button", { name: "Help & resources" }).click();
+  await expect(dialog.getByRole("link", { name: /Setup guides/ })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: /Maya Chen, Workspace owner/i }).click();
+  await expect(dialog.getByRole("button", { name: "Sign out" })).toBeVisible();
 });

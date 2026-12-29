@@ -1,3 +1,25 @@
+import {
+  Activity,
+  Bell,
+  Brain,
+  ChartNoAxesCombined,
+  ChevronRight,
+  ChevronsUpDown,
+  CircleHelp,
+  Clock,
+  Hash,
+  LayoutDashboard,
+  List,
+  LogOut,
+  Menu,
+  PanelLeft,
+  Pin,
+  Plug,
+  Plus,
+  Search,
+  Settings2,
+  X,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Dialog } from "./controls";
@@ -11,42 +33,26 @@ import type { Session } from "./types";
  */
 export type ShellChannel = { id: string; name: string };
 
-const iconPaths = {
-  questions: "M4 4h16v12H9l-5 4zM8 8h8m-8 4h5",
-  clock: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l3 2",
-  home: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z",
-  costs: "M4 20V13M10 20V9M16 20V12M4 9l6-5 6 3 5-5",
-  memory: "M12 6c-3-3-6-3-10-2v14c4-1 7-1 10 2 3-3 6-3 10-2V4c-4-1-7-1-10 2v14",
-  activity: "M2 12h5l3-9 4 18 3-9h5",
-  pin: "M15 3l6 6-4 1-5 5-1 5-7-7 5-1 5-5zM8 16l-5 5",
-  close: "M5 5l14 14M19 5 5 19",
-  logout: "M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5",
-  help: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M9 9a3 3 0 1 1 4 3c-1 .5-1 1-1 2m0 3v.01",
-  search: "M20 20l-4.3-4.3M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0",
-  hash: "M5 9h14M4 15h14M11 4 7 20M17 4l-4 16",
-  list: "M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01",
-  plug: "M9 3v5m6-5v5m-8 0h10v4a5 5 0 0 1-10 0V8m5 9v4",
-  settings: "M4 7h16M4 17h16M8 4v6m8 4v6",
-  panel: "M4 5h16v14H4zM9 5v14",
-  menu: "M4 6h16M4 12h16M4 18h16",
-} as const;
+const icons = {
+  home: LayoutDashboard,
+  hash: Hash,
+  plug: Plug,
+  memory: Brain,
+  activity: Activity,
+  costs: ChartNoAxesCombined,
+  settings: Settings2,
+  list: List,
+  clock: Clock,
+  menu: Menu,
+  panel: PanelLeft,
+  close: X,
+  pin: Pin,
+  search: Search,
+};
 
-export function ShellIcon({ name }: { name: keyof typeof iconPaths }) {
-  return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 24 24"
-      width="17"
-      height="17"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.75"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d={iconPaths[name]} />
-    </svg>
-  );
+export function ShellIcon({ name }: { name: keyof typeof icons }) {
+  const Icon = icons[name];
+  return <Icon aria-hidden="true" size={17} strokeWidth={1.8} />;
 }
 
 const CHANNEL_KEY = "hoot-shell-channels";
@@ -103,6 +109,7 @@ type Props = {
   /** Connections and Settings are workspace destinations for admins. */
   workspace?: boolean;
   actions?: ReactNode;
+  notifications?: string[];
   children: ReactNode;
   onNavigate: (href: string) => void;
   onSignOut?: () => void;
@@ -118,6 +125,7 @@ export function Shell({
   current,
   workspace = false,
   actions,
+  notifications,
   children,
   onNavigate,
   onSignOut,
@@ -131,6 +139,10 @@ export function Shell({
     }
   });
   const [pins, setPins] = useState(() => loadChannels(session, ":pins"));
+  const [account, setAccount] = useState(false);
+  const [alerts, setAlerts] = useState(false);
+  const [help, setHelp] = useState(false);
+  const role = "Workspace " + session.role;
   const [manage, setManage] = useState(false);
   const closeMenu = useRef<HTMLButtonElement>(null);
   function togglePin(row: ShellChannel) {
@@ -191,7 +203,7 @@ export function Shell({
 
   useEffect(() => {
     if (!open) return;
-    const desktop = matchMedia("(min-width:801px)");
+    const desktop = matchMedia("(min-width:961px)");
     function reset() {
       setOpen(false);
     }
@@ -235,7 +247,7 @@ export function Shell({
     id: string;
     label: string;
     href: string;
-    icon: keyof typeof iconPaths;
+    icon: keyof typeof icons;
     keywords?: string;
   };
   const primary: Destination[] = [
@@ -324,19 +336,22 @@ export function Shell({
             .split(/\s+/)
             .every((word) => (d.label + " " + (d.keywords ?? "")).toLowerCase().includes(word)),
         );
+  function displayLabel(id: string, label: string) {
+    return id === "channels" ? "Channels" : label;
+  }
   function link({ id, label, href, icon }: Destination) {
     const channel = id.startsWith("channel:");
     return (
       <a
         key={id}
         href={href}
-        title={label}
+        title={displayLabel(id, label)}
         aria-label={label}
         aria-current={current === id ? "page" : undefined}
         onClick={(event) => go(href, event)}
       >
         <ShellIcon name={icon} />
-        <span>{channel ? label.slice(1) : label}</span>
+        <span>{channel ? label.slice(1) : displayLabel(id, label)}</span>
         {channel && <b aria-hidden="true">{label.slice(1, 4)}</b>}
       </a>
     );
@@ -373,12 +388,27 @@ export function Shell({
             <ShellIcon name="panel" />
           </button>
           <nav className="shell-crumbs" aria-label="Breadcrumb">
-            <Mark name="slack" size={18} />
-            <span>{session.team}</span>
-            <span aria-hidden="true">›</span>
-            <strong>{active?.label ?? "Channels"}</strong>
+            <a href={home} onClick={(event) => go(home, event)}>
+              <Mark name="slack" size={18} />
+              <span>{session.team}</span>
+            </a>
+            <ChevronRight size={14} aria-hidden="true" />
+            <strong>{active ? displayLabel(active.id, active.label) : "Channels"}</strong>
           </nav>
-          {actions}
+          {notifications && (
+            <div className="shell-tools row">
+              {actions}
+              <button
+                type="button"
+                className="shell-bell"
+                aria-label="Notifications"
+                onClick={() => setAlerts(true)}
+              >
+                <Bell size={19} />
+                {notifications.length > 0 && <i />}
+              </button>
+            </div>
+          )}
         </header>
         <div className="app-body">
           {open && (
@@ -443,45 +473,43 @@ export function Shell({
                         setManage(true);
                       }}
                     >
-                      <ShellIcon name="pin" />
+                      <Plus size={17} aria-hidden="true" />
                     </button>
                   </div>
                   {pinned.map((c) => link(channelLink(c)))}
-                  {pinned.length > 0 && recent.length > 0 && (
-                    <p className="sidebar-label">Channels</p>
-                  )}
                   {recent
-                    .filter((c, i) => i < 5 || "channel:" + c.id === current)
+                    .filter((c, i) => (!pinned.length && i < 4) || "channel:" + c.id === current)
                     .map((c) => link(channelLink(c)))}
                 </>
               )}
             </nav>
             <div className="sidebar-account">
-              {workspace && (
-                <a
-                  href="/docs/installation"
-                  title="Setup guides"
-                  aria-label="Setup guides"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  <ShellIcon name="help" />
-                  <span>Setup guides</span>
-                </a>
-              )}
-              <Person user={session} caption={session.team + " · " + session.role} />
-              {onSignOut && (
-                <button
-                  type="button"
-                  className="link"
-                  aria-label="Sign out"
-                  title="Sign out"
-                  onClick={onSignOut}
-                >
-                  <ShellIcon name="logout" />
-                  <span>Sign out</span>
-                </button>
-              )}
+              <button
+                type="button"
+                className="shell-help"
+                title="Help & resources"
+                aria-label="Help & resources"
+                onClick={() => {
+                  setOpen(false);
+                  setHelp(true);
+                }}
+              >
+                <CircleHelp size={19} />
+                <span>Help & resources</span>
+              </button>
+              <button
+                type="button"
+                className="shell-profile"
+                title={session.name}
+                aria-label={session.name + ", " + role}
+                onClick={() => {
+                  setOpen(false);
+                  setAccount(true);
+                }}
+              >
+                <Person user={session} caption={role} />
+                <ChevronsUpDown size={16} />
+              </button>
             </div>
           </aside>
           <div className="shell-main" inert={open}>
@@ -489,6 +517,96 @@ export function Shell({
           </div>
         </div>
       </div>
+      {alerts && notifications && (
+        <Dialog title="Notifications" onClose={() => setAlerts(false)}>
+          {notifications.length ? (
+            notifications.map((note) => <p key={note}>{note}</p>)
+          ) : (
+            <p>All caught up.</p>
+          )}
+          <div className="actions">
+            <button
+              className="button"
+              onClick={() => {
+                setAlerts(false);
+                go("/?activation");
+              }}
+            >
+              Manage team replies
+            </button>
+            <button
+              className="button"
+              onClick={() => {
+                setAlerts(false);
+                go("/?connections");
+              }}
+            >
+              Connections
+            </button>
+          </div>
+        </Dialog>
+      )}
+      {account && (
+        <Dialog title={session.name || session.actor} onClose={() => setAccount(false)}>
+          <p>
+            {session.team} · {role}
+          </p>
+          <div className="actions">
+            {workspace && (
+              <button
+                className="button"
+                onClick={() => {
+                  setAccount(false);
+                  go("/?settings=general");
+                }}
+              >
+                Workspace settings
+              </button>
+            )}
+            {onSignOut && (
+              <button
+                type="button"
+                className="button"
+                onClick={() => {
+                  setAccount(false);
+                  onSignOut();
+                }}
+              >
+                <LogOut size={16} /> Sign out
+              </button>
+            )}
+          </div>
+        </Dialog>
+      )}
+      {help && (
+        <Dialog title="Help & resources" onClose={() => setHelp(false)}>
+          <p>
+            Use Ctrl+K or ⌘K to find channels and pages. Use the plus button in the sidebar to pin
+            your most visited channels.
+          </p>
+          <div className="actions">
+            <button
+              className="button"
+              onClick={() => {
+                setHelp(false);
+                setSearch("");
+              }}
+            >
+              Search
+            </button>
+            {workspace && (
+              <a
+                className="button"
+                href="/docs/installation"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Setup guides ↗
+              </a>
+            )}
+          </div>
+        </Dialog>
+      )}
       {manage && (
         <Dialog title="Pinned channels" onClose={() => setManage(false)}>
           <p>Pin a channel to keep it in your sidebar on this device.</p>

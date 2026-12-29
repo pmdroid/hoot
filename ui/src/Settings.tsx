@@ -1,3 +1,13 @@
+import {
+  SlidersHorizontal,
+  Sparkles,
+  ChartNoAxesCombined,
+  Users,
+  ShieldCheck,
+  Box,
+  Wrench,
+  type LucideIcon,
+} from "lucide-react";
 import { useState } from "react";
 import { Admins } from "./Admins";
 import { Costs } from "./Costs";
@@ -22,14 +32,14 @@ export type SettingsSection =
   | "sandboxes"
   | "advanced";
 
-const sections: [SettingsSection, string][] = [
-  ["settings", "General"],
-  ["intelligence", "Intelligence"],
-  ["costs", "Costs"],
-  ["administrators", "Administrators"],
-  ["security", "Security"],
-  ["sandboxes", "Sandboxes"],
-  ["advanced", "Advanced"],
+const sections: [SettingsSection, string, LucideIcon][] = [
+  ["settings", "General", SlidersHorizontal],
+  ["intelligence", "Intelligence", Sparkles],
+  ["costs", "Costs", ChartNoAxesCombined],
+  ["administrators", "Administrators", Users],
+  ["security", "Security", ShieldCheck],
+  ["sandboxes", "Sandboxes", Box],
+  ["advanced", "Advanced", Wrench],
 ];
 
 /**
@@ -46,7 +56,7 @@ export function SettingsPage({ section }: { section: SettingsSection }) {
         <p>Manage how Hoot works across {session.team}.</p>
       </div>
       <nav className="settings-tabs" aria-label="Settings sections">
-        {sections.map(([id, label]) => (
+        {sections.map(([id, label, Icon]) => (
           <a
             key={id}
             href={workspaceUrl(id)}
@@ -56,6 +66,7 @@ export function SettingsPage({ section }: { section: SettingsSection }) {
               if (!busy) navigate(id);
             }}
           >
+            <Icon size={17} />
             {label}
           </a>
         ))}

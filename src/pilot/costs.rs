@@ -295,5 +295,19 @@ async fn dashboard_usage_is_limited_to_two_utc_windows_and_the_current_workspace
     assert_eq!(days[0]["questions"], 1);
     assert_eq!(days[0]["requests"], 2);
     assert_eq!(days[0]["micros"], 4300);
+    assert_eq!(report["activity"]["users"], 0);
+
+    assert!(queue::admit(&p.app, &question(1, "U2", "Private message")).await?);
+    sqlx::query("UPDATE queue_runs SET admitted=true WHERE actor='U2'")
+        .execute(&p.app.db)
+        .await?;
+    let usage = read_report(&p, "/api/workspace/usage").await?;
+    let activity = &usage["activity"];
+    assert_eq!(activity["users"], 1);
+    assert_eq!(activity["hourly"].as_array().unwrap().len(), 24);
+    assert_eq!(activity["hourly"][0], 1);
+    assert!(activity["last"]["C1"].is_string());
+    assert!(!usage.to_string().contains("U2"));
+    assert!(!usage.to_string().contains("Private message"));
     Ok(())
 }

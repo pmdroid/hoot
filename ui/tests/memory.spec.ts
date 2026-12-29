@@ -75,7 +75,7 @@ const test = base.extend<{ api: Api }>({
         return route.abort();
       }
       if (url.origin !== new URL(baseURL!).origin) return reject();
-      if (path === "/" || /^\/assets\/[\w-]+\.(js|css|png)$/.test(path)) {
+      if (path === "/" || /^\/assets\/[\w-]+\.(js|css|png|woff2)$/.test(path)) {
         return route.fulfill({
           path: resolve(
             path === "/"
