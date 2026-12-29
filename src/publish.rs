@@ -32,9 +32,13 @@ impl std::fmt::Display for Conflict {
 
 impl std::error::Error for Conflict {}
 
+pub(crate) fn is_conflict(error: &anyhow::Error) -> bool {
+    error.is::<Conflict>()
+}
+
 #[cfg(test)]
 pub(crate) fn conflict(error: &anyhow::Error) -> bool {
-    error.is::<Conflict>()
+    is_conflict(error)
 }
 
 pub(crate) fn hosted(provider: &str) -> bool {
@@ -202,10 +206,41 @@ pub(crate) async fn open_branch(
     api.scope = github::Scope::Branch(app, job);
     api.known_labels(labels).await?;
     let by = requester(app, job).await;
-    let number = api
-        .open_branch(job.id, branch, &request.title, &request.body, by.as_deref())
+    let ci_cfg = crate::github_webhooks::channel_config(app, &job.channel).await;
+    let draft = ci_cfg.enabled && ci_cfg.open_as_draft;
+    let (number, repository_id, head_sha, target_branch) = api
+        .open_branch(
+            job.id,
+            branch,
+            &request.title,
+            &request.body,
+            by.as_deref(),
+            draft,
+        )
         .await?;
     let note = api.tag(number, labels, assignees).await;
+    if ci_cfg.enabled && branch.starts_with("hoot/") {
+        let _ = crate::github_webhooks::register_watch(
+            app,
+            crate::github_webhooks::NewWatch {
+                channel: &job.channel,
+                root: &job.root,
+                actor: &job.actor,
+                origin_run_id: job.id,
+                scope_revision: job.scope_revision,
+                provider: &provider,
+                repository,
+                repository_id,
+                pr_number: number,
+                branch,
+                base_branch: &target_branch,
+                head_sha: &head_sha,
+                is_draft: draft,
+                max_attempts: ci_cfg.max_attempts,
+            },
+        )
+        .await;
+    }
     let url = format!("https://github.com/{repository}/pull/{number}");
     Ok(match note {
         Some(note) => format!("{url}\n{note}"),
@@ -257,6 +292,8 @@ pub(crate) async fn publish(app: &App, job: &Job, approved: &Approved) -> Result
     let updates = entries(&a.patch, &a.baseline, &a.binding)?;
     let api = github::Client::new(app, job, &a.provider, &a.repository, &a.grant, Some(a)).await?;
     let by = requester(app, job).await;
+    let ci_cfg = crate::github_webhooks::channel_config(app, &job.channel).await;
+    let draft = ci_cfg.enabled && ci_cfg.open_as_draft;
     let review = github::Review {
         requester: by.as_deref(),
         id: a.id,
@@ -266,6 +303,7 @@ pub(crate) async fn publish(app: &App, job: &Job, approved: &Approved) -> Result
         branch: &a.branch,
         title: &a.title,
         body: &a.body,
+        draft,
     };
     claim(&app.db, &review, a.result, job.id, &a.digest).await?;
     let commit = api.prepare(&review, updates).await?;
@@ -287,12 +325,119 @@ pub(crate) async fn publish(app: &App, job: &Job, approved: &Approved) -> Result
         .await?;
     let note = api.tag(number, &a.labels, &a.assignees).await;
     proposals::recheck(app, job, a).await?;
+    if ci_cfg.enabled {
+        let _ = crate::github_webhooks::register_watch(
+            app,
+            crate::github_webhooks::NewWatch {
+                channel: &job.channel,
+                root: &job.root,
+                actor: &job.actor,
+                origin_run_id: job.id,
+                scope_revision: job.scope_revision,
+                provider: &a.provider,
+                repository: &a.repository,
+                repository_id: a.repository_id,
+                pr_number: number,
+                branch: &a.branch,
+                base_branch: &a.target,
+                head_sha: &saved,
+                is_draft: draft,
+                max_attempts: ci_cfg.max_attempts,
+            },
+        )
+        .await;
+    }
     // Never forward provider-supplied URLs or error bodies to Slack.
     let url = format!("https://github.com/{}/pull/{number}", a.repository);
     Ok(match note {
         Some(note) => format!("{url}\n{note}"),
         None => url,
     })
+}
+
+pub(crate) struct FollowUp<'a> {
+    pub watch_id: Uuid,
+    pub channel: &'a str,
+    pub provider: &'a str,
+    pub repository: &'a str,
+    pub repository_id: u64,
+    pub branch: &'a str,
+    pub expected_head: &'a str,
+    pub message: &'a str,
+    pub patch: &'a Patch,
+    pub baseline: &'a Tree,
+    pub binding: &'a crate::sandbox::seed::Binding,
+}
+
+/// Publish a verified CI auto-fix patch as a strict fast-forward commit on a
+/// Hoot-owned `hoot/*` branch. Persists `pending_commit_sha` before updating
+/// the remote ref so ambiguous network failures can be reconciled safely.
+pub(crate) async fn publish_update(app: &App, req: &FollowUp<'_>) -> Result<String> {
+    ensure!(
+        req.branch.starts_with("hoot/"),
+        "follow-up commits are restricted to Hoot branches"
+    );
+    req.binding.follow_up(
+        Some(req.repository),
+        Some(req.provider),
+        Some(req.expected_head),
+    )?;
+    let updates = entries(req.patch, req.baseline, req.binding)?;
+    let api = github::Client::for_watch(app, req.channel, req.provider, req.repository).await?;
+    let commit = api
+        .prepare_followup(
+            req.repository_id,
+            req.branch,
+            req.expected_head,
+            req.message,
+            updates,
+        )
+        .await?;
+    sqlx::query(
+        "UPDATE github_pr_watches SET pending_commit_sha=$2, updated_at=clock_timestamp()
+         WHERE id=$1 AND head_sha=$3",
+    )
+    .bind(req.watch_id)
+    .bind(&commit)
+    .bind(req.expected_head)
+    .execute(&app.db)
+    .await?;
+    api.fast_forward(req.repository_id, req.branch, req.expected_head, &commit)
+        .await?;
+    Ok(commit)
+}
+
+pub(crate) async fn mark_pr_ready(
+    app: &App,
+    channel: &str,
+    provider: &str,
+    repository: &str,
+    pr_number: u64,
+) -> Result<bool> {
+    let api = github::Client::for_watch(app, channel, provider, repository).await?;
+    api.mark_ready(pr_number).await
+}
+
+pub(crate) async fn commit_check_runs(
+    app: &App,
+    channel: &str,
+    provider: &str,
+    repository: &str,
+    commit: &str,
+) -> Result<Value> {
+    let api = github::Client::for_watch(app, channel, provider, repository).await?;
+    api.commit_check_runs(commit).await
+}
+
+pub(crate) async fn check_run_annotations(
+    app: &App,
+    channel: &str,
+    provider: &str,
+    repository: &str,
+    check_run_id: u64,
+) -> Result<Value> {
+    let api = github::Client::for_watch(app, channel, provider, repository).await?;
+    api.check_run_annotations(check_run_id).await
 }
 
 /// The queue consumes the confirmation once. This additional unique claim

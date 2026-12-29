@@ -17,6 +17,7 @@ mod custom_skills;
 pub(crate) mod diag;
 mod egress;
 mod files;
+mod github_webhooks;
 mod images;
 mod implementer;
 pub use implementer::run::serve as implementer_worker;

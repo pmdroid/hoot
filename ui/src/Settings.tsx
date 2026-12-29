@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Admins } from "./Admins";
 import { Costs } from "./Costs";
 import { CustomSkills } from "./CustomSkills";
+import { GitHubWebhookSettings } from "./GitHubCiAutofix";
 import { WorkspaceGuidance } from "./Channels";
 import { WorkspaceNetwork } from "./WorkspaceNetwork";
 import { OpenRouter } from "./OpenRouter";
@@ -183,6 +184,7 @@ function SecuritySettings() {
           <p>Network rules are unavailable right now. Reload to check the workspace policy.</p>
         </section>
       )}
+      <GitHubWebhookSettings csrf={session.csrf} />
     </div>
   );
 }
