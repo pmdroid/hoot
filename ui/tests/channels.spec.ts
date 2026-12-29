@@ -549,10 +549,32 @@ const test = base.extend<{
       }
       if (path === "/api/skills")
         return route.fulfill({ json: { scope: "workspace", skills: [] } });
+      if (path === "/api/settings/github-webhook")
+        return route.fulfill({
+          json: {
+            configured: false,
+            endpoint_url: "https://hoot.example.com/webhooks/github",
+            revision: 0,
+            updated_by: null,
+            updated_at: null,
+          },
+        });
       const channelSkills = /^\/api\/channels\/(C[A-Z0-9]+)\/skills$/.exec(path);
       if (channelSkills)
         return route.fulfill({
           json: { scope: "channel", channel: channelSkills[1], skills: [] },
+        });
+      const channelCi = /^\/api\/channels\/(C[A-Z0-9]+)\/ci-autofix$/.exec(path);
+      if (channelCi)
+        return route.fulfill({
+          json: {
+            channel: channelCi[1],
+            enabled: false,
+            open_as_draft: true,
+            max_attempts: 2,
+            revision: 0,
+            webhook_configured: false,
+          },
         });
       errors.push("Unexpected " + req.method() + " " + path);
       return route.abort();

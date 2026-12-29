@@ -168,6 +168,11 @@ fn labelled() -> Vec<(&'static str, &'static str, &'static str)> {
             "key_id",
             "t.team_id=$1 AND t.generation=$2 AND (t.expires_at IS NULL OR t.expires_at>clock_timestamp())",
         ),
+        (
+            "github_webhook_settings",
+            "key_id",
+            "t.team_id=$1 AND t.generation=$2",
+        ),
     ]);
     all
 }
@@ -261,6 +266,16 @@ fn specs() -> Vec<Spec> {
                     row.try_get("plugin_revision")?,
                 );
                 visual(config, row, "sealed_signer", row.try_get("id")?, &field)
+            },
+        },
+        Spec {
+            name: "github_webhook_settings",
+            table: "github_webhook_settings",
+            filter: "t.team_id=$1 AND t.generation=$2",
+            columns: "t.id,t.key_id,t.sealed_secret",
+            reseal: |config, row| {
+                let field = crate::github_webhooks::SECRET_PURPOSE;
+                visual(config, row, "sealed_secret", row.try_get("id")?, field)
             },
         },
         Spec {

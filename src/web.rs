@@ -219,6 +219,7 @@ pub fn router(app: App) -> Router {
         .merge(auth::routes())
         .merge(crate::notification_setup::routes())
         .merge(crate::paws_webhooks::routes())
+        .merge(crate::github_webhooks::routes())
         .merge(crate::notes::dashboard::routes())
         .merge(crate::custom_skills::routes())
         .merge(settings::routes())

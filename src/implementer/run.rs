@@ -128,6 +128,7 @@ pub async fn serve(app: App, mut drain: watch::Receiver<()>) {
     }
     loop {
         if app.implementer.enabled() {
+            crate::github_webhooks::process_due_watches(&app).await;
             loop {
                 match jobs::claim(&app).await {
                     Ok(Some(lease)) => run(&app, lease).await,
@@ -449,6 +450,7 @@ pub(crate) async fn run(app: &App, lease: Lease) {
     if failed > 0 {
         ledger.files.clear();
     }
+    let mut saved_sealed = None;
     if let (Some(origin), Some(source)) = (&job.sandbox.origin, &job.pin.repository) {
         if end == Ending::Closed && failed == 0 {
             if let Some(result) = ledger.result.take() {
@@ -467,6 +469,7 @@ pub(crate) async fn run(app: &App, lease: Lease) {
                         "Could not retain a verified result for review.".into()
                     },
                 );
+                saved_sealed = Some(result);
             }
         } else if end == Ending::Closed {
             ledger.notice = Some("Could not confirm teardown. No result saved.".into());
@@ -476,10 +479,32 @@ pub(crate) async fn run(app: &App, lease: Lease) {
             .is_err()
         {
             controls::refresh(app, job.lease.id).await;
+            crate::github_webhooks::on_implementer_finished(
+                app,
+                job.lease.id,
+                false,
+                Some("repository_unavailable"),
+                job.sandbox.origin.as_deref(),
+                None,
+            )
+            .await;
             return;
         }
     }
     close(app, &job.lease, &job.holder, end, text, &ledger).await;
+    let end_reason = match end {
+        Ending::Closed => None,
+        Ending::Ended(reason) => Some(reason.reason()),
+    };
+    crate::github_webhooks::on_implementer_finished(
+        app,
+        job.lease.id,
+        end == Ending::Closed && failed == 0,
+        end_reason,
+        job.sandbox.origin.as_deref(),
+        saved_sealed.as_ref(),
+    )
+    .await;
 }
 
 /// Forward a stop in this process, a stop elsewhere and a lost lease to the

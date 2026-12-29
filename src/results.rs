@@ -58,8 +58,17 @@ impl Source {
         let mut job: Job = sqlx::query_as(
             "SELECT (jsonb_populate_record(r, jsonb_build_object('token',j.token,'stage','sent'))).*, j.deadline
              FROM queue_runs r JOIN implementer_jobs j USING(team_id,generation,channel,root,actor,scope_revision)
-             WHERE r.id=$1 AND j.id=$2 AND j.origin=r.ts AND j.state='working' AND j.token=$3
-               AND j.lease_until>clock_timestamp() AND r.expires_at>clock_timestamp()"
+             WHERE r.id=$1 AND j.id=$2
+               AND (j.origin=r.ts OR EXISTS(
+                   SELECT 1 FROM github_pr_watches w
+                   WHERE w.active_job_id=j.id AND w.origin_run_id=r.id AND w.status='fixing'
+               ))
+               AND j.state='working' AND j.token=$3
+               AND j.lease_until>clock_timestamp()
+               AND (r.expires_at>clock_timestamp() OR EXISTS(
+                   SELECT 1 FROM github_pr_watches w
+                   WHERE w.active_job_id=j.id AND w.origin_run_id=r.id AND w.status='fixing'
+               ))"
         ).bind(self.parent).bind(lease.id).bind(lease.token).fetch_one(&app.db).await?;
         job.repository_job = Some(lease.id);
         check(app, &job, &self.target).await?;

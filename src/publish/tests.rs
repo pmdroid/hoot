@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const TREE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const COMMIT: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const FOLLOWUP: &str = "dddddddddddddddddddddddddddddddddddddddd";
 const REPO: &str = "owner/repo";
 const TITLE: &str = "Improve the greeting";
 const BODY: &str = "Ask @octocat or `@types/node`.\r\n\nPart of PAS-1";
@@ -118,6 +119,20 @@ async fn route(
     if uri.path() == "/user" {
         return (StatusCode::OK, Json(json!({"login":"token-owner"})));
     }
+    if uri.path() == "/graphql" {
+        let mut state = state.lock().unwrap();
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        state.writes.push(("/graphql".into(), payload));
+        if let Some(pr) = state.pr.as_mut() {
+            pr["draft"] = json!(false);
+        }
+        return (
+            StatusCode::OK,
+            Json(
+                json!({"data":{"markPullRequestReadyForReview":{"pullRequest":{"isDraft":false}}}}),
+            ),
+        );
+    }
     let path = uri.path().strip_prefix("/repos/owner/repo").unwrap();
     let mut state = state.lock().unwrap();
     if method == Method::GET {
@@ -135,6 +150,12 @@ async fn route(
                 json!({"ref":p.strip_prefix("/git/ref/").map(|suffix|format!("refs/{suffix}")),"object":{"type":"commit","sha":state.head}})
             }
             p if p == format!("/git/commits/{BASE}") => json!({"sha":BASE,"tree":{"sha":BASE}}),
+            p if p == format!("/git/commits/{COMMIT}") => {
+                json!({"sha":COMMIT,"tree":{"sha":TREE}})
+            }
+            "/pulls/19" => state.pr.clone().unwrap_or_else(
+                || json!({"number":19,"state":"open","draft":true,"node_id":"PR_kwDO_19"}),
+            ),
             "/pulls" => {
                 assert!(uri.query().unwrap().contains("state=all"));
                 json!(state.pr.iter().collect::<Vec<_>>())
@@ -143,13 +164,28 @@ async fn route(
         };
         return (StatusCode::OK, Json(data));
     }
+    if method == Method::PATCH {
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["force"], false);
+        state.writes.push((path.into(), payload.clone()));
+        let new_sha = payload["sha"].as_str().unwrap().to_owned();
+        state.head = Some(new_sha.clone());
+        return (
+            StatusCode::OK,
+            Json(
+                json!({"ref": path.strip_prefix("/git/refs/").map(|s| format!("refs/{s}")), "object": {"sha": new_sha}}),
+            ),
+        );
+    }
     assert_eq!(method, Method::POST);
     let payload: Value = serde_json::from_slice(&body).unwrap();
     state.writes.push((path.into(), payload.clone()));
     let created = match path {
         "/git/trees" => json!({"sha": TREE}),
         "/git/commits" => {
-            json!({"sha":COMMIT,"parents":[{"sha":BASE}],"tree":{"sha":TREE},"message":payload["message"]})
+            let parent = payload["parents"][0].as_str().unwrap_or(BASE);
+            let created_sha = if parent == BASE { COMMIT } else { FOLLOWUP };
+            json!({"sha":created_sha,"parents":[{"sha":parent}],"tree":{"sha":TREE},"message":payload["message"]})
         }
         "/git/refs" => {
             assert!(state.head.is_none());
@@ -160,7 +196,9 @@ async fn route(
             if !std::mem::take(&mut state.lose_first_pr) {
                 assert!(state.pr.is_none());
                 state.pr = Some(json!({
-                    "number":19,"state":"open","title":payload["title"],"body":payload["body"],
+                    "number":19,"node_id":"PR_kwDO_19","state":"open",
+                    "draft":payload["draft"].as_bool().unwrap_or(false),
+                    "title":payload["title"],"body":payload["body"],
                     "head":{"repo":{"id":7},"ref":payload["head"],"sha":state.head},
                     "base":{"repo":{"id":7},"ref":payload["base"],"sha":BASE}
                 }));
@@ -224,6 +262,7 @@ async fn one_commit_branch_and_pr_even_when_both_responses_are_lost() -> Result<
             title: TITLE,
             body: BODY,
             requester: None,
+            draft: false,
         };
         let (tree, binding, patch) = changes();
         let updates = entries(&patch, &tree, &binding)?;
@@ -322,6 +361,7 @@ async fn changed_base_revocation_and_divergent_refs_fail_closed() -> Result<()> 
         title: TITLE,
         body: BODY,
         requester: None,
+        draft: false,
     };
     assert!(conflict(&api.open(&review, COMMIT).await.unwrap_err()));
     review.base = BASE;
@@ -351,6 +391,7 @@ async fn concurrent_callbacks_cannot_publish_twice(db: sqlx::PgPool) -> Result<(
         title: TITLE,
         body: BODY,
         requester: None,
+        draft: false,
     };
     let result = Uuid::new_v4();
     let digest = changes().2.digest()?;
@@ -378,14 +419,21 @@ async fn a_pushed_branch_opens_one_pull_request_against_the_default_branch() -> 
         endpoint: mock(state.clone()).await,
     };
     assert!(
-        api.open_branch(Uuid::nil(), "hoot/typo", TITLE, BODY, None)
+        api.open_branch(Uuid::nil(), "hoot/typo", TITLE, BODY, None, false)
             .await
             .is_err()
     );
     assert!(
-        api.open_branch(Uuid::nil(), "main", TITLE, BODY, Some("Ada @x [L](u)\nB"))
-            .await
-            .is_err()
+        api.open_branch(
+            Uuid::nil(),
+            "main",
+            TITLE,
+            BODY,
+            Some("Ada @x [L](u)\nB"),
+            false
+        )
+        .await
+        .is_err()
     );
     state.lock().unwrap().head = Some(COMMIT.into());
     for _ in 0..2 {
@@ -395,9 +443,11 @@ async fn a_pushed_branch_opens_one_pull_request_against_the_default_branch() -> 
                 "hoot/typo",
                 TITLE,
                 BODY,
-                Some("Ada @x [L](u)\nB")
+                Some("Ada @x [L](u)\nB"),
+                false
             )
-            .await?,
+            .await?
+            .0,
             19
         );
     }
@@ -410,5 +460,88 @@ async fn a_pushed_branch_opens_one_pull_request_against_the_default_branch() -> 
         body.contains("for a request by Ada x LuB in Slack."),
         "{body}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fast_forward_update_guards_hoot_branch_and_conflicts_on_moved_head() -> Result<()> {
+    let state = Shared::default();
+    state.lock().unwrap().head = Some(COMMIT.into());
+    let api = github::Client {
+        scope: github::Scope::Mock { allowed: true },
+        http: &reqwest::Client::new(),
+        token: zeroize::Zeroizing::new("fixture_repository_token".into()),
+        repository: REPO,
+        endpoint: mock(state.clone()).await,
+    };
+    let updates =
+        vec![json!({"path":"hello.md","mode":"100644","type":"blob","content":"fixed\n"})];
+    // Non-hoot branch is strictly refused.
+    assert!(
+        api.prepare_followup(7, "feature/other", COMMIT, "fix ci", updates.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        api.fast_forward(7, "feature/other", COMMIT, FOLLOWUP)
+            .await
+            .is_err()
+    );
+    // Moved remote head conflicts before any tree or ref mutation.
+    assert!(conflict(
+        &api.prepare_followup(7, "hoot/ci-test", BASE, "fix ci", updates.clone())
+            .await
+            .unwrap_err()
+    ));
+    // Matching hoot/* branch creates follow-up commit and fast-forwards with force: false.
+    let new_sha = api
+        .prepare_followup(7, "hoot/ci-test", COMMIT, "fix ci", updates)
+        .await?;
+    assert_eq!(new_sha, FOLLOWUP);
+    api.fast_forward(7, "hoot/ci-test", COMMIT, &new_sha)
+        .await?;
+    assert_eq!(state.lock().unwrap().head.as_deref(), Some(FOLLOWUP));
+    // Idempotent if remote already points to new_sha.
+    api.fast_forward(7, "hoot/ci-test", COMMIT, &new_sha)
+        .await?;
+    // Conflicts once remote moved elsewhere.
+    assert!(conflict(
+        &api.fast_forward(7, "hoot/ci-test", BASE, COMMIT)
+            .await
+            .unwrap_err()
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn draft_pr_opens_as_draft_and_transitions_to_ready() -> Result<()> {
+    let state = Shared::default();
+    state.lock().unwrap().head = Some(COMMIT.into());
+    let api = github::Client {
+        scope: github::Scope::Mock { allowed: true },
+        http: &reqwest::Client::new(),
+        token: zeroize::Zeroizing::new("fixture_repository_token".into()),
+        repository: REPO,
+        endpoint: mock(state.clone()).await,
+    };
+    let (number, repo_id, head, target) = api
+        .open_branch(Uuid::nil(), "hoot/draft-test", TITLE, BODY, None, true)
+        .await?;
+    assert_eq!(number, 19);
+    assert_eq!(repo_id, 7);
+    assert_eq!(head, COMMIT);
+    assert_eq!(target, "main");
+    assert_eq!(state.lock().unwrap().writes[0].1["draft"], json!(true));
+    assert!(api.mark_ready(19).await?);
+    // Second call sees draft == false and returns false without another GraphQL call.
+    assert!(!api.mark_ready(19).await?);
+    let graphql_calls = state
+        .lock()
+        .unwrap()
+        .writes
+        .iter()
+        .filter(|(p, _)| p == "/graphql")
+        .count();
+    assert_eq!(graphql_calls, 1);
     Ok(())
 }

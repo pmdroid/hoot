@@ -1,5 +1,6 @@
 import { ChannelCosts } from "./Costs";
 import { CustomSkills } from "./CustomSkills";
+import { ChannelCiAutofix } from "./GitHubCiAutofix";
 import { useBrowserTraversal } from "./navigation";
 import { useNavigate } from "react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -1417,6 +1418,7 @@ function General({
         </form>
         {isAdmin && <ChannelCosts csrf={csrf} channel={detail.id} />}
         {isAdmin && <CustomSkills csrf={csrf} scope="channel" channel={detail.id} />}
+        {isAdmin && <ChannelCiAutofix csrf={csrf} channel={detail.id} />}
       </div>
     </section>
   );

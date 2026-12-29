@@ -561,6 +561,7 @@ const PUBLIC: &[&str] = &[
     "/slack/events",
     "/slack/interactions",
     "/api/integrations/paws/v1/webhooks/{id}",
+    "/webhooks/github",
 ];
 
 /// The browser return pages of Slack sign-in and of connection OAuth. They are

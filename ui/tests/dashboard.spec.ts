@@ -216,6 +216,16 @@ const test = base.extend<{ api: Api }>({
         });
       if (path === "/api/skills")
         return route.fulfill({ json: { scope: "workspace", skills: [] } });
+      if (path === "/api/settings/github-webhook")
+        return route.fulfill({
+          json: {
+            configured: false,
+            endpoint_url: "https://hoot.example.com/webhooks/github",
+            revision: 0,
+            updated_by: null,
+            updated_at: null,
+          },
+        });
       if (path === "/api/channels") return route.fulfill({ json: { channels: [channel] } });
       return reject();
     });

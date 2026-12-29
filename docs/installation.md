@@ -119,7 +119,8 @@ GRANT USAGE ON SEQUENCE audit_log_id_seq TO hoot_app;
 GRANT EXECUTE ON FUNCTION hoot_expire_audit_log(integer, integer) TO hoot_app;
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON paws_notification_events,
-    paws_webhook_bindings TO hoot_app;
+    paws_webhook_bindings, github_webhook_settings, channel_ci_autofix,
+    github_webhook_deliveries, github_pr_watches TO hoot_app;
 GRANT SELECT, INSERT, DELETE ON linear_paws_notification_origins TO hoot_app;
 GRANT UPDATE (issue_id) ON linear_paws_notification_origins TO hoot_app;
 GRANT SELECT, INSERT, UPDATE ON personal_plugin_grants TO hoot_app;

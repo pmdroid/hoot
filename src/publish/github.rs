@@ -8,6 +8,7 @@ use std::time::Duration;
 pub(super) enum Scope<'a> {
     Channel(&'a App, &'a Job, Option<&'a Approved>),
     Branch(&'a App, &'a Job),
+    Watch(&'a App, &'a str),
     #[cfg(test)]
     Mock {
         allowed: bool,
@@ -31,6 +32,7 @@ pub(super) struct Review<'a> {
     pub title: &'a str,
     pub body: &'a str,
     pub requester: Option<&'a str>,
+    pub draft: bool,
 }
 
 fn description(r: &Review<'_>) -> String {
@@ -116,15 +118,71 @@ impl<'a> Client<'a> {
         })
     }
 
+    pub(super) async fn for_watch(
+        app: &'a App,
+        channel: &'a str,
+        provider: &str,
+        repository: &'a str,
+    ) -> Result<Self> {
+        ensure!(hosted(provider), "not a GitHub repository provider");
+        let (token, _) = credential(app, provider)
+            .await
+            .context("GitHub credential unavailable")?;
+        let origin = ORIGIN;
+        #[cfg(test)]
+        let origin = app.broker_endpoint.as_deref().unwrap_or(origin);
+        Ok(Self {
+            scope: Scope::Watch(app, channel),
+            http: &app.egress,
+            token,
+            repository,
+            endpoint: format!("{origin}/repos/{repository}"),
+        })
+    }
+
     async fn check(&self, write: bool) -> Result<()> {
-        let (app, job, approved) = match self.scope {
-            Scope::Channel(app, job, approved) => (app, job, approved),
-            Scope::Branch(app, job) => (app, job, None),
+        match self.scope {
+            Scope::Watch(app, channel) => {
+                if !crate::channels::network_allowed(
+                    app,
+                    &app.config.team_id,
+                    app.config.generation,
+                    channel,
+                    ORIGIN,
+                )
+                .await?
+                {
+                    anyhow::bail!("GitHub destination restricted");
+                }
+                let active: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM channel_settings c
+                        JOIN workspace w USING(team_id, generation)
+                        WHERE c.team_id=$1 AND c.generation=$2 AND c.channel=$3
+                          AND w.active AND c.active
+                    )",
+                )
+                .bind(&app.config.team_id)
+                .bind(app.config.generation)
+                .bind(channel)
+                .fetch_one(&app.db)
+                .await?;
+                ensure!(active, "channel or workspace is paused");
+                return Ok(());
+            }
             #[cfg(test)]
             Scope::Mock { allowed } => {
                 ensure!(!write || allowed, "write revoked");
                 return Ok(());
             }
+            Scope::Channel(..) | Scope::Branch(..) => {}
+        }
+        let (app, job, approved) = match self.scope {
+            Scope::Channel(app, job, approved) => (app, job, approved),
+            Scope::Branch(app, job) => (app, job, None),
+            Scope::Watch(..) => unreachable!(),
+            #[cfg(test)]
+            Scope::Mock { .. } => unreachable!(),
         };
         if !crate::channels::network_allowed(
             app,
@@ -164,6 +222,24 @@ impl<'a> Client<'a> {
             .bearer_auth(self.token.as_str())
             .timeout(Duration::from_secs(8))
             .json(data))
+    }
+
+    async fn patch(&self, path: &str, data: &Value) -> Result<RequestBuilder> {
+        self.check(true).await?;
+        Ok(self
+            .http
+            .patch(format!("{}{path}", self.endpoint))
+            .bearer_auth(self.token.as_str())
+            .timeout(Duration::from_secs(8))
+            .json(data))
+    }
+
+    fn api_origin(&self) -> Result<&str> {
+        self.endpoint
+            .split("/repos/")
+            .next()
+            .filter(|s| !s.is_empty())
+            .context("invalid GitHub endpoint")
     }
 
     async fn read(&self, path: &str) -> Result<Value> {
@@ -387,35 +463,46 @@ impl<'a> Client<'a> {
         title: &str,
         text: &str,
         requester: Option<&str>,
-    ) -> Result<u64> {
+        draft: bool,
+    ) -> Result<(u64, u64, String, String)> {
         let repo = self.read("").await?;
+        let repository_id = repo["id"]
+            .as_u64()
+            .filter(|id| *id > 0)
+            .context("missing GitHub repository ID")?;
         let target = repo["default_branch"]
             .as_str()
             .context("missing GitHub default branch")?;
         ensure!(branch != target, "push to another branch first");
-        ensure!(
-            self.head(branch).await?.is_some(),
-            "the branch is not on GitHub; push it first"
-        );
+        let head_sha = self
+            .head(branch)
+            .await?
+            .context("the branch is not on GitHub; push it first")?;
         if let Some(number) = self.open_for(branch).await? {
-            return Ok(number);
+            return Ok((number, repository_id, head_sha, target.to_owned()));
         }
         let review = Review {
             id,
-            repository_id: 0,
+            repository_id,
             base: "",
             target,
             branch,
             title,
             body: text,
             requester,
+            draft,
         };
-        let pull =
+        let mut pull =
             json!({"title":title, "body":description(&review), "head":branch, "base":target});
+        if draft {
+            pull["draft"] = json!(true);
+        }
         self.create("/pulls", &pull).await?;
-        self.open_for(branch)
+        let number = self
+            .open_for(branch)
             .await?
-            .context("GitHub did not open the pull request")
+            .context("GitHub did not open the pull request")?;
+        Ok((number, repository_id, head_sha, target.to_owned()))
     }
 
     /// Search *all* states so a closed, replaced, retargeted or otherwise
@@ -494,7 +581,11 @@ impl<'a> Client<'a> {
     pub(super) async fn open(&self, r: &Review<'_>, commit: &str) -> Result<u64> {
         let reference = json!({"ref":format!("refs/heads/{}", r.branch), "sha":commit});
         let description = description(r);
-        let pull = json!({"title":r.title, "body":description, "head":r.branch, "base":r.target});
+        let mut pull =
+            json!({"title":r.title, "body":description, "head":r.branch, "base":r.target});
+        if r.draft {
+            pull["draft"] = json!(true);
+        }
         let mut branch_seen = false;
         // Each create gets one attempt plus at most one retry. The last
         // pass can only observe the resulting PR or fail closed.
@@ -521,5 +612,180 @@ impl<'a> Client<'a> {
             };
         }
         anyhow::bail!("GitHub write outcome unresolved")
+    }
+
+    async fn check_writable_repo(&self, repository_id: u64) -> Result<()> {
+        let repo = self.read("").await?;
+        ensure!(
+            repo["full_name"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(self.repository))
+                && repo["id"].as_u64() == Some(repository_id)
+                && repo["permissions"]["push"] == true
+                && repo["archived"] == false
+                && repo["disabled"] == false,
+            "GitHub repository or write access changed"
+        );
+        Ok(())
+    }
+
+    /// Create an unreachable follow-up commit on top of `expected_head` for a
+    /// Hoot-owned `hoot/*` branch. Never mutates the branch ref.
+    pub(super) async fn prepare_followup(
+        &self,
+        repository_id: u64,
+        branch: &str,
+        expected_head: &str,
+        message: &str,
+        updates: Vec<Value>,
+    ) -> Result<String> {
+        ensure!(
+            branch.starts_with("hoot/"),
+            "follow-up commits are restricted to Hoot branches"
+        );
+        ensure!(valid_revision(expected_head), "invalid expected head SHA");
+        self.check_writable_repo(repository_id).await?;
+        ensure!(
+            self.head(branch).await?.as_deref() == Some(expected_head),
+            Conflict
+        );
+        let base = self.read(&format!("/git/commits/{expected_head}")).await?;
+        ensure!(sha(&base)? == expected_head, "GitHub base commit changed");
+        let data = json!({"base_tree": sha(&base["tree"])?, "tree": updates});
+        let response = self.post("/git/trees", &data).await?.send().await?;
+        ensure!(
+            response.status() == StatusCode::CREATED,
+            "GitHub tree refused with HTTP {}",
+            response.status().as_u16()
+        );
+        let tree = body(response).await?;
+        let tree_id = sha(&tree)?;
+        let commit = json!({"message": message, "parents": [expected_head], "tree": tree_id});
+        ensure!(
+            self.head(branch).await?.as_deref() == Some(expected_head),
+            Conflict
+        );
+        let response = self.post("/git/commits", &commit).await?.send().await?;
+        ensure!(
+            response.status() == StatusCode::CREATED,
+            "GitHub commit refused"
+        );
+        let created = body(response).await?;
+        ensure!(
+            created["message"] == message
+                && sha(&created["tree"])? == tree_id
+                && created["parents"]
+                    .as_array()
+                    .is_some_and(|parents| parents.len() == 1)
+                && sha(&created["parents"][0])? == expected_head,
+            "GitHub commit mismatch"
+        );
+        Ok(sha(&created)?.to_owned())
+    }
+
+    /// Strict non-force fast-forward ref update on a Hoot-owned `hoot/*` branch.
+    /// Fails closed with `Conflict` if the remote head moved since `expected_head`.
+    pub(super) async fn fast_forward(
+        &self,
+        repository_id: u64,
+        branch: &str,
+        expected_head: &str,
+        commit: &str,
+    ) -> Result<()> {
+        ensure!(
+            branch.starts_with("hoot/"),
+            "fast-forward updates are restricted to Hoot branches"
+        );
+        ensure!(
+            valid_revision(expected_head) && valid_revision(commit),
+            "invalid GitHub commit SHA"
+        );
+        let path = format!("/git/refs/heads/{branch}");
+        let payload = json!({"sha": commit, "force": false});
+        for attempt in 0..3 {
+            self.check_writable_repo(repository_id).await?;
+            match self.head(branch).await?.as_deref() {
+                Some(head) if head == commit => return Ok(()),
+                Some(head) if head == expected_head => {}
+                _ => anyhow::bail!(Conflict),
+            }
+            if attempt == 2 {
+                anyhow::bail!("GitHub ref update outcome unresolved");
+            }
+            let Ok(response) = self.patch(&path, &payload).await?.send().await else {
+                continue;
+            };
+            let status = response.status();
+            if status == StatusCode::OK {
+                let updated = body(response).await?;
+                ensure!(
+                    sha(&updated["object"])? == commit,
+                    "unexpected GitHub ref after update"
+                );
+                return Ok(());
+            }
+            if status == StatusCode::UNPROCESSABLE_ENTITY || status == StatusCode::CONFLICT {
+                anyhow::bail!(Conflict);
+            }
+            ensure!(
+                status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT,
+                "GitHub ref update refused with HTTP {}",
+                status.as_u16()
+            );
+        }
+        anyhow::bail!("GitHub ref update outcome unresolved")
+    }
+
+    /// Mark an open Draft pull request ready for review via GitHub GraphQL.
+    /// Returns `Ok(true)` if transitioned from draft to ready, `Ok(false)` if already ready.
+    pub(super) async fn mark_ready(&self, pr_number: u64) -> Result<bool> {
+        let pr = self.read(&format!("/pulls/{pr_number}")).await?;
+        ensure!(pr["state"] == "open", "pull request is not open");
+        if pr["draft"] != true {
+            return Ok(false);
+        }
+        let node_id = pr["node_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("missing GitHub pull request node_id")?;
+        self.check(true).await?;
+        let origin = self.api_origin()?;
+        let query = json!({
+            "query": "mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } } }",
+            "variables": { "id": node_id }
+        });
+        let response = self
+            .http
+            .post(format!("{origin}/graphql"))
+            .bearer_auth(self.token.as_str())
+            .timeout(Duration::from_secs(8))
+            .json(&query)
+            .send()
+            .await?;
+        ensure!(
+            response.status() == StatusCode::OK,
+            "GitHub mark-ready refused with HTTP {}",
+            response.status().as_u16()
+        );
+        let data = body(response).await?;
+        ensure!(
+            data["errors"].is_null()
+                && data["data"]["markPullRequestReadyForReview"]["pullRequest"]["isDraft"] == false,
+            "GitHub did not mark the pull request ready for review"
+        );
+        Ok(true)
+    }
+
+    pub(super) async fn commit_check_runs(&self, commit: &str) -> Result<Value> {
+        ensure!(valid_revision(commit), "invalid commit SHA");
+        self.read(&format!("/commits/{commit}/check-runs?per_page=100"))
+            .await
+    }
+
+    pub(super) async fn check_run_annotations(&self, check_run_id: u64) -> Result<Value> {
+        self.read(&format!(
+            "/check-runs/{check_run_id}/annotations?per_page=50"
+        ))
+        .await
     }
 }
