@@ -214,6 +214,8 @@ const test = base.extend<{ api: Api }>({
             })),
           },
         });
+      if (path === "/api/skills")
+        return route.fulfill({ json: { scope: "workspace", skills: [] } });
       if (path === "/api/channels") return route.fulfill({ json: { channels: [channel] } });
       return reject();
     });

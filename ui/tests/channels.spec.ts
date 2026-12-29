@@ -547,6 +547,13 @@ const test = base.extend<{
           },
         });
       }
+      if (path === "/api/skills")
+        return route.fulfill({ json: { scope: "workspace", skills: [] } });
+      const channelSkills = /^\/api\/channels\/(C[A-Z0-9]+)\/skills$/.exec(path);
+      if (channelSkills)
+        return route.fulfill({
+          json: { scope: "channel", channel: channelSkills[1], skills: [] },
+        });
       errors.push("Unexpected " + req.method() + " " + path);
       return route.abort();
     });
