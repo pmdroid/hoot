@@ -1298,7 +1298,7 @@ test("desktop shell stays plain across the channel directory and every channel t
 test("General connected apps use published branding and a monogram fallback", async ({ page }) => {
   await page.goto("/?channel=C123&tab=general");
   const linear = page.locator(".mock-general-apps li").filter({ hasText: "Linear" });
-  await expect(linear.locator("svg path")).toHaveAttribute("fill", "#5E6AD2");
+  await expect(linear.locator(".mock-app-icon svg path")).toHaveAttribute("fill", "#5E6AD2");
   await expect(linear.getByText("Read only")).toBeVisible();
   const github = page.locator(".mock-general-apps li").filter({ hasText: "GitHub" });
   await expect(github.locator(".mock-app-icon")).toHaveText("G");
