@@ -721,7 +721,7 @@ fn markdown_investigation_and_verified_inline_link() {
     assert_eq!(section["verbatim"], true);
     assert_eq!(
         section["text"],
-        "*PR #10* merged on Nov 26.\n\n*What changed*\n1. `tools/build.mjs` rejects symlinks.\n2. `tests/cli.rs` covers FIFOs.\n\n• Discussed in <https://slack.com/archives/C123ABC/p1700000000123456|Slack message>.\n• Fixes PAS-2535 in https://github.com/pmdroid/rulecheck/pull/10."
+        "*PR #10* merged on Nov 26.\n\n*What changed*\n1. `tools/build.mjs` rejects symlinks.\n2. `tests/cli.rs` covers FIFOs.\n\n• Discussed in <https://slack.com/archives/C123ABC/p1700000000123456|Slack message>.\n• Fixes PAS-2535 in <https://github.com/pmdroid/rulecheck/pull/10|pmdroid/rulecheck#10>."
     );
     assert_eq!(body["blocks"].as_array().unwrap().len(), 1);
     assert_eq!(body["unfurl_links"], false);

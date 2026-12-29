@@ -182,7 +182,36 @@ pub(super) fn citation(line: &str) -> Option<String> {
         ["linear.app", team, "issue", id] if owner(team) && crate::tools::issue_key(id).is_ok() => {
             format!("Linear {id}")
         }
+        ["github.com", account, repo, "pull", number]
+            if owner(account)
+                && crate::repositories::valid_repository(&format!("{account}/{repo}"))
+                && number.parse::<u64>().is_ok_and(|n| n > 0) =>
+        {
+            format!("{account}/{repo}#{number}")
+        }
         _ => return None,
     };
     Some(format!("<{line}|{label}>"))
+}
+
+#[cfg(test)]
+mod pull_request_tests {
+    #[test]
+    fn a_pull_request_address_becomes_a_link_and_other_github_pages_do_not() {
+        let rendered = super::sections(
+            "Opened a pull request: <https://github.com/acme/api/pull/42>",
+            Some((&[], "https://hoot.example")),
+        );
+        assert_eq!(
+            rendered,
+            ["Opened a pull request: <https://github.com/acme/api/pull/42|acme/api#42>"]
+        );
+        for other in [
+            "https://github.com/acme/api/issues/42",
+            "https://github.com/acme/api/pull/0",
+            "https://github.com/acme/api/pull/42/files",
+        ] {
+            assert_eq!(super::citation(other), None, "{other}");
+        }
+    }
 }

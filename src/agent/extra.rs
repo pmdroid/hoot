@@ -86,14 +86,19 @@ impl Context {
                     ));
                 }
             };
-            let line = format!("Opened a pull request: {url}");
+            let line = match url.split_once('\n') {
+                Some((link, note)) => format!("Opened a pull request: <{link}>\n{note}"),
+                None => format!("Opened a pull request: <{url}>"),
+            };
             let mut notes = self.notes.lock().unwrap();
             notes.repository_notice = Some(match notes.repository_notice.take() {
                 Some(notice) => format!("{notice}\n{line}"),
                 None => line,
             });
             return Ok(ToolOutput::text(
-                json!({"status":"opened","url":url}).to_string(),
+                json!({"status":"opened","url":url,
+                    "reply":"Hoot adds the link itself. Answer in two or three short sentences: what changed and what to check. The pull request holds the detail."})
+                .to_string(),
             ));
         }
         if let Action::File(file) = action {
