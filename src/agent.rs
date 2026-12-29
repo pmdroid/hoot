@@ -563,11 +563,12 @@ where
             // What an MCP server returned must not steer Hoot's own memory,
             // visuals or settings. Writes to connected apps stay possible
             // and follow the channel's write setting.
-            if (offer.imported_used() || offer.native_used())
-                && (matches!(effect, Effect::Draft | Effect::Image))
-                && !(effect == Effect::Draft
-                    && (offer.native_tool(name) || offer.dispatcher(name, raw).is_some()))
-            {
+            if blocked_by_source(
+                name,
+                effect,
+                offer.imported_used() || offer.native_used(),
+                offer.native_tool(name) || offer.dispatcher(name, raw).is_some(),
+            ) {
                 return Some(Effect::BlockedBySource);
             }
             if resuming
@@ -902,4 +903,10 @@ mod tool_manifest {
             assert_eq!(accepted, case["valid"].as_bool().unwrap(), "{name} {args}");
         }
     }
+}
+
+fn blocked_by_source(_name: &str, effect: Effect, sources_read: bool, app_call: bool) -> bool {
+    sources_read
+        && matches!(effect, Effect::Draft | Effect::Image)
+        && !(effect == Effect::Draft && app_call)
 }
