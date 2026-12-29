@@ -205,6 +205,10 @@ impl<S: Client> Lifecycle for Live<S> {
             anyhow::bail!("the start does not match the claimed job");
         }
         let host = self.supervisor.host();
+        let git_job = match owner {
+            Owner::Run { job, .. } => Some(job),
+            Owner::Implementer(_) => None,
+        };
         let (binding, offered) = match owner {
             Owner::Run { job, offered } => (Binding::new(job, host, Mode::Scratch, None), offered),
             Owner::Implementer(job) => (
@@ -321,6 +325,12 @@ impl<S: Client> Lifecycle for Live<S> {
             })
         });
         let downloads = Arc::new(AtomicU64::new(super::outbound::JOB_BYTES));
+        let git = match (&git_job, &repository) {
+            (Some(job), Some(repository)) => {
+                super::git::pushable(&self.app, job, &repository.binding.target).await
+            }
+            _ => None,
+        };
         let outbound = if let Some(path) = session.vm().and_then(S::outbound_path) {
             let grant = super::outbound::Grant::new(
                 self.app.clone(),
@@ -328,6 +338,7 @@ impl<S: Client> Lifecycle for Live<S> {
                 offered,
                 repository.clone(),
                 downloads.clone(),
+                git,
             );
             grant
                 .connect(path, session.deadline, &mut session.tunnels, &mut env)

@@ -6,13 +6,16 @@ use axum::{
 };
 use base64::Engine;
 use futures_util::StreamExt;
-use std::{io, path::PathBuf, process::Stdio, sync::Arc};
+use std::{io, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
 };
 use zeroize::Zeroizing;
 
+pub(super) const ORIGIN: &str = "https://github.com";
+pub(super) const HOST: &str = "http://git.hoot/";
+const OPEN: Duration = Duration::from_secs(120);
 const HOOK: &str = include_str!("git/pre-receive");
 const PUSH_BYTES: &str = "receive.maxInputSize=104857600";
 
@@ -29,6 +32,51 @@ impl Drop for Mirror {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+pub(super) async fn pushable(
+    app: &crate::App,
+    job: &crate::Job,
+    target: &super::seed::Target,
+) -> Option<axum::Router> {
+    if !crate::publish::hosted(&target.provider) || !crate::proposals::offered(app, job).await {
+        return None;
+    }
+    let allowed =
+        crate::channels::network_allowed(app, &job.team_id, job.generation, &job.channel, ORIGIN);
+    if !allowed.await.unwrap_or(false) {
+        return None;
+    }
+    let (token, _) = crate::publish::access(app, job, &target.provider, &target.repository).await?;
+    let upstream = format!("{ORIGIN}/{}.git", target.repository);
+    let opened = Mirror::open(&target.repository, upstream, Some(token));
+    match tokio::time::timeout(OPEN, opened).await {
+        Ok(Ok(mirror)) => Some(mirror.router()),
+        _ => {
+            tracing::warn!(
+                event = "sandbox.git",
+                reason = "mirror",
+                "git mirror unavailable"
+            );
+            None
+        }
+    }
+}
+
+pub(super) fn guest_env() -> Vec<(String, String)> {
+    let proxy = hoot_sandbox_protocol::outbound::PROXY;
+    let config = format!("http.{HOST}.proxy");
+    [
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", config.as_str()),
+        ("GIT_CONFIG_VALUE_0", proxy),
+        ("GIT_AUTHOR_NAME", "Hoot"),
+        ("GIT_AUTHOR_EMAIL", "hoot@users.noreply.invalid"),
+        ("GIT_COMMITTER_NAME", "Hoot"),
+        ("GIT_COMMITTER_EMAIL", "hoot@users.noreply.invalid"),
+    ]
+    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+    .to_vec()
 }
 
 fn protected() -> String {
@@ -84,6 +132,7 @@ impl Mirror {
             ("http.receivepack", "true"),
             ("receive.fsckObjects", "true"),
             ("receive.autogc", "false"),
+            ("uploadpack.allowReachableSHA1InWant", "true"),
         ] {
             mirror.run(&["config", name, value]).await?;
         }
@@ -95,6 +144,7 @@ impl Mirror {
         tokio::fs::write(&hook, HOOK).await?;
         tokio::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .await?;
+        mirror.update().await?;
         Ok(mirror)
     }
 

@@ -32,6 +32,7 @@ pub(super) struct Grant {
     revision: i64,
     repository: Option<Arc<Repository>>,
     remaining: Arc<AtomicU64>,
+    git: Option<axum::Router>,
 }
 
 impl Grant {
@@ -41,6 +42,7 @@ impl Grant {
         revision: i64,
         repository: Option<Arc<Repository>>,
         remaining: Arc<AtomicU64>,
+        git: Option<axum::Router>,
     ) -> Self {
         Self {
             app,
@@ -48,6 +50,7 @@ impl Grant {
             revision,
             repository,
             remaining,
+            git,
         }
     }
 
@@ -92,6 +95,7 @@ impl Grant {
         if outbound::handshake(&mut socket).await.is_err() {
             return false;
         }
+        let has_git = self.git.is_some();
         tasks.spawn(async move {
             let (send, mut incoming) = tokio::sync::mpsc::channel(LIMIT);
             let remaining = self.remaining.clone();
@@ -123,10 +127,50 @@ impl Grant {
         for name in ["no_proxy", "NO_PROXY"] {
             env.push((name.into(), "localhost,127.0.0.1,::1".into()));
         }
+        if has_git {
+            env.extend(super::git::guest_env());
+        }
         true
     }
 
-    async fn upstream(&self, stream: &mut Stream) -> Result<(Url, TcpStream), &'static str> {
+    async fn serve_git(&self, router: axum::Router, first: &[u8], stream: &mut Stream) {
+        if !self.allowed(super::git::ORIGIN, true).await {
+            dropped("access_denied", &self.remaining);
+            return;
+        }
+        let (mut near, far) = tokio::io::duplex(65536);
+        let server = hyper::server::conn::http1::Builder::new().serve_connection(
+            hyper_util::rt::TokioIo::new(far),
+            hyper_util::service::TowerToHyperService::new(router),
+        );
+        let guard = async {
+            while let Ok(true) = timeout(RECHECK, self.allowed(super::git::ORIGIN, false)).await {
+                tokio::time::sleep(RECHECK).await;
+            }
+        };
+        let forward = async {
+            let relayed = async move {
+                charge(&self.remaining, first.len())?;
+                near.write_all(first).await?;
+                relay(stream, &mut near, &self.remaining).await
+            };
+            tokio::join!(relayed, server).0
+        };
+        tokio::select! {
+            biased;
+            () = guard => dropped("access_revoked", &self.remaining),
+            done = forward => {
+                if let Err(error) = done {
+                    dropped(cause(&error), &self.remaining);
+                }
+            }
+        }
+    }
+
+    async fn upstream(
+        &self,
+        stream: &mut (impl AsyncRead + Unpin),
+    ) -> Result<(Url, TcpStream), &'static str> {
         let url = target(stream).await.ok_or("bad_request")?;
         if self.remaining.load(Ordering::Relaxed) == 0 {
             return Err("download_limit");
@@ -146,7 +190,22 @@ impl Grant {
     }
 
     async fn tunnel(&self, mut stream: Stream) {
-        let connected = timeout(SETUP, self.upstream(&mut stream))
+        let mut first = [0; 5];
+        if !matches!(
+            timeout(SETUP, stream.read_exact(&mut first)).await,
+            Ok(Ok(_))
+        ) {
+            dropped("bad_request", &self.remaining);
+            return;
+        }
+        if &first != b"CONNE"
+            && let Some(router) = self.git.clone()
+        {
+            self.serve_git(router, &first, &mut stream).await;
+            return;
+        }
+        let mut request = (&first[..]).chain(&mut stream);
+        let connected = timeout(SETUP, self.upstream(&mut request))
             .await
             .unwrap_or(Err("setup_timeout"));
         let Ok((url, mut remote)) = connected.map_err(|reason| dropped(reason, &self.remaining))

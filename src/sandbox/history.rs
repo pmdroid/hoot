@@ -1,15 +1,13 @@
-pub(super) fn fetch(url: &str, commit: &str) -> Vec<String> {
-    [
-        "git",
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        "--depth=200",
-        url,
-        &format!("{commit}:refs/remotes/origin/pinned"),
-    ]
-    .map(str::to_owned)
-    .to_vec()
+const SCRIPT: &str = r#"url=$1
+git config --get "http.http://git.hoot/.proxy" >/dev/null 2>&1 && url=$2
+git remote get-url origin >/dev/null 2>&1 || git remote add origin "$url" || exit 1
+git fetch --quiet --no-tags --depth=200 "$url" "$3:refs/remotes/origin/pinned" || exit 1
+git rev-parse --quiet --verify HEAD >/dev/null || git reset --quiet refs/remotes/origin/pinned"#;
+
+pub(super) fn fetch(public: &str, guarded: &str, commit: &str) -> Vec<String> {
+    ["sh", "-c", SCRIPT, "sh", public, guarded, commit]
+        .map(str::to_owned)
+        .to_vec()
 }
 
 #[cfg(test)]
@@ -40,7 +38,11 @@ mod tests {
         }
         let head = git(&origin, &["rev-parse", "HEAD"]);
         git(&workspace, &["init", "-q"]);
-        let argv = fetch(&format!("file://{}", origin.display()), &head);
+        let argv = fetch(
+            &format!("file://{}", origin.display()),
+            "file:///nowhere",
+            &head,
+        );
         let done = Command::new(&argv[0])
             .args(&argv[1..])
             .current_dir(&workspace)
@@ -49,6 +51,7 @@ mod tests {
         assert!(done.success());
         let log = git(&workspace, &["log", "--format=%s", "origin/pinned"]);
         assert_eq!(log, "removed\nadded");
+        assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), head);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

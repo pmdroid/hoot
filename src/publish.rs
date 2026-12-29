@@ -68,7 +68,7 @@ pub(crate) async fn enabled(app: &App) -> bool {
     false
 }
 
-async fn access(
+pub(crate) async fn access(
     app: &App,
     job: &Job,
     provider: &str,

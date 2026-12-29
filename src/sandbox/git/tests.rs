@@ -130,3 +130,55 @@ async fn automation_files_are_refused_and_nothing_in_the_push_arrives() {
     assert_eq!(head(&repo.upstream, "clean"), None);
     assert_eq!(head(&repo.upstream, "sneaky"), None);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sandbox_setup_reaches_the_mirror_through_the_proxy_and_can_push() {
+    let repo = cloned().await;
+    let mirror = Mirror::open("acme/app", repo.upstream.display().to_string(), None)
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, mirror.router()).await });
+    let commit_sha = head(&repo.upstream, "main").unwrap();
+    let workspace = repo.root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    git(&workspace, &["init", "-q"]);
+    std::fs::write(workspace.join("README.md"), "one").unwrap();
+    let argv = crate::sandbox::history::fetch(
+        "file:///nowhere",
+        "http://git.hoot/acme/app.git",
+        &commit_sha,
+    );
+    let env: Vec<_> = super::guest_env()
+        .into_iter()
+        .map(|(name, value)| {
+            if name == "GIT_CONFIG_VALUE_0" {
+                (name, proxy.clone())
+            } else {
+                (name, value)
+            }
+        })
+        .collect();
+    let dir = workspace.clone();
+    let pushed = tokio::task::spawn_blocking(move || {
+        let done = |argv: &[String]| {
+            Command::new(&argv[0])
+                .args(&argv[1..])
+                .envs(env.clone())
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        };
+        let push = ["git", "push", "origin", "HEAD:fix/proxy"].map(str::to_owned);
+        done(&argv) && {
+            std::fs::write(dir.join("README.md"), "changed").unwrap();
+            done(&["git", "commit", "-qam", "change"].map(str::to_owned)) && done(&push)
+        }
+    })
+    .await
+    .unwrap();
+    assert!(pushed);
+    assert_eq!(head(&repo.upstream, "fix/proxy"), head(&workspace, "HEAD"));
+}
