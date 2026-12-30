@@ -638,7 +638,7 @@ type ResourceState<T> = {
 
 function useChannelResource<T>(
   csrf: string,
-  path: string,
+  path: string | null,
   cursor: string | null,
   onDenied: (error: unknown) => void,
 ): ResourceState<T> {
@@ -652,6 +652,7 @@ function useChannelResource<T>(
     deniedRef.current = onDenied;
   }, [onDenied]);
   useEffect(() => {
+    if (!path) return;
     const controller = new AbortController();
     const request = client(controller.signal, csrf);
     // oxlint-disable-next-line react/set-state-in-effect -- Starting a scoped resource request resets previous page data.
@@ -801,7 +802,7 @@ function ChannelPage({
         setLoading(false);
       });
     return () => controller.abort();
-  }, [channel, tab, csrf, attempt]);
+  }, [channel, csrf, attempt]);
 
   function revoked() {
     sequence.current++;
@@ -811,6 +812,60 @@ function ChannelPage({
     setError(undefined);
     setLoading(false);
   }
+
+  const selectedTab =
+    tab === "artifacts"
+      ? "activity"
+      : tab === "scheduled" || tab === "triggers"
+        ? "automations"
+        : tab;
+
+  // This component is keyed by channel. Mount each pane on its first visit,
+  // keeping drafts and pagination local until we leave the channel.
+  const [visited, setVisited] = useState<Tab[]>([selectedTab]);
+  if (!visited.includes(selectedTab)) setVisited([...visited, selectedTab]);
+  const access = useChannelResource<ChannelAccess>(
+    csrf,
+    detail && (visited.includes("general") || visited.includes("access"))
+      ? "channels/" + encodeURIComponent(channel) + "/access"
+      : null,
+    null,
+    revoked,
+  );
+
+  // Recheck membership independently of navigation. A background read must
+  // never replace a draft or revive a channel after a permission failure.
+  useEffect(() => {
+    if (!detail) return;
+    const admin = channelAdmin(detail);
+    const controller = new AbortController();
+    const request = client(controller.signal, csrf);
+    let pending = false;
+    async function verify() {
+      if (pending || document.hidden) return;
+      pending = true;
+      try {
+        const row = await request<Summary>("channels/" + encodeURIComponent(channel));
+        if (controller.signal.aborted) return;
+        if (row.id !== channel || channelAdmin(row) !== admin) revoked();
+      } catch (error) {
+        if (
+          !controller.signal.aborted &&
+          (denied(error) || (error instanceof ApiError && error.status === 401))
+        )
+          revoked();
+      } finally {
+        pending = false;
+      }
+    }
+    document.addEventListener("visibilitychange", verify);
+    const timer = window.setInterval(verify, 60000);
+    return () => {
+      controller.abort();
+      document.removeEventListener("visibilitychange", verify);
+      window.clearInterval(timer);
+    };
+  }, [channel, csrf, detail]);
 
   if (unavailable)
     return (
@@ -890,12 +945,6 @@ function ChannelPage({
     ["memory", "Memory", "memory"],
     ["activity", "Activity", "activity"],
   ] as const;
-  const selectedTab =
-    tab === "artifacts"
-      ? "activity"
-      : tab === "scheduled" || tab === "triggers"
-        ? "automations"
-        : tab;
   return (
     <>
       <div className="content stack channels channel-page">
@@ -948,60 +997,74 @@ function ChannelPage({
             </Link>
           ))}
         </nav>
-        {tab === "general" && (
-          <General
-            workspaceSettings={workspace}
-            request={channelApi.request}
-            csrf={csrf}
-            detail={detail}
-            draft={draft}
-            setDraft={setDraft}
-            onSaved={(row) => {
-              setDetail(row);
-              syncDraft(row);
-            }}
-            onDenied={revoked}
-            onOpenAccess={() => onNavigate("access")}
-            onOpenSettings={() => onGlobal("/?settings=general")}
-          />
+        {visited.includes("general") && (
+          <div hidden={selectedTab !== "general"}>
+            <General
+              connected={access}
+              workspaceSettings={workspace}
+              request={channelApi.request}
+              csrf={csrf}
+              detail={detail}
+              draft={draft}
+              setDraft={setDraft}
+              onSaved={(row) => {
+                setDetail(row);
+                syncDraft(row);
+              }}
+              onDenied={revoked}
+              onOpenAccess={() => onNavigate("access")}
+              onOpenSettings={() => onGlobal("/?settings=general")}
+            />
+          </div>
         )}
-        {tab === "access" && (
-          <AccessTab
-            settings={workspace}
-            refreshSettings={refreshSettings}
-            key={channel}
-            csrf={csrf}
-            channel={channel}
-            onDenied={revoked}
-            onGlobal={onGlobal}
-          />
+        {visited.includes("access") && (
+          <div hidden={selectedTab !== "access"}>
+            <AccessTab
+              access={access}
+              settings={workspace}
+              refreshSettings={refreshSettings}
+              key={channel}
+              csrf={csrf}
+              channel={channel}
+              onDenied={revoked}
+              onGlobal={onGlobal}
+            />
+          </div>
         )}
-        {tab === "memory" && (
-          <Memory
-            admin={Boolean(
-              detail.is_admin || detail.capabilities?.manage_access || detail.can_manage_access,
-            )}
-            request={channelApi.request}
-            lockedChannel={channel}
-            onAllMemory={() => onGlobal("/?memory")}
-          />
+        {visited.includes("memory") && (
+          <div hidden={selectedTab !== "memory"}>
+            <Memory
+              admin={Boolean(
+                detail.is_admin || detail.capabilities?.manage_access || detail.can_manage_access,
+              )}
+              request={channelApi.request}
+              lockedChannel={channel}
+              onAllMemory={workspace ? () => onGlobal("/?memory") : undefined}
+            />
+          </div>
         )}
-        {(tab === "automations" || tab === "scheduled" || tab === "triggers") && (
-          <AutomationsTab
-            csrf={csrf}
-            channel={channel}
-            onDenied={revoked}
-            initial={tab === "triggers" ? "watches" : tab === "scheduled" ? "schedules" : undefined}
-          />
+        {visited.includes("automations") && (
+          <div hidden={selectedTab !== "automations"}>
+            <AutomationsTab
+              csrf={csrf}
+              channel={channel}
+              onDenied={revoked}
+              initial={
+                tab === "triggers" ? "watches" : tab === "scheduled" ? "schedules" : undefined
+              }
+            />
+          </div>
         )}
-        {(tab === "activity" || tab === "artifacts") && (
-          <ActivityHub
-            plugins={workspace?.plugins}
-            csrf={csrf}
-            channel={channel}
-            onDenied={revoked}
-            initial={tab === "artifacts" ? "artifacts" : undefined}
-          />
+        {visited.includes("activity") && (
+          <div hidden={selectedTab !== "activity"}>
+            <ActivityHub
+              plugins={workspace?.plugins}
+              csrf={csrf}
+              channel={channel}
+              onDenied={revoked}
+              initial={tab === "artifacts" ? "artifacts" : undefined}
+            />
+          </div>
         )}
       </div>
     </>
@@ -1072,6 +1135,7 @@ function channelAdmin(detail: Summary) {
 }
 
 function General({
+  connected,
   workspaceSettings,
   request,
   csrf,
@@ -1085,6 +1149,7 @@ function General({
 }: {
   csrf: string;
   detail: Summary;
+  connected: ResourceState<ChannelAccess>;
   workspaceSettings?: Settings;
   request: ReturnType<typeof client>;
   draft: typeof emptyDraft;
@@ -1114,12 +1179,6 @@ function General({
     caps.edit_instructions !== false &&
     detail.can_edit_instructions !== false &&
     (isAdmin || !detail.locks?.instructions);
-  const connected = useChannelResource<{ entries?: AccessEntry[]; unknown?: boolean }>(
-    csrf,
-    "channels/" + encodeURIComponent(detail.id) + "/access",
-    null,
-    onDenied,
-  );
   const apps = new Map<string, AccessEntry & { canWrite: boolean }>();
   for (const entry of connected.data?.entries ?? []) {
     if (entry.status !== "approved") continue;
@@ -1576,7 +1635,20 @@ type AccessEntry = {
   unknown?: boolean;
 };
 
+type ChannelAccess = {
+  entries?: AccessEntry[];
+  destinations?: AccessDestination[];
+  links?: Array<{ host?: string; port?: number; name?: string; label?: string }>;
+  policy?: NetworkPolicyData;
+  github_cache?: GitHubCacheState;
+  image_generation?: ImageGenerationState;
+  sandbox?: SandboxState;
+  admin?: boolean;
+  unknown?: boolean;
+};
+
 function AccessTab({
+  access,
   settings,
   refreshSettings,
   csrf,
@@ -1584,6 +1656,7 @@ function AccessTab({
   onDenied,
   onGlobal,
 }: {
+  access: ResourceState<ChannelAccess>;
   settings?: Settings;
   refreshSettings: () => void;
   csrf: string;
@@ -1591,18 +1664,7 @@ function AccessTab({
   onDenied: () => void;
   onGlobal: (href: string) => void;
 }) {
-  const path = "channels/" + encodeURIComponent(channel) + "/access";
-  const { data, error, loading, retry } = useChannelResource<{
-    entries?: AccessEntry[];
-    destinations?: AccessDestination[];
-    links?: Array<{ host?: string; port?: number; name?: string; label?: string }>;
-    policy?: NetworkPolicyData;
-    github_cache?: GitHubCacheState;
-    image_generation?: ImageGenerationState;
-    sandbox?: SandboxState;
-    admin?: boolean;
-    unknown?: boolean;
-  }>(csrf, path, null, onDenied);
+  const { data, error, loading, retry } = access;
   const [editingAccess, setEditingAccess] = useState(false);
   const [grantNotice, setGrantNotice] = useState<string>();
   const [networkNotice, setNetworkNotice] = useState<string>();

@@ -1,3 +1,4 @@
+import { useUnsavedChanges } from "./guard";
 import { Heading } from "./shared";
 import { ChannelName } from "./WorkspaceUsage";
 import { Pencil, Search, ChevronRight } from "lucide-react";
@@ -479,6 +480,7 @@ function Document({
   const editor = useRef<HTMLTextAreaElement>(null);
   const restoreFocus = useRef(false);
   const editing = doc.can_edit && !!draft;
+  useUnsavedChanges(inChannel && editing && draft.markdown !== doc.markdown);
 
   useEffect(() => () => inFlight.current?.abort(), []);
   useEffect(() => {
