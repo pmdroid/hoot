@@ -1628,7 +1628,8 @@ function AccessTab({
         onConnections={admin ? () => onGlobal("/?connections") : undefined}
       >
         {admin && settings?.plugins?.some((plugin) => plugin.connection != null) && (
-          <div className="stack channel-app-manage">
+          <details className="settings-help channel-app-manage" open={!!grantNotice}>
+            <summary>Edit channel access</summary>
             <GrantEditor
               csrf={csrf}
               channel={channel}
@@ -1643,8 +1644,9 @@ function AccessTab({
               }}
               onGlobal={onGlobal}
             />
-          </div>
+          </details>
         )}
+        {grantNotice && <p role="status">{grantNotice}</p>}
       </AppAccess>
       {data?.policy && (
         <ChannelNetwork
@@ -1731,7 +1733,6 @@ function AccessTab({
           </ul>
         </section>
       )}
-      {grantNotice && <p role="status">{grantNotice}</p>}
     </section>
   );
 }
@@ -1798,15 +1799,11 @@ function AppAccess({
                 </span>
                 <div className="tight">
                   <strong>{app.name || "Connected app"}</strong>
-                  <small className="muted">
-                    {canWrite
-                      ? "Writes follow the channel’s approval settings."
-                      : canRead
-                        ? "Hoot can look up information and cannot make changes."
-                        : unknown || approved.length
-                          ? "Hoot couldn’t verify this app’s permissions."
-                          : "This app is not available to Hoot here."}
-                  </small>
+                  {canWrite ? (
+                    <small className="muted">Writes follow the channel’s approval settings.</small>
+                  ) : !canRead && (unknown || approved.length > 0) ? (
+                    <small className="muted">Hoot couldn’t verify this app’s permissions.</small>
+                  ) : null}
                 </div>
                 <span className="badge">{permission}</span>
               </li>
@@ -2299,8 +2296,7 @@ export function GrantEditor({
     >
       {!compact && <h2>Channel access</h2>}
       <p className="muted">
-        Change one connection at a time. Access changes start fresh thread context and expire
-        pending replies and proposals. Write access does not approve individual writes.
+        Change one connection at a time. Write access does not approve individual writes.
       </p>
       {rows.map(({ entry, item }) => {
         const value = changes[item.plugin] ?? current(item);
@@ -2366,13 +2362,15 @@ export function GrantEditor({
           </div>
         );
       })}
-      <button
-        type="button"
-        className="link channel-access-manage"
-        onClick={() => onGlobal("/?connections")}
-      >
-        Manage workspace connections <span aria-hidden="true">→</span>
-      </button>
+      {!compact && (
+        <button
+          type="button"
+          className="link channel-access-manage"
+          onClick={() => onGlobal("/?connections")}
+        >
+          Manage workspace connections <span aria-hidden="true">→</span>
+        </button>
+      )}
       {preview && (
         <div className="preview-scope stack" role="status">
           <strong>
