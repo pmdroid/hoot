@@ -9,7 +9,8 @@ export function workspacePageFromSearch(search: string): Page {
   const query = new URLSearchParams(search);
   if (query.has("usage")) return "usage";
   if (query.has("activity")) return "activity";
-  if (query.has("connections")) return "apps";
+  if (query.has("connections"))
+    return query.get("provider") === "openrouter" ? "openrouter" : "apps";
   if (query.has("activation")) return "activation";
   const settings = query.get("settings");
   if (settings === "intelligence") return "intelligence";
@@ -34,7 +35,8 @@ export function workspaceUrl(page: Page): string | undefined {
   if (page === "apps" || page === "plugins") return "/?connections";
   if (page === "activation") return "/?activation";
   if (page === "settings") return "/?settings=general";
-  if (page === "intelligence" || page === "openrouter") return "/?settings=intelligence";
+  if (page === "openrouter") return "/?connections&provider=openrouter";
+  if (page === "intelligence") return "/?settings=intelligence";
   if (page === "costs") return "/?settings=costs";
   if (page === "administrators" || page === "admins") return "/?settings=administrators";
   if (page === "security") return "/?settings=security";

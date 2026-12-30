@@ -915,7 +915,6 @@ textarea:placeholder-shown + .instruction-count { display:none }
   gap:var(--gap); grid-template-columns:205px minmax(0,1fr); align-items:start;
 }
 .workspace-settings-heading { grid-column:1/-1 }
-.workspace-settings-heading p { margin-top:6px }
 .settings-tabs { display:flex; flex-direction:column; gap:3px; position:sticky; top:84px; align-self:start }
 .settings-tabs a {
   display:flex; align-items:center; gap:12px; padding:11px 14px;
@@ -944,7 +943,6 @@ textarea:placeholder-shown + .instruction-count { display:none }
   border-top: 1px solid #e6e3ed;
 }
 .settings-page .workspace-role > .between:only-child { grid-column: 1 / -1 }
-.settings-role-note { padding: 16px; border-radius: 10px; background: #f2edfc }
 
 .dashboard-page-heading {
   display: grid;
@@ -955,7 +953,6 @@ textarea:placeholder-shown + .instruction-count { display:none }
 }
 .dashboard-page-heading h1 { font-size: 30px; color: #221e32; letter-spacing: -1px }
 .dashboard-page-heading p { color: #706c82 }
-.dashboard-page-heading .pause { justify-self: start }
 
 /* Channel Tools & Access, independent of the workspace policy editor. */
 .channel-network-summary {
@@ -1048,6 +1045,7 @@ textarea:placeholder-shown + .instruction-count { display:none }
   border-top: 1px solid var(--line, #e5dfed);
   padding-top: 0.7rem;
 }
+.channel-app-manage > .link { justify-self:start; gap:7px }
 .channel-network-edit .preview-scope > .button { justify-self: start; }
 
 .mcp-tool-catalog pre {
@@ -1340,7 +1338,6 @@ button.usage-line:hover, .usage-event:enabled:hover { background:#faf9fc }
 }
 @media(max-width:600px){
   .directory-switch button { flex:1; padding-inline:7px }
-  .workspace-settings-heading p { font-size:13px }
   .channel-tabs { justify-content:space-between; flex-wrap:nowrap; gap:0 }
   .channel-tabs a { display:grid; padding:8px .8vw; justify-items:center; gap:6px; font-size:clamp(10px,3vw,12px) }
   .channel-tabs svg { display:block; width:17px; height:17px }
@@ -1437,4 +1434,67 @@ button.usage-line:hover, .usage-event:enabled:hover { background:#faf9fc }
  .connection-tools .usage-period { padding:6px 7px; font-size:12px; gap:5px; min-width:0 }
  .connection-tools .usage-period svg:first-child { display:none }
  .app-stats { font-size:11px }
+}
+
+/* Keep setup pages and settings aligned with the shared shell. */
+.app-shell:has(.plugin-install-review) .workspace-pause { display:none }
+.setup-page, .model-page {
+  width:100%; max-width:1180px; margin:auto;
+  padding:var(--frame-top) var(--frame-edge) 42px;
+  --pad:clamp(16px,1.5vw,22px);
+}
+.model-page { max-width:870px }
+:is(.model-page,.setup-page) > .dashboard-page-heading {
+  width:100%; max-width:none; margin:0 0 var(--frame-gap);
+  display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;
+}
+:is(.model-page,.setup-page) > .content { padding:0 }
+:is(.model-page,.setup-page) h1 { font-size:26px }
+:is(.model-page,.setup-page) h2 { font-size:17px; letter-spacing:-.02em }
+:is(.settings-panels,.channel-page,.model-page,.setup-page) .panel.pad {
+  padding:clamp(15px,1.5vw,22px); gap:13px;
+}
+:is(.settings-panels,.channel-page,.model-page,.setup-page) .panel.pad p { font-size:13px; line-height:1.5 }
+:is(.settings-panels,.setup-page,.channel-page) .panel.pad .stack { gap:12px }
+:is(.settings-panels,.setup-page,.channel-page) .panel.pad .between { flex-wrap:wrap }
+.settings-panels, .settings-panels > .stack:not(.panel), .channel-tools { gap:15px }
+.settings-values { margin:0 0 12px }
+.settings-values > div { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; border-top:1px solid var(--line); padding:11px 0; font-size:13px }
+.settings-values dd { margin:0; font-weight:600; overflow-wrap:anywhere }
+.settings-help { font-size:13px; color:var(--muted) }
+.settings-help summary { color:var(--ink); font-weight:600; cursor:pointer }
+.settings-help summary:hover { color:var(--accent) }
+.settings-help > :not(summary) { margin-top:10px }
+.settings-help .guide-link { display:inline-flex; align-items:center; gap:5px }
+.model-card .settings-help { border-top:1px solid var(--line); padding-top:14px }
+.model-card .settings-help summary { display:flex; gap:6px; align-items:center; color:var(--muted); list-style:none }
+.model-card .settings-help summary::-webkit-details-marker { display:none }
+.model-card .settings-help[open] summary svg { transform:rotate(180deg) }
+.model-card .model-key { font-size:13px; border-block:1px solid var(--line); padding:13px 0; gap:10px }
+.model-key .row { gap:8px; font-weight:550 }
+.model-key svg { color:var(--muted); flex:none }
+.model-card, .model-card .stack, .model-role .stack { grid-template-columns:minmax(0,1fr); gap:14px }
+.model-card .picker { min-width:0; max-width:100%; gap:10px }
+.model-card .picker > :first-child { flex:1; min-width:0 }
+.model-card .picker > svg { flex:none; color:var(--muted) }
+.model-card .picker .tight { gap:1px }
+.model-card .saved-model { margin-top:-4px }
+.model-actions { flex-wrap:wrap; gap:10px }
+.model-actions .button { min-width:112px }
+.model-role fieldset > label { display:grid; grid-template-columns:minmax(0,1fr) minmax(195px,45%); align-items:center; gap:10px }
+.model-role fieldset > .button { justify-self:end }
+.model-role fieldset > .button.primary:disabled { background:var(--base); color:var(--muted); border-color:var(--line); opacity:.8 }
+@media (max-width:900px) {
+  .model-role fieldset > label { grid-template-columns:minmax(0,1fr); gap:6px }
+}
+@media (max-width:560px) {
+  :is(.model-page,.setup-page) h1 { font-size:22px }
+  .model-page .dashboard-page-heading .row { gap:8px }
+  .model-card .picker { flex-wrap:wrap; gap:6px }
+  .model-card .picker > :first-child { flex-basis:calc(100% - 30px) }
+  .model-card .picker .badge { order:1 }
+  .model-actions > .button, .model-actions .actions { width:100% }
+  .model-actions .actions .button { flex:1; min-width:0 }
+  .model-title { flex-wrap:wrap; gap:8px }
+  .model-role fieldset > .button { justify-self:stretch }
 }

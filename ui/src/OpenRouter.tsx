@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ImageModelSettings } from "./ImageModel";
 import { ModelPicker, mode, useModelPicker } from "./ModelPicker";
-import { Guide, Notice, names, useDashboard } from "./shared";
+import { ChevronDown, KeyRound } from "lucide-react";
+import { Guide, Mark, Notice, names, useDashboard } from "./shared";
 import type { Settings } from "./types";
 type Test = { test_id: string; expires_in: number; tools?: boolean; smart?: boolean };
 export function OpenRouter({ inSettings = false }: { inSettings?: boolean }) {
@@ -141,24 +142,27 @@ export function OpenRouter({ inSettings = false }: { inSettings?: boolean }) {
           : "";
 
   return (
-    <div className={inSettings ? "stack intelligence-settings" : "grid wide"}>
-      <section className="panel pad stack">
-        <div className="between">
-          <h2>{inSettings ? "OpenRouter" : "Connection"}</h2>
-          <button type="button" className="link" disabled={busy} onClick={() => navigate("apps")}>
-            {inSettings ? "Manage connection" : "Back to apps"}
-          </button>
+    <div className="stack intelligence-settings">
+      <section className="panel pad stack model-card">
+        <div className="between model-title">
+          <div className="row">
+            {inSettings && <Mark name="openrouter" size={22} />}
+            <h2>{inSettings ? "OpenRouter" : "Chat model"}</h2>
+          </div>
+          {inSettings && (
+            <button type="button" className="link" disabled={busy} onClick={() => navigate("apps")}>
+              Manage connection
+            </button>
+          )}
         </div>
-        {inSettings && saved && (
-          <p>
-            Currently saved: <code>{saved.model}</code>
-          </p>
-        )}
         <form className="stack" autoComplete="off" onSubmit={test}>
           <fieldset className="stack" disabled={disabled || !!proof}>
             {saved && (
-              <div className="between">
-                <strong>{replace ? "Replacement credential" : "Using saved credential"}</strong>
+              <div className="between model-key">
+                <span className="row">
+                  <KeyRound size={16} aria-hidden="true" />
+                  {replace ? "Replacement API key" : "Using saved API key"}
+                </span>
                 <button type="button" className="link" onClick={toggleCredential}>
                   {replace ? "Use saved" : "Replace"}
                 </button>
@@ -191,16 +195,20 @@ export function OpenRouter({ inSettings = false }: { inSettings?: boolean }) {
                   }
                 }}
               />
-              <small>Encrypted in PostgreSQL. Saved values cannot be viewed.</small>
+              <small>Hoot encrypts your key. You can replace it but can’t view it again.</small>
             </label>
+            {settings.active && replace && saved && (
+              <p className="notice">
+                Replacing the API key pauses Hoot until you activate it again.
+              </p>
+            )}
             <ModelPicker picker={picker} reload={loadCatalog} />
+            {saved && (inSettings || selected?.id !== saved.model) && (
+              <small className="saved-model">
+                Currently saved: <code>{saved.model}</code>
+              </small>
+            )}
           </fieldset>
-          {settings.active && (
-            <small>
-              A model change applies to new questions. Replacing the API key pauses Hoot until you
-              activate it again.
-            </small>
-          )}
           {validation && (
             <div className="notice error" role="alert">
               {validation}
@@ -213,30 +221,49 @@ export function OpenRouter({ inSettings = false }: { inSettings?: boolean }) {
               may miss messages without a mention.
             </div>
           )}
-          {proof ? (
-            <div className="actions">
-              <button type="button" className="button" onClick={reset} disabled={disabled}>
-                Change
+          <div className="model-actions between">
+            <small>OpenRouter may charge for test calls.</small>
+            {proof ? (
+              <div className="actions">
+                <button type="button" className="button" onClick={reset} disabled={disabled}>
+                  Change
+                </button>
+                <button type="button" className="button primary" onClick={save} disabled={disabled}>
+                  Save model
+                </button>
+              </div>
+            ) : (
+              <button type="submit" className="button primary" disabled={disabled}>
+                Test model
               </button>
-              <button type="button" className="button primary" onClick={save} disabled={disabled}>
-                Save model
-              </button>
-            </div>
-          ) : (
-            <button type="submit" className="button primary" disabled={disabled}>
-              Test model →
-            </button>
-          )}
+            )}
+          </div>
         </form>
+        <details className="settings-help">
+          <summary>
+            <ChevronDown size={15} aria-hidden="true" />
+            How model changes work
+          </summary>
+          <p>
+            Hoot tests with sample prompts. A failed test keeps your current settings. Saving a
+            different model affects new questions.
+          </p>
+          <p>
+            Models with tool calls can look up information in approved apps. Text-only models use
+            the Slack thread. Hoot never switches models automatically.
+          </p>
+          {settings.active && saved && !replace && (
+            <p>Replacing the API key pauses Hoot until you activate it again.</p>
+          )}
+          <Guide provider="openrouter" />
+        </details>
       </section>
-      {inSettings ? (
+      {inSettings && (
         <>
           <CouncilSettings />
           <ImplementerSettings />
           <ImageModelSettings />
         </>
-      ) : (
-        <Details />
       )}
     </div>
   );
@@ -273,14 +300,13 @@ function CouncilSettings() {
   }
 
   return (
-    <section className="panel pad stack" aria-labelledby="council-heading">
+    <section className="panel pad stack model-role" aria-labelledby="council-heading">
       <h2 id="council-heading">Council</h2>
       <p>
-        When someone asks for a review or a second opinion, Hoot asks three reviewers for feedback
-        on its draft: one looks for mistakes, one checks the claims, one looks for a better way.
-        Delegating to Paws always needs a review. Each review costs extra model requests.
+        Three reviewers check drafts on request and before delegation to Paws. Reviews cost extra
+        model requests.
       </p>
-      <p>
+      <small>
         {saved?.effective_model ? (
           <>
             Currently using <code>{saved.effective_model}</code>.
@@ -288,7 +314,7 @@ function CouncilSettings() {
         ) : (
           "Currently off."
         )}
-      </p>
+      </small>
       {saved && (session.role === "owner" || session.role === "admin") && (
         <form className="stack" onSubmit={save}>
           <fieldset className="stack" disabled={busy}>
@@ -302,8 +328,8 @@ function CouncilSettings() {
                 </option>
               </select>
             </label>
-            {mode === "inherit" && (
-              <small>The default is {saved.default_model ?? "your chat model"}.</small>
+            {mode === "inherit" && !saved.default_model && (
+              <small>The default is your chat model.</small>
             )}
             {enabled && (
               <ModelPicker
@@ -359,13 +385,10 @@ function ImplementerSettings() {
   }
 
   return (
-    <section className="panel pad stack" aria-labelledby="implementer-heading">
+    <section className="panel pad stack model-role" aria-labelledby="implementer-heading">
       <h2 id="implementer-heading">Implementer model</h2>
-      <p>
-        The model that background coding jobs use. It needs tool calls. A job keeps the model it
-        started with, so a change here applies to jobs started afterwards.
-      </p>
-      <p>
+      <p>New coding jobs use this model. It must support tool calls.</p>
+      <small>
         {saved?.effective_model ? (
           <>
             Currently using <code>{saved.effective_model}</code>.
@@ -373,7 +396,7 @@ function ImplementerSettings() {
         ) : (
           "No chat model is set up yet."
         )}
-      </p>
+      </small>
       {saved && (session.role === "owner" || session.role === "admin") && (
         <form className="stack" onSubmit={save}>
           <fieldset className="stack" disabled={busy}>
@@ -405,45 +428,6 @@ function ImplementerSettings() {
           )}
         </form>
       )}
-    </section>
-  );
-}
-
-function Details() {
-  const {
-    settings: { openrouter },
-  } = useDashboard();
-  const saved = openrouter?.model;
-  const details = [
-    ["Tool calls", "Hoot can read from the apps approved for this channel."],
-    [
-      "Text only",
-      "The model answers from the Slack thread and cannot request lookups from connected apps.",
-    ],
-    [
-      "Primary model",
-      "Hoot does not switch models automatically. Refresh the catalog and test another choice if its route is unavailable.",
-    ],
-  ];
-  return (
-    <section className="panel pad stack">
-      <h2>Model behavior</h2>
-      {saved && (
-        <div className="selection tight">
-          <strong>Currently saved</strong>
-          <code>{saved}</code>
-          {openrouter && <small>{mode(openrouter.tools)}</small>}
-        </div>
-      )}
-      {details.map(([label, body]) => (
-        <div className="tight" key={label}>
-          <strong>{label}</strong>
-          <p>{body}</p>
-        </div>
-      ))}
-      <small>Testing uses synthetic prompts. OpenRouter may charge for test calls.</small>
-      <small>A failed test leaves the saved connection unchanged.</small>
-      <Guide provider="openrouter" />
     </section>
   );
 }

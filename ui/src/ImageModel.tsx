@@ -62,12 +62,11 @@ export function ImageModelSettings() {
       ? [{ id: saved.model, name: saved.model }, ...(models ?? [])]
       : (models ?? []);
   return (
-    <section className="panel pad stack" aria-labelledby="image-model-heading">
+    <section className="panel pad stack model-role" aria-labelledby="image-model-heading">
       <h2 id="image-model-heading">Image generation</h2>
       <p>
-        Hoot can make a picture from a text prompt when someone asks for one. Each picture is a paid
-        request on this OpenRouter key, and so is each Regenerate. Only the prompt is sent, and
-        nobody is asked to approve a picture first.
+        Each image or regeneration costs a paid request. Hoot sends only the prompt and skips
+        approval in enabled channels.
       </p>
       <p>
         {saved.model ? (
@@ -79,8 +78,8 @@ export function ImageModelSettings() {
         )}
       </p>
       <small>
-        Limits: up to {cap} for one picture, and {saved.per_channel_per_day} pictures per channel in
-        24 hours. Each channel also needs its Image generation permission turned on.
+        Spend up to {cap} for one picture, and {saved.per_channel_per_day} pictures per channel in
+        24 hours. Enable image generation per channel.
       </small>
       {admin && (
         <form className="stack" onSubmit={save}>

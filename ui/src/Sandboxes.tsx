@@ -108,10 +108,7 @@ export function Sandboxes() {
         </button>
       }
     >
-      <p>
-        Every sandbox VM that is up now. Time left is the longest a VM can stay; most stop sooner,
-        when their work ends. Commands and output are never shown here.
-      </p>
+      <p>Time left is the maximum runtime remaining. Commands and output stay private.</p>
       {!!failure && <Notice error={failure} />}
       {!view && !failure && <p role="status">Loading sandboxes…</p>}
       {view && vms.length === 0 && <p className="muted">No sandbox is running.</p>}

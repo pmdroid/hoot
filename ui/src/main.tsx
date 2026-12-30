@@ -1,11 +1,9 @@
-import { useBrowserTraversal } from "./navigation";
-import { BrowserRouter, useNavigate } from "react-router";
+import { BrowserRouter, useLocation, useNavigate } from "react-router";
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { client } from "./api";
 import { Dashboard } from "./Dashboard";
 import {
-  ChannelApp,
   clearSavedDestination,
   destinationFromSearch,
   destinationUrl,
@@ -14,12 +12,11 @@ import {
 } from "./Channels";
 import type { ChannelDestination } from "./Channels";
 import { workspacePageFromSearch } from "./routes";
-import { forgetChannels } from "./Shell";
 import { SignIn } from "./SignIn";
 import { Mark } from "./shared";
 import { PLUGIN_ID } from "./setup";
 import { isGitHubCodeMethod } from "./githubCode";
-import type { Page, Settings, LoginSession, Session } from "./types";
+import type { Page, LoginSession } from "./types";
 
 const invited = new URLSearchParams(location.search).get("setup_channel");
 if (invited && /^C[A-Z0-9]{1,63}$/.test(invited)) {
@@ -67,7 +64,7 @@ function initialChannelDestination(): ChannelDestination | undefined {
 }
 
 type Destination = { page: Page; message?: string; failedLogin: boolean };
-type State = { session: LoginSession; settings?: Settings } | { error: unknown };
+type State = { session: LoginSession } | { error: unknown };
 function App() {
   const route = useNavigate();
   const [destination, setDestination] = useState<Destination>(() => {
@@ -89,9 +86,7 @@ function App() {
       failedLogin: query.get("auth") === "denied",
     };
   });
-  const [channelDestination, setChannelDestination] = useState<ChannelDestination | undefined>(
-    destinationFromSearch,
-  );
+  const channel = destinationFromSearch(useLocation().search);
   const [status, setStatus] = useState<State>();
   const [controller] = useState(() => new AbortController());
   useEffect(() => () => controller.abort(), [controller]);
@@ -109,31 +104,13 @@ function App() {
     async function load() {
       const session = await request<LoginSession>("session");
       if (session.role !== "anonymous") clearSavedDestination();
-      const allowed =
-        !channelDestination &&
-        !failedLogin &&
-        (session.role === "owner" || session.role === "admin");
-      const settings = allowed ? await request<Settings>("settings") : undefined;
-      if (!signal.aborted) setStatus({ session, settings });
+      if (!signal.aborted) setStatus({ session });
     }
     load().catch((error) => {
       if (!signal.aborted) setStatus({ error });
     });
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- Run once with the initial OAuth return parameters.
-  }, [destination, controller, failedLogin, channelDestination]);
-
-  useBrowserTraversal(() => {
-    const channel = destinationFromSearch();
-    setChannelDestination((previous) =>
-      previous && channel && destinationUrl(previous) === destinationUrl(channel)
-        ? previous
-        : channel,
-    );
-    const next = workspacePageFromSearch(location.search);
-    setDestination((value) =>
-      value.page === next && !value.message ? value : { ...value, page: next, message: undefined },
-    );
-  });
+  }, [destination, controller, failedLogin]);
 
   function reload(message?: string, page: Page = "home") {
     setStatus(undefined);
@@ -142,56 +119,18 @@ function App() {
 
   const current = status && "session" in status ? status.session : undefined;
   const signed = current && current.role !== "anonymous" ? current : undefined;
-  const settings = status && "settings" in status ? status.settings : undefined;
   const privileged = signed?.role === "owner" || signed?.role === "admin";
-  // Crossing from a channel to the workspace loads settings again; never show
-  // the sign-in screen (or stale privileged content) while that request runs.
-  const waitingForSettings =
-    !!signed && !channelDestination && !failedLogin && privileged && !settings;
 
-  async function signOut() {
-    if (!signed) return;
-    try {
-      await client(controller.signal, signed.csrf)("logout", null);
-    } catch {
-      /* the session may already be gone */
-    }
-    clearSavedDestination();
-    forgetChannels(signed);
-    reload("You’ve signed out.");
-  }
-
-  function openWorkspace(href: string) {
-    void route(href);
-    clearSavedDestination();
-    setChannelDestination(destinationFromSearch(new URL(href, location.origin).search));
-    setDestination((value) => ({
-      ...value,
-      page: workspacePageFromSearch(new URL(href, location.origin).search),
-      message: undefined,
-    }));
-  }
-
-  if (!status || waitingForSettings)
+  if (!status)
     return (
       <main className="loading">
         <Mark name="owl" size={60} />
         <p role="status">Opening your workspace…</p>
       </main>
     );
-  if (signed && channelDestination) {
-    return (
-      <ChannelApp
-        session={signed as Session}
-        initial={channelDestination}
-        onGlobal={openWorkspace}
-        onSignOut={signOut}
-      />
-    );
-  }
-  if (signed && settings) {
-    const saved = sessionStorage.getItem("hoot-app");
-    sessionStorage.removeItem("hoot-app");
+  if (signed && !failedLogin && (privileged || channel)) {
+    const saved = privileged && !channel && sessionStorage.getItem("hoot-app");
+    if (saved) sessionStorage.removeItem("hoot-app");
     const safePage =
       page === "admins" && signed.role !== "owner"
         ? "home"
@@ -202,10 +141,9 @@ function App() {
       <Dashboard
         initialMessage={message}
         initialPage={sessionStorage.getItem("hoot-channel") ? "activation" : safePage}
-        session={signed as Session}
-        initial={settings}
+        session={signed}
+        channel={channel}
         reload={reload}
-        onChannel={setChannelDestination}
       />
     );
   }
@@ -217,7 +155,7 @@ function App() {
       message={message}
       request={client(controller.signal, current?.role === "anonymous" ? undefined : current?.csrf)}
       reload={reload}
-      navigate={openWorkspace}
+      navigate={(href) => void route(href)}
     />
   );
 }

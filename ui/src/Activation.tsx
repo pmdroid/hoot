@@ -242,10 +242,7 @@ function ChannelEditor({ channel }: { channel: string }) {
                 : ""
           }
         />
-        <small>
-          Only Hoot admins can change how Hoot participates in a channel. Members can edit channel
-          instructions unless a Hoot admin locks them in Channels.
-        </small>
+        <small>Admins manage replies. Members can edit channel instructions unless locked.</small>
         {!active && !loading && (!channel || !verified) && (
           <form className="stack" autoComplete="off" onSubmit={submit}>
             <fieldset className="stack" disabled={busy || verifying}>
@@ -305,9 +302,8 @@ function ChannelEditor({ channel }: { channel: string }) {
             Full members in {verified ? "#" + verified.name : "the selected channel"} can ask @Hoot
           </strong>
           <p>
-            Answers stay in the shared Slack thread. Everyone who can read the channel history,
-            including future members, can see answers from shared apps.{" "}
-            {!active && "Choose which sources to share below."}
+            Anyone with access to channel history, including future members, can read replies from
+            shared apps. {!active && "Choose which sources to share below."}
           </p>
         </div>
         {responseMode && <small>Channel response mode · {responseMode}</small>}

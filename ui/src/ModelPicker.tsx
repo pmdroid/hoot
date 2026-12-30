@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { ChevronDown } from "lucide-react";
 import { Badge, Notice, useDashboard } from "./shared";
 import type { Model } from "./types";
 
@@ -153,7 +154,10 @@ export function ModelPicker({ picker, reload, showPrimaryGuidance = true }: Prop
           ) : (
             <strong>Choose a chat model</strong>
           )}
-          <span aria-hidden="true">⌄</span>
+          {selected && showPrimaryGuidance && (
+            <Badge on={selected.tools}>{mode(selected.tools)}</Badge>
+          )}
+          <ChevronDown size={16} aria-hidden="true" />
         </button>
         {open && models && (
           <div className="menu" onKeyDown={onMenuKey} id={menuId}>
@@ -201,15 +205,8 @@ export function ModelPicker({ picker, reload, showPrimaryGuidance = true }: Prop
           </div>
         )}
       </div>
-      {selected && showPrimaryGuidance && (
-        <div className="tight">
-          <strong>{mode(selected.tools)}</strong>
-          <p>
-            {selected.tools
-              ? "This model can request lookups from connected apps."
-              : "This model cannot request lookups. Choose a tool-capable model to read connected apps."}
-          </p>
-        </div>
+      {selected && showPrimaryGuidance && !selected.tools && (
+        <small>Text-only models can’t look up information in connected apps.</small>
       )}
       {unavailable && !loading && !error && (
         <div className="notice error" role="alert">
