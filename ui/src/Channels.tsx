@@ -1,6 +1,7 @@
 import { EventSummary, type AppAction } from "./Activity";
 import {
   lastActive,
+  elapsed,
   ChannelTrend,
   durationLabel,
   rate,
@@ -12,6 +13,8 @@ import {
 import {
   ArrowRight,
   ChevronRight,
+  Clock,
+  Eye,
   Copy,
   Pause as PauseIcon,
   Play,
@@ -33,7 +36,7 @@ import { Sandbox, type SandboxState } from "./Sandbox";
 import { GitHubCache, type GitHubCacheState } from "./GitHubCache";
 import { Heading, PluginMark } from "./shared";
 import { ChannelPin, ShellIcon, type ShellChannel } from "./Shell";
-import { SaveBar, useDraft } from "./controls";
+import { Dialog, SaveBar, useDraft } from "./controls";
 import { useUnsavedChanges } from "./guard";
 import type { ChannelPlugin, Session, Settings } from "./types";
 
@@ -638,7 +641,7 @@ type ResourceState<T> = {
 
 function useChannelResource<T>(
   csrf: string,
-  path: string,
+  path: string | null,
   cursor: string | null,
   onDenied: (error: unknown) => void,
 ): ResourceState<T> {
@@ -652,6 +655,7 @@ function useChannelResource<T>(
     deniedRef.current = onDenied;
   }, [onDenied]);
   useEffect(() => {
+    if (!path) return;
     const controller = new AbortController();
     const request = client(controller.signal, csrf);
     // oxlint-disable-next-line react/set-state-in-effect -- Starting a scoped resource request resets previous page data.
@@ -679,7 +683,7 @@ function useChannelResource<T>(
         setLoading(false);
         // A 403 ends access. A 404 on a tab after the channel loaded means the
         // capability is absent, not that membership was revoked.
-        if (e instanceof ApiError && e.status === 403) deniedRef.current(e);
+        if (e instanceof ApiError && (e.status === 401 || e.status === 403)) deniedRef.current(e);
       });
     return () => controller.abort();
   }, [csrf, path, cursor, attempt]);
@@ -753,7 +757,6 @@ function ChannelPage({
   const [draft, setDraft] = useState(emptyDraft);
   const [error, setError] = useState<string>();
   const [unavailable, setUnavailable] = useState(false);
-  const [loading, setLoading] = useState(true);
   const [attempt, setAttempt] = useState(0);
   const sequence = useRef(0);
   const known = useRef(onKnown);
@@ -779,18 +782,19 @@ function ChannelPage({
     const controller = new AbortController();
     const request = client(controller.signal, csrf);
     const id = ++sequence.current;
-    // oxlint-disable-next-line react/set-state-in-effect -- Loading a channel resets the current detail request state.
-    setLoading(true);
     // oxlint-disable-next-line react/set-state-in-effect -- Clearing the previous channel error is the external sync.
     setError(undefined);
     request<Summary>("channels/" + encodeURIComponent(channel))
       .then((row) => {
         if (controller.signal.aborted || id !== sequence.current) return;
+        if (row.id !== channel) {
+          setUnavailable(true);
+          return;
+        }
         setUnavailable(false);
         setDetail(row);
         syncDraft(row);
         if (row.name) known.current?.({ id: row.id, name: row.name });
-        setLoading(false);
       })
       .catch((e) => {
         if (controller.signal.aborted || id !== sequence.current) return;
@@ -798,10 +802,9 @@ function ChannelPage({
         setDraft(emptyDraft);
         if (denied(e)) setUnavailable(true);
         else setError(message(e));
-        setLoading(false);
       });
     return () => controller.abort();
-  }, [channel, tab, csrf, attempt]);
+  }, [channel, csrf, attempt]);
 
   function revoked() {
     sequence.current++;
@@ -809,8 +812,61 @@ function ChannelPage({
     setDraft(emptyDraft);
     setUnavailable(true);
     setError(undefined);
-    setLoading(false);
   }
+
+  const selectedTab =
+    tab === "artifacts"
+      ? "activity"
+      : tab === "scheduled" || tab === "triggers"
+        ? "automations"
+        : tab;
+
+  // This component is keyed by channel. Mount each pane on its first visit,
+  // keeping drafts and pagination local until we leave the channel.
+  const [visited, setVisited] = useState<Tab[]>([selectedTab]);
+  if (!visited.includes(selectedTab)) setVisited([...visited, selectedTab]);
+  const access = useChannelResource<ChannelAccess>(
+    csrf,
+    detail && (visited.includes("general") || visited.includes("access"))
+      ? "channels/" + encodeURIComponent(channel) + "/access"
+      : null,
+    null,
+    revoked,
+  );
+
+  // Recheck membership independently of navigation. A background read must
+  // never replace a draft or revive a channel after a permission failure.
+  useEffect(() => {
+    if (!detail) return;
+    const admin = channelAdmin(detail);
+    const controller = new AbortController();
+    const request = client(controller.signal, csrf);
+    let pending = false;
+    async function verify() {
+      if (pending || document.hidden) return;
+      pending = true;
+      try {
+        const row = await request<Summary>("channels/" + encodeURIComponent(channel));
+        if (controller.signal.aborted) return;
+        if (row.id !== channel || channelAdmin(row) !== admin) revoked();
+      } catch (error) {
+        if (
+          !controller.signal.aborted &&
+          (denied(error) || (error instanceof ApiError && error.status === 401))
+        )
+          revoked();
+      } finally {
+        pending = false;
+      }
+    }
+    document.addEventListener("visibilitychange", verify);
+    const timer = window.setInterval(verify, 60000);
+    return () => {
+      controller.abort();
+      document.removeEventListener("visibilitychange", verify);
+      window.clearInterval(timer);
+    };
+  }, [channel, csrf, detail]);
 
   if (unavailable)
     return (
@@ -890,12 +946,6 @@ function ChannelPage({
     ["memory", "Memory", "memory"],
     ["activity", "Activity", "activity"],
   ] as const;
-  const selectedTab =
-    tab === "artifacts"
-      ? "activity"
-      : tab === "scheduled" || tab === "triggers"
-        ? "automations"
-        : tab;
   return (
     <>
       <div className="content stack channels channel-page">
@@ -912,7 +962,7 @@ function ChannelPage({
               <button
                 type="button"
                 className="button"
-                disabled={switching || loading}
+                disabled={switching}
                 aria-label={paused ? "Resume this channel" : "Pause this channel"}
                 onClick={() => void setActive(paused)}
               >
@@ -922,11 +972,6 @@ function ChannelPage({
             )}
           </div>
         </div>
-        {loading && (
-          <p className="mock-visually-hidden" role="status">
-            Refreshing channel…
-          </p>
-        )}
         {error && <p role="alert">{error}</p>}
         {channelNotice && <p role="status">{channelNotice}</p>}
         {workspace?.active === false && (
@@ -948,60 +993,75 @@ function ChannelPage({
             </Link>
           ))}
         </nav>
-        {tab === "general" && (
-          <General
-            workspaceSettings={workspace}
-            request={channelApi.request}
-            csrf={csrf}
-            detail={detail}
-            draft={draft}
-            setDraft={setDraft}
-            onSaved={(row) => {
-              setDetail(row);
-              syncDraft(row);
-            }}
-            onDenied={revoked}
-            onOpenAccess={() => onNavigate("access")}
-            onOpenSettings={() => onGlobal("/?settings=general")}
-          />
+        {visited.includes("general") && (
+          <div hidden={selectedTab !== "general"}>
+            <General
+              connected={access}
+              workspaceSettings={workspace}
+              request={channelApi.request}
+              csrf={csrf}
+              detail={detail}
+              draft={draft}
+              setDraft={setDraft}
+              onSaved={(row) => {
+                setDetail(row);
+                syncDraft(row);
+              }}
+              onDenied={revoked}
+              onOpenAccess={() => onNavigate("access")}
+              onOpenSettings={() => onGlobal("/?settings=general")}
+            />
+          </div>
         )}
-        {tab === "access" && (
-          <AccessTab
-            settings={workspace}
-            refreshSettings={refreshSettings}
-            key={channel}
-            csrf={csrf}
-            channel={channel}
-            onDenied={revoked}
-            onGlobal={onGlobal}
-          />
+        {visited.includes("access") && (
+          <div hidden={selectedTab !== "access"}>
+            <AccessTab
+              access={access}
+              settings={workspace}
+              refreshSettings={refreshSettings}
+              csrf={csrf}
+              channel={channel}
+              onDenied={revoked}
+              onGlobal={onGlobal}
+            />
+          </div>
         )}
-        {tab === "memory" && (
-          <Memory
-            admin={Boolean(
-              detail.is_admin || detail.capabilities?.manage_access || detail.can_manage_access,
-            )}
-            request={channelApi.request}
-            lockedChannel={channel}
-            onAllMemory={() => onGlobal("/?memory")}
-          />
+        {visited.includes("memory") && (
+          <div hidden={selectedTab !== "memory"}>
+            <Memory
+              admin={Boolean(
+                detail.is_admin || detail.capabilities?.manage_access || detail.can_manage_access,
+              )}
+              request={channelApi.request}
+              lockedChannel={channel}
+              onDenied={revoked}
+              onAllMemory={workspace ? () => onGlobal("/?memory") : undefined}
+            />
+          </div>
         )}
-        {(tab === "automations" || tab === "scheduled" || tab === "triggers") && (
-          <AutomationsTab
-            csrf={csrf}
-            channel={channel}
-            onDenied={revoked}
-            initial={tab === "triggers" ? "watches" : tab === "scheduled" ? "schedules" : undefined}
-          />
+        {visited.includes("automations") && (
+          <div hidden={selectedTab !== "automations"}>
+            <AutomationsTab
+              csrf={csrf}
+              channel={channel}
+              onDenied={revoked}
+              initial={
+                tab === "triggers" ? "watches" : tab === "scheduled" ? "schedules" : undefined
+              }
+            />
+          </div>
         )}
-        {(tab === "activity" || tab === "artifacts") && (
-          <ActivityHub
-            plugins={workspace?.plugins}
-            csrf={csrf}
-            channel={channel}
-            onDenied={revoked}
-            initial={tab === "artifacts" ? "artifacts" : undefined}
-          />
+        {visited.includes("activity") && (
+          <div hidden={selectedTab !== "activity"}>
+            <ActivityHub
+              channelName={detail.name}
+              plugins={workspace?.plugins}
+              csrf={csrf}
+              channel={channel}
+              onDenied={revoked}
+              initial={tab === "artifacts" ? "artifacts" : undefined}
+            />
+          </div>
         )}
       </div>
     </>
@@ -1072,6 +1132,7 @@ function channelAdmin(detail: Summary) {
 }
 
 function General({
+  connected,
   workspaceSettings,
   request,
   csrf,
@@ -1085,6 +1146,7 @@ function General({
 }: {
   csrf: string;
   detail: Summary;
+  connected: ResourceState<ChannelAccess>;
   workspaceSettings?: Settings;
   request: ReturnType<typeof client>;
   draft: typeof emptyDraft;
@@ -1114,12 +1176,6 @@ function General({
     caps.edit_instructions !== false &&
     detail.can_edit_instructions !== false &&
     (isAdmin || !detail.locks?.instructions);
-  const connected = useChannelResource<{ entries?: AccessEntry[]; unknown?: boolean }>(
-    csrf,
-    "channels/" + encodeURIComponent(detail.id) + "/access",
-    null,
-    onDenied,
-  );
   const apps = new Map<string, AccessEntry & { canWrite: boolean }>();
   for (const entry of connected.data?.entries ?? []) {
     if (entry.status !== "approved") continue;
@@ -1382,44 +1438,6 @@ function General({
                 </dd>
               </div>
             )}
-            {!!stats?.questions && usage.period > 1 && (
-              <div>
-                <dt>Daily questions</dt>
-                <dd>
-                  <ChannelTrend values={usage.data?.trends.get(detail.id)} />
-                </dd>
-              </div>
-            )}
-            {performance && performance.runs > 0 && (
-              <>
-                {usage.since && usage.coverage < usage.period && (
-                  <div>
-                    <dt>Run data since</dt>
-                    <dd>{usage.since}</dd>
-                  </div>
-                )}
-                <div>
-                  <dt>Active users</dt>
-                  <dd>{performance.users.toLocaleString()}</dd>
-                </div>
-                <div>
-                  <dt>Successful replies</dt>
-                  <dd>{rate(performance.successes, performance.runs)}</dd>
-                </div>
-                <div>
-                  <dt>Average reply time</dt>
-                  <dd>
-                    {performance.average_ms != null ? durationLabel(performance.average_ms) : "—"}
-                  </dd>
-                </div>
-              </>
-            )}
-            {stats?.questions && !stats.unpriced ? (
-              <div>
-                <dt>Cost per question</dt>
-                <dd>{dollars(stats.micros / stats.questions)}</dd>
-              </div>
-            ) : null}
             {stats && usage.report && (
               <div>
                 <dt>Last active</dt>
@@ -1515,6 +1533,54 @@ function General({
       </aside>
       {isAdmin && (
         <div className="stack channel-extras">
+          {(!!performance?.runs ||
+            (!!stats?.questions && (usage.period > 1 || !stats.unpriced))) && (
+            <section className="panel channel-insights" aria-label="Channel insights">
+              <h2 className="detail-title">Channel insights</h2>
+              <dl>
+                {!!stats?.questions && usage.period > 1 && (
+                  <div>
+                    <dt>Daily questions</dt>
+                    <dd>
+                      <ChannelTrend values={usage.data?.trends.get(detail.id)} />
+                    </dd>
+                  </div>
+                )}
+                {performance && performance.runs > 0 && (
+                  <>
+                    {usage.since && usage.coverage < usage.period && (
+                      <div>
+                        <dt>Run data since</dt>
+                        <dd>{usage.since}</dd>
+                      </div>
+                    )}
+                    <div>
+                      <dt>Active users</dt>
+                      <dd>{performance.users.toLocaleString()}</dd>
+                    </div>
+                    <div>
+                      <dt>Successful replies</dt>
+                      <dd>{rate(performance.successes, performance.runs)}</dd>
+                    </div>
+                    <div>
+                      <dt>Average reply time</dt>
+                      <dd>
+                        {performance.average_ms != null
+                          ? durationLabel(performance.average_ms)
+                          : "—"}
+                      </dd>
+                    </div>
+                  </>
+                )}
+                {stats?.questions && !stats.unpriced ? (
+                  <div>
+                    <dt>Cost per question</dt>
+                    <dd>{dollars(stats.micros / stats.questions)}</dd>
+                  </div>
+                ) : null}
+              </dl>
+            </section>
+          )}
           <ChannelCosts costs={costs} channel={detail.id} />
           <CustomSkills csrf={csrf} scope="channel" channel={detail.id} />
           <ChannelCiAutofix csrf={csrf} channel={detail.id} />
@@ -1576,7 +1642,20 @@ type AccessEntry = {
   unknown?: boolean;
 };
 
+type ChannelAccess = {
+  entries?: AccessEntry[];
+  destinations?: AccessDestination[];
+  links?: Array<{ host?: string; port?: number; name?: string; label?: string }>;
+  policy?: NetworkPolicyData;
+  github_cache?: GitHubCacheState;
+  image_generation?: ImageGenerationState;
+  sandbox?: SandboxState;
+  admin?: boolean;
+  unknown?: boolean;
+};
+
 function AccessTab({
+  access,
   settings,
   refreshSettings,
   csrf,
@@ -1584,6 +1663,7 @@ function AccessTab({
   onDenied,
   onGlobal,
 }: {
+  access: ResourceState<ChannelAccess>;
   settings?: Settings;
   refreshSettings: () => void;
   csrf: string;
@@ -1591,18 +1671,8 @@ function AccessTab({
   onDenied: () => void;
   onGlobal: (href: string) => void;
 }) {
-  const path = "channels/" + encodeURIComponent(channel) + "/access";
-  const { data, error, loading, retry } = useChannelResource<{
-    entries?: AccessEntry[];
-    destinations?: AccessDestination[];
-    links?: Array<{ host?: string; port?: number; name?: string; label?: string }>;
-    policy?: NetworkPolicyData;
-    github_cache?: GitHubCacheState;
-    image_generation?: ImageGenerationState;
-    sandbox?: SandboxState;
-    admin?: boolean;
-    unknown?: boolean;
-  }>(csrf, path, null, onDenied);
+  const { data, error, loading, retry } = access;
+  const [quickChange, setQuickChange] = useState<GrantChange>();
   const [editingAccess, setEditingAccess] = useState(false);
   const [grantNotice, setGrantNotice] = useState<string>();
   const [networkNotice, setNetworkNotice] = useState<string>();
@@ -1621,14 +1691,38 @@ function AccessTab({
       </div>
     );
   const entries = data?.entries ?? [];
+  const connections =
+    admin && !data?.unknown ? settings?.plugins?.filter((p) => p.connection != null) : undefined;
+  function grantsChanged(message?: string) {
+    setQuickChange(undefined);
+    setGrantNotice(message);
+    retry();
+    refreshSettings();
+  }
   return (
     <section className="stack channel-tools" aria-label="Tools and access">
       <AppAccess
         entries={entries}
+        channel={channel}
+        connections={connections}
+        onToggle={editingAccess ? undefined : setQuickChange}
         unknown={data?.unknown}
         onConnections={admin ? () => onGlobal("/?connections") : undefined}
       >
-        {admin && settings?.plugins?.some((plugin) => plugin.connection != null) && (
+        {quickChange && settings && (
+          <GrantEditor
+            csrf={csrf}
+            channel={channel}
+            entries={entries}
+            plugins={[quickChange.item]}
+            revision={settings.revision}
+            review={quickChange}
+            onClose={() => setQuickChange(undefined)}
+            onChanged={grantsChanged}
+            onGlobal={onGlobal}
+          />
+        )}
+        {!!connections?.length && settings && (
           <div className="stack channel-app-manage">
             <button
               type="button"
@@ -1647,11 +1741,7 @@ function AccessTab({
                 plugins={settings.plugins ?? []}
                 revision={settings.revision}
                 compact
-                onChanged={(message) => {
-                  setGrantNotice(message);
-                  retry();
-                  refreshSettings();
-                }}
+                onChanged={grantsChanged}
                 onGlobal={onGlobal}
               />
             </div>
@@ -1749,11 +1839,17 @@ function AccessTab({
 }
 
 function AppAccess({
+  channel,
+  connections,
+  onToggle,
   entries,
   children,
   unknown,
   onConnections,
 }: {
+  channel: string;
+  connections?: ChannelPlugin[];
+  onToggle?: (change: GrantChange) => void;
   entries: AccessEntry[];
   children?: ReactNode;
   unknown?: boolean;
@@ -1765,10 +1861,18 @@ function AppAccess({
     if (group) group.push(entry);
     else apps.set(entry.plugin, [entry]);
   }
+  // The resolver lists effective permissions. Include unshared connections
+  // for admins without inferring that a configured connection grants access.
+  for (const item of connections ?? []) {
+    if (!apps.has(item.plugin))
+      apps.set(item.plugin, [
+        { plugin: item.plugin, name: item.name, icon: item.icon ?? undefined, status: "excluded" },
+      ]);
+  }
   return (
     <section className="panel pad stack channel-app-access" aria-label="App permissions">
       <div className="between detail-title">
-        <h2>What this channel can access</h2>
+        <h2>Channel tools</h2>
         {onConnections && (
           <button type="button" className="link row" onClick={onConnections}>
             Connections <ArrowRight size={15} />
@@ -1784,6 +1888,10 @@ function AppAccess({
         <ul className="plain access-list">
           {Array.from(apps, ([id, [app, ...rest]]) => {
             const grants = [app, ...rest];
+            const connection = connections?.find((p) => p.plugin === id);
+            const shared =
+              !!connection?.channels.includes(channel) ||
+              !!connection?.write_channels.includes(channel);
             const approved = grants.filter((grant) => grant.status === "approved");
             const canRead = approved.some(
               ({ canonical_operation, approval_required }) =>
@@ -1793,7 +1901,7 @@ function AppAccess({
               ({ canonical_operation, approval_required }) =>
                 canonical_operation === "write" || approval_required,
             );
-            const unknown = grants.some((grant) => grant.status === "unknown");
+            const unknown = grants.some((grant) => grant.unknown || grant.status === "unknown");
             const permission = canWrite
               ? canRead
                 ? "Read and write"
@@ -1816,13 +1924,40 @@ function AppAccess({
                     <small className="muted">Hoot couldn’t verify this app’s permissions.</small>
                   ) : null}
                 </div>
-                <span className="badge">{permission}</span>
+                {connection &&
+                onToggle &&
+                !unknown &&
+                shared === (canRead || canWrite) &&
+                (shared || !approved.length) ? (
+                  <>
+                    {canWrite && <small>{permission}</small>}
+                    <button
+                      type="button"
+                      role="switch"
+                      className="tool-switch"
+                      aria-checked={shared}
+                      aria-label={(app.name || connection.name) + " access"}
+                      onClick={() =>
+                        onToggle({ item: connection, access: shared ? "disabled" : "read" })
+                      }
+                    >
+                      <span />
+                    </button>
+                  </>
+                ) : (
+                  <span className="badge">{permission}</span>
+                )}
               </li>
             );
           })}
         </ul>
       ) : (
         !unknown && <p className="muted">No apps are approved for this channel.</p>
+      )}
+      {onConnections && (
+        <p className="tool-notice">
+          New connections stay private until you share them with a channel.
+        </p>
       )}
       {children}
     </section>
@@ -2225,7 +2360,7 @@ const grantLabels: Record<GrantAccess, string> = {
   write: "Read and write",
 };
 
-/** The typed interface the future Manage drawer uses to mount grant editing. */
+type GrantChange = { item: ChannelPlugin; access: GrantAccess };
 export type GrantEditorProps = {
   csrf: string;
   channel: string;
@@ -2234,6 +2369,8 @@ export type GrantEditorProps = {
   /** Workspace settings revision. The editor is read-only until it loads. */
   revision?: number;
   compact?: boolean;
+  review?: GrantChange;
+  onClose?: () => void;
   onChanged: (message?: string) => void;
   onGlobal: (href: string) => void;
 };
@@ -2250,11 +2387,13 @@ export function GrantEditor({
   plugins,
   revision,
   compact = false,
+  review,
+  onClose,
   onChanged,
   onGlobal,
 }: GrantEditorProps) {
   const [changes, setChanges] = useState<Record<string, GrantAccess>>({});
-  const [preview, setPreview] = useState<{ item: ChannelPlugin; access: GrantAccess }>();
+  const [preview, setPreview] = useState<GrantChange | undefined>(review);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   function current(item: ChannelPlugin): GrantAccess {
@@ -2300,6 +2439,70 @@ export function GrantEditor({
       setBusy(false);
     }
   }
+  const confirmation = (
+    <>
+      {preview && (
+        <div className="preview-scope stack" role="status">
+          <strong>
+            Preview · {preview.item.name || "Selected app"} · {grantLabels[preview.access]}
+          </strong>
+          <p>
+            This changes only this connection in this channel. Other connections keep their access.
+          </p>
+          <p>
+            Changing access starts fresh thread context and expires pending replies and proposals.
+          </p>
+          {preview.access === "write" && preview.item.oauth && (
+            <p className="locked-reason">
+              This connection must be authorized for writes first.{" "}
+              <button
+                type="button"
+                className="link"
+                onClick={() => onGlobal("/?app=" + preview.item.plugin)}
+              >
+                Authorize writes in Apps
+              </button>
+            </p>
+          )}
+          {revision == null && (
+            <p className="locked-reason">Workspace settings are still loading.</p>
+          )}
+          <div className="actions">
+            <button
+              type="button"
+              className="button"
+              disabled={busy}
+              onClick={() => (review ? onClose?.() : setPreview(undefined))}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="button primary"
+              disabled={
+                busy || revision == null || (preview.access === "write" && preview.item.oauth)
+              }
+              onClick={() => void confirm()}
+            >
+              {busy ? "Saving…" : "Confirm access change"}
+            </button>
+          </div>
+        </div>
+      )}
+      {error && <p role="alert">{error}</p>}
+    </>
+  );
+  if (review && onClose)
+    return (
+      <Dialog
+        title="Review channel access"
+        onClose={() => {
+          if (!busy) onClose();
+        }}
+      >
+        {confirmation}
+      </Dialog>
+    );
   return (
     <section
       className={compact ? "stack channel-access-card" : "panel pad stack channel-access-card"}
@@ -2382,50 +2585,7 @@ export function GrantEditor({
           Manage workspace connections <span aria-hidden="true">→</span>
         </button>
       )}
-      {preview && (
-        <div className="preview-scope stack" role="status">
-          <strong>
-            Preview · {preview.item.name || "Selected app"} · {grantLabels[preview.access]}
-          </strong>
-          <p>
-            This changes only this connection in this channel. Other connections keep their access.
-          </p>
-          <p>
-            Changing access starts fresh thread context and expires pending replies and proposals.
-          </p>
-          {preview.access === "write" && preview.item.oauth && (
-            <p className="locked-reason">
-              This connection must be authorized for writes first.{" "}
-              <button
-                type="button"
-                className="link"
-                onClick={() => onGlobal("/?app=" + preview.item.plugin)}
-              >
-                Authorize writes in Apps
-              </button>
-            </p>
-          )}
-          {revision == null && (
-            <p className="locked-reason">Workspace settings are still loading.</p>
-          )}
-          <div className="actions">
-            <button type="button" className="button" onClick={() => setPreview(undefined)}>
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="button primary"
-              disabled={
-                busy || revision == null || (preview.access === "write" && preview.item.oauth)
-              }
-              onClick={() => void confirm()}
-            >
-              {busy ? "Saving…" : "Confirm access change"}
-            </button>
-          </div>
-        </div>
-      )}
-      {error && <p role="alert">{error}</p>}
+      {confirmation}
     </section>
   );
 }
@@ -2486,12 +2646,14 @@ function AutomationsTab({
  * Both bodies stay mounted so each keeps its cursor.
  */
 function ActivityHub({
+  channelName,
   plugins,
   csrf,
   channel,
   onDenied,
   initial,
 }: {
+  channelName: string;
   csrf: string;
   channel: string;
   onDenied: () => void;
@@ -2523,12 +2685,51 @@ function ActivityHub({
         </div>
       </div>
       <div hidden={view !== "runs"}>
-        <ActivityTab plugins={plugins} csrf={csrf} channel={channel} onDenied={onDenied} />
+        <ActivityTab
+          channelName={channelName}
+          plugins={plugins}
+          csrf={csrf}
+          channel={channel}
+          onDenied={onDenied}
+        />
       </div>
       <div hidden={view !== "artifacts"}>
         <ArtifactsTab csrf={csrf} channel={channel} onDenied={onDenied} />
       </div>
     </section>
+  );
+}
+
+function AutomationRow({
+  watch,
+  title,
+  time,
+  thread,
+}: {
+  watch?: boolean;
+  title: string;
+  time?: string;
+  thread?: string;
+}) {
+  const Icon = watch ? Eye : Clock;
+  return (
+    <li className="automation-row row">
+      <Icon size={21} aria-hidden="true" />
+      <div className="tight grow">
+        <strong>{title}</strong>
+        {time && (
+          <time dateTime={time}>
+            {watch ? "Next check" : "Due"} ·{" "}
+            {new Date(time).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
+          </time>
+        )}
+      </div>
+      {thread && (
+        <a href={thread} className="thread-link" target="_blank" rel="noopener noreferrer">
+          Open thread <ArrowRight size={14} />
+        </a>
+      )}
+    </li>
   );
 }
 
@@ -2562,11 +2763,18 @@ function ScheduledTab({
       ) : (
         <ul className="plain stack">
           {items.map((item) => (
-            <li key={item.id} className="panel pad">
-              <strong>{item.status ?? "scheduled"}</strong>{" "}
-              {item.due_at ? new Date(item.due_at).toLocaleString() : "Due time unavailable"}{" "}
-              {item.thread_link ? <a href={item.thread_link}>Open thread</a> : null}
-            </li>
+            <AutomationRow
+              key={item.id}
+              title={
+                !item.status || item.status === "scheduled"
+                  ? "Scheduled reply"
+                  : item.status === "due"
+                    ? "Reply due"
+                    : item.status
+              }
+              time={item.due_at}
+              thread={item.thread_link}
+            />
           ))}
         </ul>
       )}
@@ -2625,11 +2833,13 @@ function TriggersTab({
       ) : (
         <ul className="plain stack">
           {items.map((item) => (
-            <li key={item.id} className="panel pad">
-              <strong>{item.kind ?? "watch"}</strong> · {item.status ?? "watching"}{" "}
-              {item.next_check ? "· next check " + new Date(item.next_check).toLocaleString() : ""}{" "}
-              {item.thread_link ? <a href={item.thread_link}>Open thread</a> : null}
-            </li>
+            <AutomationRow
+              key={item.id}
+              watch
+              title={!item.kind || item.kind === "watch" ? "Event watch" : item.kind}
+              time={item.next_check}
+              thread={item.thread_link}
+            />
           ))}
         </ul>
       )}
@@ -2810,11 +3020,13 @@ function Transcript({
 }
 
 function ActivityTab({
+  channelName,
   plugins,
   csrf,
   channel,
   onDenied,
 }: {
+  channelName: string;
   csrf: string;
   channel: string;
   onDenied: () => void;
@@ -2845,31 +3057,40 @@ function ActivityTab({
   const groups = resource.data?.groups ?? [];
   return (
     <section className="stack channel-stream-feed" aria-label="Activity">
-      <p className="muted">
-        {resource.data?.admin && groups.some((group) => group.requests?.some((r) => r.transcript))
-          ? "Debug transcripts include Slack messages and tool outcomes. Open a run to inspect it."
-          : "Activity shows request summaries and links to Slack threads."}
-      </p>
+      {resource.data?.admin &&
+        groups.some((group) => group.requests?.some((r) => r.transcript)) && (
+          <p className="muted">Debug transcripts include Slack messages and tool outcomes.</p>
+        )}
       {groups.length === 0 ? (
         <p>No retained activity for this channel.</p>
       ) : (
         <ul className="plain stack">
           {groups.map((group) => (
-            <li key={group.root} className="panel pad stack">
+            <li key={group.root} className="activity-group">
               {group.thread_link && (
-                <a className="thread-link" href={group.thread_link}>
-                  Open thread <ArrowRight size={13} />
+                <a
+                  className="thread-link"
+                  href={group.thread_link}
+                  aria-label="Open thread in Slack"
+                  title="Open thread in Slack"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <ChevronRight size={17} />
                 </a>
               )}
               <ul className="plain stack">
                 {(group.requests ?? []).map((request) => (
                   <li key={request.id}>
                     <div className="usage-event">
-                      <EventSummary event={request} plugins={plugins} />
+                      <EventSummary channel={channelName} event={request} plugins={plugins} />
                       <small>
                         {request.started_at && (
-                          <time dateTime={request.started_at}>
-                            {new Date(request.started_at).toLocaleString()}
+                          <time
+                            dateTime={request.started_at}
+                            title={new Date(request.started_at).toLocaleString()}
+                          >
+                            {elapsed(new Date().toISOString(), request.started_at)}
                           </time>
                         )}
                         <span>

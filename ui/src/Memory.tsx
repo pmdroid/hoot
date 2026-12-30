@@ -1,3 +1,4 @@
+import { useUnsavedChanges } from "./guard";
 import { Heading } from "./shared";
 import { ChannelName } from "./WorkspaceUsage";
 import { Pencil, Search, ChevronRight } from "lucide-react";
@@ -188,12 +189,14 @@ export function Memory({
   request,
   admin,
   lockedChannel,
+  onDenied,
   onAllMemory,
   onChannel,
 }: {
   request: Request;
   admin?: boolean;
   lockedChannel?: string;
+  onDenied?: () => void;
   onChannel?: (id: string) => void;
   onAllMemory?: () => void;
 }) {
@@ -213,6 +216,9 @@ export function Memory({
   const path = valid ? "channels/" + encodeURIComponent(selected) + "/memory-document" : "";
   const resource = useMemory<MemoryDocument>(request, path);
   const doc = resource.data?.channel === selected ? resource.data : undefined;
+  useEffect(() => {
+    if (resource.denied) onDenied?.();
+  }, [resource.denied, onDenied]);
 
   function open(channel: string) {
     void route("/?memory&" + new URLSearchParams({ memory_channel: channel }).toString());
@@ -328,74 +334,78 @@ export function Memory({
       )}
       {doc ? (
         <>
-          <Document
-            inChannel={!!lockedChannel}
-            key={selected + ":" + doc.can_edit}
-            doc={doc}
-            save={async (markdown, revision, signal) => {
-              try {
-                const saved = await request<MemoryDocument>(
-                  path,
-                  { markdown, revision },
-                  signal,
-                  "PUT",
-                );
-                if (saved.channel !== selected) {
-                  resource.deny();
-                  return;
+          <div className={lockedChannel ? "panel channel-memory-card" : "stack"}>
+            <Document
+              inChannel={!!lockedChannel}
+              key={selected + ":" + doc.can_edit}
+              doc={doc}
+              save={async (markdown, revision, signal) => {
+                try {
+                  const saved = await request<MemoryDocument>(
+                    path,
+                    { markdown, revision },
+                    signal,
+                    "PUT",
+                  );
+                  if (saved.channel !== selected) {
+                    resource.deny();
+                    return;
+                  }
+                  resource.accept(saved, false);
+                } catch (error) {
+                  if (signal.aborted) return;
+                  if (deniesAccess(statusOf(error))) resource.deny();
+                  if (statusOf(error) === 409) resource.retry();
+                  throw error;
                 }
-                resource.accept(saved, false);
-              } catch (error) {
-                if (signal.aborted) return;
-                if (deniesAccess(statusOf(error))) resource.deny();
-                if (statusOf(error) === 409) resource.retry();
-                throw error;
-              }
-            }}
-          />
-          {typeof doc.automatic === "boolean" && (
-            <div className="between">
-              <p>
-                Automatic memory is {doc.automatic ? "on" : "off"}.{" "}
-                {doc.automatic &&
-                  "After a minute of quiet, Hoot can add facts, preferences and decisions from new messages to MEMORY.md."}
-              </p>
-              {admin && (
-                <button
-                  type="button"
-                  className="button"
-                  disabled={switching}
-                  onClick={async () => {
-                    setSwitching(true);
-                    setToggleError(undefined);
-                    try {
-                      await request(
-                        "channels/" + encodeURIComponent(selected) + "/automatic-memory",
-                        { enabled: !doc.automatic },
-                        undefined,
-                        "PUT",
-                      );
-                    } catch (error) {
-                      if (deniesAccess(statusOf(error))) resource.deny();
-                      else setToggleError("Could not change automatic memory. Please try again.");
-                    } finally {
-                      setSwitching(false);
-                      resource.retry();
-                    }
-                  }}
-                >
-                  {doc.automatic ? "Turn off automatic memory" : "Turn on automatic memory"}
-                </button>
-              )}
-            </div>
-          )}
-          {toggleError && <p role="alert">{toggleError}</p>}
-          <MemoryHistory
-            key={selected + ":" + doc.revision}
-            request={request}
-            channel={selected}
-            admin={!!admin}
-          />
+              }}
+            />
+            {typeof doc.automatic === "boolean" && (
+              <div className="between memory-automatic">
+                <p>
+                  Automatic memory is {doc.automatic ? "on" : "off"}.{" "}
+                  {!lockedChannel &&
+                    doc.automatic &&
+                    "After a minute of quiet, Hoot can add facts, preferences and decisions from new messages to MEMORY.md."}
+                </p>
+                {admin && (
+                  <button
+                    type="button"
+                    className="button"
+                    disabled={switching}
+                    onClick={async () => {
+                      setSwitching(true);
+                      setToggleError(undefined);
+                      try {
+                        await request(
+                          "channels/" + encodeURIComponent(selected) + "/automatic-memory",
+                          { enabled: !doc.automatic },
+                          undefined,
+                          "PUT",
+                        );
+                      } catch (error) {
+                        if (deniesAccess(statusOf(error))) resource.deny();
+                        else setToggleError("Could not change automatic memory. Please try again.");
+                      } finally {
+                        setSwitching(false);
+                        resource.retry();
+                      }
+                    }}
+                  >
+                    {doc.automatic ? "Turn off automatic memory" : "Turn on automatic memory"}
+                  </button>
+                )}
+              </div>
+            )}
+            {toggleError && <p role="alert">{toggleError}</p>}
+            <MemoryHistory
+              key={selected + ":" + doc.revision}
+              request={request}
+              channel={selected}
+              admin={!!admin}
+              compact={!!lockedChannel}
+            />
+          </div>
           <Changes request={request} channel={selected} revision={doc.revision} />
         </>
       ) : (
@@ -479,6 +489,7 @@ function Document({
   const editor = useRef<HTMLTextAreaElement>(null);
   const restoreFocus = useRef(false);
   const editing = doc.can_edit && !!draft;
+  useUnsavedChanges(inChannel && editing && draft.markdown !== doc.markdown);
 
   useEffect(() => () => inFlight.current?.abort(), []);
   useEffect(() => {

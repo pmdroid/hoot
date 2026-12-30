@@ -695,7 +695,7 @@ test("Slack login returns to selected channel tab", async ({ page }) => {
   await page.goto("/?channel=C123&tab=access&test-mode=anonymous");
   await page.getByRole("link", { name: "Sign in with Slack" }).click();
   await expect(page).toHaveURL(/channel=C123&tab=access/);
-  await expect(page.getByRole("heading", { name: "What this channel can access" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Channel tools" })).toBeVisible();
 });
 
 test("unchanged channel form disables save and discard", async ({ page }) => {
@@ -837,7 +837,7 @@ test("manage access opens the same channel", async ({ page }) => {
   await page.goto("/?channel=C123&tab=general&test-mode=admin");
   await page.getByRole("button", { name: "Manage access for this channel" }).click();
   await expect(page).toHaveURL(/channel=C123&tab=access/);
-  await expect(page.getByRole("heading", { name: "What this channel can access" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Channel tools" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Edit channel access" })).toBeVisible();
   await expect(page.getByRole("region", { name: "Channel grants" })).toBeHidden();
   await expect(page.locator(".access-list").getByText("Linear", { exact: true })).toBeVisible();
@@ -1969,4 +1969,123 @@ test("workspace, channel and history navigation keep the same sidebar and sessio
   await expect(page.locator("h1")).toHaveText("Workspace overview");
   await expect(sidebar).toHaveAttribute("data-routing-test", "mounted");
   expect(requests).toEqual(["/", "/api/session", "/api/settings"]);
+});
+
+test("all five channel tabs and history reuse the document, requests and form state", async ({
+  page,
+}) => {
+  const reads: string[] = [];
+  await page.route("**/api/channels/C123/memory-document", (route) =>
+    route.fulfill({
+      json: {
+        channel: "C123",
+        channel_name: "engineering",
+        markdown: "Current memory",
+        revision: 1,
+        can_edit: true,
+      },
+    }),
+  );
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (request.resourceType() === "document" || path.startsWith("/api/")) reads.push(path);
+  });
+  await page.goto("/?channel=C123&tab=general&test-mode=admin");
+  const tabs = page.getByRole("navigation", { name: "Channel tabs" });
+  const open = async (name: string) => {
+    const link = tabs.getByRole("link", { name, exact: true });
+    await link.click();
+    await expect(link).toHaveAttribute("aria-current", "page");
+  };
+  await tabs.evaluate((node) => node.setAttribute("data-preserved", "yes"));
+  const instructions = page.getByLabel("Channel instructions", { exact: true });
+  await instructions.fill("Draft for engineering");
+  await open("Tools & access");
+  await page.getByRole("button", { name: "Edit channel access" }).click();
+  await open("Automations");
+  await page.getByRole("button", { name: "Event watches" }).click();
+  await expect(page.getByText("first watch")).toBeVisible();
+  await open("Memory");
+  const memory = page.getByRole("article", { name: "MEMORY.md" });
+  await memory.getByRole("button", { name: "Edit" }).click();
+  await memory.getByRole("textbox").fill("Keep this memory draft");
+  await open("Activity");
+  await expect(page.getByText("R-ABC123")).toBeVisible();
+  await page.getByRole("button", { name: "Artifacts" }).click();
+  await page.goBack();
+  await expect(memory.getByRole("textbox")).toHaveValue("Keep this memory draft");
+  await page.goForward();
+  await expect(page.getByText("No delivered artifacts")).toBeVisible();
+  await open("Automations");
+  await expect(page.getByText("first watch")).toBeVisible();
+  await open("Tools & access");
+  await expect(page.getByRole("region", { name: "Channel grants" })).toBeVisible();
+  await open("General");
+  await expect(instructions).toHaveValue("Draft for engineering");
+  await expect(tabs).toHaveAttribute("data-preserved", "yes");
+  for (const path of [
+    "/",
+    "/api/session",
+    "/api/settings",
+    "/api/channels/C123",
+    ...["access", "scheduled", "triggers", "memory-document", "activity", "artifacts"].map(
+      (name) => "/api/channels/C123/" + name,
+    ),
+  ]) {
+    expect(
+      reads.filter((p) => p === path),
+      path,
+    ).toHaveLength(1);
+  }
+});
+
+test("access denial clears previously visited channel tabs", async ({ page }) => {
+  await page.route("**/api/channels/C123/activity", (route) =>
+    route.fulfill({ status: 403, json: { error: "Access ended" } }),
+  );
+  await page.goto("/?channel=C123&tab=general");
+  await page.getByLabel("Channel instructions", { exact: true }).fill("Unsaved channel text");
+  await page.getByRole("link", { name: "Activity", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Channel unavailable" })).toBeVisible();
+  await expect(page.locator(".channel-general, .channel-tabs")).toHaveCount(0);
+});
+
+test("tool switches require review and enable read access only", async ({ page, writes }) => {
+  await page.goto("/?channel=C123&tab=access&test-mode=admin");
+  const toggle = page.getByRole("switch", { name: "Linear access" });
+  await expect(toggle).toBeChecked();
+  await toggle.click();
+  const dialog = page.getByRole("dialog", { name: "Review channel access" });
+  await expect(dialog).toContainText("Linear · Off");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  expect(writes).toEqual([]);
+  await toggle.click();
+  await dialog.getByRole("button", { name: "Confirm access change" }).click();
+  await expect(toggle).not.toBeChecked();
+  await toggle.click();
+  await expect(dialog).toContainText("Linear · Read only");
+  await dialog.getByRole("button", { name: "Confirm access change" }).click();
+  await expect(toggle).toBeChecked();
+  expect(writes).toEqual(
+    ["disabled", "read"].map((access) => ({
+      grant: {
+        revision: 7,
+        channel: "C123",
+        plugin: { id: "linear", revision: 2, connection: 3, access },
+      },
+    })),
+  );
+});
+
+test("a new membership check clears cached tabs if Slack access has ended", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=general");
+  await expect(page.getByLabel("Channel instructions", { exact: true })).toBeVisible();
+  await page.getByRole("link", { name: "Memory", exact: true }).click();
+  await expect(page.getByRole("article", { name: "MEMORY.md" })).toBeVisible();
+  await page.route("**/api/channels/C123", (route) =>
+    route.fulfill({ status: 403, json: { error: "Access ended" } }),
+  );
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(page.getByRole("heading", { name: "Channel unavailable" })).toBeVisible();
+  await expect(page.locator(".memory-document, .channel-general")).toHaveCount(0);
 });
