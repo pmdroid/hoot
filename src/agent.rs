@@ -355,13 +355,25 @@ where
 {
     let start = std::time::Instant::now();
     let mut stats = Stats::default();
+    if let Some(host) = &scope {
+        stats.metrics = host.1.metrics.clone();
+    }
     if let Some(host) = scope.as_ref().filter(|s| s.0.config.debug_transcripts) {
         stats.transcript = Some(host.1.transcript.clone());
     }
     let stats = Arc::new(stats);
     let model = input.model.to_owned();
     let mut tools = Err("not_started");
-    let result = investigate(input, scope, snapshot, complete, lookup, &stats, &mut tools).await;
+    let result = investigate(
+        input,
+        scope.clone(),
+        snapshot,
+        complete,
+        lookup,
+        &stats,
+        &mut tools,
+    )
+    .await;
     // The model ID is validated before any call, so it is safe to log.
     let model = if openrouter::valid_model(&model) {
         model.as_str()
@@ -369,6 +381,10 @@ where
         "invalid"
     };
     trace::finish(model, &stats, start, tools, &result);
+    if let Some(host) = scope {
+        host.1.metrics.finish(crate::diag::ms(start));
+        crate::recall_metrics::save(&host.0, &host.1, None).await;
+    }
     result
 }
 

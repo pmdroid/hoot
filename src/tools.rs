@@ -169,6 +169,11 @@ args!(Manage {
     #[schemars(extend("enum" = OPERATIONS))]
     operation: String
 });
+args!(PassageQuery {
+    /// Passage ID returned by session_search or previous or next from session_read.
+    #[schemars(length(min = 36, max = 36))]
+    passage: String
+});
 args!(MemoryQuery {
     #[schemars(description="Topic, phrase or Slack user ID to look up in this channel, up to 256 UTF-8 bytes.",length(min=1,max=256), extend("x-maxUtf8Bytes" = 256))]
     query: String
@@ -353,6 +358,8 @@ impl NativeWrite {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Action {
     MemorySearch(MemoryQuery),
+    SessionSearch(MemoryQuery),
+    SessionRead(PassageQuery),
     SlackSearch(Search),
     SlackHistory(Empty),
     SlackThread(Empty),
@@ -389,6 +396,8 @@ impl Action {
     pub fn provider(&self) -> &'static str {
         match self {
             Self::MemorySearch(_)
+            | Self::SessionSearch(_)
+            | Self::SessionRead(_)
             | Self::SlackSearch(_)
             | Self::SlackThread(_)
             | Self::SlackHistory(_)
@@ -458,7 +467,8 @@ impl Action {
                     && OPERATIONS.contains(&m.operation.as_str())
                     && !(m.operation == "disconnect" && m.provider == "openrouter")
             }
-            Self::MemorySearch(a) => {
+            Self::SessionRead(a) => uuid::Uuid::parse_str(&a.passage).is_ok(),
+            Self::MemorySearch(a) | Self::SessionSearch(a) => {
                 text(&a.query, 256)
                     && crate::notes::validate(&a.query).is_ok()
                     && crate::providers::openrouter::history::valid_summary(&a.query)

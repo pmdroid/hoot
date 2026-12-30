@@ -37,6 +37,7 @@ mod results;
 pub use plugins::plugin_worker;
 pub use plugins::{Isolation, isolation as plugin_isolation};
 mod recall;
+mod recall_metrics;
 pub mod registry;
 pub mod rekey;
 pub use agent::plugin::archive;

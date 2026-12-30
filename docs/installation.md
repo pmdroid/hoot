@@ -91,7 +91,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     visual_artifacts, image_generations, plugin_oauth_state, plugin_oauth_clients, plugin_grants,
     plugin_write_receipts, plugin_workers, memory_documents, memory_dm_receipts,
     memory_changes, memory_history, mcp_context, mcp_skill_snapshots, custom_skills, channel_budgets,
-    channel_costs, run_files, slack_messages TO hoot_app;
+    channel_costs, recall_metrics, run_files, slack_messages TO hoot_app;
 GRANT SELECT, INSERT, DELETE ON channel_cost_holds TO hoot_app;
 
 GRANT SELECT, INSERT ON plugin_provenance, plugin_notices, plugin_versions,

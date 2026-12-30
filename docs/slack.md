@@ -89,6 +89,8 @@ In **Smart** mode this also works when Hoot says nothing. If a person settles so
 
 Hoot can use `memory_search` to recall earlier discussions in this channel. It searches by keyword and meaning and returns up to five dated notes with links to their Slack threads. Current corrections in `MEMORY.md` take priority.
 
+For a past incident, ask what failed and what finally worked. In a shared channel with automatic memory enabled, Hoot can search retained exchanges in other threads with `session_search` and use `session_read` to follow the discussion. See [Agent recall](recall.md) for scope, retention, and how admins can measure results.
+
 Open **Memory → Browse history** to search the text of daily notes. Admins in the channel can delete individual notes and set retention from 1 to 3,650 days. The default is 365 days. Reducing retention immediately deletes older notes. Only an admin can clear the entire document when daily notes exist.
 
 Use the dashboard to edit or delete notes immediately. **Recent changes** shows who saved each revision. Hoot can update its own entries when people correct earlier details. Manual edits are protected. Clearing the entire document also clears Hoot’s stored thread history for that channel. Slack messages remain in Slack.

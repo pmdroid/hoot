@@ -311,3 +311,43 @@ async fn dashboard_usage_is_limited_to_two_utc_windows_and_the_current_workspace
     assert!(!usage.to_string().contains("Private message"));
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn recall_dashboard_enforces_scope_and_counts_runs_once(db: PgPool) -> Result<()> {
+    let p = Pilot::fresh(db).await?;
+    let path = "/api/workspace/recall?days=7&background=false";
+    let mut request = Request::get(path).body(Body::empty())?;
+    request
+        .headers_mut()
+        .extend(crate::auth::test_headers(&p.app, "U2").await);
+    assert_eq!(
+        web::router(p.app.clone()).oneshot(request).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend([smart_reply("Hello")]);
+    assert!(queue::admit(&p.app, &question(1, "U2", "What is new?")).await?);
+    let job = p.take(Stage::Read).await?;
+    worker::process(&p.app, &job).await?;
+    p.step(Stage::Send).await?;
+    let report = read_report(&p, path).await?;
+    assert_eq!(report["current"]["runs"], 1, "{report}");
+    assert_eq!(report["current"]["tools"][0]["eligible"], 1);
+    assert_eq!(report["groups"][0]["runs"], 1);
+    assert_eq!(report["daily"].as_array().unwrap().len(), 7);
+    assert_eq!(
+        read_report(&p, &format!("{path}&channel=C999")).await?["current"]["runs"],
+        0
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT delivered FROM recall_metrics WHERE run_id=$1")
+            .bind(job.id)
+            .fetch_one(&p.app.db)
+            .await?
+    );
+    Ok(())
+}

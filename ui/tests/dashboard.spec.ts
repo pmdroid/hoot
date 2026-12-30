@@ -172,6 +172,8 @@ const test = base.extend<{ api: Api }>({
         });
       }
       if (api.role !== "owner" && api.role !== "admin") return reject();
+      if (path === "/api/workspace/recall")
+        return route.fulfill({ json: { current: { runs: 0, tools: [] }, daily: [] } });
       if (path === "/api/workspace/usage" && route.request().method() === "GET")
         return route.fulfill({ json: { today: "2026-12-20", days: [] } });
       if (path === "/api/settings") return route.fulfill({ json: api.settings });
@@ -1570,4 +1572,106 @@ test("settings navigation precedes the editor on phones and stays compact on des
   await nav.getByRole("link", { name: "Security" }).click();
   await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toContainText("Security");
   await expect(page.getByRole("region", { name: "Network restrictions" })).toBeVisible();
+});
+
+test("recall metrics distinguish eligible runs, calls and successful lookups", async ({
+  page,
+  api,
+}) => {
+  api.settings = {
+    ...live,
+    channels: [{ ...channel, active: true, reply_mode: "mentions", pending_sources: [] }],
+  };
+  const sample = {
+    eligible: 100,
+    used: 20,
+    calls: 30,
+    hits: 18,
+    empty: 9,
+    errors: 3,
+    timeouts: 0,
+    refused: 0,
+    truncated: 0,
+    p95: 120,
+  };
+  const current = {
+    runs: 100,
+    automatic: 77,
+    matched: 8,
+    searched: 16,
+    linkable: 12,
+    cited: 5,
+    unknown: 0,
+    tools: [{ ...sample, used: 24 }, sample, { ...sample, used: 8 }],
+  };
+  await page.route("**/api/workspace/recall?*", (route) => {
+    const q = new URL(route.request().url()).searchParams;
+    return route.fulfill({
+      json: {
+        today: "2026-12-20",
+        current: q.get("background") === "true" ? { ...current, runs: 0 } : current,
+        previous: { ...current, tools: current.tools.map((t) => ({ ...t, used: 12 })) },
+        daily: [
+          [12, 3, 2, 0],
+          [18, 4, 4, 2],
+          [0, 0, 0, 0],
+          [15, 4, 3, 1],
+          [17, 3, 1, 1],
+          [16, 4, 4, 2],
+          [22, 6, 6, 2],
+        ],
+        groups: [
+          {
+            runs: 66,
+            median: 2350,
+            p95: 4200,
+            tokens: 1350,
+            measured: 66,
+            priced: 66,
+            micros: 1730,
+          },
+          {
+            runs: 14,
+            median: 2890,
+            p95: 7100,
+            tokens: 1810,
+            measured: 14,
+            priced: 13,
+            micros: 2150,
+          },
+          {
+            runs: 10,
+            median: 3450,
+            p95: 7800,
+            tokens: 2280,
+            measured: 10,
+            priced: 10,
+            micros: 2930,
+          },
+          { runs: 10, median: 4190, p95: 9320, tokens: 2890, measured: 10, priced: 0, micros: 0 },
+        ],
+      },
+    });
+  });
+  await page.goto("/?activity");
+  const section = page.getByRole("region", { name: "Agent recall" });
+  await expect(section.getByText("20%", { exact: true })).toBeVisible();
+  await expect(section.getByText("66.7%")).toBeVisible();
+  await expect(section.getByText(/18 \/ 27 successful calls/)).toBeVisible();
+  await expect(section.getByText(/8 \/ 16/)).toBeVisible();
+  await expect(section.getByRole("img")).toHaveCount(7);
+  await section.getByText("Compare time, tokens and cost").click();
+  await expect(section.getByText("0 / 10", { exact: true })).toBeVisible();
+  if (process.env.HOOT_RECALL_SCREENSHOT) {
+    await page.setViewportSize({ width: 1360, height: 1450 });
+    await section.screenshot({ path: process.env.HOOT_RECALL_SCREENSHOT });
+  }
+  await page.getByLabel("Recall tool").selectOption("0");
+  await expect(section.getByText("24%", { exact: true })).toBeVisible();
+  await page.setViewportSize({ width: 375, height: 812 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
+    true,
+  );
+  await page.getByLabel("Run type").selectOption("true");
+  await expect(section.getByText("No recorded runs for this selection.")).toBeVisible();
 });
