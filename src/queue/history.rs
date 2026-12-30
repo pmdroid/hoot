@@ -22,6 +22,7 @@ macro_rules! authorized {
 pub(crate) mod conversations;
 pub(crate) mod daily;
 pub(crate) mod rekey;
+pub(crate) mod sessions;
 #[derive(Clone, Serialize, FromRow, PartialEq)]
 struct Scope {
     team_id: String,
@@ -633,7 +634,7 @@ pub async fn read(
     let inherit = |pins: Vec<(Uuid, i64)>| {
         if !pins
             .iter()
-            .all(|pin| pin.1 == daily::PIN || Some(*pin) == visible)
+            .all(|pin| matches!(pin.1, daily::PIN | sessions::PIN) || Some(*pin) == visible)
         {
             return false;
         }
@@ -659,6 +660,7 @@ pub async fn read(
         if turn.actor != job.actor
             || pins.is_empty()
             || daily::check(app, job, &pins).await.is_err()
+            || sessions::check(app, job, &pins).await.is_err()
             || !inherit(pins)
         {
             return Ok(None);
@@ -777,7 +779,8 @@ pub(crate) async fn forget_channel(app: &App, db: &mut PgConnection, channel: &s
 /// One thread, or every thread of the channel.
 async fn erase(db: &mut PgConnection, s: &Scope, thread: Option<(&str, i64)>) -> Result<()> {
     let (root, revision) = thread.unzip();
-    for stmt in ["UPDATE queue_threads SET forgotten_through=seq,history_version=gen_random_uuid(),
+    for stmt in ["DELETE FROM recall_metrics m USING queue_threads t WHERE m.team_id=$1 AND m.generation=$2 AND m.channel=$3 AND m.epoch=t.evidence_epoch AND t.root=coalesce($4,t.root) AND t.scope_revision=coalesce($5,t.scope_revision)",
+        "UPDATE queue_threads SET forgotten_through=seq,history_version=gen_random_uuid(),
         checkpoint=NULL,checkpoint_seq=NULL,checkpoint_scope=NULL,checkpoint_format=NULL,checkpoint_until=NULL,
         recall_run=NULL,recall_due=NULL,summary_run=NULL,active_until='-infinity'
         WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=coalesce($4,root) AND scope_revision=coalesce($5,scope_revision)",

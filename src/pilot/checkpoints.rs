@@ -661,3 +661,48 @@ async fn daily_browser_respects_membership_deletion_and_retention(db: PgPool) ->
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn session_recall_rechecks_before_delivery_and_keeps_metrics_private(
+    db: PgPool,
+) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    confirm(&p, 2).await?;
+    confirm(&p, 3).await?;
+    let read = super::recall::another_thread(&p, 22).await?;
+    let found = history::sessions::lookup(&p.app, &read, Some("canary"), None).await?;
+    let id = found["matches"][0]["passage"].as_str().unwrap();
+    let page = history::sessions::lookup(&p.app, &read, None, Some(id.parse()?)).await?;
+    assert_eq!(page["matches"][0]["answer"], "answer-2");
+    assert_eq!(page["matches"][1]["answer"], "answer-3");
+    assert!(page["matches"][0].get("tools").is_none());
+    let later = page["matches"][1]["passage"].as_str().unwrap().parse()?;
+    let previous = history::sessions::lookup(&p.app, &read, None, Some(later)).await?;
+    assert_eq!(previous["previous"], id);
+    assert!(page["previous"].is_null());
+    let missing =
+        history::sessions::lookup(&p.app, &read, None, Some(uuid::Uuid::new_v4())).await?;
+    assert_eq!(missing["matches"], json!([]));
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("session_search", json!({"query":"canary"}))]),
+        batch(&[("session_read", json!({"passage":id}))]),
+        smart_reply("Run the canary."),
+    ]);
+    worker::process(&p.app, &read).await?;
+    let sample: Value = sqlx::query_scalar("SELECT sample FROM recall_metrics WHERE run_id=$1")
+        .bind(read.id)
+        .fetch_one(&p.app.db)
+        .await?;
+    assert_eq!(sample["offered"], json!([true, true, true]));
+    assert_eq!(sample["matched_read"], true, "{sample}");
+    assert_eq!(sample["calls"].as_array().unwrap().len(), 2);
+    let text = sample.to_string();
+    assert!(!text.contains("canary") && !text.contains("archives") && !text.contains(id));
+    sqlx::query("DELETE FROM thread_turns")
+        .execute(&p.app.db)
+        .await?;
+    p.step(Stage::Send).await?;
+    assert!(p.slack.sent.lock().unwrap().is_empty());
+    Ok(())
+}

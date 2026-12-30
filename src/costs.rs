@@ -263,9 +263,10 @@ async fn settle(app: &App, hold: Hold, bill: Bill) {
 }
 
 pub(crate) async fn chat(app: &App, job: &Job, key: &str, request: &Value) -> Result<Value> {
-    chat_for(app, Channel::of(job), key, request)
-        .await
-        .map(|r| r.0)
+    let response = chat_for(app, Channel::of(job), key, request).await;
+    job.metrics
+        .usage(response.as_ref().ok().map(|(v, _)| &v["usage"]));
+    response.map(|r| r.0)
 }
 
 pub(crate) async fn chat_for(
@@ -278,9 +279,10 @@ pub(crate) async fn chat_for(
 }
 
 pub(crate) async fn embed(app: &App, job: &Job, key: &str, request: &Value) -> Result<Value> {
-    metered(app, Channel::of(job), key, request, true)
-        .await
-        .map(|r| r.0)
+    let response = metered(app, Channel::of(job), key, request, true).await;
+    job.metrics
+        .usage(response.as_ref().ok().map(|(v, _)| &v["usage"]));
+    response.map(|r| r.0)
 }
 
 async fn metered(

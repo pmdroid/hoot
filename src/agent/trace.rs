@@ -33,6 +33,13 @@ impl Stats {
         outcome: &'static str,
         error: Option<&'static str>,
     ) {
+        if matches!(outcome, "skipped" | "rejected")
+            && error.is_some_and(|e| {
+                matches!(e, "invalid_arguments" | "invalid_call" | "disallowed_tool")
+            })
+        {
+            self.metrics.failure(name, "refused", None);
+        }
         if let Some(trace) = &self.transcript {
             trace.lock().unwrap().tools.push(ToolEvent {
                 tool: name.to_owned(),
@@ -46,6 +53,7 @@ impl Stats {
 /// Counters shared by the transport, the hook and the run summary.
 #[derive(Default)]
 pub(crate) struct Stats {
+    pub(super) metrics: crate::recall_metrics::Recorder,
     pub(super) transcript: Option<Arc<Mutex<Transcript>>>,
     offered: AtomicUsize,
     rounds: AtomicUsize,
@@ -65,6 +73,7 @@ pub(crate) struct Stats {
 impl Stats {
     /// Record one model round and, on the first, the offered tool names.
     pub(crate) fn round(&self, offered: &[&str]) -> usize {
+        self.metrics.offer(offered);
         let turn = self.rounds.fetch_add(1, Ordering::Relaxed) + 1;
         if turn == 1 {
             self.offered.store(offered.len(), Ordering::Relaxed);
@@ -258,6 +267,11 @@ impl AgentHook for Trace {
                 let structured = r.output().as_json().map(Value::to_string);
                 let (outcome, reason, shape) =
                     result(r.output().as_text().or(structured.as_deref()));
+                self.stats.metrics.result(
+                    tool,
+                    r.output().as_text().or(structured.as_deref()),
+                    elapsed_ms,
+                );
                 self.stats.record_tool(tool, outcome, reason);
                 if reason.is_some() {
                     tracing::warn!(
@@ -289,6 +303,7 @@ impl AgentHook for Trace {
                     .get()
                     .map(|f| f.label())
                     .unwrap_or(("tool_error", None));
+                self.stats.metrics.failure(tool, reason, elapsed_ms);
                 self.stats.record_tool(tool, "error", Some(reason));
                 tracing::warn!(
                     event = "tool.call",

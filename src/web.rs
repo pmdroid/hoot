@@ -179,6 +179,7 @@ async fn guide(Path(name): Path<String>) -> Response {
     let page = match name.as_str() {
         "installation" => include_str!(concat!(env!("OUT_DIR"), "/installation.html")),
         "slack" => include_str!(concat!(env!("OUT_DIR"), "/slack.html")),
+        "recall" => include_str!(concat!(env!("OUT_DIR"), "/recall.html")),
         "openrouter" => include_str!(concat!(env!("OUT_DIR"), "/openrouter.html")),
         // Linear is a native MCP connection now, with no bundled plugin to
         // register its guide.

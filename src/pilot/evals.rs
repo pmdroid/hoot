@@ -167,7 +167,18 @@ impl Providers for LiveModel {
     }
 
     async fn chat(&self, _: &str, request: &Value) -> Result<Value> {
-        let body = free_request(request, &self.model.id)?;
+        let mut body = free_request(request, &self.model.id)?;
+        // Only narrow the simulated model's offered tools in the comparison.
+        let suite = flows::selected()?;
+        if suite.starts_with("recall_")
+            && let Some(tools) = body["tools"].as_array_mut()
+        {
+            tools.retain(|t| match t["function"]["name"].as_str() {
+                Some("session_search" | "session_read") => suite != "recall_memory",
+                Some("memory_search") => suite != "recall_sessions",
+                _ => true,
+            });
+        }
         let n = self.calls.fetch_add(1, Ordering::Relaxed);
         if n >= MAX_CALLS {
             self.failures.lock().unwrap().push("request_limit");
