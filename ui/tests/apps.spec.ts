@@ -1255,8 +1255,27 @@ test("bundled and installed records merge into one connection", async ({ page, a
 
 test("connection search matches display name and service", async ({ page, api }) => {
   expect(api.apps.plugins.length).toBeGreaterThan(1);
-  await page.goto("/");
-  await page.getByRole("link", { name: "Connections" }).click();
+  api.set(state(sample));
+  const last = "2026-12-20T09:00:00Z";
+  await page.route("**/api/workspace/usage", (route) =>
+    route.fulfill({
+      json: {
+        today: "2026-12-20",
+        days: [],
+        activity: { users: 1, hourly: [1], last: {}, as_of: "2026-12-20T09:10:00Z" },
+        insights: {
+          since: last,
+          periods: {
+            7: { total: null, channels: {}, apps: { sample_agent: { calls: 5, errors: 1, last } } },
+          },
+        },
+      },
+    }),
+  );
+  await page.goto("/?connections");
+  await expect(card(page, "Sample Agent").locator(".app-activity")).toContainText(
+    "5 calls · 20% errors · Last used 10 min ago",
+  );
   const search = page.getByLabel("Search connections");
   await search.fill("Sample Agent");
   await expect(card(page, "Sample Agent")).toBeVisible();

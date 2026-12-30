@@ -1753,3 +1753,78 @@ test("recall metrics distinguish eligible runs, calls and successful lookups", a
   await page.getByLabel("Run type").selectOption("true");
   await expect(section.getByText("No recorded runs for this selection.")).toBeVisible();
 });
+
+test("recorded insights drive activity, distinct users and app performance", async ({
+  page,
+  api,
+}) => {
+  api.settings = {
+    ...live,
+    channels: [{ ...channel, active: true, reply_mode: "mentions", pending_sources: [] }],
+  };
+  const last = "2026-12-20T09:00:00Z";
+  const as_of = "2026-12-20T09:03:00Z";
+  const period = (users: number) => {
+    const total = { users, previous: 2, runs: 4, successes: 3, average_ms: 2400, last };
+    return { total, channels: { C123: total }, apps: { github: { calls: 4, errors: 1, last } } };
+  };
+  await page.route("**/api/workspace/usage", (route) =>
+    route.fulfill({
+      json: {
+        today: "2026-12-20",
+        days: [
+          {
+            channel: channel.id,
+            day: "2026-12-20",
+            questions: 4,
+            micros: 400000,
+            requests: 5,
+            unpriced: 0,
+          },
+        ],
+        activity: { users: 1, by_channel: { C123: 1 }, hourly: [1], last: { C123: last }, as_of },
+        insights: {
+          since: "2026-11-30T10:00:00Z",
+          daily: { 0: 1 },
+          periods: { 1: period(1), 7: period(3), 30: period(4) },
+        },
+      },
+    }),
+  );
+  await page.route("**/api/workspace/activity", (route) =>
+    route.fulfill({
+      json: {
+        as_of,
+        events: [
+          {
+            channel: channel.id,
+            category: "mention",
+            status: "complete",
+            duration_ms: 2400,
+            started_at: last,
+            action: { app: "github", kind: "pull_request", outcome: "ok" },
+          },
+        ],
+      },
+    }),
+  );
+  await page.goto("/");
+  const event = page.locator(".usage-event").first();
+  await expect(event).toContainText("Looked up pull requests");
+  await expect(event).toContainText("GitHub");
+  await expect(event).toContainText("2.4 s");
+  await expect(page.locator(".metric-requests strong")).toHaveText("3");
+  await expect(page.locator(".metric-requests")).toContainText("50%");
+  await page.locator(".metric-requests").click();
+  await expect(page.locator(".breakdown")).toContainText("3 users");
+  const perf = page.getByRole("region", { name: "Performance" });
+  await expect(perf).toContainText("$0.10");
+  await expect(perf).toContainText("75%");
+  await expect(perf).toContainText("2.4 s");
+  await expect(page.getByRole("region", { name: "App usage" })).toContainText("25%");
+  await page.getByLabel("Reporting period").selectOption("30");
+  await expect(page.locator(".metric-requests")).toContainText("Since 2026-11-30");
+  await expect(page.locator(".breakdown")).toContainText("4 users");
+  await page.setViewportSize({ width: 320, height: 700 });
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+});

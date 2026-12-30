@@ -111,7 +111,14 @@ const test = base.extend<{ api: Api }>({
       if (path === "/api/memory/channels" && req.method() === "GET")
         return json({
           channels: [
-            { id: "C1", name: "engineering", preview: api.note.markdown },
+            {
+              id: "C1",
+              name: "engineering",
+              preview: api.note.markdown,
+              source: "automatic",
+              revision: 2,
+              updated_at: "2026-12-20T12:00:00Z",
+            },
             { id: "C2", name: "operations" },
             { id: "D1", name: "private" },
           ],
@@ -469,6 +476,8 @@ test("workspace memory searches previews without opening the first document", as
   await page.goto("/?memory");
   const list = page.getByRole("region", { name: "Channel memory" });
   await expect(list).toContainText("Checkout ownership");
+  await expect(list.locator(".memory-stamp")).toContainText("Automatic · v2");
+  await expect(list.locator("time")).toHaveAttribute("datetime", "2026-12-20T12:00:00Z");
   await expect(list).not.toContainText("private");
   const search = page.getByRole("searchbox", { name: "Search memories" });
   await search.fill("#operations");

@@ -85,8 +85,8 @@ pub(super) async fn overview(
     view(&app).await.map(Json)
 }
 
-/// Two 30-day UTC windows from the cost ledger and aggregate activity from
-/// the last 24 hours. Never return identities, messages or thread references.
+/// Two 30-day UTC windows of costs and run metrics, with a 24-hour fallback.
+/// Never return participant keys, messages or thread references.
 pub(super) async fn usage(
     State(app): State<App>,
     headers: HeaderMap,
@@ -144,8 +144,14 @@ pub(super) async fn usage(
     .bind(app.config.generation)
     .fetch_one(&app.db)
     .await?;
+    let insights: Value = sqlx::query_scalar(include_str!("insights.sql"))
+        .bind(&app.config.team_id)
+        .bind(app.config.generation)
+        .bind(today)
+        .fetch_one(&app.db)
+        .await?;
     Ok(Json(
-        json!({"today": today, "days": days, "activity": activity}),
+        json!({"today": today, "days": days, "activity": activity,"insights":insights}),
     ))
 }
 

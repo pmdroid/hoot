@@ -382,7 +382,9 @@ where
     };
     trace::finish(model, &stats, start, tools, &result);
     if let Some(host) = scope {
-        host.1.metrics.finish(crate::diag::ms(start));
+        host.1
+            .metrics
+            .finish(crate::diag::ms(start), result.is_ok());
         crate::recall_metrics::save(&host.0, &host.1, None).await;
     }
     result
@@ -782,6 +784,7 @@ where
         pause::Pause::new(notes.clone()).guard_imports(offer.clone(), remote_dispatch.clone()),
     )
     .add_hook(trace::Trace {
+        offer: offer.clone(),
         stats: stats.clone(),
         failure: failure.clone(),
         started: Default::default(),

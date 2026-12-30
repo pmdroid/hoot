@@ -12,7 +12,7 @@ These two session tools apply to interactive shared channel questions. They use 
 
 ## Reading Activity
 
-Open **Activity → Agent recall** as an admin. Select today, seven days or thirty days and choose a channel, run type and tool. The current UTC day may be incomplete. The chart shows daily counts of runs that used the selected tool. Pale bars mark days without observations.
+Open **Recent activity → Daily totals & agent recall** as an admin. Select today, seven days or thirty days and choose a channel, run type and tool. The current UTC day may be incomplete. The chart shows daily counts of runs that used the selected tool. Pale bars mark days without observations.
 
 * **Adoption** counts runs using a tool once, divided by runs offered the tool. The change is in percentage points against the preceding window. Repeated calls count toward calls per using run.
 * **Nonempty results** divide successful calls returning matches by all successful calls. Inspect empty results, timeouts, failures and refusals separately. High usage with few matches can indicate poor queries or expired history.
@@ -20,6 +20,14 @@ Open **Activity → Agent recall** as an admin. Select today, seven days or thir
 * **Time and cost** group runs by explicit recall tools called. Median and p95 cover agent work, excluding Slack delivery. Input tokens count provider requests across the run. Mean spend includes only measured prices. Automatic context is counted separately. Harder questions can drive both cost and tool use.
 
 Metrics begin after the upgrade. Recording is best effort, with one observation per run, retained up to 60 days. Timestamps, channel scope, opaque run and deletion identifiers, counters, outcomes and durations are stored locally. The dashboard receives aggregates. Query text, names, source links and transcript text stay out of metric records. Debug recording is unnecessary. Follow the [installation guide](installation.md) to apply migrations and runtime grants.
+
+## Workspace insights
+
+**Usage & costs** compares today, seven days or thirty days with the preceding UTC period. Cost per question divides all recorded spend by questions in that period. It is approximate when pricing is incomplete. Successful replies count interactive agent runs that finished successfully and had confirmed delivery. Average reply time runs from receipt to delivery confirmation for delivered requests.
+
+Active users count each participant once per period, even across channels. Only eligible interactive runs contribute. A keyed pseudonym scoped to the workspace installation is stored with each observation for up to 60 days. It is never sent to the dashboard. The dashboard labels partial history and falls back to the last 24 hours of queue data before the first observation. Earlier runs cannot be backfilled.
+
+App totals include background work. They count recorded tool calls, including repeated calls, and use the last run timestamp for last use. Errors include rejected, unavailable, failed and uncertain calls. Recent activity shows the last recorded app action for each accessible run. Metrics retain a registered app identifier, broad action category and outcome, without tool arguments, tool results or Slack message text. Connection display names come from current settings. Memory previews and revision details come from the existing channel document and change history.
 
 ## Compare answer quality
 

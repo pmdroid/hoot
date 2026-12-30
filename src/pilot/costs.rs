@@ -340,8 +340,36 @@ async fn recall_dashboard_enforces_scope_and_counts_runs_once(db: PgPool) -> Res
         .extend([smart_reply("Hello")]);
     assert!(queue::admit(&p.app, &question(1, "U2", "What is new?")).await?);
     let job = p.take(Stage::Read).await?;
+    job.metrics.action(
+        "github".into(),
+        "github_get_pull_request_private",
+        false,
+        "ok",
+    );
     worker::process(&p.app, &job).await?;
     p.step(Stage::Send).await?;
+    let usage = read_report(&p, "/api/workspace/usage").await?;
+    let week = &usage["insights"]["periods"]["7"];
+    assert_eq!(week["total"]["users"], 1, "{week}");
+    assert_eq!(week["channels"]["C1"]["successes"], 1);
+    assert!(week["total"]["average_ms"].is_number());
+    assert_eq!(week["apps"]["github"]["calls"], 1);
+    assert!(!usage.to_string().contains("participant"));
+    assert!(!usage.to_string().contains("U2"));
+    let events = read_report(&p, "/api/workspace/activity").await?;
+    assert_eq!(events["events"][0]["action"]["kind"], "pull_request");
+    let channel = read_report(&p, "/api/channels/C1/activity").await?;
+    assert_eq!(
+        channel["groups"][0]["requests"][0]["action"]["app"],
+        "github"
+    );
+    let sample: Value = sqlx::query_scalar("SELECT sample FROM recall_metrics WHERE run_id=$1")
+        .bind(job.id)
+        .fetch_one(&p.app.db)
+        .await?;
+    assert!(!sample.to_string().contains("private"));
+    assert!(!sample.to_string().contains("What is new?"));
+    assert!(!sample.to_string().contains("U2"));
     let report = read_report(&p, path).await?;
     assert_eq!(report["current"]["runs"], 1, "{report}");
     assert_eq!(report["current"]["tools"][0]["eligible"], 1);
@@ -357,5 +385,21 @@ async fn recall_dashboard_enforces_scope_and_counts_runs_once(db: PgPool) -> Res
             .fetch_one(&p.app.db)
             .await?
     );
+    // A person can ask on several days. Prior periods and other scopes
+    // must not inflate the distinct count or the error rate.
+    sqlx::query("INSERT INTO recall_metrics(run_id,team_id,generation,channel,scope_revision,epoch,recorded_at,background,delivered,sample)
+      SELECT gen_random_uuid(),team_id,generation,channel,scope_revision+(age=3)::int,epoch,
+        now()-age*interval '1 day',false,false,
+        jsonb_set(sample,'{actions,0,outcome}',to_jsonb('error'::text))
+      FROM recall_metrics CROSS JOIN unnest(ARRAY[1,3,8,35]) age WHERE run_id=$1")
+      .bind(job.id).execute(&p.app.db).await?;
+    let usage = read_report(&p, "/api/workspace/usage").await?;
+    let periods = &usage["insights"]["periods"];
+    assert_eq!(periods["1"]["total"]["runs"], 1);
+    assert_eq!(periods["7"]["total"]["users"], 1);
+    assert_eq!(periods["7"]["total"]["runs"], 2);
+    assert_eq!(periods["7"]["total"]["previous"], 1);
+    assert_eq!(periods["7"]["apps"]["github"]["errors"], 1);
+    assert_eq!(periods["30"]["total"]["runs"], 3);
     Ok(())
 }

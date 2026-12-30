@@ -1317,6 +1317,7 @@ pub(crate) fn slack_link(channel: &str, root: &str) -> Option<String> {
 
 #[derive(FromRow)]
 struct ActivityRow {
+    action: Option<Value>,
     recorded: bool,
     id: Uuid,
     root: String,
@@ -1409,6 +1410,8 @@ async fn recent_activity(
     }
     #[derive(FromRow)]
     struct Recent {
+        action: Option<Value>,
+        duration_ms: Option<i64>,
         channel: String,
         scope_revision: i64,
         received_at: DateTime<Utc>,
@@ -1424,10 +1427,15 @@ async fn recent_activity(
     }
     let rows: Vec<Recent> = sqlx::query_as(
         "SELECT r.channel,r.scope_revision,r.received_at,r.stage,
+            (m.sample->'actions'-> -1) || jsonb_build_object('display',nc.display_name) AS action,
+            (m.sample->>'response_ms')::bigint AS duration_ms,
             r.edit_outcome->>'kind' AS outcome, r.proposal IS NOT NULL AND r.consumed_at IS NULL AS pending,
             r.scheduled,r.watch_parent IS NOT NULL AS watch,r.edit_of IS NOT NULL AS approval,
             r.ts LIKE 'button:%' AS button,r.mention,r.ts=r.root AS root
          FROM queue_runs r JOIN channel_settings c USING(team_id,generation,channel,scope_revision)
+         LEFT JOIN recall_metrics m ON m.run_id=r.id AND m.scope_revision=r.scope_revision
+         LEFT JOIN native_mcp_connections nc ON nc.team_id=r.team_id AND nc.generation=r.generation
+            AND 'mcp:'||nc.id::text=(m.sample->'actions'-> -1->>'app')
          WHERE r.team_id=$1 AND r.generation=$2 AND r.expires_at>now()
          ORDER BY r.received_at DESC,r.id DESC LIMIT 30",
     )
@@ -1453,6 +1461,8 @@ async fn recent_activity(
         events.push(json!({
             "channel":row.channel,
             "started_at":row.received_at,
+            "action":row.action,
+            "duration_ms":row.duration_ms,
             "category":run_category(row.scheduled,row.watch,row.approval,row.button,row.mention,row.root),
             "status":run_status(&row.stage,row.outcome.as_deref(),row.pending),
         }));
@@ -1492,6 +1502,15 @@ async fn activity(
     let needle = query.q.unwrap_or_default().trim().to_lowercase();
     let rows: Vec<ActivityRow> = sqlx::query_as(
         "SELECT id,root,actor,ts,received_at,stage,mention,scheduled,
+            (SELECT CASE WHEN $6 THEN (m.sample->'actions'-> -1) ||
+                     jsonb_build_object('display',nc.display_name)
+                  WHEN m.sample->'actions'-> -1->>'app' LIKE 'mcp:%'
+                     THEN (m.sample->'actions'-> -1) || jsonb_build_object('app','mcp')
+                  ELSE m.sample->'actions'-> -1 END
+               FROM recall_metrics m LEFT JOIN native_mcp_connections nc
+                 ON $6 AND nc.team_id=m.team_id AND nc.generation=m.generation
+                 AND 'mcp:'||nc.id::text=(m.sample->'actions'-> -1->>'app')
+               WHERE m.run_id=r.id AND m.scope_revision=$5 AND r.scope_revision=$5) AS action,
             watch_parent,edit_of,proposal,consumed_at,edit_outcome,reply_ts,
             $4 AND r.scope_revision=$5 AND debug_transcript IS NOT NULL AND stage='sent' AND reply_ts IS NOT NULL
             AND proposal IS NULL AND edit_of IS NULL AND answer IS NOT NULL
@@ -1506,6 +1525,7 @@ async fn activity(
     .bind(&id)
     .bind(admin && app.config.debug_transcripts)
     .bind(channel.scope_revision)
+    .bind(admin)
     .fetch_all(&app.db)
     .await?;
     let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
@@ -1524,6 +1544,7 @@ async fn activity(
             "status": status,
             "category": category,
             "initiation": category,
+            "action":row.action,
             "actor": row.actor,
             "started_at": row.received_at,
             "timestamp": crate::slack::timestamp(&row.ts).then_some(row.ts.as_str()),

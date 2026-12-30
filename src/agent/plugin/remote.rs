@@ -36,7 +36,7 @@ pub(super) fn search_effect(raw: &str) -> Option<Effect> {
 }
 
 pub(super) struct Route {
-    plugin: String,
+    pub(super) plugin: String,
     dispatcher: String,
     name: String,
     description: String,

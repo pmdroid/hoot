@@ -11,7 +11,44 @@ import type { Channel, Request } from "./types";
 
 export const description = "Shared context Hoot and your team can edit, one document per channel.";
 const channelId = /^C[A-Z0-9]{1,63}$/;
-type ChannelChoices = { channels: (Channel & { preview?: string })[] };
+type MemorySummary = Channel & {
+  preview?: string;
+  revision?: number;
+  updated_at?: string | null;
+  source?: string | null;
+};
+type ChannelChoices = { channels: MemorySummary[] };
+
+function excerpt(text?: string) {
+  return text
+    ?.split(/\r?\n/)
+    .map((line) => line.replace(/^\s*(?:#{1,6} |[-*>] )/, "").trim())
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function MemoryStamp({ item }: { item: MemorySummary }) {
+  if (!item.revision) return null;
+  const date = item.updated_at ? new Date(item.updated_at) : null;
+  const source =
+    item.source === "automatic"
+      ? "Automatic"
+      : item.source === "dashboard"
+        ? "Dashboard"
+        : item.source === "slack"
+          ? "Slack"
+          : null;
+  return (
+    <small className="memory-stamp">
+      {source && <span>{source} · </span>}v{item.revision}
+      {date && (
+        <time dateTime={item.updated_at ?? undefined} title={date.toLocaleString()}>
+          {date.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}
+        </time>
+      )}
+    </small>
+  );
+}
 type MemoryDocument = {
   channel: string;
   channel_name: string;
@@ -222,7 +259,8 @@ export function Memory({
                 onClick={() => (onChannel ?? open)(c.id)}
               >
                 <ChannelName name={c.name} />
-                <span className="grow">{c.preview || "No saved memory"}</span>
+                <span className="grow">{excerpt(c.preview) || "No saved memory"}</span>
+                <MemoryStamp item={c} />
                 <ChevronRight size={16} />
               </button>
             ))}

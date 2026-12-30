@@ -12,7 +12,7 @@ pub(super) struct Native {
     pub(super) document: remote::rank::Document,
     input: NativeInput,
     parameters: Value,
-    scope: Scope,
+    pub(super) scope: Scope,
     /// Digest of the listed tool definition.
     pin: String,
     /// A write in a channel that has writes on.

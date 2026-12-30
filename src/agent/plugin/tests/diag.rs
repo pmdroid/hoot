@@ -299,6 +299,7 @@ async fn tracker_projects_called_and_returned_zero_projects() {
     let response = agent
         .prompt("List tracker projects PLANTED-PROMPT")
         .add_hook(crate::agent::trace::Trace {
+            offer: Default::default(),
             stats: stats.clone(),
             failure,
             started: Default::default(),

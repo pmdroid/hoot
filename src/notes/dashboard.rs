@@ -35,6 +35,15 @@ struct Channel {
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     preview: Option<String>,
+    #[serde(flatten)]
+    details: Option<Details>,
+}
+
+#[derive(Serialize)]
+struct Details {
+    revision: i64,
+    updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    source: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -130,20 +139,39 @@ async fn channels(
         if allowed(&app, &actor, &id).await {
             // Only the directory needs excerpts. Recheck the scope under the
             // same locks as a full document read after Slack authorizes the actor.
-            let preview = if directory.previews {
+            let (preview, details) = if directory.previews {
                 let scope = Scope::channel(&app, &id).map_err(problem)?;
-                Some(
-                    read_document(&app, &scope, &id, revision)
-                        .await?
-                        .markdown
-                        .chars()
-                        .take(240)
-                        .collect(),
+                let document = read_document(&app, &scope, &id, revision).await?;
+                // Use the matching revision only. Some older documents have
+                // no change record, so never guess the source or date.
+                let change: Option<(chrono::DateTime<chrono::Utc>, String)> = sqlx::query_as(
+                    "SELECT created_at,source FROM memory_changes
+                     WHERE team_id=$1 AND generation=$2 AND scope_key=$3 AND revision=$4",
+                )
+                .bind(&app.config.team_id)
+                .bind(app.config.generation)
+                .bind(&scope.key)
+                .bind(document.revision)
+                .fetch_optional(&app.db)
+                .await?;
+                let (updated_at, source) = change.unzip();
+                (
+                    Some(document.markdown.chars().take(240).collect()),
+                    Some(Details {
+                        revision: document.revision,
+                        updated_at,
+                        source,
+                    }),
                 )
             } else {
-                None
+                (None, None)
             };
-            channels.push(Channel { id, name, preview });
+            channels.push(Channel {
+                id,
+                name,
+                preview,
+                details,
+            });
         }
     }
     Ok(Json(Choices { channels }))
