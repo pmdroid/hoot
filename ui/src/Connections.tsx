@@ -12,7 +12,8 @@ import { useNavigate } from "react-router";
 import { useEffect, useRef, useState } from "react";
 import { AppSetup, useApps } from "./AppSetup";
 import { GrantEditor, type GrantEditorProps } from "./Channels";
-import { SearchField, StatusPill } from "./controls";
+import { ChevronRight, Plus, Search } from "lucide-react";
+import { StatusPill } from "./controls";
 import {
   GITHUB_CODE,
   GITHUB_ICON,
@@ -372,7 +373,7 @@ export function Connections() {
       key: "core:openrouter",
       plugin: "openrouter",
       name: "OpenRouter",
-      summary: "Choose the model Hoot uses to answer questions.",
+      summary: "Workspace model provider",
       account: settings.openrouter?.model,
       auth: "API key",
       health: settings.openrouter
@@ -519,11 +520,17 @@ export function Connections() {
     return (
       <Row
         key={row.key}
-        className={nested ? "connection-row" : "panel connection-row"}
+        className="connection-row"
         role={nested ? "group" : undefined}
         aria-label={row.name}
       >
-        {nested ? <span /> : <PluginMark name={row.name} icon={row.icon} />}
+        {nested ? (
+          <span />
+        ) : row.key.startsWith("core:") ? (
+          <Mark name={row.plugin} size={23} />
+        ) : (
+          <PluginMark name={row.name} icon={row.icon} size={23} />
+        )}
         <div className="connection-name">
           <Title>{row.name}</Title>
           <small>{row.capability ? row.capability + " · " + row.summary : row.summary}</small>
@@ -538,27 +545,42 @@ export function Connections() {
             </small>
           )}
         </div>
-        <small>
-          {row.access
-            ? row.access
-            : row.notificationsOnly
-              ? "Workspace notifications"
-              : row.channels === null
-                ? "Access set per channel"
-                : `${row.channels} ${row.channels === 1 ? "channel" : "channels"}`}
+        <small
+          className={
+            !row.connected && row.channels === 0 && !row.notificationsOnly
+              ? "mock-visually-hidden"
+              : "connection-access"
+          }
+        >
+          {row.plugin === "openrouter"
+            ? "Workspace"
+            : row.access
+              ? row.access
+              : row.notificationsOnly
+                ? "Workspace notifications"
+                : row.channels === null
+                  ? "Access set per channel"
+                  : `${row.channels} ${row.channels === 1 ? "channel" : "channels"}`}
         </small>
-        <StatusPill tone={row.health.tone}>{row.health.label}</StatusPill>
+        {row.health.label === "Connected" || row.health.label === "Available" ? (
+          <span className="mock-visually-hidden">{row.health.label}</span>
+        ) : (
+          <StatusPill tone={row.health.tone}>{row.health.label}</StatusPill>
+        )}
         <div className="actions">
           {row.available && (
             <button
-              className="button"
+              className="connection-open"
+              aria-label={
+                row.hasSetup && !row.connected ? (row.connectLabel ?? "Set up") : "Manage"
+              }
               data-connection={row.key}
               disabled={busy}
               onClick={(event) =>
                 row.page ? navigate(row.page) : select(row.key, event.currentTarget)
               }
             >
-              {row.hasSetup && !row.connected ? (row.connectLabel ?? "Set up") : "Manage"}
+              {row.connected ? <ChevronRight size={16} /> : <Plus size={16} />}
             </button>
           )}
           {guides.has(row.plugin) && (
@@ -571,13 +593,9 @@ export function Connections() {
 
   function group(parts: ConnectionRow[]) {
     return (
-      <section
-        key="group:github"
-        className="panel connection-group"
-        aria-label="GitHub Code and MCP"
-      >
+      <section key="group:github" className="connection-group" aria-label="GitHub Code and MCP">
         <div className="row">
-          <PluginMark name="GitHub" icon={GITHUB_ICON} />
+          <PluginMark name="GitHub" size={23} icon={GITHUB_ICON} />
           <div className="connection-name">
             <h2>GitHub</h2>
             <small>Each capability keeps its own sign-in and channel access.</small>
@@ -588,6 +606,8 @@ export function Connections() {
     );
   }
 
+  const connected = (item: ConnectionRow | ConnectionRow[]) =>
+    Array.isArray(item) ? item.some((part) => part.connected) : item.connected;
   if (drawerRow?.hostedConnection)
     return (
       <McpServerPage
@@ -604,18 +624,32 @@ export function Connections() {
     );
   return (
     <div className="connections-page">
-      <div className="between connections-title">
-        <Heading>Connections</Heading>
-        <button
-          ref={addButton}
-          className="button primary"
-          disabled={busy}
-          onClick={() => setAdding(true)}
-        >
-          <span aria-hidden="true">＋</span> Add connection
-        </button>
+      <div className="between report-heading directory-heading">
+        <div>
+          <Heading>Connections</Heading>
+          <p>Manage workspace apps and which channels can use them.</p>
+        </div>
+        <div className="row connection-tools">
+          <label className="report-search row">
+            <Search size={16} />
+            <input
+              type="search"
+              aria-label="Search connections"
+              placeholder="Find a connection"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+          </label>
+          <button
+            ref={addButton}
+            className="button primary"
+            disabled={busy}
+            onClick={() => setAdding(true)}
+          >
+            <span aria-hidden="true">＋</span> Add connection
+          </button>
+        </div>
       </div>
-      <p>Connect services once, then choose which channels can use them.</p>
       {!!apps.error && (
         <div className="stack">
           <Notice error={apps.error} />
@@ -630,28 +664,31 @@ export function Connections() {
           Retry installed plugins
         </button>
       )}
-      <div className="panel connections-inventory">
-        <SearchField
-          label="Search connections"
-          value={query}
-          onChange={setQuery}
-          placeholder="Find a connection"
-        />
-        {!apps.data && !installs.data && apps.loading && !hosted.length ? (
-          <p role="status">Loading connections…</p>
-        ) : matches.length === 0 ? (
-          <div className="panel pad stack">
-            <p>No connections match.</p>
-            <button className="button" disabled={busy} onClick={() => setAdding(true)}>
-              Add connection
-            </button>
-          </div>
-        ) : (
-          <div className="connections-list">
-            {matches.map((item) => (Array.isArray(item) ? group(item) : line(item)))}
-          </div>
-        )}
-      </div>
+      {!apps.data && !installs.data && apps.loading && !hosted.length ? (
+        <p role="status">Loading connections…</p>
+      ) : matches.length === 0 ? (
+        <div className="panel pad stack">
+          <p>No connections match.</p>
+          <button className="button" disabled={busy} onClick={() => setAdding(true)}>
+            Add connection
+          </button>
+        </div>
+      ) : (
+        [true, false].map((isConnected) => {
+          const items = matches.filter((item) => connected(item) === isConnected);
+          if (!items.length) return null;
+          return (
+            <section className="panel connections-list" key={String(isConnected)}>
+              <div className="between overview-title">
+                <h2>
+                  {isConnected ? "Connected" : "Available apps"} · {items.length}
+                </h2>
+              </div>
+              {items.map((item) => (Array.isArray(item) ? group(item) : line(item)))}
+            </section>
+          );
+        })
+      )}
       <RetiredPlugins
         items={installs.data?.retired}
         canManage={canManageMcp}
@@ -849,7 +886,7 @@ export function Connections() {
                           row.page ? navigate(row.page) : select(row.key, addButton.current)
                         }
                       >
-                        <PluginMark name={row.name} icon={row.icon} />
+                        <PluginMark name={row.name} icon={row.icon} size={23} />
                         <span>{row.name}</span>
                         <span aria-hidden="true">›</span>
                       </button>

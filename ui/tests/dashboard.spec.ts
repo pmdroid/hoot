@@ -1409,13 +1409,37 @@ test("workspace overview measures the selected UTC window and opens real destina
   await expect(page.locator(".metric-micros strong")).toHaveText("$0.45");
   await expect(page.getByText(/estimated or missing prices/)).toHaveCount(0);
   await page.locator(".metric-questions").click();
-  await expect(page).toHaveURL(/\?activity/);
+  await expect(page).toHaveURL(/\?usage&metric=questions/);
+  await expect(page.getByRole("heading", { name: "Questions by channel" })).toBeVisible();
+  await page.locator(".metric-micros").click();
+  await expect(page.getByRole("heading", { name: "Spend by channel" })).toBeVisible();
+  await expect(page.locator(".breakdown")).toContainText("$0.45");
+  await page.route("**/api/workspace/activity", (route) =>
+    route.fulfill({
+      json: {
+        as_of: "2026-12-20T00:02:00Z",
+        events: [
+          {
+            channel: channel.id,
+            started_at: "2026-12-20T00:00:00Z",
+            category: "mention",
+            status: "complete",
+          },
+        ],
+      },
+    }),
+  );
+  await nav.getByRole("link", { name: "Recent activity" }).click();
+  await expect(page.locator(".usage-event")).toContainText("2 min ago");
+  await expect(page.locator(".usage-event")).toContainText("#engineering");
+  await page.getByRole("button", { name: "Daily totals" }).click();
+  await expect(page).toHaveURL(/\?activity&daily/);
   await expect(page.locator(".usage-event")).toHaveCount(1);
   await page.getByLabel("Filter by channel").selectOption(channel.id);
   await expect(page.locator(".usage-event")).toContainText("3 questions");
   await page.getByRole("button", { name: "Toggle sidebar" }).click();
   await nav.getByRole("link", { name: "Usage & costs" }).click();
-  await expect(page.getByRole("region", { name: "Costs by channel" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Usage & costs" })).toBeVisible();
   await page.getByRole("button", { name: "Toggle sidebar" }).click();
   await page.getByRole("button", { name: "Manage pinned channels" }).click();
   await page.getByRole("dialog").getByRole("button", { name: "#engineering" }).click();
@@ -1574,6 +1598,60 @@ test("settings navigation precedes the editor on phones and stays compact on des
   await expect(page.getByRole("region", { name: "Network restrictions" })).toBeVisible();
 });
 
+test("usage switches metrics and saves channel and default monthly limits", async ({
+  page,
+  api,
+}) => {
+  api.settings = {
+    ...live,
+    channels: [{ ...channel, active: true, reply_mode: "mentions", pending_sources: [] }],
+  };
+  const budget = { revision: 1, channel_month_micros: 50000000 };
+  const row = { channel: channel.id, name: channel.name, month_budget: null as number | null };
+  await page.route("**/api/workspace/usage", (route) =>
+    route.fulfill({
+      json: {
+        today: "2026-12-20",
+        days: [],
+        activity: {
+          users: 2,
+          by_channel: { [channel.id]: 2 },
+          hourly: [2],
+          last: {},
+          as_of: "2026-12-20T00:00:00Z",
+        },
+      },
+    }),
+  );
+  await page.route("**/api/workspace/costs", (route) => {
+    if (route.request().method() === "POST") {
+      expect(route.request().postDataJSON()).toEqual({
+        revision: 1,
+        channel_month_micros: 10000000,
+      });
+      budget.channel_month_micros = 10000000;
+    }
+    return route.fulfill({ json: { budget, channels: [row] } });
+  });
+  await page.route("**/api/channels/" + channel.id + "/budget", (route) => {
+    expect(route.request().postDataJSON()).toEqual({ month_micros: 25000000 });
+    row.month_budget = 25000000;
+    return route.fulfill({ json: { budget, channels: [row] } });
+  });
+  await page.goto("/?usage&metric=micros");
+  await expect(page.locator(".metric-micros")).toHaveAttribute("aria-pressed", "true");
+  await page.locator(".metric-requests").click();
+  await expect(page.locator(".breakdown")).toContainText("2 users");
+  const limit = page.getByLabel("engineering monthly budget");
+  await limit.selectOption("25000000");
+  await expect(limit).toHaveValue("25000000");
+  const defaults = page.getByLabel("Default budget");
+  await defaults.selectOption("10000000");
+  await expect(defaults).toHaveValue("10000000");
+  await page.getByRole("button", { name: "View monthly cost ledger" }).click();
+  await expect(page).toHaveURL(/settings=costs/);
+});
+
 test("recall metrics distinguish eligible runs, calls and successful lookups", async ({
   page,
   api,
@@ -1653,7 +1731,7 @@ test("recall metrics distinguish eligible runs, calls and successful lookups", a
       },
     });
   });
-  await page.goto("/?activity");
+  await page.goto("/?activity&daily");
   const section = page.getByRole("region", { name: "Agent recall" });
   await expect(section.getByText("20%", { exact: true })).toBeVisible();
   await expect(section.getByText("66.7%")).toBeVisible();

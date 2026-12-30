@@ -13,7 +13,13 @@ type Daily = {
 type Usage = {
   today: string;
   days: Daily[];
-  activity?: { users: number; hourly: number[]; last: Record<string, string>; as_of: string };
+  activity?: {
+    by_channel?: Record<string, number>;
+    users: number;
+    hourly: number[];
+    last: Record<string, string>;
+    as_of: string;
+  };
 };
 type Period = 1 | 7 | 30;
 const dayMs = 86400000;
@@ -24,7 +30,10 @@ function summarize(report: Usage, period: Period) {
     micros: 0,
     unpriced: 0,
   }));
-  const channels = new Map<string, { questions: number; last: string }>();
+  const channels = new Map<
+    string,
+    { questions: number; requests: number; micros: number; last: string }
+  >();
   const recent: Daily[] = [];
   const end = Date.parse(report.today);
   for (const row of report.days) {
@@ -37,8 +46,15 @@ function summarize(report: Usage, period: Period) {
     day.unpriced += row.unpriced;
     if (age >= period) continue;
     recent.push(row);
-    const channel = channels.get(row.channel) ?? { questions: 0, last: row.day };
+    const channel = channels.get(row.channel) ?? {
+      questions: 0,
+      requests: 0,
+      micros: 0,
+      last: row.day,
+    };
     channel.questions += row.questions;
+    channel.requests += row.requests;
+    channel.micros += row.micros;
     if (channel.last < row.day) channel.last = row.day;
     channels.set(row.channel, channel);
   }
@@ -56,7 +72,11 @@ export function lastActive(report: Usage, channel: string, day: string) {
   const time = report.activity?.last[channel];
   if (!time || !report.activity || Math.floor(Date.parse(time) / dayMs) !== Date.parse(day) / dayMs)
     return dateLabel(day, report.today);
-  const minutes = Math.floor((Date.parse(report.activity.as_of) - Date.parse(time)) / 60000);
+  return elapsed(report.activity.as_of, time);
+}
+export function elapsed(asOf: string, time: string) {
+  const minutes = Math.floor((Date.parse(asOf) - Date.parse(time)) / 60000);
+  if (minutes >= 1440) return dateLabel(time.slice(0, 10), asOf.slice(0, 10));
   if (minutes < 1) return "Just now";
   return minutes < 60 ? minutes + " min ago" : Math.floor(minutes / 60) + " hr ago";
 }
@@ -196,5 +216,16 @@ export function ChannelCells({
       )}
       <ChevronRight size={16} />
     </>
+  );
+}
+
+export function ChannelName({ name }: { name: string }) {
+  return (
+    <span className="row report-channel">
+      <span className="usage-glyph">
+        <Hash size={17} />
+      </span>
+      <strong>{name}</strong>
+    </span>
   );
 }

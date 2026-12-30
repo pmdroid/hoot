@@ -292,9 +292,9 @@ export function Shell({
       { id: "memory", label: "Memory", href: "/?memory", icon: "memory" },
       { id: "activity", label: "Recent activity", href: "/?activity", icon: "activity" },
       {
-        id: "costs",
+        id: "usage",
         label: "Usage & costs",
-        href: "/?settings=costs",
+        href: "/?usage",
         icon: "costs",
         keywords: "budget spend",
       },

@@ -129,13 +129,14 @@ pub(super) async fn usage(
          ), hourly AS (
             SELECT age, count(DISTINCT actor) AS users FROM recent GROUP BY age
          ), latest AS (
-            SELECT channel, max(received_at) AS last_at FROM recent GROUP BY channel
+            SELECT channel, max(received_at) AS last_at, count(DISTINCT actor) AS users FROM recent GROUP BY channel
          )
          SELECT jsonb_build_object(
             'users', (SELECT count(DISTINCT actor) FROM recent),
             'hourly', (SELECT jsonb_agg(coalesce(users,0) ORDER BY age)
                          FROM generate_series(0,23) AS hours(age) LEFT JOIN hourly USING(age)),
             'last', coalesce((SELECT jsonb_object_agg(channel, last_at) FROM latest), '{}'::jsonb),
+            'by_channel', coalesce((SELECT jsonb_object_agg(channel, users) FROM latest), '{}'::jsonb),
             'as_of', now()
          )",
     )

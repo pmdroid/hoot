@@ -5,6 +5,7 @@ export type Page =
   | "memory"
   | "home"
   | "activity"
+  | "usage"
   | "apps"
   | "plugins"
   | "admins"

@@ -1,4 +1,6 @@
-import { Pencil } from "lucide-react";
+import { Heading } from "./shared";
+import { ChannelName } from "./WorkspaceUsage";
+import { Pencil, Search, ChevronRight } from "lucide-react";
 import { useLocation, useNavigate } from "react-router";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError } from "./api";
@@ -9,7 +11,7 @@ import type { Channel, Request } from "./types";
 
 export const description = "Shared context Hoot and your team can edit, one document per channel.";
 const channelId = /^C[A-Z0-9]{1,63}$/;
-type ChannelChoices = { channels: Channel[] };
+type ChannelChoices = { channels: (Channel & { preview?: string })[] };
 type MemoryDocument = {
   channel: string;
   channel_name: string;
@@ -150,20 +152,25 @@ export function Memory({
   admin,
   lockedChannel,
   onAllMemory,
+  onChannel,
 }: {
   request: Request;
   admin?: boolean;
   lockedChannel?: string;
+  onChannel?: (id: string) => void;
   onAllMemory?: () => void;
 }) {
   const [switching, setSwitching] = useState(false);
   const [toggleError, setToggleError] = useState<string>();
   const route = useNavigate();
-  const wanted =
-    lockedChannel || new URLSearchParams(useLocation().search).get("memory_channel") || "";
-  const choices = useMemory<ChannelChoices>(request, !lockedChannel ? "memory/channels" : "");
+  const [query, setQuery] = useState("");
+  const search = useLocation().search;
+  const selected = lockedChannel || new URLSearchParams(search).get("memory_channel") || "";
+  const choices = useMemory<ChannelChoices>(
+    request,
+    lockedChannel ? "" : selected ? "memory/channels" : "memory/channels?previews=true",
+  );
   const channels = (choices.data?.channels ?? []).filter(({ id }) => channelId.test(id));
-  const selected = wanted || channels[0]?.id || "";
   const valid =
     channelId.test(selected) && (!!lockedChannel || channels.some(({ id }) => id === selected));
   const path = valid ? "channels/" + encodeURIComponent(selected) + "/memory-document" : "";
@@ -174,6 +181,61 @@ export function Memory({
     void route("/?memory&" + new URLSearchParams({ memory_channel: channel }).toString());
   }
 
+  if (!selected) {
+    const needle = query.trim().replace(/^#/, "").toLowerCase();
+    const matches = channels.filter((c) =>
+      (c.name + " " + (c.preview ?? "")).toLowerCase().includes(needle),
+    );
+    return (
+      <>
+        <div className="between report-heading">
+          <div>
+            <Heading>Memory</Heading>
+            <p>Shared context Hoot remembers separately for each channel.</p>
+          </div>
+          <label className="report-search row">
+            <Search size={16} />
+            <input
+              type="search"
+              placeholder="Search memories"
+              aria-label="Search memories"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </label>
+        </div>
+        {choices.error && (
+          <div className="between">
+            <p role="alert">{choices.error}</p>
+            <button className="button" onClick={choices.retry}>
+              Retry
+            </button>
+          </div>
+        )}
+        {!choices.data && !choices.error && <p role="status">Loading Memory…</p>}
+        {choices.data && (
+          <section className="panel" aria-label="Channel memory">
+            {matches.map((c) => (
+              <button
+                key={c.id}
+                className="report-item memory-row row"
+                onClick={() => (onChannel ?? open)(c.id)}
+              >
+                <ChannelName name={c.name} />
+                <span className="grow">{c.preview || "No saved memory"}</span>
+                <ChevronRight size={16} />
+              </button>
+            ))}
+            {!matches.length && (
+              <p className="overview-footer">
+                {channels.length ? "No matching memories." : "No channels with available memory."}
+              </p>
+            )}
+          </section>
+        )}
+      </>
+    );
+  }
   const actions = lockedChannel && onAllMemory && (
     <div className="actions">
       <button type="button" className="link" onClick={onAllMemory}>
@@ -183,7 +245,7 @@ export function Memory({
   );
 
   const invalid =
-    !!wanted && (!channelId.test(wanted) || (!lockedChannel && !!choices.data && !valid));
+    !!selected && (!channelId.test(selected) || (!lockedChannel && !!choices.data && !valid));
   const mismatch = !!resource.data && !doc;
   const error = invalid
     ? "Memory is unavailable in this channel."
@@ -193,6 +255,14 @@ export function Memory({
   return (
     <section className="stack memory" aria-label="Channel memory">
       {actions}
+      {!lockedChannel && (
+        <div className="between">
+          <Heading>Memory</Heading>
+          <button className="link" onClick={() => void route("/?memory")}>
+            All memory
+          </button>
+        </div>
+      )}
       {!lockedChannel && !!channels.length && (
         <SelectRow
           label="Channel"
@@ -291,12 +361,7 @@ export function Memory({
           <Changes request={request} channel={selected} revision={doc.revision} />
         </>
       ) : (
-        !error &&
-        (!selected && choices.data ? (
-          <p>No channels with available memory.</p>
-        ) : (
-          <p role="status">Loading Memory…</p>
-        ))
+        !error && <p role="status">Loading Memory…</p>
       )}
     </section>
   );

@@ -111,7 +111,7 @@ const test = base.extend<{ api: Api }>({
       if (path === "/api/memory/channels" && req.method() === "GET")
         return json({
           channels: [
-            { id: "C1", name: "engineering" },
+            { id: "C1", name: "engineering", preview: api.note.markdown },
             { id: "C2", name: "operations" },
             { id: "D1", name: "private" },
           ],
@@ -185,7 +185,7 @@ test("one plain document per channel, including empty channels, with same-docume
   page,
   api,
 }) => {
-  await page.goto("/?memory");
+  await page.goto("/?memory&memory_channel=C1");
   const document = documentOf(page);
   await expect(document.getByRole("heading", { name: "Checkout ownership" })).toBeVisible();
   await expect(document).not.toContainText(/saved by|updated|revision history/i);
@@ -214,7 +214,7 @@ test("editor saves plain Markdown with the read revision and retains the new bod
   page,
   api,
 }) => {
-  await page.goto("/?memory");
+  await page.goto("/?memory&memory_channel=C1");
   const document = documentOf(page);
   await document.getByRole("button", { name: "Edit" }).click();
   const editor = page.getByRole("textbox", { name: "Markdown" });
@@ -234,7 +234,7 @@ test("recent changes name who saved each one and how, without document text", as
   page,
   api,
 }) => {
-  await page.goto("/?memory");
+  await page.goto("/?memory&memory_channel=C1");
   const changes = page.getByRole("region", { name: "Recent changes" });
   await expect(changes.getByRole("listitem")).toHaveText([
     /Saved by Hoot, asked in Slack by U7.*Added to · 0 → 246 bytes/,
@@ -255,7 +255,7 @@ test("recent changes name who saved each one and how, without document text", as
 });
 
 test("stale save never overwrites newer Markdown and keeps the draft", async ({ page, api }) => {
-  await page.goto("/?memory");
+  await page.goto("/?memory&memory_channel=C1");
   const document = documentOf(page);
   await document.getByRole("button", { name: "Edit" }).click();
   const editor = page.getByRole("textbox", { name: "Markdown" });
@@ -270,7 +270,7 @@ test("stale save never overwrites newer Markdown and keeps the draft", async ({ 
 });
 
 test("permission loss clears the document and unsaved draft", async ({ page, api }) => {
-  await page.goto("/?memory");
+  await page.goto("/?memory&memory_channel=C1");
   const document = documentOf(page);
   await document.getByRole("button", { name: "Edit" }).click();
   await page.getByRole("textbox", { name: "Markdown" }).fill("Sensitive unsaved draft");
@@ -285,7 +285,7 @@ test("permission loss clears the document and unsaved draft", async ({ page, api
 });
 
 test("a stale successful read cannot undo a save-time access denial", async ({ page, api }) => {
-  await page.goto("/?memory");
+  await page.goto("/?memory&memory_channel=C1");
   const document = documentOf(page);
   await document.getByRole("button", { name: "Edit" }).click();
   await document.getByRole("textbox", { name: "Markdown" }).fill("Private draft");
@@ -314,7 +314,7 @@ test("a stale successful read cannot undo a save-time access denial", async ({ p
 
 test("wrong-scope document responses never render their body", async ({ page, api }) => {
   api.note = { ...api.note, channel: "D1", markdown: "Private DM document" };
-  await page.goto("/?memory");
+  await page.goto("/?memory&memory_channel=C1");
   await expect(page.getByRole("alert")).toContainText("could not verify the channel");
   await expect(page.getByText("Private DM document")).toHaveCount(0);
 });
@@ -343,7 +343,7 @@ test("focus and visibility retain the same document during delayed refresh", asy
 });
 
 test("delayed refresh cannot replace a newer saved revision", async ({ page, api }) => {
-  await page.goto("/?memory");
+  await page.goto("/?memory&memory_channel=C1");
   const document = documentOf(page);
   await document.getByRole("button", { name: "Edit" }).click();
   await page.getByRole("textbox", { name: "Markdown" }).fill("New document");
@@ -378,7 +378,7 @@ test("Markdown renders inertly without loading embedded or linked destinations",
     markdown:
       "Safe text ![hidden](https://example.test/private) [external](https://example.test) <iframe src='https://example.test'></iframe> <script>alert('unsafe')</script>",
   };
-  await page.goto("/?memory");
+  await page.goto("/?memory&memory_channel=C1");
   const document = documentOf(page);
   await expect(document).toContainText("Safe text");
   await expect(document.locator("img, iframe, a, script")).toHaveCount(0);
@@ -399,7 +399,7 @@ test("automatic notes share the editable document and survive turning off learni
     api.note.automatic = req.postDataJSON().enabled;
     return route.fulfill({ json: { enabled: api.note.automatic } });
   });
-  await page.goto("/?memory");
+  await page.goto("/?memory&memory_channel=C1");
   await expect(page.getByText("Saved automatically by Hoot")).toBeVisible();
   await page.getByRole("button", { name: "Turn off automatic memory" }).click();
   await expect(page.getByText("Automatic memory is off.")).toBeVisible();
@@ -439,7 +439,7 @@ test("daily history filters notes and confirms retention and deletion", async ({
       },
     });
   });
-  await page.goto("/?memory");
+  await page.goto("/?memory&memory_channel=C1");
   await page.getByRole("button", { name: "Browse history" }).click();
   const history = page.getByRole("region", { name: "Daily history" });
   await expect(history.getByRole("link", { name: "Slack thread" })).toHaveAttribute(
@@ -460,4 +460,24 @@ test("daily history filters notes and confirms retention and deletion", async ({
   await expect(history).toContainText("Remove this note for everyone?");
   await history.getByText("Confirm deletion").click();
   await expect(history).toContainText("No saved notes yet");
+});
+
+test("workspace memory searches previews without opening the first document", async ({
+  page,
+  api,
+}) => {
+  await page.goto("/?memory");
+  const list = page.getByRole("region", { name: "Channel memory" });
+  await expect(list).toContainText("Checkout ownership");
+  await expect(list).not.toContainText("private");
+  const search = page.getByRole("searchbox", { name: "Search memories" });
+  await search.fill("#operations");
+  await expect(list).toContainText("No saved memory");
+  await expect(list).not.toContainText("engineering");
+  await search.fill("missing");
+  await expect(list).toContainText("No matching memories.");
+  await search.fill("checkout");
+  await expect(list).toContainText("engineering");
+  await expect(list).not.toContainText("operations");
+  expect(api.reads).toEqual([]);
 });
