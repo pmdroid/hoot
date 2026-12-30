@@ -110,10 +110,7 @@ export function Queue() {
         </button>
       }
     >
-      <p>
-        Requests Hoot has accepted and not yet answered. Message text and answers are never shown
-        here.
-      </p>
+      <p>Open requests only. Messages and answers stay private.</p>
       {!!failure && <Notice error={failure} />}
       {!view && !failure && <p role="status">Loading the queue…</p>}
       {view && (

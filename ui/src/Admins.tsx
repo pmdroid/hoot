@@ -69,7 +69,10 @@ export function Admins({ inSettings = false }: { inSettings?: boolean }) {
         {inSettings && (
           <>
             <h2>Workspace roles</h2>
-            <p>Only the owner can grant or remove administrator access.</p>
+            <p>
+              Only the owner can change roles. Removing an admin or transferring ownership ends
+              their dashboard sessions immediately.
+            </p>
           </>
         )}
         {change ? (
@@ -183,25 +186,18 @@ export function Admins({ inSettings = false }: { inSettings?: boolean }) {
           </form>
         )}
       </section>
-      <section className={inSettings ? "settings-role-note stack" : "panel pad stack"}>
-        <h2>Who manages Hoot?</h2>
+      <details className="panel pad settings-help">
+        <summary>Who manages Hoot?</summary>
         <p>
-          Removing an admin or transferring ownership ends their dashboard sessions immediately.
-          They must sign in with Slack again.
+          <strong>Owner</strong> · Manages apps, replies, administrators and ownership.
         </p>
-        <div className="tight">
-          <strong>Owner</strong>
-          <p>Manage apps and replies, appoint admins and transfer ownership.</p>
-        </div>
-        <div className="tight">
-          <strong>Admin</strong>
-          <p>Manage credentials, model selection and activation.</p>
-        </div>
-        <div className="tight">
-          <strong>Team member</strong>
-          <p>Ask @Hoot questions in Slack without a dashboard login.</p>
-        </div>
-      </section>
+        <p>
+          <strong>Admin</strong> · Manages credentials, models and activation.
+        </p>
+        <p>
+          <strong>Team member</strong> · Can ask @Hoot questions in Slack.
+        </p>
+      </details>
     </div>
   );
 }

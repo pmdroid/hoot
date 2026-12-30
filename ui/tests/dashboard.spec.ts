@@ -329,6 +329,37 @@ test("a saved data source stays paused until a verified channel is activated", a
   await expect(page.getByText(/Hoot is paused/)).toBeVisible();
 });
 
+test("OpenRouter keeps one card and restores the connection route on Back", async ({
+  page,
+  api,
+}) => {
+  api.settings = live;
+  api.serveModelCatalog = true;
+  await page.goto("/?connections");
+  await page.locator('[data-connection="core:openrouter"]').click();
+  await expect(page).toHaveURL(/connections&provider=openrouter$/);
+  await expect(page.locator("h1")).toHaveText("OpenRouter");
+  await expect(page.locator("main .panel")).toHaveCount(1);
+  await expect(
+    page.locator(".app-header").getByRole("button", { name: "Pause Hoot" }),
+  ).toBeVisible();
+  await expect(page.locator(".picker")).toContainText("Tool calls");
+  await expect(page.getByText(/may charge for test calls/)).toBeVisible();
+  const help = page.getByText("How model changes work");
+  await help.click();
+  await expect(page.getByRole("link", { name: /OpenRouter setup guide/ })).toBeVisible();
+  await help.click();
+  await page.setViewportSize({ width: 320, height: 700 });
+  await page.getByRole("button", { name: "Replace", exact: true }).click();
+  await expect(page.locator("form").getByText(/Replacing the API key pauses/)).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+  await page.getByRole("button", { name: "Back to apps" }).click();
+  await expect(page.locator("h1")).toHaveText("Connections");
+  await page.goBack();
+  await expect(page.locator("h1")).toHaveText("OpenRouter");
+  await expect(page.getByText("Using saved API key")).toBeVisible();
+});
+
 test("admins can change the model without replacing the saved key or managing owners", async ({
   page,
   api,
@@ -781,9 +812,8 @@ test("advanced settings show availability without activating a paused channel", 
   api.settings = { ...live, active: false };
   await page.goto("/?settings=advanced");
   const availability = page.getByRole("region", { name: "Workspace availability" });
-  const status = availability.getByRole("combobox", { name: "Global status" });
-  await expect(status).toHaveValue("paused");
-  await expect(status).toBeDisabled();
+  await expect(availability.getByText("Workspace paused")).toBeVisible();
+  await expect(availability.getByRole("combobox")).toHaveCount(0);
   await expect(availability.getByText(/Workspace pause currently deactivates/)).toBeVisible();
   await expect(availability.getByRole("button", { name: "Resume Hoot" })).toHaveCount(0);
 });
@@ -951,12 +981,9 @@ test("managed security fields cannot be submitted", async ({ page, api }) => {
   await expect(security.locator("details, select")).toHaveCount(0);
   await page.goto("/?settings=advanced");
   const advanced = page.getByRole("region", { name: "Advanced workspace settings" });
-  const retention = advanced.getByRole("combobox", { name: "Thread history" });
-  await expect(retention).toBeDisabled();
-  await expect(retention.locator("option:checked")).toHaveText("14 days");
-  await expect(
-    advanced.getByRole("combobox", { name: "Diagnostic detail" }).locator("option:checked"),
-  ).toHaveText("hoot=info");
+  await expect(advanced.getByRole("combobox")).toHaveCount(0);
+  await expect(advanced.getByRole("term")).toHaveText(["Thread history", "Diagnostic detail"]);
+  await expect(advanced.getByRole("definition")).toHaveText(["14 days", "hoot=info"]);
   await expect(advanced.getByText(/Retention is deployment-managed/)).toBeVisible();
 });
 

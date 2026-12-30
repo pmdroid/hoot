@@ -60,7 +60,6 @@ export function SettingsPage({
     <div className="stack settings-page">
       <div className="workspace-settings-heading">
         <Heading>Workspace settings</Heading>
-        <p>Manage how Hoot works across {session.team}.</p>
       </div>
       <nav className="settings-tabs" aria-label="Settings sections">
         {sections.map(([id, label, Icon]) => (
@@ -203,14 +202,11 @@ function SecuritySettings() {
         </div>
         <div className="tight">
           <strong>Each channel decides about writes</strong>
-          <p>
-            Writes are off, ask first or are allowed. New channels start with the default under
-            General.
-          </p>
+          <p>New channels inherit the write policy from General.</p>
         </div>
         <div className="tight">
           <strong>New connections aren’t shared by default</strong>
-          <p>An admin shares each connection with the channels that may use it.</p>
+          <p>Admins choose which channels can use each connection.</p>
         </div>
       </section>
       <GitHubWebhookSettings csrf={session.csrf} />
@@ -234,30 +230,24 @@ function AdvancedSettings() {
     <div className="stack">
       <section className="panel pad stack" aria-label="Advanced workspace settings">
         <h2>Data and diagnostics</h2>
-        <p>Manage conversation history and diagnostic detail.</p>
-        <SelectRow
-          label="Thread history"
-          value=""
-          options={[{ value: "", label: retention }]}
-          disabled
-          reason="Retention is deployment-managed. This is the current server’s policy."
-          onChange={() => {}}
-        />
-        <SelectRow
-          label="Diagnostic detail"
-          value=""
-          options={[{ value: "", label: runtime?.diagnostic_filter ?? "Deployment value" }]}
-          disabled
-          reason="The current server applies this log filter at startup."
-          onChange={() => {}}
-        />
-        <p>
-          Diagnostics:{" "}
+        <dl className="settings-values">
+          <div>
+            <dt>Thread history</dt>
+            <dd>{retention}</dd>
+          </div>
+          <div>
+            <dt>Diagnostic detail</dt>
+            <dd>
+              <code>{runtime?.diagnostic_filter ?? "Deployment value"}</code>
+            </dd>
+          </div>
+        </dl>
+        <small>
+          Retention is deployment-managed.{" "}
           <a href="/docs/installation" target="_blank" rel="noopener noreferrer">
-            installation and logs
+            Installation and logs ↗
           </a>
-          . Secrets and raw environment values are never shown here.
-        </p>
+        </small>
       </section>
       <Queue />
       <section className="panel pad stack" aria-label="Workspace availability">
@@ -267,17 +257,9 @@ function AdvancedSettings() {
             {settings.active ? "Workspace active" : "Workspace paused"}
           </StatusPill>
         </div>
-        <SelectRow
-          label="Global status"
-          value={settings.active ? "active" : "paused"}
-          options={[
-            { value: "active", label: "Active" },
-            { value: "paused", label: "Paused" },
-          ]}
-          disabled
-          reason="Workspace pause currently deactivates its channels. Manage activation in Channels until a reversible workspace pause is available."
-          onChange={() => {}}
-        />
+        <p>
+          Workspace pause currently deactivates all channels. Resume them individually in Channels.
+        </p>
       </section>
     </div>
   );

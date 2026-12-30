@@ -833,21 +833,20 @@ function SetupForm({
         </div>
       </form>
       <aside className="stack">
-        <section className="panel pad stack" aria-labelledby="app-guide">
-          <h2 id="app-guide">Setup guide</h2>
+        <details className="panel pad settings-help" open={!connection}>
+          <summary>Setup guide</summary>
           <ol className="guide">
             {entry.guide.map((step, index) => (
               <li key={index}>{step}</li>
             ))}
           </ol>
-        </section>
+        </details>
         {!repositoryProvider && !notificationOnly(entry) && (
           <section className="panel pad stack" aria-labelledby="app-channels">
             <h2 id="app-channels">Channel access</h2>
             <p>
-              Saving never shares {entry.display_name} with a channel. Everyone in an approved
-              channel can ask about what this connection can read, so approve each channel in
-              Activation.
+              Approve each channel separately. Everyone in that channel can ask about data{" "}
+              {entry.display_name} can read.
             </p>
             <button
               type="button"

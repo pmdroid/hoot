@@ -1338,6 +1338,12 @@ test("channel members see reference information without admin lock controls", as
 test.describe("native MCP channel grants", () => {
   test.use({ nativeMode: "available" });
   test("links to Connections when no shareable server has loaded its tools", async ({ page }) => {
+    await page.route("**/api/apps/setup", (route) =>
+      route.fulfill({ json: { version: 1, connection: "shared", plugins: [] } }),
+    );
+    await page.route("**/api/apps/installs", (route) =>
+      route.fulfill({ json: { installed: [], pending: [], workers: [] } }),
+    );
     await page.route("**/api/apps/mcp-connections/*/tools", (route) =>
       route.fulfill({ json: { list: null } }),
     );
@@ -1348,6 +1354,7 @@ test.describe("native MCP channel grants", () => {
     await expect(native.getByRole("radio")).toHaveCount(0);
     await connections.click();
     await expect(page).toHaveURL(/\?connections/);
+    await expect(page.locator("h1")).toHaveText("Connections");
   });
 
   test("shares one server and removes it without editing network rules", async ({

@@ -2,7 +2,7 @@ import { WorkspaceAction, ConfirmPause, Pause, workspaceNotifications } from "./
 import { useBrowserTraversal } from "./navigation";
 import { useNavigate } from "react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Memory, description } from "./Memory";
+import { Memory } from "./Memory";
 import { Activation } from "./Activation";
 import { Admins } from "./Admins";
 import { OpenRouter } from "./OpenRouter";
@@ -24,7 +24,7 @@ import {
   type ShellChannel,
 } from "./Shell";
 import { DashboardContext, Heading, Mark, Notice } from "./shared";
-import type { AppPage, Dashboard as Actions, Page, Session, Settings } from "./types";
+import type { Dashboard as Actions, Page, Session, Settings } from "./types";
 
 const appId = (page: Page) => (page.startsWith("app:") ? page.slice(4) : undefined);
 
@@ -143,29 +143,13 @@ export function Dashboard({ session, channel, initialPage, initialMessage, reloa
   const signal = controller.signal;
   const request = useMemo(() => client(signal, session.csrf), [signal, session.csrf]);
   const selected = page === "plugins" || page === "openrouter" || appId(page) ? "apps" : page;
-  const headings: Record<Exclude<Page, AppPage>, [string, string]> = {
-    home: active
-      ? ["Hoot is live", "Your team can ask @Hoot in Slack."]
-      : ["Welcome, " + session.name.split(" ")[0], "Set up Hoot for " + session.team + "."],
-    usage: ["Usage & costs", "Compare channel usage"],
-    activity: ["Recent activity", "Latest channel events"],
-    memory: ["Memory", description],
-    plugins: ["Plugins", session.team + " · Installation and channel access"],
-    apps: ["Connections", session.team + " · Shared workspace connections"],
-    activation: [active ? "Team replies" : "Activate Hoot", session.team + " · Slack channels"],
-    admins: ["Hoot admins", session.team + " · Dashboard roles"],
-    settings: ["Settings", session.team + " · Workspace defaults"],
-    intelligence: ["Intelligence", session.team + " · Chat model and request controls"],
-    costs: ["Costs", session.team + " · Spending and budgets"],
-    administrators: ["Administrators", session.team + " · Dashboard roles"],
-    security: ["Security", session.team + " · Approvals and retention"],
-    sandboxes: ["Sandboxes", session.team + " · Running VMs"],
-    advanced: ["Advanced", session.team + " · Operational controls"],
-    openrouter: ["OpenRouter", session.team + " · Chat model"],
+  const setupTitles: Partial<Record<Page, string>> = {
+    home: active ? "Hoot is live" : "Welcome, " + session.name.split(" ")[0],
+    plugins: "Plugins",
+    activation: active ? "Team replies" : "Activate Hoot",
+    admins: "Hoot admins",
+    openrouter: "OpenRouter",
   };
-  const [heading, subtitle] = appId(page)
-    ? ["App setup", session.team + " · Shared workspace connection"]
-    : headings[page as Exclude<Page, AppPage>];
   const route = useNavigate();
   useEffect(() => address(route, page), [page, route]);
 
@@ -290,7 +274,7 @@ export function Dashboard({ session, channel, initialPage, initialMessage, reloa
         notifications={settings && workspaceNotifications(settings)}
         actions={
           settings &&
-          (channel || workspacePage || workspaceSettings) && (
+          (channel || workspacePage || workspaceSettings || settings.active) && (
             <WorkspaceAction
               active={settings.active}
               onPause={() => setConfirmPause(true)}
@@ -337,20 +321,41 @@ export function Dashboard({ session, channel, initialPage, initialMessage, reloa
             )}
           </main>
         ) : (
-          <main key={workspaceSettings ? "settings" : view.key}>
+          <main
+            key={workspaceSettings ? "settings" : view.key}
+            className={
+              page === "openrouter"
+                ? "model-page"
+                : !workspaceSettings && !workspacePage && page !== "home"
+                  ? "setup-page"
+                  : undefined
+            }
+          >
             {!workspacePage && !workspaceSettings && (
               <div className="dashboard-page-heading">
                 <div className="row">
                   {selected !== page && page !== "plugins" && !appId(page) && (
                     <Mark name={page} size={28} />
                   )}
-                  <Heading>{heading}</Heading>
+                  <Heading>{setupTitles[page] ?? "App setup"}</Heading>
                 </div>
-                <p>{subtitle}</p>
-                {active && page !== "memory" && (
-                  <button className="button pause" onClick={() => setConfirmPause(true)}>
-                    Pause Hoot
+                {page === "openrouter" ? (
+                  <button
+                    type="button"
+                    className="link"
+                    disabled={busy}
+                    onClick={() => navigate("apps")}
+                  >
+                    Back to apps
                   </button>
+                ) : (
+                  page === "home" && (
+                    <p>
+                      {active
+                        ? "Your team can ask @Hoot in Slack."
+                        : "Set up Hoot for " + session.team + "."}
+                    </p>
+                  )
                 )}
               </div>
             )}

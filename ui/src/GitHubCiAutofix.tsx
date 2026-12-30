@@ -104,8 +104,8 @@ export function GitHubWebhookSettings({ csrf }: { csrf: string }) {
         <div className="tight">
           <h2>GitHub CI webhooks</h2>
           <p className="muted">
-            Receive signed GitHub check and workflow events to automatically fix failing CI on
-            Hoot-opened pull requests and report PR readiness in Slack.
+            Use signed events to fix failing checks on Hoot pull requests and report status in
+            Slack.
           </p>
         </div>
         <StatusPill tone={view.configured ? "good" : "warn"}>
@@ -227,8 +227,7 @@ export function ChannelCiAutofix({ csrf, channel }: { csrf: string; channel: str
         <div className="tight">
           <h2>GitHub CI auto-fix</h2>
           <p className="muted">
-            Watch Hoot-opened pull requests for failing CI checks, run bounded fixes in the
-            background Implementer, and report PR readiness in the Slack thread.
+            Fix failing checks on Hoot pull requests and report status in the Slack thread.
           </p>
         </div>
         <StatusPill tone={view.enabled ? "good" : "warn"}>

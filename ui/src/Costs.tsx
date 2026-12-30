@@ -103,13 +103,10 @@ export function Costs() {
       {!view && !failure && <p role="status">Loading costs…</p>}
       {budget && (
         <Section title="Budget">
-          <p>
-            Each channel shares one budget across chat, background jobs, images and memory. Hoot
-            reserves funds before each request. Changes are saved right away.
-          </p>
+          <p>One budget covers chat, jobs, images and memory. Changes save immediately.</p>
           <SelectRow
             label="Monthly budget per channel"
-            help="Applies to each channel unless it has its own setting. Resets on the first day of each month in UTC."
+            help="Channel overrides take priority. Resets monthly in UTC."
             value={String(budget.channel_month_micros ?? "")}
             options={[
               { value: "", label: "No limit" },
@@ -131,8 +128,8 @@ export function Costs() {
           }
         >
           <p>
-            <strong>{dollars(total)}</strong> this month. Months follow UTC. Reserved funds cover
-            pending requests and uncertain charges after interruptions.
+            <strong>{dollars(total)}</strong> this month (UTC). Reservations cover pending or
+            unconfirmed charges.
           </p>
           {view.channels.length === 0 ? (
             <p className="muted">No channel has used Hoot yet.</p>
