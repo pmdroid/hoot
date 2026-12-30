@@ -3,14 +3,19 @@ import { connectionOf, type AppState } from "./setup";
 
 export const GITHUB_CODE = "github_code";
 
+const primaryMethod = { id: GITHUB_CODE, label: "Fine-grained GitHub token" };
 const methods = [
-  { id: GITHUB_CODE, label: "Fine-grained GitHub token" },
+  primaryMethod,
   { id: "github_code_app", label: "GitHub App installation" },
   { id: "github_code_oauth", label: "Admin OAuth" },
 ];
 
 export function isGitHubCodeMethod(id: string) {
   return methods.some((method) => method.id === id);
+}
+
+export function connectionProviderId(id: string) {
+  return isGitHubCodeMethod(id) ? primaryMethod.id : id;
 }
 
 export function githubCodeMethods(states: AppState[]) {

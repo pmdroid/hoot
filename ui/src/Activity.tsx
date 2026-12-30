@@ -11,6 +11,7 @@ import {
   MessageSquareText,
 } from "lucide-react";
 import type { ChannelPlugin } from "./types";
+import { isGitHubCodeMethod } from "./githubCode";
 import { appName } from "./appPresentation";
 import { PluginMark, Notice, useDashboard, names } from "./shared";
 import { destinationUrl } from "./Channels";
@@ -58,7 +59,7 @@ export function serviceName(id: string, plugins?: ChannelPlugin[]) {
     plugins?.find((p) => p.plugin === id)?.name ||
     (id === "mcp" || id.startsWith("mcp:")
       ? "MCP connection"
-      : id === "github_code"
+      : isGitHubCodeMethod(id)
         ? "GitHub Code"
         : Object.hasOwn(names, id)
           ? names[id as keyof typeof names]

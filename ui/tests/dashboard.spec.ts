@@ -1766,7 +1766,15 @@ test("recorded insights drive activity, distinct users and app performance", asy
   const as_of = "2026-12-20T09:03:00Z";
   const period = (users: number) => {
     const total = { users, previous: 2, runs: 4, successes: 3, average_ms: 2400, last };
-    return { total, channels: { C123: total }, apps: { github: { calls: 4, errors: 1, last } } };
+    return {
+      total,
+      channels: { C123: total },
+      apps: {
+        github: { calls: 4, errors: 1, last },
+        github_code_app: { calls: 3, errors: 0, last },
+        github_code_oauth: { calls: 2, errors: 1, last },
+      },
+    };
   };
   await page.route("**/api/workspace/usage", (route) =>
     route.fulfill({
@@ -1822,6 +1830,9 @@ test("recorded insights drive activity, distinct users and app performance", asy
   await expect(perf).toContainText("75%");
   await expect(perf).toContainText("2.4 s");
   await expect(page.getByRole("region", { name: "App usage" })).toContainText("25%");
+  const code = page.locator(".app-stats").filter({ hasText: "GitHub Code" });
+  await expect(code).toHaveCount(1);
+  await expect(code).toContainText("20%");
   await page.getByLabel("Reporting period").selectOption("30");
   await expect(page.locator(".metric-requests")).toContainText("Since 2026-11-30");
   await expect(page.locator(".breakdown")).toContainText("4 users");

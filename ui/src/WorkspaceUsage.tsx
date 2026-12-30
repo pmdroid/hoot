@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo } from "react";
 import { CalendarDays, ChevronDown, ChevronRight, Hash, LockKeyhole } from "lucide-react";
+import { connectionProviderId } from "./githubCode";
 import type { Request, Channel } from "./types";
 
 type Daily = {
@@ -19,6 +20,27 @@ type Performance = {
   last: string | null;
 };
 type AppUsage = { calls: number; errors: number; last: string; display?: string };
+// Connection management presents all sign-in methods for the same code
+// provider in one row. Combine counts before computing its error rate.
+function byConnection(apps: Record<string, AppUsage>) {
+  const grouped = new Map<string, AppUsage>();
+  for (const [id, stats] of Object.entries(apps)) {
+    const key = connectionProviderId(id);
+    const prior = grouped.get(key);
+    grouped.set(
+      key,
+      prior
+        ? {
+            calls: prior.calls + stats.calls,
+            errors: prior.errors + stats.errors,
+            last: Date.parse(prior.last) > Date.parse(stats.last) ? prior.last : stats.last,
+          }
+        : stats,
+    );
+  }
+  return Object.fromEntries(grouped);
+}
+
 type Insights = {
   since: string | null;
   daily: Record<string, number> | null;
@@ -202,7 +224,11 @@ export function useWorkspaceUsage(request?: Request) {
     setAttempt((n) => n + 1);
   }
   const insights = report?.insights;
-  const windowStats = insights?.periods[period];
+  const selected = insights?.periods[period];
+  const windowStats = useMemo(
+    () => selected && { ...selected, apps: byConnection(selected.apps) },
+    [selected],
+  );
   const since = insights?.since ? utcDay(insights.since) : undefined;
   const coverage = since && report ? 1 + (Date.parse(report.today) - Date.parse(since)) / dayMs : 0;
   return { period, changePeriod, data, report, failed, retry, windowStats, coverage, since };
