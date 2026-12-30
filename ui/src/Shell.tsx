@@ -20,7 +20,7 @@ import {
   Settings2,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Dialog } from "./controls";
 import { GuardContext } from "./guard";
@@ -101,11 +101,35 @@ export function forgetChannels(session: Session) {
   }
 }
 
+const PinContext = createContext<{
+  pins: ShellChannel[];
+  togglePin: (channel: ShellChannel) => void;
+} | null>(null);
+
+export function ChannelPin({ channel }: { channel: ShellChannel }) {
+  const state = useContext(PinContext);
+  if (!state) return null;
+  const pinned = state.pins.some((item) => item.id === channel.id);
+  return (
+    <button
+      type="button"
+      className="button"
+      aria-label={pinned ? "Unpin channel" : "Pin channel"}
+      aria-pressed={pinned}
+      onClick={() => state.togglePin(channel)}
+    >
+      <Pin size={15} fill={pinned ? "currentColor" : "none"} />
+      {pinned ? "Pinned" : "Pin"}
+    </button>
+  );
+}
+
 type Props = {
   session: Session;
   channels: ShellChannel[];
   /** Stable id of the current destination, for example "channel:C123". */
   current?: string;
+  section?: string;
   /** Connections and Settings are workspace destinations for admins. */
   workspace?: boolean;
   actions?: ReactNode;
@@ -123,6 +147,7 @@ export function Shell({
   session,
   channels,
   current,
+  section,
   workspace = false,
   actions,
   notifications,
@@ -393,7 +418,29 @@ export function Shell({
               <span>{session.team}</span>
             </a>
             <ChevronRight size={14} aria-hidden="true" />
-            <strong>{active ? displayLabel(active.id, active.label) : "Channels"}</strong>
+            {active?.id.startsWith("channel:") && (
+              <>
+                <a href="/?channels" onClick={(event) => go("/?channels", event)}>
+                  Channels
+                </a>
+                <ChevronRight size={14} aria-hidden="true" />
+              </>
+            )}
+            {section && (
+              <>
+                <a
+                  href="/?settings=general"
+                  aria-label="Workspace preferences"
+                  onClick={(event) => go("/?settings=general", event)}
+                >
+                  Settings
+                </a>
+                <ChevronRight size={14} aria-hidden="true" />
+              </>
+            )}
+            <strong>
+              {section ?? (active ? displayLabel(active.id, active.label) : "Channels")}
+            </strong>
           </nav>
           {notifications && (
             <div className="shell-tools row">
@@ -513,7 +560,7 @@ export function Shell({
             </div>
           </aside>
           <div className="shell-main" inert={open}>
-            {children}
+            <PinContext.Provider value={{ pins, togglePin }}>{children}</PinContext.Provider>
           </div>
         </div>
       </div>

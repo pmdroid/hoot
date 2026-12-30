@@ -1298,7 +1298,7 @@ test("desktop shell stays plain across the channel directory and every channel t
 test("General connected apps use published branding and a monogram fallback", async ({ page }) => {
   await page.goto("/?channel=C123&tab=general");
   const linear = page.locator(".mock-general-apps li").filter({ hasText: "Linear" });
-  await expect(linear.locator("svg path")).toHaveAttribute("fill", "#5E6AD2");
+  await expect(linear.locator(".mock-app-icon svg path")).toHaveAttribute("fill", "#5E6AD2");
   await expect(linear.getByText("Read only")).toBeVisible();
   const github = page.locator(".mock-general-apps li").filter({ hasText: "GitHub" });
   await expect(github.locator(".mock-app-icon")).toHaveText("G");
@@ -1893,4 +1893,23 @@ test("the admin directory keeps workspace actions and status filters on one line
       width,
     );
   }
+});
+
+test("channel actions stay available above every tab and pins persist", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 680 });
+  await page.goto("/?channel=C123&test-mode=admin");
+  await page.getByRole("button", { name: "Pin channel", exact: true }).click();
+  const tabs = page.getByRole("navigation", { name: "Channel tabs" });
+  for (const name of ["Tools & access", "Automations", "Memory", "Activity", "General"]) {
+    const link = tabs.getByRole("link", { name, exact: true });
+    await link.click();
+    await expect(link).toHaveAttribute("aria-current", "page");
+    await expect(page.getByRole("button", { name: "Unpin channel" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Pause this channel" })).toBeEnabled();
+    expect(await tabs.evaluate((nav) => nav.getBoundingClientRect().bottom)).toBeLessThan(300);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  }
+  await page.reload();
+  await page.getByRole("button", { name: "Unpin channel" }).click();
+  await expect(page.getByRole("button", { name: "Pin channel", exact: true })).toBeVisible();
 });

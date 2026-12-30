@@ -1,7 +1,21 @@
 import { WorkspaceAction, ConfirmPause, Pause, workspaceNotifications } from "./WorkspaceControls";
-import { PeriodPicker, useWorkspaceUsage, ChannelLabels, ChannelCells } from "./WorkspaceUsage";
-import { Search } from "lucide-react";
-import { ChannelCosts } from "./Costs";
+import {
+  lastActive,
+  PeriodPicker,
+  useWorkspaceUsage,
+  ChannelLabels,
+  ChannelCells,
+} from "./WorkspaceUsage";
+import {
+  ArrowRight,
+  ChevronRight,
+  Copy,
+  Pause as PauseIcon,
+  Play,
+  Pencil,
+  Search,
+} from "lucide-react";
+import { ChannelCosts, useCosts, limit as budgetLabel } from "./Costs";
 import { CustomSkills } from "./CustomSkills";
 import { ChannelCiAutofix } from "./GitHubCiAutofix";
 import { useBrowserTraversal } from "./navigation";
@@ -16,7 +30,14 @@ import { ImageGeneration, type ImageGenerationState } from "./ImageGeneration";
 import { Sandbox, type SandboxState } from "./Sandbox";
 import { GitHubCache, type GitHubCacheState } from "./GitHubCache";
 import { Heading, PluginMark } from "./shared";
-import { Shell, ShellIcon, rememberChannel, rememberedChannels, type ShellChannel } from "./Shell";
+import {
+  ChannelPin,
+  Shell,
+  ShellIcon,
+  rememberChannel,
+  rememberedChannels,
+  type ShellChannel,
+} from "./Shell";
 import { SaveBar, useDraft } from "./controls";
 import { useUnsavedChanges } from "./guard";
 import type { ChannelPlugin, Session, Settings } from "./types";
@@ -148,12 +169,6 @@ type Summary = {
   sleep_after_days?: number;
 };
 
-type ChannelWorkspace = {
-  revision: number;
-  active?: boolean;
-  plugins?: Array<{ plugin: string; name?: string; channels?: string[] }>;
-};
-
 const stateLabels: Record<string, string> = {
   active: "Active",
   paused: "Paused",
@@ -184,12 +199,12 @@ export function ChannelApp({
   const [known, setKnown] = useState<ShellChannel[]>([]);
   const csrf = session.csrf;
   const admin = session.role === "owner" || session.role === "admin";
-  const directory = destination.kind === "channels";
+  const [settingsAttempt, setSettingsAttempt] = useState(0);
   const [workspace, setWorkspace] = useState<Settings>();
   const [confirmPause, setConfirmPause] = useState(false);
   const [pausing, setPausing] = useState(false);
   useEffect(() => {
-    if (!admin || !directory) return;
+    if (!admin) return;
     const controller = new AbortController();
     const { signal } = controller;
     client(
@@ -208,7 +223,7 @@ export function ChannelApp({
       setWorkspace(undefined);
       setConfirmPause(false);
     };
-  }, [admin, directory, csrf]);
+  }, [admin, destination, csrf, settingsAttempt]);
   useBrowserTraversal(() => {
     const next = destinationFromSearch();
     if (next) setDestination(next);
@@ -229,7 +244,7 @@ export function ChannelApp({
   const current = destination.kind === "channels" ? "channels" : "channel:" + destination.channel;
   if (pausing)
     return <Pause session={session} reload={() => onGlobal("/")} onSuccess={() => onGlobal("/")} />;
-  const controls = admin && directory ? workspace : undefined;
+  const controls = admin ? workspace : undefined;
   return (
     <Shell
       session={session}
@@ -262,6 +277,11 @@ export function ChannelApp({
       ) : (
         <ChannelPage
           key={destination.channel}
+          workspace={controls}
+          onRevision={(revision) =>
+            setWorkspace((value) => (value ? { ...value, revision } : value))
+          }
+          refreshSettings={() => setSettingsAttempt((n) => n + 1)}
           csrf={csrf}
           channel={destination.channel}
           tab={destination.tab}
@@ -779,6 +799,9 @@ function usePagedResource<T extends { next_cursor?: string | null }>(
 }
 
 function ChannelPage({
+  workspace,
+  onRevision,
+  refreshSettings,
   csrf,
   channel,
   tab,
@@ -793,9 +816,14 @@ function ChannelPage({
   onNavigate: (tab: Tab) => void;
   onBack: () => void;
   onKnown?: (channel: ShellChannel) => void;
+  workspace?: Settings;
+  onRevision: (revision: number) => void;
+  refreshSettings: () => void;
   onGlobal: (href: string) => void;
 }) {
   const [detail, setDetail] = useState<Summary>();
+  const [switching, setSwitching] = useState(false);
+  const [channelNotice, setChannelNotice] = useState<string>();
   const [draft, setDraft] = useState(emptyDraft);
   const [error, setError] = useState<string>();
   const [unavailable, setUnavailable] = useState(false);
@@ -806,11 +834,11 @@ function ChannelPage({
   useEffect(() => {
     known.current = onKnown;
   }, [onKnown]);
-  const memory = useMemo(() => {
+  const channelApi = useMemo(() => {
     const controller = new AbortController();
     return { controller, request: client(controller.signal, csrf) };
   }, [csrf]);
-  useEffect(() => () => memory.controller.abort(), [memory]);
+  useEffect(() => () => channelApi.controller.abort(), [channelApi]);
 
   function syncDraft(row: Summary) {
     setDraft({
@@ -898,6 +926,37 @@ function ChannelPage({
       </>
     );
 
+  async function setActive(next: boolean) {
+    if (!workspace || switching || !detail || !channelAdmin(detail)) return;
+    setSwitching(true);
+    setChannelNotice(undefined);
+    setError(undefined);
+    try {
+      const saved = await channelApi.request<{ revision?: number }>(
+        next ? "settings/activate" : "settings/pause-channel",
+        { channel, revision: workspace.revision },
+      );
+      if (channelApi.controller.signal.aborted) return;
+      onRevision(saved.revision ?? workspace.revision + 1);
+      setDetail(
+        (row) => row && { ...row, active: next, paused: !next, state: next ? "active" : "paused" },
+      );
+      setChannelNotice(
+        next
+          ? "Hoot resumed in this channel. Other channels are unchanged."
+          : "Hoot paused in this channel. Other channels are unchanged.",
+      );
+    } catch (e) {
+      if (denied(e)) revoked();
+      else
+        setError(
+          message(e, next ? "Could not resume this channel." : "Could not pause this channel."),
+        );
+    } finally {
+      setSwitching(false);
+    }
+  }
+  const paused = stateOf(detail) === "paused";
   const labels = [
     ["general", "General", "settings"],
     ["access", "Tools & access", "plug"],
@@ -914,21 +973,43 @@ function ChannelPage({
   return (
     <>
       <div className="content stack channels channel-page">
-        <div className="channel-header">
+        <div className="channel-header between wrap">
           <div className="row">
             <Heading>{detail.name ? "#" + detail.name : "Channel"}</Heading>
-            <span className="badge channel-state" data-state={stateOf(detail)}>
+            <span className="usage-status" data-state={stateOf(detail)}>
               {stateLabels[stateOf(detail)] ?? stateOf(detail)}
             </span>
           </div>
-          {loading ? <p role="status">Refreshing channel…</p> : null}
-          {error ? <p role="alert">{error}</p> : null}
+          <div className="row channel-controls">
+            {detail.name && <ChannelPin channel={{ id: detail.id, name: detail.name }} />}
+            {workspace && channelAdmin(detail) && (
+              <button
+                type="button"
+                className="button"
+                disabled={switching || loading}
+                aria-label={paused ? "Resume this channel" : "Pause this channel"}
+                onClick={() => void setActive(paused)}
+              >
+                {paused ? <Play size={14} /> : <PauseIcon size={14} />}
+                {paused ? "Resume" : "Pause"} channel
+              </button>
+            )}
+          </div>
         </div>
+        {loading && <p role="status">Refreshing channel…</p>}
+        {error && <p role="alert">{error}</p>}
+        {channelNotice && <p role="status">{channelNotice}</p>}
+        {workspace?.active === false && (
+          <p className="locked-reason">
+            The whole workspace is paused. Resuming this channel does not resume the workspace.
+          </p>
+        )}
         <nav className="channel-tabs" aria-label="Channel tabs">
           {labels.map(([id, label, icon]) => (
             <a
               key={id}
               aria-label={label}
+              data-short={id === "access" ? "Access" : id === "automations" ? "Schedules" : label}
               href={destinationUrl({ kind: "channel", channel, tab: id })}
               aria-current={selectedTab === id ? "page" : undefined}
               onClick={(event) => {
@@ -943,6 +1024,8 @@ function ChannelPage({
         </nav>
         {tab === "general" && (
           <General
+            workspaceSettings={workspace}
+            request={channelApi.request}
             csrf={csrf}
             detail={detail}
             draft={draft}
@@ -958,6 +1041,8 @@ function ChannelPage({
         )}
         {tab === "access" && (
           <AccessTab
+            settings={workspace}
+            refreshSettings={refreshSettings}
             key={channel}
             csrf={csrf}
             channel={channel}
@@ -970,7 +1055,7 @@ function ChannelPage({
             admin={Boolean(
               detail.is_admin || detail.capabilities?.manage_access || detail.can_manage_access,
             )}
-            request={memory.request}
+            request={channelApi.request}
             lockedChannel={channel}
             onAllMemory={() => onGlobal("/?memory")}
           />
@@ -999,23 +1084,23 @@ function ChannelPage({
 const MODES = [
   {
     value: "mentions",
-    label: "Mentions",
+    label: "Mentions only",
     help: "Hoot replies only when someone @mentions it.",
   },
   {
     value: "smart_sleeping",
     label: "Smart — sleeps after inactivity",
-    help: "Hoot selectively triages eligible human messages, then sleeps after inactivity. An eligible mention wakes it.",
+    help: "Hoot selects messages to answer and sleeps after inactivity. A mention wakes it.",
   },
   {
     value: "smart",
     label: "Smart — always awake",
-    help: "Hoot continuously evaluates new messages and selects useful ones indefinitely.",
+    help: "Hoot checks new messages and replies when it can help.",
   },
   {
     value: "every_conversation",
     label: "Every conversation",
-    help: "Every eligible top-level human message starts one conversation; replies follow ordinary active-thread rules.",
+    help: "Hoot starts a thread for every eligible top-level message.",
   },
   {
     value: "threads",
@@ -1048,36 +1133,20 @@ function scopePreview(mode: string, seconds: number) {
   }
 }
 
-const generalGlyphs: Record<string, string> = {
-  mentions: "M12 8a4 4 0 1 0 4 4v-3m0 3v2a2 2 0 0 0 4 0v-2a8 8 0 1 0-3 6",
-  smart_sleeping: "M12 2l1.8 5.5L19 9.3l-5.2 1.8L12 17l-1.8-5.9L5 9.3l5.2-1.8L12 2zm6 13v6m-3-3h6",
-  smart:
-    "M12 11v2m-4-5a6 6 0 0 0 0 8m8-8a6 6 0 0 1 0 8M5 5a10 10 0 0 0 0 14m14-14a10 10 0 0 1 0 14",
-  every_conversation: "M4 4h13v10H8l-4 3V4zm6 13h8l3 3V8h-1",
-  shield: "M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6l7-3zm-3 9l2 2 4-4",
-  pause: "M8 5h3v14H8zM14 5h3v14h-3z",
-  play: "M8 5v14l11-7L8 5z",
-};
-
-function GeneralGlyph({ name }: { name: string }) {
-  return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 24 24"
-      width="20"
-      height="20"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.65"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d={generalGlyphs[name] ?? generalGlyphs.mentions} />
-    </svg>
+function channelAdmin(detail: Summary) {
+  const caps = detail.capabilities;
+  return Boolean(
+    detail.is_admin ||
+    caps?.edit_locks ||
+    caps?.edit_workspace_guidance ||
+    caps?.manage_access ||
+    detail.can_manage_access,
   );
 }
 
 function General({
+  workspaceSettings,
+  request,
   csrf,
   detail,
   draft,
@@ -1089,6 +1158,8 @@ function General({
 }: {
   csrf: string;
   detail: Summary;
+  workspaceSettings?: Settings;
+  request: ReturnType<typeof client>;
   draft: typeof emptyDraft;
   setDraft: (draft: typeof emptyDraft) => void;
   onSaved: (row: Summary) => void;
@@ -1103,13 +1174,12 @@ function General({
   const [copied, setCopied] = useState(false);
   const [reloading, setReloading] = useState(false);
   const caps = detail.capabilities ?? {};
-  const isAdmin = Boolean(
-    detail.is_admin ||
-    caps.edit_locks ||
-    caps.edit_workspace_guidance ||
-    caps.manage_access ||
-    detail.can_manage_access,
-  );
+  const isAdmin = channelAdmin(detail);
+  const usage = useWorkspaceUsage(isAdmin ? request : undefined);
+  const stats = usage.data?.channels.get(detail.id);
+  const costs = useCosts(isAdmin ? request : undefined);
+  const channelCost = costs.view?.channels.find((row) => row.channel === detail.id);
+  const instructions = useRef<HTMLTextAreaElement>(null);
   // Only a Hoot admin can change participation; the server says who that is.
   const canMode = caps.edit_mode !== false && detail.can_edit_mode !== false;
   const canInstructions =
@@ -1151,60 +1221,12 @@ function General({
   const workspace = detail.workspace_guidance;
   const workspaceText =
     typeof workspace === "string" ? workspace : (workspace?.instructions ?? workspace?.text ?? "");
-  const [workspaceSettings, setWorkspaceSettings] = useState<ChannelWorkspace>();
-  useEffect(() => {
-    if (!isAdmin) return;
-    const controller = new AbortController();
-    client(
-      controller.signal,
-      csrf,
-    )<ChannelWorkspace>("settings")
-      .then((data) => {
-        if (!controller.signal.aborted) setWorkspaceSettings(data);
-      })
-      .catch(() => {
-        /* the pause control stays disabled without the workspace revision */
-      });
-    return () => controller.abort();
-  }, [csrf, isAdmin]);
   // Only the four supported participation choices are offered. A channel that
   // still uses a legacy mode keeps that option visible so it can be changed.
   const primary = ["mentions", "smart_sleeping", "smart", "every_conversation"];
   const modes = MODES.filter(
     (option) => primary.includes(option.value) || option.value === detail.mode,
   );
-
-  async function setActive(next: boolean) {
-    if (busy || !workspaceSettings) return;
-    setBusy(true);
-    setError(undefined);
-    setNotice(undefined);
-    try {
-      const saved = await client(new AbortController().signal, csrf)<{ revision?: number }>(
-        next ? "settings/activate" : "settings/pause-channel",
-        { channel: detail.id, revision: workspaceSettings.revision },
-      );
-      setWorkspaceSettings((value) =>
-        value ? { ...value, revision: saved.revision ?? value.revision + 1 } : value,
-      );
-      onSaved({ ...detail, active: next, paused: !next, state: next ? "active" : "paused" });
-      setNotice(
-        next
-          ? "Hoot resumed in this channel. Other channels are unchanged."
-          : "Hoot paused in this channel. Other channels are unchanged.",
-      );
-    } catch (e) {
-      if (denied(e)) {
-        onDenied();
-        return;
-      }
-      setError(
-        message(e, next ? "Could not resume this channel." : "Could not pause this channel."),
-      );
-    } finally {
-      setBusy(false);
-    }
-  }
 
   async function save(event?: FormEvent) {
     event?.preventDefault();
@@ -1284,132 +1306,10 @@ function General({
 
   return (
     <section className="channel-general mock-general" aria-label="General">
-      <aside className="stack mock-general-side">
-        <section className="panel pad stack mock-general-card">
-          <div className="tight">
-            <h2>Connected apps</h2>
-            <p>Available in this channel</p>
-          </div>
-          {connected.loading ? (
-            <p role="status">Loading available apps…</p>
-          ) : connected.error || connected.data?.unknown ? (
-            <p>Connected apps could not be verified.</p>
-          ) : apps.size ? (
-            <ul className="plain mock-general-apps">
-              {Array.from(apps.values()).map((entry) => (
-                <li key={entry.plugin}>
-                  <span className="mock-app-icon">
-                    <PluginMark icon={entry.icon} name={entry.name} size={23} />
-                  </span>
-                  <strong>{entry.name}</strong>
-                  <small>{entry.canWrite ? "Read & write" : "Read only"}</small>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p>No apps are shared with this channel.</p>
-          )}
-          <button
-            type="button"
-            className="link"
-            aria-label="Manage access for this channel"
-            onClick={onOpenAccess}
-          >
-            Manage access <span aria-hidden="true">→</span>
-          </button>
-        </section>
-        <section className="panel pad tight mock-general-guidance">
-          <h2>
-            <GeneralGlyph name="shield" /> Workspace defaults
-          </h2>
-          <p>
-            Hoot asks for approval before making changes. Channel instructions cannot override this
-            rule.
-          </p>
-          {workspaceText && (
-            <div className="tight channel-workspace-guidance">
-              <h3>Workspace guidance</h3>
-              <p>{workspaceText}</p>
-            </div>
-          )}
-          {isAdmin && (
-            <button type="button" className="link" onClick={onOpenSettings}>
-              View settings <span aria-hidden="true">→</span>
-            </button>
-          )}
-        </section>
-        <section className="panel pad stack channel-information" aria-label="Channel information">
-          <h2>Channel information</h2>
-          <dl className="stack">
-            <div className="row wrap">
-              <div className="tight">
-                <dt>Channel ID</dt>
-                <dd>
-                  <code>{detail.id}</code>
-                </dd>
-              </div>
-              <button type="button" className="button" onClick={copy}>
-                {copied ? "Copied channel ID" : "Copy channel ID"}
-              </button>
-            </div>
-            <div className="tight">
-              <dt>Last engagement</dt>
-              <dd>
-                {detail.last_engagement_at
-                  ? new Date(detail.last_engagement_at).toLocaleString()
-                  : "No qualifying engagement yet."}
-              </dd>
-            </div>
-            {detail.mode === "smart_sleeping" && (
-              <div className="tight">
-                <dt>Smart mode</dt>
-                <dd>
-                  {detail.sleep_state === "sleeping" || detail.sleeping ? "Sleeping" : "Awake"}
-                </dd>
-              </div>
-            )}
-          </dl>
-        </section>
-      </aside>
       <div className="stack mock-general-main">
-        {isAdmin && (
-          <div className="actions mock-pause-control">
-            {
-              <>
-                {detail.active === false ? (
-                  <button
-                    type="button"
-                    className="button primary"
-                    disabled={busy || !workspaceSettings}
-                    aria-label="Resume this channel"
-                    onClick={() => void setActive(true)}
-                  >
-                    <GeneralGlyph name="play" /> Resume
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="button pause"
-                    disabled={busy || !workspaceSettings}
-                    aria-label="Pause this channel"
-                    onClick={() => void setActive(false)}
-                  >
-                    <GeneralGlyph name="pause" /> Pause
-                  </button>
-                )}
-              </>
-            }
-          </div>
-        )}
-        {isAdmin && workspaceSettings?.active === false && (
-          <p className="locked-reason">
-            The whole workspace is paused. Resuming this channel does not resume the workspace.
-          </p>
-        )}
         <form className="stack" onSubmit={save}>
-          <div className="panel pad stack mock-general-card">
-            <h2>How Hoot participates</h2>
-            <p>Choose when Hoot joins conversations in this channel.</p>
+          <div className="panel reply-options">
+            <h2 className="detail-title">When should Hoot reply?</h2>
             <fieldset className="stack" disabled={busy || !canMode}>
               <legend className="mock-visually-hidden">Participation</legend>
               {!canMode && (
@@ -1419,7 +1319,6 @@ function General({
               )}
               {modes.map((option) => (
                 <label key={option.value} className="mock-choice radio-row">
-                  <GeneralGlyph name={option.value} />
                   <input
                     type="radio"
                     name="mode"
@@ -1455,24 +1354,42 @@ function General({
               </p>
             )}
           </div>
-          <div className="panel pad stack mock-general-card">
+          <div className="panel pad stack guidance-card">
             <div className="tight">
-              <label htmlFor="channel-instructions" className="mock-card-title">
-                Channel instructions
-              </label>
-              <small>Give Hoot context for every new thread in #{detail.name}.</small>
+              <div className="between">
+                <h2>Channel guidance</h2>
+                {canInstructions && (
+                  <button
+                    type="button"
+                    className="button"
+                    onClick={() => instructions.current?.focus()}
+                  >
+                    <Pencil size={14} /> Edit
+                  </button>
+                )}
+              </div>
               <textarea
-                id="channel-instructions"
-                rows={3}
+                ref={instructions}
+                aria-label="Channel instructions"
+                placeholder={
+                  workspaceText ? "Using workspace guidance" : "No channel guidance set."
+                }
+                rows={1}
                 value={draft.instructions}
                 disabled={busy || !canInstructions}
                 aria-invalid={instructionsTooLong}
                 onChange={(event) => setDraft({ ...draft, instructions: event.target.value })}
               />
-              <small className={instructionsTooLong ? "error" : undefined}>
+              <small className={instructionsTooLong ? "error" : "instruction-count"}>
                 {instructionCount.toLocaleString()} / {limit.toLocaleString()} characters
               </small>
             </div>
+            {workspaceText && (
+              <div className="channel-workspace-guidance">
+                <h3>Workspace guidance</h3>
+                <p>{workspaceText}</p>
+              </div>
+            )}
             {!canInstructions && (
               <p className="locked-reason">
                 Channel instructions are locked by a Hoot admin. Ask an admin to unlock this field.
@@ -1523,10 +1440,120 @@ function General({
             />
           </div>
         </form>
-        {isAdmin && <ChannelCosts csrf={csrf} channel={detail.id} />}
-        {isAdmin && <CustomSkills csrf={csrf} scope="channel" channel={detail.id} />}
-        {isAdmin && <ChannelCiAutofix csrf={csrf} channel={detail.id} />}
       </div>
+      <aside className="stack mock-general-side">
+        <section className="panel channel-information" aria-label="Channel information">
+          <h2 className="detail-title">Channel details</h2>
+          <dl>
+            {isAdmin && usage.data && (
+              <div>
+                <dt>{usage.period === 1 ? "Today (UTC)" : "Last " + usage.period + " days"}</dt>
+                <dd>
+                  {(stats?.questions ?? 0).toLocaleString()}{" "}
+                  {stats?.questions === 1 ? "question" : "questions"}
+                </dd>
+              </div>
+            )}
+            {stats && usage.report && (
+              <div>
+                <dt>Last active</dt>
+                <dd>{lastActive(usage.report, detail.id, stats.last)}</dd>
+              </div>
+            )}
+            {isAdmin && costs.view && (
+              <div>
+                <dt>Monthly budget</dt>
+                <dd>
+                  {budgetLabel(channelCost?.month_budget ?? costs.view.budget.channel_month_micros)}
+                </dd>
+              </div>
+            )}
+            {workspaceSettings?.openrouter && (
+              <div>
+                <dt>Model</dt>
+                <dd>{workspaceSettings.openrouter.model}</dd>
+              </div>
+            )}
+            <div>
+              <dt>Channel ID</dt>
+              <dd>
+                <button
+                  type="button"
+                  className="row"
+                  onClick={copy}
+                  aria-label={copied ? "Copied channel ID" : "Copy channel ID"}
+                >
+                  <code>{detail.id}</code>
+                  {copied ? "Copied" : <Copy size={14} />}
+                </button>
+              </dd>
+            </div>
+            <div>
+              <dt>Last engagement</dt>
+              <dd>
+                {detail.last_engagement_at
+                  ? new Date(detail.last_engagement_at).toLocaleString()
+                  : "No qualifying engagement yet."}
+              </dd>
+            </div>
+            {detail.mode === "smart_sleeping" && (
+              <div>
+                <dt>Smart mode</dt>
+                <dd>
+                  {detail.sleep_state === "sleeping" || detail.sleeping ? "Sleeping" : "Awake"}
+                </dd>
+              </div>
+            )}
+          </dl>
+        </section>
+        <section className="panel channel-app-summary">
+          <div className="between detail-title">
+            <h2>Connected tools</h2>
+            <button
+              type="button"
+              className="link row"
+              aria-label="Manage access for this channel"
+              onClick={onOpenAccess}
+            >
+              Manage <ArrowRight size={15} />
+            </button>
+          </div>
+          {connected.loading ? (
+            <p role="status">Loading available apps…</p>
+          ) : connected.error || connected.data?.unknown ? (
+            <p>Connected apps could not be verified.</p>
+          ) : apps.size ? (
+            <ul className="plain mock-general-apps">
+              {Array.from(apps.values()).map((entry) => (
+                <li key={entry.plugin}>
+                  <button type="button" className="row" onClick={onOpenAccess}>
+                    <span className="mock-app-icon">
+                      <PluginMark icon={entry.icon} name={entry.name} size={23} />
+                    </span>
+                    <strong>{entry.name}</strong>
+                    <small>{entry.canWrite ? "Read & write" : "Read only"}</small>
+                    <ChevronRight size={16} />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p>No apps are shared with this channel.</p>
+          )}
+        </section>
+        {isAdmin && (
+          <button type="button" className="link" onClick={onOpenSettings}>
+            View settings <span aria-hidden="true">→</span>
+          </button>
+        )}
+      </aside>
+      {isAdmin && (
+        <div className="stack channel-extras">
+          <ChannelCosts costs={costs} channel={detail.id} />
+          <CustomSkills csrf={csrf} scope="channel" channel={detail.id} />
+          <ChannelCiAutofix csrf={csrf} channel={detail.id} />
+        </div>
+      )}
     </section>
   );
 }
@@ -1584,11 +1611,15 @@ type AccessEntry = {
 };
 
 function AccessTab({
+  settings,
+  refreshSettings,
   csrf,
   channel,
   onDenied,
   onGlobal,
 }: {
+  settings?: Settings;
+  refreshSettings: () => void;
   csrf: string;
   channel: string;
   onDenied: () => void;
@@ -1606,28 +1637,11 @@ function AccessTab({
     admin?: boolean;
     unknown?: boolean;
   }>(csrf, path, null, onDenied);
-  const [settings, setSettings] = useState<{ revision?: number; plugins?: ChannelPlugin[] }>();
-  const [settingsAttempt, setSettingsAttempt] = useState(0);
   const [grantNotice, setGrantNotice] = useState<string>();
   const [networkNotice, setNetworkNotice] = useState<string>();
   const [imagesNotice, setImagesNotice] = useState<string>();
   const [sandboxNotice, setSandboxNotice] = useState<string>();
   const admin = !!data?.admin;
-  useEffect(() => {
-    if (!admin) return;
-    const controller = new AbortController();
-    client(
-      controller.signal,
-      csrf,
-    )<{ revision?: number; plugins?: ChannelPlugin[] }>("settings")
-      .then((value) => {
-        if (!controller.signal.aborted) setSettings(value);
-      })
-      .catch(() => {
-        /* the editor stays read-only without the workspace revision */
-      });
-    return () => controller.abort();
-  }, [admin, csrf, settingsAttempt]);
   if (loading) return <p role="status">Loading effective access…</p>;
   if (error)
     return (
@@ -1642,14 +1656,30 @@ function AccessTab({
   const entries = data?.entries ?? [];
   return (
     <section className="stack channel-tools" aria-label="Tools and access">
-      <div className="tight">
-        <h2>What this channel can access</h2>
-        <p className="muted">
-          {data?.unknown
-            ? "Access could not be verified. Check the channel settings before relying on it."
-            : "Choose which app destinations Hoot can reach, and see what it can do with each app."}
-        </p>
-      </div>
+      <AppAccess
+        entries={entries}
+        unknown={data?.unknown}
+        onConnections={admin ? () => onGlobal("/?connections") : undefined}
+      >
+        {admin && settings?.plugins?.some((plugin) => plugin.connection != null) && (
+          <div className="stack channel-app-manage">
+            <GrantEditor
+              csrf={csrf}
+              channel={channel}
+              entries={entries}
+              plugins={settings.plugins ?? []}
+              revision={settings.revision}
+              compact
+              onChanged={(message) => {
+                setGrantNotice(message);
+                retry();
+                refreshSettings();
+              }}
+              onGlobal={onGlobal}
+            />
+          </div>
+        )}
+      </AppAccess>
       {data?.policy && (
         <ChannelNetwork
           key={
@@ -1722,26 +1752,6 @@ function AccessTab({
         />
       )}
       {sandboxNotice && <p role="status">{sandboxNotice}</p>}
-      <AppAccess entries={entries}>
-        {admin && settings?.plugins?.some((plugin) => plugin.connection != null) && (
-          <div className="stack channel-app-manage">
-            <GrantEditor
-              csrf={csrf}
-              channel={channel}
-              entries={entries}
-              plugins={settings.plugins ?? []}
-              revision={settings.revision}
-              compact
-              onChanged={(message) => {
-                setGrantNotice(message);
-                retry();
-                setSettingsAttempt((value) => value + 1);
-              }}
-              onGlobal={onGlobal}
-            />
-          </div>
-        )}
-      </AppAccess>
       {!!data?.links?.length && (
         <section className="panel pad stack channel-app-links">
           <h2>App documentation</h2>
@@ -1760,7 +1770,17 @@ function AccessTab({
   );
 }
 
-function AppAccess({ entries, children }: { entries: AccessEntry[]; children?: ReactNode }) {
+function AppAccess({
+  entries,
+  children,
+  unknown,
+  onConnections,
+}: {
+  entries: AccessEntry[];
+  children?: ReactNode;
+  unknown?: boolean;
+  onConnections?: () => void;
+}) {
   const apps = new Map<string, AccessEntry[]>();
   for (const entry of entries) {
     const group = apps.get(entry.plugin);
@@ -1769,10 +1789,19 @@ function AppAccess({ entries, children }: { entries: AccessEntry[]; children?: R
   }
   return (
     <section className="panel pad stack channel-app-access" aria-label="App permissions">
-      <div className="tight">
-        <h2>App permissions</h2>
-        <p className="muted">What Hoot can do with each app in this channel.</p>
+      <div className="between detail-title">
+        <h2>What this channel can access</h2>
+        {onConnections && (
+          <button type="button" className="link row" onClick={onConnections}>
+            Connections <ArrowRight size={15} />
+          </button>
+        )}
       </div>
+      {unknown && (
+        <p className="muted">
+          Access could not be verified. Check the channel settings before relying on it.
+        </p>
+      )}
       {apps.size ? (
         <ul className="plain access-list">
           {Array.from(apps, ([id, [app, ...rest]]) => {
@@ -1819,7 +1848,7 @@ function AppAccess({ entries, children }: { entries: AccessEntry[]; children?: R
           })}
         </ul>
       ) : (
-        <p className="muted">No apps are approved for this channel.</p>
+        !unknown && <p className="muted">No apps are approved for this channel.</p>
       )}
       {children}
     </section>
@@ -2446,30 +2475,32 @@ function AutomationsTab({
   const [view, setView] = useState<"schedules" | "watches">(initial ?? "schedules");
   return (
     <section className="panel pad stack channel-stream-card" aria-label="Automations">
-      <h2>Automations</h2>
+      <div className="between wrap stream-heading">
+        <h2>{view === "schedules" ? "Schedules" : "Event watches"}</h2>
+        <div className="actions" role="group" aria-label="Automation type">
+          <button
+            type="button"
+            className={view === "schedules" ? "button primary" : "button"}
+            aria-pressed={view === "schedules"}
+            onClick={() => setView("schedules")}
+          >
+            Schedules
+          </button>
+          <button
+            type="button"
+            className={view === "watches" ? "button primary" : "button"}
+            aria-pressed={view === "watches"}
+            onClick={() => setView("watches")}
+          >
+            Event watches
+          </button>
+        </div>
+      </div>
       <div hidden={view !== "schedules"}>
         <ScheduledTab csrf={csrf} channel={channel} onDenied={onDenied} />
       </div>
       <div hidden={view !== "watches"}>
         <TriggersTab csrf={csrf} channel={channel} onDenied={onDenied} />
-      </div>
-      <div className="actions" role="group" aria-label="Automation type">
-        <button
-          type="button"
-          className={view === "schedules" ? "button primary" : "button"}
-          aria-pressed={view === "schedules"}
-          onClick={() => setView("schedules")}
-        >
-          Schedules
-        </button>
-        <button
-          type="button"
-          className={view === "watches" ? "button primary" : "button"}
-          aria-pressed={view === "watches"}
-          onClick={() => setView("watches")}
-        >
-          Event watches
-        </button>
       </div>
     </section>
   );
@@ -2493,30 +2524,32 @@ function ActivityHub({
   const [view, setView] = useState<"artifacts" | "runs">(initial ?? "runs");
   return (
     <section className="panel pad stack channel-stream-card" aria-label="Activity">
-      <h2>Activity</h2>
+      <div className="between wrap stream-heading">
+        <h2>{view === "runs" ? "Recent activity" : "Artifacts"}</h2>
+        <div className="actions" role="group" aria-label="Activity type">
+          <button
+            type="button"
+            className={view === "runs" ? "button primary" : "button"}
+            aria-pressed={view === "runs"}
+            onClick={() => setView("runs")}
+          >
+            Runs
+          </button>
+          <button
+            type="button"
+            className={view === "artifacts" ? "button primary" : "button"}
+            aria-pressed={view === "artifacts"}
+            onClick={() => setView("artifacts")}
+          >
+            Artifacts
+          </button>
+        </div>
+      </div>
       <div hidden={view !== "runs"}>
         <ActivityTab csrf={csrf} channel={channel} onDenied={onDenied} />
       </div>
       <div hidden={view !== "artifacts"}>
         <ArtifactsTab csrf={csrf} channel={channel} onDenied={onDenied} />
-      </div>
-      <div className="actions" role="group" aria-label="Activity type">
-        <button
-          type="button"
-          className={view === "runs" ? "button primary" : "button"}
-          aria-pressed={view === "runs"}
-          onClick={() => setView("runs")}
-        >
-          Runs
-        </button>
-        <button
-          type="button"
-          className={view === "artifacts" ? "button primary" : "button"}
-          aria-pressed={view === "artifacts"}
-          onClick={() => setView("artifacts")}
-        >
-          Artifacts
-        </button>
       </div>
     </section>
   );
@@ -2547,7 +2580,6 @@ function ScheduledTab({
   const items = data?.items ?? [];
   return (
     <section className="stack channel-stream-feed" aria-label="Scheduled tasks">
-      <h2>Scheduled tasks</h2>
       {items.length === 0 ? (
         <p>No scheduled tasks are set for this channel.</p>
       ) : (
@@ -2611,7 +2643,6 @@ function TriggersTab({
   const items = data?.items ?? [];
   return (
     <section className="stack channel-stream-feed" aria-label="Triggers">
-      <h2>Triggers</h2>
       {items.length === 0 ? (
         <p>No active triggers are watching this channel.</p>
       ) : (
@@ -2691,7 +2722,6 @@ function ArtifactsTab({
   const items = resource.data?.items ?? [];
   return (
     <section className="stack channel-stream-feed" aria-label="Artifacts">
-      <h2>Artifacts</h2>
       {items.length === 0 ? (
         <p>No delivered artifacts are retained for this channel.</p>
       ) : (
@@ -2946,24 +2976,26 @@ export function WorkspaceGuidance({
       setBusy(false);
     }
   }
+  const editor = useRef<HTMLTextAreaElement>(null);
   const count = [...edits.draft].length;
   return (
     <section className="panel pad stack" aria-label="Workspace guidance">
-      <h2>Workspace guidance</h2>
-      <p className="muted">
-        Workspace guidance bounds channel guidance. Guidance is context only and cannot change
-        tools, recipients, approvals or permissions.
-      </p>
-      <label className="tight">
-        Workspace guidance
-        <textarea
-          rows={6}
-          value={edits.draft}
-          aria-label="Workspace guidance"
-          onChange={(event) => edits.setDraft(event.target.value)}
-        />
-      </label>
-      <small>{count.toLocaleString()} / 8,192 characters</small>
+      <div className="between">
+        <h2>Workspace guidance</h2>
+        <button type="button" className="button" onClick={() => editor.current?.focus()}>
+          <Pencil size={14} /> Edit
+        </button>
+      </div>
+      <textarea
+        ref={editor}
+        placeholder="No guidance set."
+        rows={1}
+        value={edits.draft}
+        aria-label="Workspace guidance"
+        onChange={(event) => edits.setDraft(event.target.value)}
+      />
+      <small className="instruction-count">{count.toLocaleString()} / 8,192 characters</small>
+      <small>Guidance cannot change tools, recipients, approvals or permissions.</small>
       {error && <p role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
       <SaveBar
