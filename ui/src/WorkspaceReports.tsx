@@ -43,13 +43,21 @@ type Feed = {
 };
 
 export function RecentActivity() {
+  const route = useNavigate();
+  const daily = new URLSearchParams(useLocation().search).has("daily");
+  return daily ? (
+    <WorkspaceOverview onLatest={() => void route("/?activity")} />
+  ) : (
+    <LatestEvents onDaily={() => void route("/?activity&daily")} />
+  );
+}
+
+function LatestEvents({ onDaily }: { onDaily: () => void }) {
   const { settings, request, navigateHref } = useDashboard();
-  const [daily, setDaily] = useState(false);
   const [feed, setFeed] = useState<Feed>();
   const [error, setError] = useState<unknown>();
   const [attempt, retry] = useState(0);
   useEffect(() => {
-    if (daily) return;
     const controller = new AbortController();
     request<Feed>("workspace/activity", undefined, controller.signal)
       .then((result) => {
@@ -59,8 +67,7 @@ export function RecentActivity() {
         if (!controller.signal.aborted) setError(e);
       });
     return () => controller.abort();
-  }, [request, attempt, daily]);
-  if (daily) return <WorkspaceOverview onLatest={() => setDaily(false)} />;
+  }, [request, attempt]);
   const channels = new Map(settings.channels?.map((c) => [c.id, c]));
   return (
     <>
@@ -69,9 +76,6 @@ export function RecentActivity() {
           <Heading>Recent activity</Heading>
           <p>Latest events from your Slack channels.</p>
         </div>
-        <button className="link" onClick={() => setDaily(true)}>
-          Daily totals
-        </button>
       </div>
       <section className="panel" aria-label="Latest events">
         {error ? (
@@ -120,6 +124,11 @@ export function RecentActivity() {
           })
         )}
       </section>
+      <div>
+        <button className="link" onClick={onDaily}>
+          Daily totals &amp; agent recall
+        </button>
+      </div>
     </>
   );
 }

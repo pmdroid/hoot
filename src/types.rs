@@ -278,6 +278,8 @@ pub struct Job {
     #[sqlx(skip)]
     pub(crate) exchange: std::sync::Arc<std::sync::Mutex<Vec<rig_agent::completion::Message>>>,
     #[sqlx(skip)]
+    pub(crate) metrics: crate::recall_metrics::Recorder,
+    #[sqlx(skip)]
     pub(crate) transcript: std::sync::Arc<std::sync::Mutex<crate::agent::Transcript>>,
     pub deadline: chrono::DateTime<chrono::Utc>,
     pub mention: bool,

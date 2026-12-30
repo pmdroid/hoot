@@ -947,6 +947,7 @@ pub fn job(root: &str) -> Job {
         audience: Default::default(),
         recalled: Default::default(),
         exchange: Default::default(),
+        metrics: Default::default(),
         transcript: Default::default(),
         id: uuid::Uuid::new_v4(),
         token: uuid::Uuid::new_v4(),

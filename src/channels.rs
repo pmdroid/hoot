@@ -3,6 +3,7 @@
 mod costs;
 pub(crate) mod images;
 mod queue;
+mod recall;
 pub(crate) mod repositories;
 mod sandbox;
 mod sandboxes;
@@ -34,6 +35,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/channels/{id}/budget", post(costs::save_channel))
         .route("/api/workspace/usage", get(costs::usage))
         .route("/api/workspace/activity", get(recent_activity))
+        .route("/api/workspace/recall", get(recall::report))
         .route("/api/workspace/queue", get(queue::overview))
         .route("/api/workspace/sandboxes", get(sandboxes::overview))
         .route(

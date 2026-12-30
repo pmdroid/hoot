@@ -28,6 +28,7 @@ await build({
 const guides = {
   installation: "Installation",
   slack: "Slack",
+  recall: "Agent recall",
   openrouter: "OpenRouter",
   linear: "Linear",
   sentry: "Sentry",

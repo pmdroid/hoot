@@ -1,3 +1,4 @@
+import { RecallReport } from "./RecallReport";
 import { useState } from "react";
 import {
   useWorkspaceUsage,
@@ -275,6 +276,7 @@ export function WorkspaceOverview({ onLatest }: { onLatest?: () => void }) {
           </div>
         </>
       )}
+      {activityOnly && <RecallReport period={period} channel={filter} />}
       {data && report && (
         <section className="panel usage-history">
           <div className="between overview-title">

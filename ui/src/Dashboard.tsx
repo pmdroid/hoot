@@ -27,6 +27,7 @@ const appId = (page: Page) => (page.startsWith("app:") ? page.slice(4) : undefin
 function address(route: ReturnType<typeof useNavigate>, page: Page) {
   if (
     page === "usage" ||
+    page === "activity" ||
     page === "memory" ||
     (page === "apps" && new URLSearchParams(location.search).has("connection"))
   )

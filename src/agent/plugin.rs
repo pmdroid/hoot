@@ -1192,7 +1192,9 @@ impl Offer {
             return None;
         }
         Some(match extra::parse(name, raw)? {
-            Action::MemorySearch(_) => Effect::Read,
+            Action::MemorySearch(_) | Action::SessionSearch(_) | Action::SessionRead(_) => {
+                Effect::Read
+            }
             // Deduplicate unchanged reviews like other local operations.
             Action::Council(_) => Effect::Local,
             Action::Wait(_) => Effect::BoundedLocal(crate::limits::UNBOUNDED),

@@ -1362,3 +1362,28 @@ button.usage-line:hover, .usage-event:enabled:hover { background:#faf9fc }
 @media(max-width:760px){
   .settings-page .panel .between, .channel-page .panel .between { flex-wrap:wrap }
 }
+
+/* Interactive recall report uses the existing Activity period and channel. */
+.recall-report { min-width:0; font-variant-numeric:tabular-nums }
+.recall-report :is(.between,.row) { flex-wrap:wrap; gap:10px }
+.recall-report select { max-width:100%; width:auto }
+.recall-summary { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(175px,100%),1fr)); gap:12px }
+.recall-summary > div { padding:14px; background:var(--base); border-radius:10px; border:1px solid var(--line) }
+.recall-summary strong { display:block; font-size:25px; letter-spacing:-.04em; margin:3px 0 }
+.recall-plot { display:grid; gap:7px; font-size:13px }
+.recall-bars { height:80px; display:flex; align-items:end; gap:clamp(2px, .55vw, 8px); justify-content:space-between; background:linear-gradient(transparent 49%,var(--line) 50%,transparent 51%); border-bottom:1px solid var(--line) }
+.recall-bars span { flex:1; background:var(--accent); border-radius:4px 4px 0 0; max-width:64px }
+.recall-bars span[data-empty=true] { background:var(--line) }
+.recall-info { border-top:1px solid var(--line); padding-top:14px }
+.recall-report summary { color:var(--accent); font-weight:600; cursor:pointer }
+.recall-table { overflow:auto; margin:12px 0 }
+.recall-table table { width:100%; font-size:13px; text-align:right; border-collapse:collapse; white-space:nowrap }
+.recall-table :is(td,th) { padding:9px 8px; border-bottom:1px solid var(--line) }
+.recall-table th:first-child { text-align:left }
+.recall-outcomes { display:flex; flex-wrap:wrap; gap:5px 20px; font-size:13px; color:var(--muted) }
+.recall-outcomes strong { margin:0 3px; color:var(--ink) }
+.recall-info dl { margin:9px 0 0; font-size:13px }
+.recall-info dl div, .recall-info dd { display:flex; gap:12px; justify-content:space-between }
+.recall-info dl div { padding:4px 0 }
+.recall-info dd { color:var(--muted); margin:0; white-space:nowrap }
+.recall-info dd strong { color:var(--ink); text-align:right; min-width:55px }
