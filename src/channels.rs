@@ -33,6 +33,7 @@ pub(crate) fn routes() -> Router<App> {
         )
         .route("/api/channels/{id}/budget", post(costs::save_channel))
         .route("/api/workspace/usage", get(costs::usage))
+        .route("/api/workspace/activity", get(recent_activity))
         .route("/api/workspace/queue", get(queue::overview))
         .route("/api/workspace/sandboxes", get(sandboxes::overview))
         .route(
@@ -1332,44 +1333,129 @@ struct ActivityRow {
 }
 
 fn activity_status(row: &ActivityRow) -> &'static str {
-    match row.stage.as_str() {
+    run_status(
+        &row.stage,
+        row.edit_outcome
+            .as_ref()
+            .and_then(|v| v.get("kind"))
+            .and_then(Value::as_str),
+        row.proposal.is_some() && row.consumed_at.is_none(),
+    )
+}
+
+fn run_status(stage: &str, outcome: Option<&str>, pending: bool) -> &'static str {
+    match stage {
         "read" | "send" => "waiting",
         "reconcile" => "uncertain",
         "cancelled" => "cancelled",
-        _ => {
-            let outcome = row
-                .edit_outcome
-                .as_ref()
-                .and_then(|v| v.get("kind"))
-                .and_then(Value::as_str);
-            match outcome {
-                Some("succeeded" | "started" | "configured" | "scheduled") => "complete",
-                Some("cancelled" | "expired") => "cancelled",
-                Some("failed") => "failed",
-                Some("unknown" | "changed") => "uncertain",
-                _ if row.proposal.is_some() && row.consumed_at.is_none() => "waiting_approval",
-                _ => "complete",
-            }
-        }
+        _ => match outcome {
+            Some("succeeded" | "started" | "configured" | "scheduled") => "complete",
+            Some("cancelled" | "expired") => "cancelled",
+            Some("failed") => "failed",
+            Some("unknown" | "changed") => "uncertain",
+            _ if pending => "waiting_approval",
+            _ => "complete",
+        },
     }
 }
 
 fn activity_category(row: &ActivityRow) -> &'static str {
-    if row.scheduled {
+    run_category(
+        row.scheduled,
+        row.watch_parent.is_some(),
+        row.edit_of.is_some(),
+        row.ts.starts_with("button:"),
+        row.mention,
+        row.root == row.ts,
+    )
+}
+
+fn run_category(
+    scheduled: bool,
+    watch: bool,
+    approval: bool,
+    button: bool,
+    mention: bool,
+    root: bool,
+) -> &'static str {
+    if scheduled {
         "scheduled"
-    } else if row.watch_parent.is_some() {
+    } else if watch {
         "watch"
-    } else if row.edit_of.is_some() {
+    } else if approval {
         "approval"
-    } else if row.ts.starts_with("button:") {
+    } else if button {
         "button"
-    } else if row.mention {
+    } else if mention {
         "mention"
-    } else if row.root == row.ts {
+    } else if root {
         "ambient"
     } else {
         "follow_up"
     }
+}
+
+/// A bounded workspace feed. Admin access alone does not confer access to
+/// a channel. Never include message text, actor IDs or transcript references.
+async fn recent_activity(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let (actor, admin) = member(&app, &headers, false).await?;
+    if !admin {
+        return Err(forbidden());
+    }
+    #[derive(FromRow)]
+    struct Recent {
+        channel: String,
+        scope_revision: i64,
+        received_at: DateTime<Utc>,
+        stage: String,
+        outcome: Option<String>,
+        pending: bool,
+        scheduled: bool,
+        watch: bool,
+        approval: bool,
+        button: bool,
+        mention: bool,
+        root: bool,
+    }
+    let rows: Vec<Recent> = sqlx::query_as(
+        "SELECT r.channel,r.scope_revision,r.received_at,r.stage,
+            r.edit_outcome->>'kind' AS outcome, r.proposal IS NOT NULL AND r.consumed_at IS NULL AS pending,
+            r.scheduled,r.watch_parent IS NOT NULL AS watch,r.edit_of IS NOT NULL AS approval,
+            r.ts LIKE 'button:%' AS button,r.mention,r.ts=r.root AS root
+         FROM queue_runs r JOIN channel_settings c USING(team_id,generation,channel,scope_revision)
+         WHERE r.team_id=$1 AND r.generation=$2 AND r.expires_at>now()
+         ORDER BY r.received_at DESC,r.id DESC LIMIT 30",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .fetch_all(&app.db)
+    .await?;
+    let mut permissions = BTreeMap::new();
+    let mut events = Vec::new();
+    for row in rows {
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            permissions.entry(row.channel.clone())
+        {
+            let revision = authorized_row(&app, &actor, &row.channel)
+                .await
+                .ok()
+                .map(|c| c.scope_revision);
+            entry.insert(revision);
+        }
+        if permissions[&row.channel] != Some(row.scope_revision) {
+            continue;
+        }
+        events.push(json!({
+            "channel":row.channel,
+            "started_at":row.received_at,
+            "category":run_category(row.scheduled,row.watch,row.approval,row.button,row.mention,row.root),
+            "status":run_status(&row.stage,row.outcome.as_deref(),row.pending),
+        }));
+    }
+    Ok(Json(json!({"events":events, "as_of":Utc::now()})))
 }
 
 fn duration_ms(row: &ActivityRow) -> Option<i64> {

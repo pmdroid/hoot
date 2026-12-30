@@ -7,6 +7,7 @@ import { Activation } from "./Activation";
 import { Admins } from "./Admins";
 import { OpenRouter } from "./OpenRouter";
 import { InstallApps } from "./InstallApps";
+import { UsagePage, RecentActivity } from "./WorkspaceReports";
 import { WorkspaceOverview } from "./WorkspaceOverview";
 import { Apps, Overview } from "./Overview";
 import { AppSetup } from "./AppSetup";
@@ -25,6 +26,7 @@ const appId = (page: Page) => (page.startsWith("app:") ? page.slice(4) : undefin
 // own deeper query routes, so the shell leaves it alone.
 function address(route: ReturnType<typeof useNavigate>, page: Page) {
   if (
+    page === "usage" ||
     page === "memory" ||
     (page === "apps" && new URLSearchParams(location.search).has("connection"))
   )
@@ -40,7 +42,9 @@ function content(page: Page) {
     case "openrouter":
       return <OpenRouter />;
     case "activity":
-      return <WorkspaceOverview activityOnly />;
+      return <RecentActivity />;
+    case "usage":
+      return <UsagePage />;
     case "home":
       return <Overview />;
     case "plugins":
@@ -112,7 +116,8 @@ export function Dashboard({
     home: active
       ? ["Hoot is live", "Your team can ask @Hoot in Slack."]
       : ["Welcome, " + session.name.split(" ")[0], "Set up Hoot for " + session.team + "."],
-    activity: ["Recent activity", "Daily channel usage"],
+    usage: ["Usage & costs", "Compare channel usage"],
+    activity: ["Recent activity", "Latest channel events"],
     memory: ["Memory", description],
     plugins: ["Plugins", session.team + " · Installation and channel access"],
     apps: ["Connections", session.team + " · Shared workspace connections"],
@@ -134,10 +139,11 @@ export function Dashboard({
   useEffect(() => address(route, page), [page, route]);
 
   const overview = page === "home" && (active || !!settings.channels?.length);
+  const workspacePage = overview || ["apps", "memory", "activity", "usage"].includes(page);
   const current =
     selected === "apps"
       ? "connections"
-      : (workspaceSettings && page !== "costs") || page === "admins"
+      : workspaceSettings || page === "admins"
         ? "settings"
         : selected;
   const configured = settings.channels ?? [];
@@ -167,6 +173,10 @@ export function Dashboard({
       return;
     }
     const query = new URL(href, location.origin).searchParams;
+    if (query.has("usage")) {
+      navigate("usage", undefined, settings, "/?" + query);
+      return;
+    }
     if (query.has("connections") && query.has("connection")) {
       navigate("apps", undefined, settings, "/?" + query);
       return;
@@ -256,7 +266,7 @@ export function Dashboard({
         onSignOut={logout}
         notifications={workspaceNotifications(settings)}
         actions={
-          (overview || workspaceSettings) && (
+          (workspacePage || workspaceSettings) && (
             <WorkspaceAction
               active={active}
               onPause={() => setConfirmPause(true)}
@@ -266,7 +276,7 @@ export function Dashboard({
         }
       >
         <main key={view.key}>
-          {!overview && page !== "activity" && page !== "apps" && !workspaceSettings && (
+          {!workspacePage && !workspaceSettings && (
             <div className="dashboard-page-heading">
               <div className="row">
                 {selected !== page && page !== "plugins" && !appId(page) && (
@@ -284,10 +294,10 @@ export function Dashboard({
           )}
           <div
             className={
-              overview || page === "activity"
+              overview || page === "activity" || page === "usage" || page === "memory"
                 ? "workspace-overview stack"
                 : page === "apps"
-                  ? "content stack connections-content"
+                  ? "connections-content stack"
                   : workspaceSettings
                     ? "workspace-settings-content stack"
                     : "content stack"
@@ -298,6 +308,9 @@ export function Dashboard({
               <WorkspaceOverview />
             ) : page === "memory" ? (
               <Memory
+                onChannel={(id) =>
+                  shellNavigate("/?channel=" + encodeURIComponent(id) + "&tab=memory")
+                }
                 request={request}
                 admin={session.role === "owner" || session.role === "admin"}
               />

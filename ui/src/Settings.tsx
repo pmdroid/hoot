@@ -144,10 +144,10 @@ function GeneralSettings() {
         />
         <a
           className="between settings-budget"
-          href={workspaceUrl("costs")}
+          href={workspaceUrl("usage")}
           onClick={(event) => {
             event.preventDefault();
-            if (!busy) navigate("costs");
+            if (!busy) navigate("usage");
           }}
         >
           Monthly budgets <ChevronRight size={16} />

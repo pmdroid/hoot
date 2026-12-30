@@ -47,6 +47,10 @@ function choices(values: number[], stored: number | null, label: (n: number) => 
     .map((n) => ({ value: String(n), label: label(n) }));
 }
 
+export function budgetOptions(stored: number | null) {
+  return choices(monthChoices, stored, whole);
+}
+
 export function useCosts(request?: ReturnType<typeof client>) {
   const [view, setView] = useState<CostView>();
   const [failure, setFailure] = useState<unknown>();
@@ -109,7 +113,7 @@ export function Costs() {
             value={String(budget.channel_month_micros ?? "")}
             options={[
               { value: "", label: "No limit" },
-              ...choices(monthChoices, budget.channel_month_micros, whole),
+              ...budgetOptions(budget.channel_month_micros),
             ]}
             disabled={saving}
             onChange={(value) => change({ channel_month_micros: value ? Number(value) : null })}

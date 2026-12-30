@@ -5,7 +5,7 @@ use super::{
 use crate::{ApiError, App, auth};
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     routing::{get, post, put},
 };
@@ -33,6 +33,14 @@ pub(crate) fn routes() -> Router<App> {
 struct Channel {
     id: String,
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Directory {
+    #[serde(default)]
+    previews: bool,
 }
 
 #[derive(Serialize)]
@@ -103,10 +111,14 @@ async fn allowed(app: &App, actor: &str, channel: &str) -> bool {
             .is_ok_and(|c| c.id == channel)
 }
 
-async fn channels(State(app): State<App>, headers: HeaderMap) -> Result<Json<Choices>, ApiError> {
+async fn channels(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(directory): Query<Directory>,
+) -> Result<Json<Choices>, ApiError> {
     let actor = auth::member_actor(&app, &headers, false).await?;
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT c.channel,c.name FROM channel_settings c JOIN workspace w USING(team_id,generation)
+    let rows: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT c.channel,c.name,c.scope_revision FROM channel_settings c JOIN workspace w USING(team_id,generation)
          WHERE c.team_id=$1 AND c.generation=$2 AND w.active AND c.active ORDER BY c.name,c.channel",
     )
     .bind(&app.config.team_id)
@@ -114,9 +126,24 @@ async fn channels(State(app): State<App>, headers: HeaderMap) -> Result<Json<Cho
     .fetch_all(&app.db)
     .await?;
     let mut channels = Vec::new();
-    for (id, name) in rows {
+    for (id, name, revision) in rows {
         if allowed(&app, &actor, &id).await {
-            channels.push(Channel { id, name });
+            // Only the directory needs excerpts. Recheck the scope under the
+            // same locks as a full document read after Slack authorizes the actor.
+            let preview = if directory.previews {
+                let scope = Scope::channel(&app, &id).map_err(problem)?;
+                Some(
+                    read_document(&app, &scope, &id, revision)
+                        .await?
+                        .markdown
+                        .chars()
+                        .take(240)
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            channels.push(Channel { id, name, preview });
         }
     }
     Ok(Json(Choices { channels }))
@@ -161,14 +188,24 @@ async fn read(
 ) -> Result<Json<View>, ApiError> {
     let actor = auth::member_actor(&app, &headers, false).await?;
     let (scope, name, channel_revision, automatic) = channel(&app, &actor, &id).await?;
+    let document = read_document(&app, &scope, &id, channel_revision).await?;
+    Ok(view(id, name, document, automatic))
+}
+
+async fn read_document(
+    app: &App,
+    scope: &Scope,
+    id: &str,
+    channel_revision: i64,
+) -> Result<Document, ApiError> {
     let mut tx = app.db.begin().await?;
-    lock_workspace(&app, &mut tx).await.map_err(problem)?;
-    lock_channel(&app, &mut tx, &id, channel_revision)
+    lock_workspace(app, &mut tx).await.map_err(problem)?;
+    lock_channel(app, &mut tx, id, channel_revision)
         .await
         .map_err(problem)?;
-    let document = scope.read(&app, &mut tx).await.map_err(problem)?;
+    let document = scope.read(app, &mut tx).await.map_err(problem)?;
     tx.commit().await?;
-    Ok(view(id, name, document, automatic))
+    Ok(document)
 }
 
 async fn write(

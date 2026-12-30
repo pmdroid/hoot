@@ -304,6 +304,14 @@ async fn dashboard_usage_is_limited_to_two_utc_windows_and_the_current_workspace
     let usage = read_report(&p, "/api/workspace/usage").await?;
     let activity = &usage["activity"];
     assert_eq!(activity["users"], 1);
+    assert_eq!(activity["by_channel"], json!({"C1":1}));
+    let feed = read_report(&p, "/api/workspace/activity").await?;
+    assert_eq!(feed["events"][0]["channel"], "C1");
+    assert!(!feed.to_string().contains("U2"));
+    assert!(!feed.to_string().contains("Private message"));
+    *p.slack.channel_members.lock().unwrap() = Some(vec![]);
+    let hidden = read_report(&p, "/api/workspace/activity").await?;
+    assert_eq!(hidden["events"], json!([]));
     assert_eq!(activity["hourly"].as_array().unwrap().len(), 24);
     assert_eq!(activity["hourly"][0], 1);
     assert!(activity["last"]["C1"].is_string());

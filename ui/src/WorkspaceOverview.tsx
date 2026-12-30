@@ -63,7 +63,7 @@ function Sparkline({ values, name }: { values: number[]; name: string }) {
   );
 }
 
-function channelHref(channel: Channel, activity = false) {
+export function channelHref(channel: Channel, activity = false) {
   return destinationUrl({
     kind: "channel",
     channel: channel.id,
@@ -71,7 +71,72 @@ function channelHref(channel: Channel, activity = false) {
   });
 }
 
-export function WorkspaceOverview({ activityOnly = false }: { activityOnly?: boolean }) {
+export type Metric = (typeof metrics)[number]["key"];
+export function UsageMetrics({
+  usage,
+  selected,
+  onSelect,
+}: {
+  usage: ReturnType<typeof useWorkspaceUsage>;
+  selected?: Metric;
+  onSelect: (metric: Metric) => void;
+}) {
+  const { data, period, report } = usage;
+  const comparison = period === 1 ? "yesterday" : period === 7 ? "last week" : "prior 30 days";
+  return (
+    data && (
+      <div className="usage-metrics">
+        {metrics.map(({ key, label, icon }) => {
+          const people = key === "requests" ? report?.activity : undefined;
+          const Icon = people ? Users : icon;
+          const values = people?.hourly ?? data.current.map((d) => d[key]);
+          const value = people?.users ?? values.reduce((sum, n) => sum + n, 0);
+          const prev = data.previous.reduce((sum, d) => sum + d[key], 0);
+          const delta = prev ? ((value - prev) * 100) / prev : 0;
+          const Change = delta >= 0 ? ArrowUpRight : ArrowDownRight;
+          return (
+            <button
+              type="button"
+              key={key}
+              className={"panel usage-metric metric-" + key}
+              aria-pressed={selected === undefined ? undefined : selected === key}
+              onClick={() => onSelect(key)}
+            >
+              <span className="row">
+                <span className="usage-glyph">
+                  <Icon size={18} />
+                </span>
+                {people ? "Active users" : label}
+              </span>
+              <strong>{key === "micros" ? dollars(value) : value.toLocaleString()}</strong>
+              <small>
+                {people ? (
+                  "Last 24 hours"
+                ) : prev ? (
+                  <>
+                    <b data-positive={delta >= 0}>
+                      <Change size={14} />
+                      {Number(Math.abs(delta).toFixed(1))}%
+                    </b>
+                    vs {comparison}
+                  </>
+                ) : value ? (
+                  "No prior usage"
+                ) : (
+                  "No usage"
+                )}
+              </small>
+              <Sparkline values={values} name={key} />
+            </button>
+          );
+        })}
+      </div>
+    )
+  );
+}
+
+export function WorkspaceOverview({ onLatest }: { onLatest?: () => void }) {
+  const activityOnly = !!onLatest;
   const { settings, request, navigate, navigateHref } = useDashboard();
   const usage = useWorkspaceUsage(request);
   const { data, report, period, changePeriod, failed, retry } = usage;
@@ -92,13 +157,17 @@ export function WorkspaceOverview({ activityOnly = false }: { activityOnly?: boo
       const last = report?.activity?.last;
       return (last?.[b.channel] ?? "").localeCompare(last?.[a.channel] ?? "");
     });
-  const comparison = period === 1 ? "yesterday" : period === 7 ? "last week" : "prior 30 days";
   return (
     <>
       <div className="usage-heading">
         <Heading>{activityOnly ? "Recent activity" : "Workspace overview"}</Heading>
         {activityOnly ? (
-          <p>Daily totals by channel, in UTC. Open a channel to see its threads.</p>
+          <p>
+            Daily totals by channel, in UTC.{" "}
+            <button className="link" onClick={onLatest}>
+              Latest events
+            </button>
+          </p>
         ) : (
           <p
             className="overview-status"
@@ -134,53 +203,7 @@ export function WorkspaceOverview({ activityOnly = false }: { activityOnly?: boo
       )}
       {!activityOnly && (
         <>
-          {data && (
-            <div className="usage-metrics">
-              {metrics.map(({ key, label, icon }) => {
-                const people = key === "requests" ? report?.activity : undefined;
-                const Icon = people ? Users : icon;
-                const values = people?.hourly ?? data.current.map((d) => d[key]);
-                const value = people?.users ?? values.reduce((sum, n) => sum + n, 0);
-                const prev = data.previous.reduce((sum, d) => sum + d[key], 0);
-                const delta = prev ? ((value - prev) * 100) / prev : 0;
-                const Change = delta >= 0 ? ArrowUpRight : ArrowDownRight;
-                return (
-                  <button
-                    type="button"
-                    key={key}
-                    className={"panel usage-metric metric-" + key}
-                    onClick={() => navigate(key === "micros" ? "costs" : "activity")}
-                  >
-                    <span className="row">
-                      <span className="usage-glyph">
-                        <Icon size={18} />
-                      </span>
-                      {people ? "Active users" : label}
-                    </span>
-                    <strong>{key === "micros" ? dollars(value) : value.toLocaleString()}</strong>
-                    <small>
-                      {people ? (
-                        "Last 24 hours"
-                      ) : prev ? (
-                        <>
-                          <b data-positive={delta >= 0}>
-                            <Change size={14} />
-                            {Number(Math.abs(delta).toFixed(1))}%
-                          </b>
-                          vs {comparison}
-                        </>
-                      ) : value ? (
-                        "No prior usage"
-                      ) : (
-                        "No usage"
-                      )}
-                    </small>
-                    <Sparkline values={values} name={key} />
-                  </button>
-                );
-              })}
-            </div>
-          )}
+          <UsageMetrics usage={usage} onSelect={(key) => navigateHref("/?usage&metric=" + key)} />
           <div className="overview-columns">
             <section className="panel">
               <div className="between overview-title">
