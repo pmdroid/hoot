@@ -546,6 +546,13 @@ function SetupForm({
   const disconnectAction = action(entry, "disconnect");
   const canLoad = (!!connection && !editing) || !!draft;
   const [badge, on] = status(connection);
+  const guide = (
+    <ol className="guide">
+      {entry.guide.map((step, index) => (
+        <li key={index}>{step}</li>
+      ))}
+    </ol>
+  );
 
   return (
     <div className="grid wide">
@@ -833,14 +840,14 @@ function SetupForm({
         </div>
       </form>
       <aside className="stack">
-        <details className="panel pad settings-help" open={!connection}>
-          <summary>Setup guide</summary>
-          <ol className="guide">
-            {entry.guide.map((step, index) => (
-              <li key={index}>{step}</li>
-            ))}
-          </ol>
-        </details>
+        {connection ? (
+          <AppDetailsDialog title="Setup guide">{guide}</AppDetailsDialog>
+        ) : (
+          <section className="panel pad stack" aria-labelledby="app-guide">
+            <h2 id="app-guide">Setup guide</h2>
+            {guide}
+          </section>
+        )}
         {!repositoryProvider && !notificationOnly(entry) && (
           <section className="panel pad stack" aria-labelledby="app-channels">
             <h2 id="app-channels">Channel access</h2>

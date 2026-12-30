@@ -1045,6 +1045,7 @@ textarea:placeholder-shown + .instruction-count { display:none }
   border-top: 1px solid var(--line, #e5dfed);
   padding-top: 0.7rem;
 }
+.channel-app-manage > .link { justify-self:start; gap:7px }
 .channel-network-edit .preview-scope > .button { justify-self: start; }
 
 .mcp-tool-catalog pre {

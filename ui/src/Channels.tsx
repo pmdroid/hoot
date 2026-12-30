@@ -1603,6 +1603,7 @@ function AccessTab({
     admin?: boolean;
     unknown?: boolean;
   }>(csrf, path, null, onDenied);
+  const [editingAccess, setEditingAccess] = useState(false);
   const [grantNotice, setGrantNotice] = useState<string>();
   const [networkNotice, setNetworkNotice] = useState<string>();
   const [imagesNotice, setImagesNotice] = useState<string>();
@@ -1628,23 +1629,33 @@ function AccessTab({
         onConnections={admin ? () => onGlobal("/?connections") : undefined}
       >
         {admin && settings?.plugins?.some((plugin) => plugin.connection != null) && (
-          <details className="settings-help channel-app-manage" open={!!grantNotice}>
-            <summary>Edit channel access</summary>
-            <GrantEditor
-              csrf={csrf}
-              channel={channel}
-              entries={entries}
-              plugins={settings.plugins ?? []}
-              revision={settings.revision}
-              compact
-              onChanged={(message) => {
-                setGrantNotice(message);
-                retry();
-                refreshSettings();
-              }}
-              onGlobal={onGlobal}
-            />
-          </details>
+          <div className="stack channel-app-manage">
+            <button
+              type="button"
+              className="link row"
+              aria-expanded={editingAccess}
+              onClick={() => setEditingAccess(!editingAccess)}
+            >
+              <Pencil size={14} aria-hidden="true" />
+              {editingAccess ? "Hide access editor" : "Edit channel access"}
+            </button>
+            <div hidden={!editingAccess}>
+              <GrantEditor
+                csrf={csrf}
+                channel={channel}
+                entries={entries}
+                plugins={settings.plugins ?? []}
+                revision={settings.revision}
+                compact
+                onChanged={(message) => {
+                  setGrantNotice(message);
+                  retry();
+                  refreshSettings();
+                }}
+                onGlobal={onGlobal}
+              />
+            </div>
+          </div>
         )}
         {grantNotice && <p role="status">{grantNotice}</p>}
       </AppAccess>

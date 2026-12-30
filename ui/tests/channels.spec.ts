@@ -838,7 +838,7 @@ test("manage access opens the same channel", async ({ page }) => {
   await page.getByRole("button", { name: "Manage access for this channel" }).click();
   await expect(page).toHaveURL(/channel=C123&tab=access/);
   await expect(page.getByRole("heading", { name: "What this channel can access" })).toBeVisible();
-  await expect(page.getByText("Edit channel access", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Edit channel access" })).toBeVisible();
   await expect(page.getByRole("region", { name: "Channel grants" })).toBeHidden();
   await expect(page.locator(".access-list").getByText("Linear", { exact: true })).toBeVisible();
 });
@@ -902,7 +902,7 @@ test("a new workspace is guided to connect a model before activation", async ({ 
 
 test("changing one grant preserves the other connections", async ({ page, writes }) => {
   await page.goto("/?channel=C123&tab=access&test-mode=admin");
-  await page.getByText("Edit channel access", { exact: true }).click();
+  await page.getByRole("button", { name: "Edit channel access" }).click();
   const linear = page.getByRole("group", { name: "Linear channel access" });
   await expect(linear.getByRole("radio", { name: "Read only" })).toBeChecked();
   await linear.getByRole("radio", { name: "Read and write" }).check();
@@ -927,7 +927,7 @@ test("changing one grant preserves the other connections", async ({ page, writes
 
 test("a write upgrade requiring OAuth stops for authorization", async ({ page }) => {
   await page.goto("/?channel=C123&tab=access&test-mode=admin");
-  await page.getByText("Edit channel access", { exact: true }).click();
+  await page.getByRole("button", { name: "Edit channel access" }).click();
   await page
     .getByRole("group", { name: "GitHub channel access" })
     .getByRole("radio", { name: "Read and write" })
@@ -942,7 +942,7 @@ test("a rejected grant review makes no mutation", async ({ page, writes }) => {
     route.fulfill({ status: 409, json: { error: "Access changed elsewhere." } }),
   );
   await page.goto("/?channel=C123&tab=access&test-mode=admin");
-  await page.getByText("Edit channel access", { exact: true }).click();
+  await page.getByRole("button", { name: "Edit channel access" }).click();
   await page
     .getByRole("group", { name: "Linear channel access" })
     .getByRole("radio", { name: "Read and write" })
@@ -1087,7 +1087,7 @@ test("members see branded app permissions and cannot edit channel network rules"
 }) => {
   await page.goto("/?channel=C123&tab=access");
   const apps = page.getByRole("region", { name: "App permissions" });
-  await expect(apps.getByText("Edit channel access", { exact: true })).toHaveCount(0);
+  await expect(apps.getByRole("button", { name: "Edit channel access" })).toHaveCount(0);
   const linear = apps.getByRole("listitem").filter({ hasText: "Linear" });
   await expect(linear).toContainText("Read only");
   await expect(linear.locator('svg path[fill="#5E6AD2"]')).toHaveCount(1);
