@@ -165,16 +165,17 @@ export function Dashboard({
     setView({ page: next, settings: updated, message: notice, key: view.key + 1 });
   };
   function shellNavigate(href: string) {
-    const channel = destinationFromSearch(new URL(href, location.origin).search);
+    const url = new URL(href, location.origin);
+    const channel = destinationFromSearch(url.search);
     if (channel) {
       void route(href);
       rememberDestination(channel);
       onChannel(channel);
       return;
     }
-    const query = new URL(href, location.origin).searchParams;
+    const query = url.searchParams;
     if (query.has("usage")) {
-      navigate("usage", undefined, settings, "/?" + query);
+      navigate("usage", undefined, settings, "/" + url.search);
       return;
     }
     if (query.has("connections") && query.has("connection")) {

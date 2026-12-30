@@ -227,7 +227,9 @@ const test = base.extend<{ api: Api }>({
 const button = (page: Page, name: string | RegExp) =>
   page.getByRole("button", { name, exact: typeof name === "string" });
 const card = (page: Page, name: string) =>
-  page.locator(".connection-row").filter({ has: page.getByRole("heading", { name, exact: true }) });
+  page
+    .locator(".connections-list > section")
+    .filter({ has: page.getByRole("heading", { name, exact: true }) });
 const picker = (page: Page, label: string) =>
   page.getByRole("button", { name: new RegExp("^" + label + ":") });
 const shot = (page: Page, name: string) =>
