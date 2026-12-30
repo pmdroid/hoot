@@ -695,7 +695,7 @@ test("Slack login returns to selected channel tab", async ({ page }) => {
   await page.goto("/?channel=C123&tab=access&test-mode=anonymous");
   await page.getByRole("link", { name: "Sign in with Slack" }).click();
   await expect(page).toHaveURL(/channel=C123&tab=access/);
-  await expect(page.getByRole("heading", { name: "What this channel can access" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Channel tools" })).toBeVisible();
 });
 
 test("unchanged channel form disables save and discard", async ({ page }) => {
@@ -837,7 +837,7 @@ test("manage access opens the same channel", async ({ page }) => {
   await page.goto("/?channel=C123&tab=general&test-mode=admin");
   await page.getByRole("button", { name: "Manage access for this channel" }).click();
   await expect(page).toHaveURL(/channel=C123&tab=access/);
-  await expect(page.getByRole("heading", { name: "What this channel can access" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Channel tools" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Edit channel access" })).toBeVisible();
   await expect(page.getByRole("region", { name: "Channel grants" })).toBeHidden();
   await expect(page.locator(".access-list").getByText("Linear", { exact: true })).toBeVisible();
@@ -2048,4 +2048,44 @@ test("access denial clears previously visited channel tabs", async ({ page }) =>
   await page.getByRole("link", { name: "Activity", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Channel unavailable" })).toBeVisible();
   await expect(page.locator(".channel-general, .channel-tabs")).toHaveCount(0);
+});
+
+test("tool switches require review and enable read access only", async ({ page, writes }) => {
+  await page.goto("/?channel=C123&tab=access&test-mode=admin");
+  const toggle = page.getByRole("switch", { name: "Linear access" });
+  await expect(toggle).toBeChecked();
+  await toggle.click();
+  const dialog = page.getByRole("dialog", { name: "Review channel access" });
+  await expect(dialog).toContainText("Linear · Off");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  expect(writes).toEqual([]);
+  await toggle.click();
+  await dialog.getByRole("button", { name: "Confirm access change" }).click();
+  await expect(toggle).not.toBeChecked();
+  await toggle.click();
+  await expect(dialog).toContainText("Linear · Read only");
+  await dialog.getByRole("button", { name: "Confirm access change" }).click();
+  await expect(toggle).toBeChecked();
+  expect(writes).toEqual(
+    ["disabled", "read"].map((access) => ({
+      grant: {
+        revision: 7,
+        channel: "C123",
+        plugin: { id: "linear", revision: 2, connection: 3, access },
+      },
+    })),
+  );
+});
+
+test("a new membership check clears cached tabs if Slack access has ended", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=general");
+  await expect(page.getByLabel("Channel instructions", { exact: true })).toBeVisible();
+  await page.getByRole("link", { name: "Memory", exact: true }).click();
+  await expect(page.getByRole("article", { name: "MEMORY.md" })).toBeVisible();
+  await page.route("**/api/channels/C123", (route) =>
+    route.fulfill({ status: 403, json: { error: "Access ended" } }),
+  );
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(page.getByRole("heading", { name: "Channel unavailable" })).toBeVisible();
+  await expect(page.locator(".memory-document, .channel-general")).toHaveCount(0);
 });

@@ -6,24 +6,35 @@ type Entry = { id: string; at: string; text: string; thread?: string };
 type Page = { channel: string; days: number; entries: Entry[]; more: boolean };
 type Props = { channel: string; request: Request; admin: boolean };
 
-export function MemoryHistory(props: Props) {
+export function MemoryHistory({ compact, ...props }: Props & { compact?: boolean }) {
   const [open, setOpen] = useState(false);
   return (
     <section className="panel memory-changes stack" aria-label="Daily history">
-      <div className="between">
-        <div className="tight">
-          <h2>Daily history</h2>
-          <p>Earlier discussions and archived notes from this channel.</p>
-        </div>
+      {compact ? (
         <button
           type="button"
-          className="button"
+          className="history-toggle row"
           aria-expanded={open}
           onClick={() => setOpen(!open)}
         >
-          {open ? "Hide history" : "Browse history"}
+          <span aria-hidden="true">{open ? "▾" : "▸"}</span> Daily history
         </button>
-      </div>
+      ) : (
+        <div className="between">
+          <div className="tight">
+            <h2>Daily history</h2>
+            <p>Earlier discussions and archived notes from this channel.</p>
+          </div>
+          <button
+            type="button"
+            className="button"
+            aria-expanded={open}
+            onClick={() => setOpen(!open)}
+          >
+            {open ? "Hide history" : "Browse history"}
+          </button>
+        </div>
+      )}
       {open && <Browser {...props} />}
     </section>
   );

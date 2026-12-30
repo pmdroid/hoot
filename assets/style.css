@@ -1041,10 +1041,6 @@ textarea:placeholder-shown + .instruction-count { display:none }
   border-radius: 0.6rem;
   background: #f7f5fc;
 }
-.channel-app-manage {
-  border-top: 1px solid var(--line, #e5dfed);
-  padding-top: 0.7rem;
-}
 .channel-app-manage > .link { justify-self:start; gap:7px }
 .channel-network-edit .preview-scope > .button { justify-self: start; }
 
@@ -1317,12 +1313,9 @@ button.usage-line:hover, .usage-event:enabled:hover { background:#faf9fc }
 .directory-switch button[aria-pressed=true] { color: var(--accent); background: white; box-shadow: 0 1px 4px #2413391a }
 
 .channel-page, .workspace-settings-content { grid-template-columns:minmax(0,1fr) }
-.channel-stream-card { padding:14px var(--pad) var(--pad); gap:0 }
-.stream-heading { min-height:36px; margin-bottom:14px }
 .stream-heading .actions { background:#f4f2f9; border-radius:9px; gap:2px; padding:3px }
 .stream-heading .button { font-size:13px; padding:6px 13px; min-height:31px; border:none; background:none; color:var(--muted) }
 .stream-heading .button[aria-pressed=true] { background:white; color:var(--accent); box-shadow:0 1px 4px #2413391a }
-.channel-page .channel-stream-feed { border-top:1px solid var(--line); padding-top:15px }
 .channel-page .memory-document-header { padding:14px var(--pad); border:0 }
 .channel-page .memory-document-header h2 { font-family:inherit }
 .channel-page .memory-document-header .button { min-height:36px; padding:7px 13px }
@@ -1408,7 +1401,6 @@ button.usage-line:hover, .usage-event:enabled:hover { background:#faf9fc }
 .channel-stream-feed .usage-event small code { font-size:11px }
 .channel-stream-feed .thread-link { display:flex; gap:4px; align-items:center; width:fit-content; margin-left:auto; color:var(--accent); font-size:12px; font-weight:570; text-decoration:none }
 .channel-stream-feed .thread-link:hover { text-decoration:underline }
-.channel-stream-feed li.panel { display:flex; flex-direction:column-reverse; gap:4px; padding:12px var(--pad); box-shadow:none }
 @media(max-width:1050px) {
  .question-trend .channel-trend { width:45px }
  .memory-stamp { text-align:right }
@@ -1497,4 +1489,49 @@ button.usage-line:hover, .usage-event:enabled:hover { background:#faf9fc }
   .model-actions .actions .button { flex:1; min-width:0 }
   .model-title { flex-wrap:wrap; gap:8px }
   .model-role fieldset > .button { justify-self:stretch }
+}
+
+/* Channel tabs share one header and the same compact rows. */
+.channel-insights dl { margin:0; display:grid; grid-template-columns:repeat(auto-fit,minmax(min(146px,100%),1fr)); gap:15px; padding:15px var(--pad); border-top:1px solid var(--line) }
+.channel-insights dt { font-size:13px; color:var(--muted) }
+.channel-insights dd { font-size:16px; font-weight:630; margin:5px 0 0 }
+.channel-information dl > div:has(code), .channel-information dl > div:has(code) + div { min-height:40px; padding-block:9px; font-size:12px }
+.channel-tools-row .tool-switch { display:flex; align-items:center; width:37px; height:22px; flex:none; padding:3px; border-radius:14px; background:#d2cedf }
+.tool-switch span { width:16px; height:16px; background:white; border-radius:50%; box-shadow:0 1px 3px #21133422 }
+.tool-switch[aria-checked=true] { background:var(--accent); justify-content:flex-end }
+.channel-app-access .tool-notice { padding:14px 17px; border-radius:10px; background:var(--tint); color:var(--accent) }
+.channel-app-access .channel-tools-row .channel-access-mark { flex-basis:23px; width:23px; height:23px; background:none }
+.channel-app-access .channel-tools-row { min-height:53px; font-size:13.5px }
+.channel-app-access .channel-tools-row strong { font-weight:590 }
+.channel-page .panel.channel-stream-card { gap:0; padding:0 }
+.channel-stream-card .stream-heading { padding:14px var(--pad); margin:0 }
+.channel-page .channel-stream-feed > .artifact-grid { padding:0 var(--pad) var(--pad) }
+.channel-stream-feed > p, .channel-stream-feed > .actions { padding:10px var(--pad) 18px }
+.channel-stream-feed > ul:not(.artifact-grid) { gap:0 }
+.automation-row, .activity-group { padding:15px var(--pad); border-top:1px solid #eeebf3; gap:12px; font-size:13.5px }
+.automation-row strong { font-weight:610 }
+.automation-row time { color:var(--muted); font-size:13px }
+.automation-row svg { flex:none }
+.automation-row .thread-link { flex:none }
+.activity-group { display:flex; flex-direction:row-reverse; align-items:center; padding-block:0 }
+.activity-group > ul { flex:1; min-width:0; padding-block:6px }
+.activity-group .thread-link { align-self:stretch; padding:6px; margin-right:-7px; color:var(--muted) }
+.activity-group .thread-link:hover { color:var(--accent) }
+.activity-group .usage-event small { color:var(--muted) }
+.channel-memory-card { overflow:hidden }
+.channel-page .channel-memory-card > .panel { border:0; box-shadow:none; border-radius:0; background:none }
+.channel-memory-card .memory-automatic, .channel-page .channel-memory-card .memory-changes { margin:0 var(--pad); padding:14px 0; border-top:1px solid #eeebf3; font-size:13px }
+.channel-memory-card .memory-automatic { flex-wrap:wrap; gap:10px }
+.channel-memory-card .memory-automatic p { font-size:13px }
+.channel-memory-card .memory-automatic .button { min-height:32px; font-size:12px; padding:7px 11px }
+.channel-memory-card .history-toggle { justify-self:start; font-weight:550; gap:7px }
+.channel-memory-card .history-toggle span { font-size:16px }
+@media (max-width:600px) {
+ .channel-stream-card .stream-heading { gap:10px }
+ .stream-heading .button { font-size:12px; padding:6px 9px }
+ .activity-group .usage-event { gap:6px 12px }
+ .activity-group .usage-event small { display:flex; gap:6px; flex-wrap:wrap }
+ .automation-row { flex-wrap:wrap }
+ .automation-row .grow { min-width:135px }
+ .automation-row .thread-link { margin-left:auto }
 }
