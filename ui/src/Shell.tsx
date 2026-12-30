@@ -20,7 +20,7 @@ import {
   Settings2,
   X,
 } from "lucide-react";
-import { createContext, useContext, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Dialog } from "./controls";
 import { GuardContext } from "./guard";
@@ -195,9 +195,15 @@ export function Shell({
   const menu = useRef<HTMLButtonElement>(null);
   const isDirty = Object.values(dirty).some(Boolean);
 
-  function register(id: string, value: boolean) {
-    setDirty((rows) => (!!rows[id] === value ? rows : { ...rows, [id]: value }));
-  }
+  const register = useCallback((id: string, value: boolean) => {
+    setDirty((rows) => {
+      if (!!rows[id] === value) return rows;
+      if (value) return { ...rows, [id]: true };
+      const next = { ...rows };
+      delete next[id];
+      return next;
+    });
+  }, []);
 
   function go(href: string, event?: { preventDefault: () => void }) {
     event?.preventDefault();

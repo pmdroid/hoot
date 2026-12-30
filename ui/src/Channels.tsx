@@ -1,5 +1,4 @@
 import { EventSummary, type AppAction } from "./Activity";
-import { WorkspaceAction, ConfirmPause, Pause, workspaceNotifications } from "./WorkspaceControls";
 import {
   lastActive,
   ChannelTrend,
@@ -22,8 +21,7 @@ import {
 import { dollars, ChannelCosts, useCosts, limit as budgetLabel } from "./Costs";
 import { CustomSkills } from "./CustomSkills";
 import { ChannelCiAutofix } from "./GitHubCiAutofix";
-import { useBrowserTraversal } from "./navigation";
-import { useNavigate, useLocation } from "react-router";
+import { Link, useNavigate, useLocation } from "react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { ApiError, client } from "./api";
@@ -34,14 +32,7 @@ import { ImageGeneration, type ImageGenerationState } from "./ImageGeneration";
 import { Sandbox, type SandboxState } from "./Sandbox";
 import { GitHubCache, type GitHubCacheState } from "./GitHubCache";
 import { Heading, PluginMark } from "./shared";
-import {
-  ChannelPin,
-  Shell,
-  ShellIcon,
-  rememberChannel,
-  rememberedChannels,
-  type ShellChannel,
-} from "./Shell";
+import { ChannelPin, ShellIcon, type ShellChannel } from "./Shell";
 import { SaveBar, useDraft } from "./controls";
 import { useUnsavedChanges } from "./guard";
 import type { ChannelPlugin, Session, Settings } from "./types";
@@ -187,120 +178,52 @@ function stateOf(row: Summary) {
   return "active";
 }
 
-export function ChannelApp({
+export function ChannelContent({
   session,
-  initial,
+  destination,
+  workspace,
   onGlobal,
-  onSignOut,
+  onKnown,
+  onRevision,
+  refreshSettings,
 }: {
   session: Session;
-  initial: ChannelDestination;
+  destination: ChannelDestination;
+  workspace?: Settings;
   onGlobal: (href: string) => void;
-  onSignOut?: () => void;
+  onKnown: (channel: ShellChannel) => void;
+  onRevision: (revision: number, channel: string, active: boolean) => void;
+  refreshSettings: () => void;
 }) {
   const route = useNavigate();
-  const [destination, setDestination] = useState(initial);
-  const [known, setKnown] = useState<ShellChannel[]>([]);
-  const csrf = session.csrf;
-  const admin = session.role === "owner" || session.role === "admin";
-  const [settingsAttempt, setSettingsAttempt] = useState(0);
-  const [workspace, setWorkspace] = useState<Settings>();
-  const [confirmPause, setConfirmPause] = useState(false);
-  const [pausing, setPausing] = useState(false);
-  useEffect(() => {
-    if (!admin) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    client(
-      signal,
-      csrf,
-    )<Settings>("settings").then(
-      (settings) => {
-        if (!signal.aborted) setWorkspace(settings);
-      },
-      () => {
-        /* The channel directory works independently of workspace settings. */
-      },
-    );
-    return () => {
-      controller.abort();
-      setWorkspace(undefined);
-      setConfirmPause(false);
-    };
-  }, [admin, destination, csrf, settingsAttempt]);
-  useBrowserTraversal(() => {
-    const next = destinationFromSearch();
-    if (next) setDestination(next);
-  });
   function go(next: ChannelDestination) {
-    void route(destinationUrl(next));
-    rememberDestination(next);
-    setDestination(next);
+    const href = destinationUrl(next);
+    if (location.pathname + location.search !== href) void route(href);
   }
-  function shellNavigate(href: string) {
-    const next = destinationFromSearch(new URL(href, location.origin).search);
-    if (next) go(next);
-    else onGlobal(href);
-  }
-  const channels = [...known, ...rememberedChannels(session)].filter(
-    (row, index, rows) => rows.findIndex((other) => other.id === row.id) === index,
-  );
-  const current = destination.kind === "channels" ? "channels" : "channel:" + destination.channel;
-  if (pausing)
-    return <Pause session={session} reload={() => onGlobal("/")} onSuccess={() => onGlobal("/")} />;
-  const controls = admin ? workspace : undefined;
+  if (destination.kind === "channels")
+    return (
+      <ChannelsDirectory
+        csrf={session.csrf}
+        session={session}
+        onGlobal={onGlobal}
+        onAdded={refreshSettings}
+        onOpen={(channel) => go({ kind: "channel", channel, tab: "general" })}
+      />
+    );
   return (
-    <Shell
-      session={session}
-      channels={channels}
-      current={current}
-      workspace={admin}
-      notifications={controls && workspaceNotifications(controls)}
-      actions={
-        controls && (
-          <WorkspaceAction
-            active={controls.active}
-            onPause={() => setConfirmPause(true)}
-            onResume={() => onGlobal("/?activation")}
-          />
-        )
-      }
-      onNavigate={shellNavigate}
-      onSignOut={onSignOut}
-    >
-      {controls && confirmPause && (
-        <ConfirmPause onClose={() => setConfirmPause(false)} onConfirm={() => setPausing(true)} />
-      )}
-      {destination.kind === "channels" ? (
-        <ChannelsDirectory
-          csrf={csrf}
-          session={session}
-          onGlobal={onGlobal}
-          onOpen={(channel) => go({ kind: "channel", channel, tab: "general" })}
-        />
-      ) : (
-        <ChannelPage
-          key={destination.channel}
-          workspace={controls}
-          onRevision={(revision) =>
-            setWorkspace((value) => (value ? { ...value, revision } : value))
-          }
-          refreshSettings={() => setSettingsAttempt((n) => n + 1)}
-          csrf={csrf}
-          channel={destination.channel}
-          tab={destination.tab}
-          onKnown={(channel) => {
-            rememberChannel(session, channel);
-            setKnown((rows) =>
-              rows.some((row) => row.id === channel.id) ? rows : [channel, ...rows],
-            );
-          }}
-          onNavigate={(tab) => go({ kind: "channel", channel: destination.channel, tab })}
-          onBack={() => go({ kind: "channels" })}
-          onGlobal={onGlobal}
-        />
-      )}
-    </Shell>
+    <ChannelPage
+      key={destination.channel}
+      workspace={workspace}
+      onRevision={onRevision}
+      refreshSettings={refreshSettings}
+      csrf={session.csrf}
+      channel={destination.channel}
+      tab={destination.tab}
+      onKnown={onKnown}
+      onNavigate={(tab) => go({ kind: "channel", channel: destination.channel, tab })}
+      onBack={() => go({ kind: "channels" })}
+      onGlobal={onGlobal}
+    />
   );
 }
 
@@ -308,11 +231,13 @@ function ChannelsDirectory({
   csrf,
   session,
   onGlobal,
+  onAdded,
   onOpen,
 }: {
   csrf: string;
   session: Session;
   onGlobal: (href: string) => void;
+  onAdded: () => void;
   onOpen: (channel: string) => void;
 }) {
   const admin = session.role === "owner" || session.role === "admin";
@@ -436,6 +361,7 @@ function ChannelsDirectory({
               onCancel={() => setAdding(false)}
               onDone={(channel) => {
                 setAdding(false);
+                onAdded();
                 onOpen(channel);
               }}
               onGlobal={onGlobal}
@@ -484,7 +410,7 @@ function ChannelsDirectory({
                 const state = stateOf(row);
                 const locked = !!row.locks?.instructions;
                 return (
-                  <a
+                  <Link
                     key={row.id}
                     className="usage-line"
                     aria-label={
@@ -494,11 +420,7 @@ function ChannelsDirectory({
                       (stateLabels[state] ?? state) +
                       (locked ? ", Locked fields" : "")
                     }
-                    href={destinationUrl({ kind: "channel", channel: row.id, tab: "general" })}
-                    onClick={(event) => {
-                      event.preventDefault();
-                      onOpen(row.id);
-                    }}
+                    to={destinationUrl({ kind: "channel", channel: row.id, tab: "general" })}
                   >
                     <ChannelCells
                       channel={row}
@@ -506,7 +428,7 @@ function ChannelsDirectory({
                       locked={locked && state !== "locked"}
                       usage={admin ? usage : undefined}
                     />
-                  </a>
+                  </Link>
                 );
               })}
             </div>
@@ -821,7 +743,7 @@ function ChannelPage({
   onBack: () => void;
   onKnown?: (channel: ShellChannel) => void;
   workspace?: Settings;
-  onRevision: (revision: number) => void;
+  onRevision: (revision: number, channel: string, active: boolean) => void;
   refreshSettings: () => void;
   onGlobal: (href: string) => void;
 }) {
@@ -941,7 +863,7 @@ function ChannelPage({
         { channel, revision: workspace.revision },
       );
       if (channelApi.controller.signal.aborted) return;
-      onRevision(saved.revision ?? workspace.revision + 1);
+      onRevision(saved.revision ?? workspace.revision + 1, channel, next);
       setDetail(
         (row) => row && { ...row, active: next, paused: !next, state: next ? "active" : "paused" },
       );
@@ -1000,7 +922,11 @@ function ChannelPage({
             )}
           </div>
         </div>
-        {loading && <p role="status">Refreshing channel…</p>}
+        {loading && (
+          <p className="mock-visually-hidden" role="status">
+            Refreshing channel…
+          </p>
+        )}
         {error && <p role="alert">{error}</p>}
         {channelNotice && <p role="status">{channelNotice}</p>}
         {workspace?.active === false && (
@@ -1010,20 +936,16 @@ function ChannelPage({
         )}
         <nav className="channel-tabs" aria-label="Channel tabs">
           {labels.map(([id, label, icon]) => (
-            <a
+            <Link
               key={id}
               aria-label={label}
               data-short={id === "access" ? "Access" : id === "automations" ? "Schedules" : label}
-              href={destinationUrl({ kind: "channel", channel, tab: id })}
+              to={destinationUrl({ kind: "channel", channel, tab: id })}
               aria-current={selectedTab === id ? "page" : undefined}
-              onClick={(event) => {
-                event.preventDefault();
-                onNavigate(id);
-              }}
             >
               <ShellIcon name={icon} />
               <span>{label}</span>
-            </a>
+            </Link>
           ))}
         </nav>
         {tab === "general" && (

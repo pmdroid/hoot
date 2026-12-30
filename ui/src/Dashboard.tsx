@@ -13,10 +13,16 @@ import { Apps, Overview } from "./Overview";
 import { AppSetup } from "./AppSetup";
 import { SettingsPage, sections } from "./Settings";
 import { client } from "./api";
-import { destinationFromSearch, rememberDestination } from "./Channels";
+import { ChannelContent, destinationFromSearch } from "./Channels";
 import type { ChannelDestination } from "./Channels";
 import { workspacePageFromSearch, workspaceUrl } from "./routes";
-import { Shell, forgetChannels, rememberedChannels } from "./Shell";
+import {
+  Shell,
+  forgetChannels,
+  rememberChannel,
+  rememberedChannels,
+  type ShellChannel,
+} from "./Shell";
 import { DashboardContext, Heading, Mark, Notice } from "./shared";
 import type { AppPage, Dashboard as Actions, Page, Session, Settings } from "./types";
 
@@ -26,6 +32,7 @@ const appId = (page: Page) => (page.startsWith("app:") ? page.slice(4) : undefin
 // own deeper query routes, so the shell leaves it alone.
 function address(route: ReturnType<typeof useNavigate>, page: Page) {
   if (
+    destinationFromSearch() ||
     page === "usage" ||
     page === "activity" ||
     page === "memory" ||
@@ -36,7 +43,7 @@ function address(route: ReturnType<typeof useNavigate>, page: Page) {
   if (next && location.pathname + location.search !== next) void route(next, { replace: true });
 }
 
-function content(page: Page) {
+function content(page: Page, key: number) {
   const id = appId(page);
   if (id) return <AppSetup key={id} id={id} />;
   switch (page) {
@@ -63,7 +70,7 @@ function content(page: Page) {
     case "security":
     case "sandboxes":
     case "advanced":
-      return <SettingsPage section={page} />;
+      return <SettingsPage section={page} panelKey={key} />;
     default:
       return <AppSetup id={page} />;
   }
@@ -71,23 +78,14 @@ function content(page: Page) {
 
 type Props = {
   session: Session;
-  initial: Settings;
+  channel?: ChannelDestination;
   initialPage: Page;
   initialMessage?: string;
   reload: Actions["reload"];
-  onChannel: (destination: ChannelDestination) => void;
 };
-export function Dashboard({
-  session,
-  initial,
-  initialPage,
-  initialMessage,
-  reload,
-  onChannel,
-}: Props) {
+export function Dashboard({ session, channel, initialPage, initialMessage, reload }: Props) {
   const [view, setView] = useState({
     page: initialPage,
-    settings: initial,
     message: initialMessage,
     key: 0,
   });
@@ -96,7 +94,39 @@ export function Dashboard({
   const [confirmPause, setConfirmPause] = useState(false);
   const [error, setError] = useState<unknown>();
   const writing = useRef(false);
-  const { settings, page, message } = view;
+  const { page, message } = view;
+  const admin = session.role === "owner" || session.role === "admin";
+  const [known, setKnown] = useState<ShellChannel[]>([]);
+  const [settings, setSettings] = useState<Settings>();
+  const [settingsError, setSettingsError] = useState<unknown>();
+  const [attempt, setAttempt] = useState(0);
+  function refreshSettings() {
+    setSettingsError(undefined);
+    setAttempt((value) => value + 1);
+  }
+  // The shell owns the settings snapshot. Refresh it after a mutation,
+  // independently of which page or channel tab is currently visible.
+  useEffect(() => {
+    if (!admin) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    client(
+      signal,
+      session.csrf,
+    )<Settings>("settings").then(
+      (data) => {
+        if (!signal.aborted) setSettings(data);
+      },
+      (error) => {
+        if (!signal.aborted) {
+          setSettings(undefined);
+          setSettingsError(error);
+        }
+      },
+    );
+    return () => controller.abort();
+  }, [admin, session.csrf, attempt]);
+  const inChannel = !!channel;
   const workspaceSettings = [
     "settings",
     "intelligence",
@@ -106,9 +136,9 @@ export function Dashboard({
     "sandboxes",
     "advanced",
   ].includes(page);
-  const { active } = settings;
+  const active = settings?.active;
   // oxlint-disable-next-line react-hooks/exhaustive-deps -- Each new view aborts requests from the previous one.
-  const controller = useMemo(() => new AbortController(), [view]);
+  const controller = useMemo(() => new AbortController(), [view, inChannel]);
   useEffect(() => () => controller.abort(), [controller]);
   const signal = controller.signal;
   const request = useMemo(() => client(signal, session.csrf), [signal, session.csrf]);
@@ -139,20 +169,21 @@ export function Dashboard({
   const route = useNavigate();
   useEffect(() => address(route, page), [page, route]);
 
-  const overview = page === "home" && (active || !!settings.channels?.length);
+  const overview = page === "home" && (active || !!settings?.channels?.length);
   const workspacePage = overview || ["apps", "memory", "activity", "usage"].includes(page);
-  const current =
-    selected === "apps"
+  const current = channel
+    ? channel.kind === "channels"
+      ? "channels"
+      : "channel:" + channel.channel
+    : selected === "apps"
       ? "connections"
       : workspaceSettings || page === "admins"
         ? "settings"
         : selected;
-  const configured = settings.channels ?? [];
-  const channelIds = new Set(configured.map((channel) => channel.id));
-  const channels = [
-    ...configured.map(({ id, name }) => ({ id, name })),
-    ...rememberedChannels(session).filter((channel) => !channelIds.has(channel.id)),
-  ];
+  const channels = new Map<string, ShellChannel>();
+  for (const row of [...known, ...(settings?.channels ?? []), ...rememberedChannels(session)]) {
+    if (!channels.has(row.id)) channels.set(row.id, { id: row.id, name: row.name });
+  }
 
   // Retire the previous page's requests and secrets together. A pause can
   // preempt any write, including an activation waiting on provider checks.
@@ -160,37 +191,22 @@ export function Dashboard({
     if (signal.aborted || writing.current) return;
 
     if (url && location.pathname + location.search !== url) void route(url);
-    else if (next === "memory") void route("/?memory");
+    else if (next === page && updated === settings && !notice && !inChannel) return;
     controller.abort();
     setError(undefined);
-    setView({ page: next, settings: updated, message: notice, key: view.key + 1 });
+    if (updated !== settings) setSettings(updated);
+    setView({ page: next, message: notice, key: view.key + 1 });
   };
   function shellNavigate(href: string) {
     const url = new URL(href, location.origin);
-    const channel = destinationFromSearch(url.search);
-    if (channel) {
-      void route(href);
-      rememberDestination(channel);
-      onChannel(channel);
+    if (destinationFromSearch(url.search)) {
+      if (!writing.current) void route(href);
       return;
     }
-    const query = url.searchParams;
-    if (query.has("usage")) {
-      navigate("usage", undefined, settings, "/" + url.search);
-      return;
-    }
-    if (query.has("connections") && query.has("connection")) {
-      navigate("apps", undefined, settings, "/?" + query);
-      return;
-    }
-    navigate(workspacePageFromSearch(query.toString()));
+    navigate(workspacePageFromSearch(url.search), undefined, settings, href);
   }
   useBrowserTraversal(() => {
-    const channel = destinationFromSearch();
-    if (channel) {
-      onChannel(channel);
-      return;
-    }
+    if (destinationFromSearch()) return;
     const next = workspacePageFromSearch(location.search);
     setView((value) =>
       value.page === next
@@ -228,9 +244,10 @@ export function Dashboard({
         session={session}
         reload={reload}
         onSuccess={(updated) => {
+          if (channel) void route("/");
+          setSettings(updated);
           setView({
             page: "home",
-            settings: updated,
             message: "Hoot is paused. Pending replies have stopped.",
             key: view.key + 1,
           });
@@ -245,82 +262,126 @@ export function Dashboard({
   }
   return (
     <DashboardContext.Provider
-      value={{
-        session,
-        settings,
-        navigate,
-        navigateHref: shellNavigate,
-        reload,
-        request,
-        signal,
-        write,
-        busy,
-        pause,
-      }}
+      value={
+        settings
+          ? {
+              session,
+              settings,
+              navigate,
+              navigateHref: shellNavigate,
+              reload,
+              request,
+              signal,
+              write,
+              busy,
+              pause,
+            }
+          : null
+      }
     >
       <Shell
         session={session}
-        channels={channels}
+        channels={[...channels.values()]}
         current={current}
         section={current === "settings" ? sections.find(([id]) => id === page)?.[1] : undefined}
-        workspace
+        workspace={admin}
         onNavigate={shellNavigate}
         onSignOut={logout}
-        notifications={workspaceNotifications(settings)}
+        notifications={settings && workspaceNotifications(settings)}
         actions={
-          (workspacePage || workspaceSettings) && (
+          settings &&
+          (channel || workspacePage || workspaceSettings) && (
             <WorkspaceAction
-              active={active}
+              active={settings.active}
               onPause={() => setConfirmPause(true)}
               onResume={() => navigate("activation")}
             />
           )
         }
       >
-        <main key={view.key}>
-          {!workspacePage && !workspaceSettings && (
-            <div className="dashboard-page-heading">
-              <div className="row">
-                {selected !== page && page !== "plugins" && !appId(page) && (
-                  <Mark name={page} size={28} />
-                )}
-                <Heading>{heading}</Heading>
-              </div>
-              <p>{subtitle}</p>
-              {active && page !== "memory" && (
-                <button className="button pause" onClick={() => setConfirmPause(true)}>
-                  Pause Hoot
+        {channel ? (
+          <ChannelContent
+            session={session}
+            destination={channel}
+            workspace={settings}
+            onGlobal={shellNavigate}
+            onKnown={(row) => {
+              rememberChannel(session, row);
+              setKnown((rows) => [row, ...rows.filter((item) => item.id !== row.id)]);
+            }}
+            onRevision={(revision, id, active) =>
+              setSettings(
+                (previous) =>
+                  previous && {
+                    ...previous,
+                    revision,
+                    channels: previous.channels?.map((row) =>
+                      row.id === id ? { ...row, active } : row,
+                    ),
+                  },
+              )
+            }
+            refreshSettings={refreshSettings}
+          />
+        ) : !settings ? (
+          <main>
+            {settingsError ? (
+              <>
+                <Notice error={settingsError} />
+                <button className="button" onClick={refreshSettings}>
+                  Try again
                 </button>
+              </>
+            ) : (
+              <p role="status">Loading workspace settings…</p>
+            )}
+          </main>
+        ) : (
+          <main key={workspaceSettings ? "settings" : view.key}>
+            {!workspacePage && !workspaceSettings && (
+              <div className="dashboard-page-heading">
+                <div className="row">
+                  {selected !== page && page !== "plugins" && !appId(page) && (
+                    <Mark name={page} size={28} />
+                  )}
+                  <Heading>{heading}</Heading>
+                </div>
+                <p>{subtitle}</p>
+                {active && page !== "memory" && (
+                  <button className="button pause" onClick={() => setConfirmPause(true)}>
+                    Pause Hoot
+                  </button>
+                )}
+              </div>
+            )}
+            <div
+              className={
+                overview || page === "activity" || page === "usage" || page === "memory"
+                  ? "workspace-overview stack"
+                  : page === "apps"
+                    ? "connections-content stack"
+                    : workspaceSettings
+                      ? "workspace-settings-content stack"
+                      : "content stack"
+              }
+            >
+              <Notice message={message} error={error} good />
+              {overview ? (
+                <WorkspaceOverview />
+              ) : page === "memory" ? (
+                <Memory
+                  onChannel={(id) =>
+                    shellNavigate("/?channel=" + encodeURIComponent(id) + "&tab=memory")
+                  }
+                  request={request}
+                  admin={admin}
+                />
+              ) : (
+                content(page, view.key)
               )}
             </div>
-          )}
-          <div
-            className={
-              overview || page === "activity" || page === "usage" || page === "memory"
-                ? "workspace-overview stack"
-                : page === "apps"
-                  ? "connections-content stack"
-                  : workspaceSettings
-                    ? "workspace-settings-content stack"
-                    : "content stack"
-            }
-          >
-            <Notice message={message} error={error} good />
-            {overview ? (
-              <WorkspaceOverview />
-            ) : page === "memory" ? (
-              <Memory
-                onChannel={(id) =>
-                  shellNavigate("/?channel=" + encodeURIComponent(id) + "&tab=memory")
-                }
-                request={request}
-                admin={session.role === "owner" || session.role === "admin"}
-              />
-            ) : (
-              content(page)
-            )}
-          </div>
-        </main>
+          </main>
+        )}
         {confirmPause && <ConfirmPause onClose={() => setConfirmPause(false)} onConfirm={pause} />}
       </Shell>
     </DashboardContext.Provider>

@@ -48,7 +48,13 @@ export const sections: [SettingsSection, string, LucideIcon][] = [
  * child issues fill the Intelligence, Administrators, Security and Advanced
  * slots without adding another top-level editor.
  */
-export function SettingsPage({ section }: { section: SettingsSection }) {
+export function SettingsPage({
+  section,
+  panelKey,
+}: {
+  section: SettingsSection;
+  panelKey: number;
+}) {
   const { session, navigate, busy } = useDashboard();
   return (
     <div className="stack settings-page">
@@ -72,7 +78,7 @@ export function SettingsPage({ section }: { section: SettingsSection }) {
           </a>
         ))}
       </nav>
-      <div className="settings-panels stack">
+      <div className="settings-panels stack" key={panelKey}>
         {section === "settings" && <GeneralSettings />}
         {section === "intelligence" && <OpenRouter inSettings />}
         {section === "costs" && <Costs />}

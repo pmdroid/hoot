@@ -1915,3 +1915,45 @@ test("channel actions stay available above every tab and pins persist", async ({
   await page.getByRole("button", { name: "Unpin channel" }).click();
   await expect(page.getByRole("button", { name: "Pin channel", exact: true })).toBeVisible();
 });
+
+test("workspace, channel and history navigation keep the same sidebar and session", async ({
+  page,
+}) => {
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (
+      request.resourceType() === "document" ||
+      path === "/api/session" ||
+      path === "/api/settings"
+    )
+      requests.push(path);
+  });
+  await page.goto("/?channels&test-mode=admin");
+  const sidebar = page.locator("#app-sidebar");
+  await expect(page.getByRole("button", { name: "Pause Hoot" })).toBeVisible();
+  await sidebar.evaluate((el) => el.setAttribute("data-routing-test", "mounted"));
+  const nav = page.getByRole("navigation", { name: "Primary" });
+  await page
+    .getByRole("region", { name: "Channel directory" })
+    .getByRole("link", { name: /engineering/ })
+    .click();
+  await page
+    .getByRole("navigation", { name: "Channel tabs" })
+    .getByRole("link", { name: "Activity" })
+    .click();
+  await expect(page.getByText("R-ABC123")).toBeVisible();
+  await nav.getByRole("link", { name: "Overview" }).click();
+  await expect(page.locator("h1")).toHaveText("Workspace overview");
+  await expect(sidebar).toHaveAttribute("data-routing-test", "mounted", { timeout: 1500 });
+  await nav.getByRole("link", { name: "Browse channels" }).click();
+  await expect(page.locator("h1")).toHaveText("Channels");
+  await page.goBack();
+  await expect(page.locator("h1")).toHaveText("Workspace overview");
+  await page.goBack();
+  await expect(page.getByText("R-ABC123")).toBeVisible();
+  await page.goForward();
+  await expect(page.locator("h1")).toHaveText("Workspace overview");
+  await expect(sidebar).toHaveAttribute("data-routing-test", "mounted");
+  expect(requests).toEqual(["/", "/api/session", "/api/settings"]);
+});

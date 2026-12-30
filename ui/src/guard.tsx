@@ -8,10 +8,13 @@ export const GuardContext = createContext<Guard | null>(null);
  * the lifetime of the form so several forms can report independently.
  */
 export function useUnsavedChanges(dirty: boolean) {
-  const guard = useContext(GuardContext);
+  // Register once per edit. React Router can defer a navigation while the
+  // shell updates, so re-registering on every shell render can stall it.
+  const register = useContext(GuardContext)?.register;
   const id = useId();
   useEffect(() => {
-    guard?.register(id, dirty);
-    return () => guard?.register(id, false);
-  }, [guard, id, dirty]);
+    if (!dirty || !register) return;
+    register(id, true);
+    return () => register(id, false);
+  }, [register, id, dirty]);
 }

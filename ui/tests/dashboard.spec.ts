@@ -1593,8 +1593,10 @@ test("settings navigation precedes the editor on phones and stays compact on des
     );
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
   }
+  await nav.evaluate((el) => el.setAttribute("data-routing-test", "mounted"));
   await nav.getByRole("link", { name: "Security" }).click();
   await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toContainText("Security");
+  await expect(nav).toHaveAttribute("data-routing-test", "mounted");
   await expect(page.getByRole("region", { name: "Network restrictions" })).toBeVisible();
 });
 
