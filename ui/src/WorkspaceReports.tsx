@@ -1,131 +1,29 @@
-import { useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
-import {
-  CheckCircle,
-  ChevronRight,
-  Clock,
-  MessageSquareText,
-  Eye,
-  MousePointerClick,
-  MessagesSquare,
-  AtSign,
-} from "lucide-react";
+import { EventFeed, serviceName } from "./Activity";
 import { budgetOptions, dollars, useCosts } from "./Costs";
 import { Heading, Notice, useDashboard } from "./shared";
 import { UsageMetrics, WorkspaceOverview, channelHref, type Metric } from "./WorkspaceOverview";
-import { ChannelName, elapsed, PeriodPicker, useWorkspaceUsage } from "./WorkspaceUsage";
-
-const categories = {
-  mention: ["Mention", AtSign],
-  scheduled: ["Scheduled run", Clock],
-  watch: ["Event watch", Eye],
-  approval: ["Approval", CheckCircle],
-  button: ["Button action", MousePointerClick],
-  ambient: ["Channel message", MessageSquareText],
-  follow_up: ["Follow-up", MessagesSquare],
-} as const;
-const statuses = {
-  complete: "Completed",
-  waiting: "In progress",
-  waiting_approval: "Awaiting approval",
-  uncertain: "Outcome unknown",
-  cancelled: "Cancelled",
-  failed: "Failed",
-};
-type Feed = {
-  as_of: string;
-  events: {
-    channel: string;
-    started_at: string;
-    category: keyof typeof categories;
-    status: keyof typeof statuses;
-  }[];
-};
+import {
+  ChannelName,
+  durationLabel,
+  rate,
+  PeriodPicker,
+  useWorkspaceUsage,
+} from "./WorkspaceUsage";
 
 export function RecentActivity() {
   const route = useNavigate();
   const daily = new URLSearchParams(useLocation().search).has("daily");
-  return daily ? (
-    <WorkspaceOverview onLatest={() => void route("/?activity")} />
-  ) : (
-    <LatestEvents onDaily={() => void route("/?activity&daily")} />
-  );
-}
-
-function LatestEvents({ onDaily }: { onDaily: () => void }) {
-  const { settings, request, navigateHref } = useDashboard();
-  const [feed, setFeed] = useState<Feed>();
-  const [error, setError] = useState<unknown>();
-  const [attempt, retry] = useState(0);
-  useEffect(() => {
-    const controller = new AbortController();
-    request<Feed>("workspace/activity", undefined, controller.signal)
-      .then((result) => {
-        if (!controller.signal.aborted) setFeed(result);
-      })
-      .catch((e) => {
-        if (!controller.signal.aborted) setError(e);
-      });
-    return () => controller.abort();
-  }, [request, attempt]);
-  const channels = new Map(settings.channels?.map((c) => [c.id, c]));
+  if (daily) return <WorkspaceOverview onLatest={() => void route("/?activity")} />;
   return (
     <>
-      <div className="report-heading between">
-        <div>
-          <Heading>Recent activity</Heading>
-          <p>Latest events from your Slack channels.</p>
-        </div>
+      <div className="report-heading">
+        <Heading>Recent activity</Heading>
+        <p>Latest events from your Slack channels.</p>
       </div>
-      <section className="panel" aria-label="Latest events">
-        {error ? (
-          <div className="overview-footer">
-            <Notice error={error} />
-            <button
-              className="button"
-              onClick={() => {
-                setError(undefined);
-                retry(attempt + 1);
-              }}
-            >
-              Retry
-            </button>
-          </div>
-        ) : !feed ? (
-          <p className="overview-footer" role="status">
-            Loading activity…
-          </p>
-        ) : !feed.events.length ? (
-          <p className="overview-footer">No recent events in channels you can access.</p>
-        ) : (
-          feed.events.map((event, index) => {
-            const channel = channels.get(event.channel);
-            const [title, Icon] = categories[event.category];
-            return (
-              <button
-                className="usage-event"
-                key={index}
-                disabled={!channel}
-                onClick={() => channel && navigateHref(channelHref(channel, true))}
-              >
-                <span className="usage-glyph">
-                  <Icon size={19} />
-                </span>
-                <span className="grow">
-                  <strong>{title}</strong>
-                  <span>
-                    #{channel?.name ?? event.channel} · {statuses[event.status]}
-                  </span>
-                </span>
-                <small>{elapsed(feed.as_of, event.started_at)}</small>
-                {channel && <ChevronRight size={16} />}
-              </button>
-            );
-          })
-        )}
-      </section>
+      <EventFeed />
       <div>
-        <button className="link" onClick={onDaily}>
+        <button className="link" onClick={() => void route("/?activity&daily")}>
           Daily totals &amp; agent recall
         </button>
       </div>
@@ -173,6 +71,11 @@ export function UsagePage() {
   const { data, period, report, failed, retry, changePeriod } = usage;
   const { view, failure, saving, notice, save, refresh } = useCosts(request);
   const people = selected === "requests" && report?.activity;
+  const history = usage.since ? usage.windowStats : undefined;
+  const total = history?.total;
+  const questions = data?.current.reduce((sum, day) => sum + day.questions, 0) ?? 0;
+  const spend = data?.current.reduce((sum, day) => sum + day.micros, 0) ?? 0;
+  const apps = Object.entries(history?.apps ?? {}).sort(([, a], [, b]) => b.calls - a.calls);
   const title =
     selected === "micros"
       ? "Spend"
@@ -234,7 +137,11 @@ export function UsagePage() {
         ].map((c) => {
           const cost = limits.get(c.id);
           const stats = data?.channels.get(c.id);
-          const count = people ? (people.by_channel?.[c.id] ?? 0) : (stats?.[selected] ?? 0);
+          const count = people
+            ? history
+              ? (history.channels[c.id]?.users ?? 0)
+              : (people.by_channel?.[c.id] ?? 0)
+            : (stats?.[selected] ?? 0);
           const unit = people ? "user" : selected === "requests" ? "request" : "question";
           const formatted =
             selected === "micros"
@@ -250,7 +157,7 @@ export function UsagePage() {
                 </button>
               )}
               <span className="number">
-                {!data || (people && !people.by_channel) ? "—" : formatted}
+                {!data || (people && !history && !people.by_channel) ? "—" : formatted}
               </span>
               {cost?.name ? (
                 <MonthlyBudget
@@ -272,7 +179,10 @@ export function UsagePage() {
           <p className="overview-footer">No configured channels.</p>
         )}
         <p className="budget-note">
-          {people && "Active users cover the last 24 hours. "}
+          {people && !history && "Active users cover the last 24 hours. "}
+          {usage.since &&
+            usage.coverage < period &&
+            "Run and app metrics are available from " + usage.since + ". "}
           A user can appear in multiple channels. The budget menu sets a monthly limit for each
           channel independently of the reporting period.{" "}
           {data?.estimated && "Some requests have estimated or missing prices."}
@@ -289,6 +199,57 @@ export function UsagePage() {
               void save("workspace/costs", { ...view.budget, channel_month_micros })
             }
           />
+        </section>
+      )}
+      {data && (
+        <section className="panel" aria-label="Performance">
+          <div className="overview-title between">
+            <h2>Performance</h2>
+          </div>
+          <dl className="performance-grid">
+            <div>
+              <dt>Cost per question</dt>
+              <dd>{questions ? (data.estimated ? "≈ " : "") + dollars(spend / questions) : "—"}</dd>
+            </div>
+            <div>
+              <dt>Successful replies</dt>
+              <dd>{total ? rate(total.successes, total.runs) : "—"}</dd>
+            </div>
+            <div>
+              <dt>Average reply time</dt>
+              <dd>{total?.average_ms != null ? durationLabel(total.average_ms) : "—"}</dd>
+            </div>
+          </dl>
+          <p className="overview-footer">
+            Cost includes all recorded spend. Success counts agent runs with a confirmed reply out
+            of {total?.runs.toLocaleString() ?? "0"} recorded user runs.
+          </p>
+        </section>
+      )}
+      {!!apps.length && (
+        <section className="panel" aria-label="App usage">
+          <div className="overview-title between">
+            <h2>App usage</h2>
+          </div>
+          <div className="app-stats breakdown-labels">
+            <span>App</span>
+            <span>Calls</span>
+            <span>Error rate</span>
+            <span>Last used</span>
+          </div>
+          {apps.map(([id, app]) => (
+            <div key={id} className="app-stats report-item">
+              <strong>{app.display || serviceName(id, settings.plugins)}</strong>
+              <span>{app.calls.toLocaleString()}</span>
+              <span>{rate(app.errors, app.calls)}</span>
+              <time dateTime={app.last} title={new Date(app.last).toLocaleString()}>
+                {new Date(app.last).toLocaleDateString(undefined, {
+                  month: "short",
+                  day: "numeric",
+                })}
+              </time>
+            </div>
+          ))}
         </section>
       )}
       <div>

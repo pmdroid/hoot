@@ -282,6 +282,13 @@ pub(crate) async fn run(
         .read(&broker, provider, &repo.name, query, read_deadline(job))
         .await
         .unwrap_or_else(Unavailable::result);
+    let outcome = if result["operation_failed"] == true {
+        "unavailable"
+    } else {
+        "ok"
+    };
+    job.metrics
+        .action(provider.id.clone(), "repository", false, outcome);
     result["provider"] = json!(provider.id);
     result
 }
@@ -321,6 +328,13 @@ pub(crate) async fn list(
         }
         Err(reason) => reason.result(),
     };
+    let outcome = if result["operation_failed"] == true {
+        "unavailable"
+    } else {
+        "ok"
+    };
+    job.metrics
+        .action(provider.id.clone(), "repository", false, outcome);
     result["provider"] = json!(provider.id);
     result
 }

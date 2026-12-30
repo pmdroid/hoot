@@ -16,6 +16,10 @@ fn index(name: &str) -> Option<usize> {
 
 #[derive(Default, Serialize, Deserialize, Clone, Debug)]
 pub struct Sample {
+    #[serde(default)]
+    pub agent_ok: Option<bool>,
+    #[serde(default)]
+    pub actions: Vec<AppAction>,
     pub offered: [bool; 3],
     pub automatic: bool,
     pub calls: Vec<Call>,
@@ -26,6 +30,15 @@ pub struct Sample {
     pub tokens: Option<u64>,
     pub micros: Option<u64>,
 }
+// Only host-controlled categories and registry identifiers. Do not include
+// tool names, parameters, result text or any Slack user IDs.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct AppAction {
+    app: String,
+    kind: String,
+    outcome: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Call {
     pub tool: usize,
@@ -67,8 +80,40 @@ impl Recorder {
     pub fn automatic(&self) {
         self.update(|s| s.sample.automatic = true)
     }
-    pub fn finish(&self, duration: u64) {
-        self.update(|s| s.sample.duration = duration)
+    pub fn finish(&self, duration: u64, ok: bool) {
+        self.update(|s| {
+            s.sample.duration = duration;
+            s.sample.agent_ok = Some(ok);
+        })
+    }
+    pub fn action(&self, app: String, tool: &str, write: bool, outcome: &'static str) {
+        // The exact action verb is not inferred from model text. A write
+        // tool may only have prepared a draft or requested confirmation.
+        let name = tool.to_ascii_lowercase();
+        let kind = if write {
+            "write"
+        } else if name.contains("pull_request") || name.contains("pullrequest") {
+            "pull_request"
+        } else if name.contains("issue") {
+            "issues"
+        } else if name.split('_').any(|word| matches!(word, "logs" | "log")) {
+            "logs"
+        } else if name.contains("metric") {
+            "metrics"
+        } else if name.contains("search") {
+            "search"
+        } else if name.contains("repo") {
+            "repository"
+        } else {
+            "read"
+        };
+        self.update(|s| {
+            s.sample.actions.push(AppAction {
+                app,
+                kind: kind.into(),
+                outcome: outcome.into(),
+            })
+        });
     }
     pub fn usage(&self, usage: Option<&Value>) {
         self.update(|s| {
@@ -194,12 +239,29 @@ pub async fn save(app: &App, job: &Job, answer: Option<&str>) {
     let Some(sample) = job.metrics.snapshot(answer) else {
         return;
     };
+    // A distinct-count key only for human runs, bound to this installation.
+    // It lives and is erased with the observation, never sent to the UI.
+    let participant = if !job.unattended()
+        && !job.ts.starts_with("button:")
+        && crate::slack::valid_id(&job.actor, "UW")
+    {
+        use hmac::Mac;
+        let mut mac = app.config.index_key().mac();
+        mac.update(b"hoot/usage/participant/v1");
+        mac.update(&job.generation.to_be_bytes());
+        mac.update(job.team_id.as_bytes());
+        mac.update(&[0]);
+        mac.update(job.actor.as_bytes());
+        Some(format!("{:x}", mac.finalize().into_bytes()))
+    } else {
+        None
+    };
     let query=sqlx::query("INSERT INTO recall_metrics(run_id,team_id,generation,channel,scope_revision,epoch,background,sample)
-      SELECT r.id,r.team_id,r.generation,r.channel,r.scope_revision,t.evidence_epoch,$3,$4
+      SELECT r.id,r.team_id,r.generation,r.channel,r.scope_revision,t.evidence_epoch,$3,$4::jsonb || jsonb_build_object('participant',$6::text)
       FROM queue_runs r JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
       WHERE r.id=$1 AND r.cutoff>t.forgotten_through AND (r.token=$2 OR ($5 AND r.stage IN ('send','sent','reconcile')))
       ON CONFLICT(run_id) DO UPDATE SET sample=excluded.sample")
-        .bind(job.id).bind(job.token).bind(job.unattended()).bind(sqlx::types::Json(sample)).bind(answer.is_some());
+        .bind(job.id).bind(job.token).bind(job.unattended()).bind(sqlx::types::Json(sample)).bind(answer.is_some()).bind(participant);
     if !matches!(
         tokio::time::timeout(Duration::from_millis(100), query.execute(&app.db)).await,
         Ok(Ok(_))
@@ -210,9 +272,14 @@ pub async fn save(app: &App, job: &Job, answer: Option<&str>) {
 pub async fn delivered(app: &App, id: Uuid) {
     let _ = tokio::time::timeout(
         Duration::from_millis(100),
-        sqlx::query("UPDATE recall_metrics SET delivered=true WHERE run_id=$1")
-            .bind(id)
-            .execute(&app.db),
+        sqlx::query(
+            "UPDATE recall_metrics m SET delivered=true,
+            sample=m.sample || jsonb_build_object('response_ms',
+                greatest(0,round(extract(epoch FROM clock_timestamp()-r.received_at)*1000))::bigint)
+            FROM queue_runs r WHERE m.run_id=$1 AND r.id=m.run_id AND NOT m.delivered",
+        )
+        .bind(id)
+        .execute(&app.db),
     )
     .await;
 }

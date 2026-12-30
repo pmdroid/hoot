@@ -131,10 +131,14 @@ async fn plain_memory_dashboard_lists_empty_documents_without_leaking_channels(
         None,
     )
     .await;
-    assert_eq!(
-        previews,
-        json!({"channels":[{"id":"C1","name":"Engineering","preview":input["markdown"]}]})
-    );
+    let first = &previews["channels"][0];
+    assert_eq!(previews["channels"].as_array().unwrap().len(), 1);
+    assert_eq!(first["id"], "C1");
+    assert_eq!(first["preview"], input["markdown"]);
+    assert_eq!(first["revision"], 1);
+    assert_eq!(first["source"], "dashboard");
+    assert!(first["updated_at"].is_string());
+    assert!(first.get("actor").is_none());
     let row: (i64, Vec<u8>) =
         sqlx::query_as("SELECT revision,sealed_markdown FROM memory_documents")
             .fetch_one(&app.db)

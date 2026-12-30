@@ -1,3 +1,4 @@
+import { useWorkspaceUsage, rate, elapsed, PeriodPicker } from "./WorkspaceUsage";
 import { AppDetailsDialog } from "./AppDetailsDialog";
 import {
   McpDirectory,
@@ -330,7 +331,8 @@ export function Connections() {
   const route = useNavigate();
   const apps = useApps();
   const installs = useInstalls();
-  const { navigate, busy, settings, session } = useDashboard();
+  const { navigate, busy, settings, session, request } = useDashboard();
+  const usage = useWorkspaceUsage(request);
   const [query, setQuery] = useState("");
   const [drawer, setDrawer] = useState<string | undefined>(
     () => new URLSearchParams(location.search).get("connection") ?? undefined,
@@ -517,6 +519,8 @@ export function Connections() {
   function line(row: ConnectionRow, nested = false) {
     const Row = nested ? "div" : "section";
     const Title = nested ? "h3" : "h2";
+    const activity =
+      usage.windowStats?.apps[row.hostedConnection ? "mcp:" + row.hostedConnection : row.plugin];
     return (
       <Row
         key={row.key}
@@ -542,6 +546,18 @@ export function Connections() {
           {!nested && (row.account || row.category) && (
             <small className="connection-category">
               {row.account ?? CATEGORY_LABELS[row.category ?? "other"] ?? CATEGORY_LABELS.other}
+            </small>
+          )}
+          {!activity && usage.since && row.connected && !row.key.startsWith("core:") && (
+            <small className="app-activity">No calls recorded in this period</small>
+          )}
+          {activity && usage.report?.activity && (
+            <small className="app-activity">
+              {activity.calls.toLocaleString()} {activity.calls === 1 ? "call" : "calls"} ·{" "}
+              {rate(activity.errors, activity.calls)} errors · Last used{" "}
+              <time dateTime={activity.last} title={new Date(activity.last).toLocaleString()}>
+                {elapsed(usage.report.activity.as_of, activity.last)}
+              </time>
             </small>
           )}
         </div>
@@ -630,6 +646,7 @@ export function Connections() {
           <p>Manage workspace apps and which channels can use them.</p>
         </div>
         <div className="row connection-tools">
+          {usage.since && <PeriodPicker period={usage.period} onChange={usage.changePeriod} />}
           <label className="report-search row">
             <Search size={16} />
             <input
@@ -650,6 +667,17 @@ export function Connections() {
           </button>
         </div>
       </div>
+      {usage.since && usage.coverage < usage.period && (
+        <small>App calls recorded since {usage.since}.</small>
+      )}
+      {usage.failed && (
+        <div role="status">
+          App usage unavailable.{" "}
+          <button className="link" onClick={usage.retry}>
+            Retry usage
+          </button>
+        </div>
+      )}
       {!!apps.error && (
         <div className="stack">
           <Notice error={apps.error} />

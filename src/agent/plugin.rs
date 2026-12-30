@@ -1132,6 +1132,21 @@ impl Offer {
         )
     }
 
+    // Only resolve names against this run's approved tool set. The remote
+    // service's display name, arguments and response never enter the metrics.
+    pub(super) fn activity_binding(&self, name: &str) -> Option<(String, bool)> {
+        if let Some(tool) = self.get(name) {
+            return Some((tool.provider.clone(), tool.writes));
+        }
+        if let Some(tool) = self.native.lock().ok()?.get(name) {
+            return Some((format!("mcp:{}", tool.scope.connection), tool.write));
+        }
+        if let Some(route) = self.remote.lock().ok()?.get(name) {
+            return Some((route.plugin.clone(), false));
+        }
+        None
+    }
+
     fn get(&self, name: &str) -> Option<&Declared> {
         self.tools.iter().find(|t| t.name == name)
     }

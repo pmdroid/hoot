@@ -1,6 +1,10 @@
+import { EventSummary, type AppAction } from "./Activity";
 import { WorkspaceAction, ConfirmPause, Pause, workspaceNotifications } from "./WorkspaceControls";
 import {
   lastActive,
+  ChannelTrend,
+  durationLabel,
+  rate,
   PeriodPicker,
   useWorkspaceUsage,
   ChannelLabels,
@@ -15,7 +19,7 @@ import {
   Pencil,
   Search,
 } from "lucide-react";
-import { ChannelCosts, useCosts, limit as budgetLabel } from "./Costs";
+import { dollars, ChannelCosts, useCosts, limit as budgetLabel } from "./Costs";
 import { CustomSkills } from "./CustomSkills";
 import { ChannelCiAutofix } from "./GitHubCiAutofix";
 import { useBrowserTraversal } from "./navigation";
@@ -1070,6 +1074,7 @@ function ChannelPage({
         )}
         {(tab === "activity" || tab === "artifacts") && (
           <ActivityHub
+            plugins={workspace?.plugins}
             csrf={csrf}
             channel={channel}
             onDenied={revoked}
@@ -1177,6 +1182,7 @@ function General({
   const isAdmin = channelAdmin(detail);
   const usage = useWorkspaceUsage(isAdmin ? request : undefined);
   const stats = usage.data?.channels.get(detail.id);
+  const performance = usage.windowStats?.channels[detail.id];
   const costs = useCosts(isAdmin ? request : undefined);
   const channelCost = costs.view?.channels.find((row) => row.channel === detail.id);
   const instructions = useRef<HTMLTextAreaElement>(null);
@@ -1454,6 +1460,44 @@ function General({
                 </dd>
               </div>
             )}
+            {!!stats?.questions && usage.period > 1 && (
+              <div>
+                <dt>Daily questions</dt>
+                <dd>
+                  <ChannelTrend values={usage.data?.trends.get(detail.id)} />
+                </dd>
+              </div>
+            )}
+            {performance && performance.runs > 0 && (
+              <>
+                {usage.since && usage.coverage < usage.period && (
+                  <div>
+                    <dt>Run data since</dt>
+                    <dd>{usage.since}</dd>
+                  </div>
+                )}
+                <div>
+                  <dt>Active users</dt>
+                  <dd>{performance.users.toLocaleString()}</dd>
+                </div>
+                <div>
+                  <dt>Successful replies</dt>
+                  <dd>{rate(performance.successes, performance.runs)}</dd>
+                </div>
+                <div>
+                  <dt>Average reply time</dt>
+                  <dd>
+                    {performance.average_ms != null ? durationLabel(performance.average_ms) : "—"}
+                  </dd>
+                </div>
+              </>
+            )}
+            {stats?.questions && !stats.unpriced ? (
+              <div>
+                <dt>Cost per question</dt>
+                <dd>{dollars(stats.micros / stats.questions)}</dd>
+              </div>
+            ) : null}
             {stats && usage.report && (
               <div>
                 <dt>Last active</dt>
@@ -2511,6 +2555,7 @@ function AutomationsTab({
  * Both bodies stay mounted so each keeps its cursor.
  */
 function ActivityHub({
+  plugins,
   csrf,
   channel,
   onDenied,
@@ -2519,6 +2564,7 @@ function ActivityHub({
   csrf: string;
   channel: string;
   onDenied: () => void;
+  plugins?: ChannelPlugin[];
   initial?: "artifacts" | "runs";
 }) {
   const [view, setView] = useState<"artifacts" | "runs">(initial ?? "runs");
@@ -2546,7 +2592,7 @@ function ActivityHub({
         </div>
       </div>
       <div hidden={view !== "runs"}>
-        <ActivityTab csrf={csrf} channel={channel} onDenied={onDenied} />
+        <ActivityTab plugins={plugins} csrf={csrf} channel={channel} onDenied={onDenied} />
       </div>
       <div hidden={view !== "artifacts"}>
         <ArtifactsTab csrf={csrf} channel={channel} onDenied={onDenied} />
@@ -2768,6 +2814,7 @@ function ArtifactsTab({
 }
 
 type ActivityRequest = {
+  action?: AppAction | null;
   transcript?: boolean;
   id: string;
   reference?: string;
@@ -2832,6 +2879,7 @@ function Transcript({
 }
 
 function ActivityTab({
+  plugins,
   csrf,
   channel,
   onDenied,
@@ -2839,6 +2887,7 @@ function ActivityTab({
   csrf: string;
   channel: string;
   onDenied: () => void;
+  plugins?: ChannelPlugin[];
 }) {
   const [opened, setOpened] = useState<string>();
   const resource = usePagedResource<{
@@ -2876,20 +2925,27 @@ function ActivityTab({
         <ul className="plain stack">
           {groups.map((group) => (
             <li key={group.root} className="panel pad stack">
-              <div className="row wrap">
-                <strong>Thread {group.root}</strong>
-                {group.thread_link ? <a href={group.thread_link}>Open thread</a> : null}
-              </div>
+              {group.thread_link && (
+                <a className="thread-link" href={group.thread_link}>
+                  Open thread <ArrowRight size={13} />
+                </a>
+              )}
               <ul className="plain stack">
                 {(group.requests ?? []).map((request) => (
                   <li key={request.id}>
-                    <span className="badge">{request.status ?? "unknown"}</span>{" "}
-                    {request.category ?? "request"} {request.actor ? `· ${request.actor}` : ""}{" "}
-                    {request.started_at ? "· " + new Date(request.started_at).toLocaleString() : ""}{" "}
-                    {request.duration_ms != null
-                      ? `· ${request.duration_ms} ms`
-                      : "· duration unavailable"}{" "}
-                    {request.reference ? <code>{request.reference}</code> : null}
+                    <div className="usage-event">
+                      <EventSummary event={request} plugins={plugins} />
+                      <small>
+                        {request.started_at && (
+                          <time dateTime={request.started_at}>
+                            {new Date(request.started_at).toLocaleString()}
+                          </time>
+                        )}
+                        <span>
+                          {request.actor} {request.reference && <code>{request.reference}</code>}
+                        </span>
+                      </small>
+                    </div>
                     {resource.data?.admin && request.transcript && (
                       <div className="stack">
                         <button

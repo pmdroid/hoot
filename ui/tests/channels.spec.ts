@@ -525,6 +525,7 @@ const test = base.extend<{
                     started_at: "2026-12-16T10:00:00Z",
                     duration_ms: null,
                     reference: "R-ABC123",
+                    action: { app: "linear", kind: "issues", outcome: "ok" },
                   },
                 ],
               },
@@ -610,6 +611,7 @@ test("member opens channel without settings, saves instructions and navigates ta
   await page.getByRole("link", { name: "Activity" }).click();
   await expect(page).toHaveURL(/tab=activity/);
   await expect(page.getByText("R-ABC123")).toBeVisible();
+  await expect(page.getByText("Looked up issues")).toBeVisible();
   await page.getByRole("button", { name: "Artifacts" }).click();
   await expect(page.getByText("No delivered artifacts")).toBeVisible();
   await page.reload();

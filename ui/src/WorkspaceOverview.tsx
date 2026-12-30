@@ -1,3 +1,4 @@
+import { EventFeed } from "./Activity";
 import { RecallReport } from "./RecallReport";
 import { useState } from "react";
 import {
@@ -90,9 +91,18 @@ export function UsageMetrics({
         {metrics.map(({ key, label, icon }) => {
           const people = key === "requests" ? report?.activity : undefined;
           const Icon = people ? Users : icon;
-          const values = people?.hourly ?? data.current.map((d) => d[key]);
-          const value = people?.users ?? values.reduce((sum, n) => sum + n, 0);
-          const prev = data.previous.reduce((sum, d) => sum + d[key], 0);
+          const history = people && usage.since && usage.windowStats;
+          const values = history
+            ? data.current
+                .slice(0, usage.coverage)
+                .map((_, age) => report?.insights?.daily?.[age] ?? 0)
+            : (people?.hourly ?? data.current.map((d) => d[key]));
+          const value = history
+            ? (history.total?.users ?? 0)
+            : (people?.users ?? values.reduce((sum, n) => sum + n, 0));
+          const prev = history
+            ? (history.total?.previous ?? 0)
+            : data.previous.reduce((sum, d) => sum + d[key], 0);
           const delta = prev ? ((value - prev) * 100) / prev : 0;
           const Change = delta >= 0 ? ArrowUpRight : ArrowDownRight;
           return (
@@ -111,8 +121,10 @@ export function UsageMetrics({
               </span>
               <strong>{key === "micros" ? dollars(value) : value.toLocaleString()}</strong>
               <small>
-                {people ? (
+                {people && !history ? (
                   "Last 24 hours"
+                ) : history && usage.coverage < period * 2 ? (
+                  "Since " + usage.since
                 ) : prev ? (
                   <>
                     <b data-positive={delta >= 0}>
@@ -277,69 +289,74 @@ export function WorkspaceOverview({ onLatest }: { onLatest?: () => void }) {
         </>
       )}
       {activityOnly && <RecallReport period={period} channel={filter} />}
-      {data && report && (
-        <section className="panel usage-history">
-          <div className="between overview-title">
-            <h2>{activityOnly ? "Channel usage" : "Recent activity"}</h2>
-            {activityOnly ? (
-              <select
-                aria-label="Filter by channel"
-                value={filter}
-                onChange={(e) => {
-                  filterBy(e.target.value);
-                  setLimit(20);
-                }}
-              >
-                <option value="">All channels</option>
-                {channels.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    #{c.name}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <button className="link" onClick={() => navigate("activity")}>
-                View all <ArrowRight size={15} />
-              </button>
-            )}
-          </div>
-          {rows?.slice(0, activityOnly ? limit : 3).map((row) => {
-            const channel = names.get(row.channel);
-            return (
-              <button
-                key={row.channel + ":" + row.day}
-                className="usage-event"
-                disabled={!channel}
-                onClick={() => channel && navigateHref(channelHref(channel, true))}
-              >
-                <span className="usage-glyph">
-                  <Hash size={17} />
-                </span>
-                <span className="grow">
-                  <strong>
-                    {row.questions.toLocaleString()}{" "}
-                    {row.questions === 1 ? "question" : "questions"} ·{" "}
-                    {row.requests.toLocaleString()} model{" "}
-                    {row.requests === 1 ? "request" : "requests"}
-                  </strong>
-                  <span>
-                    #{channel?.name ?? row.channel} · {dollars(row.micros)} spent
-                  </span>
-                </span>
-                <small>{lastActive(report, row.channel, row.day)}</small>
-                {channel && <ChevronRight size={16} />}
-              </button>
-            );
-          })}
-          {!rows?.length && <p className="overview-footer">No usage in this period.</p>}
-          {activityOnly && rows && rows.length > limit && (
-            <div className="overview-footer">
-              <button className="link" onClick={() => setLimit(limit + 20)}>
-                Show more
-              </button>
+      {!activityOnly && report?.insights ? (
+        <EventFeed compact />
+      ) : (
+        data &&
+        report && (
+          <section className="panel usage-history">
+            <div className="between overview-title">
+              <h2>{activityOnly ? "Channel usage" : "Recent activity"}</h2>
+              {activityOnly ? (
+                <select
+                  aria-label="Filter by channel"
+                  value={filter}
+                  onChange={(e) => {
+                    filterBy(e.target.value);
+                    setLimit(20);
+                  }}
+                >
+                  <option value="">All channels</option>
+                  {channels.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      #{c.name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <button className="link" onClick={() => navigate("activity")}>
+                  View all <ArrowRight size={15} />
+                </button>
+              )}
             </div>
-          )}
-        </section>
+            {rows?.slice(0, activityOnly ? limit : 3).map((row) => {
+              const channel = names.get(row.channel);
+              return (
+                <button
+                  key={row.channel + ":" + row.day}
+                  className="usage-event"
+                  disabled={!channel}
+                  onClick={() => channel && navigateHref(channelHref(channel, true))}
+                >
+                  <span className="usage-glyph">
+                    <Hash size={17} />
+                  </span>
+                  <span className="grow">
+                    <strong>
+                      {row.questions.toLocaleString()}{" "}
+                      {row.questions === 1 ? "question" : "questions"} ·{" "}
+                      {row.requests.toLocaleString()} model{" "}
+                      {row.requests === 1 ? "request" : "requests"}
+                    </strong>
+                    <span>
+                      #{channel?.name ?? row.channel} · {dollars(row.micros)} spent
+                    </span>
+                  </span>
+                  <small>{lastActive(report, row.channel, row.day)}</small>
+                  {channel && <ChevronRight size={16} />}
+                </button>
+              );
+            })}
+            {!rows?.length && <p className="overview-footer">No usage in this period.</p>}
+            {activityOnly && rows && rows.length > limit && (
+              <div className="overview-footer">
+                <button className="link" onClick={() => setLimit(limit + 20)}>
+                  Show more
+                </button>
+              </div>
+            )}
+          </section>
+        )
       )}
       {data?.estimated && <small>Some requests have estimated or missing prices.</small>}
     </>

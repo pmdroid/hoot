@@ -1387,3 +1387,54 @@ button.usage-line:hover, .usage-event:enabled:hover { background:#faf9fc }
 .recall-info dl div { padding:4px 0 }
 .recall-info dd { color:var(--muted); margin:0; white-space:nowrap }
 .recall-info dd strong { color:var(--ink); text-align:right; min-width:55px }
+
+/* Workspace insights use the same row spacing as the channel directory. */
+.question-trend { display:flex; align-items:center; gap:12px }
+.channel-trend { color:var(--tone,var(--accent)); width:64px; height:22px; vertical-align:middle }
+.overview-columns .channel-trend { display:none }
+.channel-information .channel-trend { width:94px }
+.connection-name .app-activity { display:block; color:var(--muted); margin-top:4px; font-size:12px; font-variant-numeric:tabular-nums }
+.connection-tools .usage-period { flex:none }
+.memory-stamp { flex:none; font-variant-numeric:tabular-nums; color:var(--muted) }
+.memory-stamp time { color:var(--muted) }
+.memory-stamp time::before { content:" · " }
+.performance-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); padding:14px var(--pad); margin:0; gap:18px; border-top:1px solid var(--line) }
+.performance-grid dt { font-size:13px; color:var(--muted) }
+.performance-grid dd { font-size:22px; letter-spacing:-.025em; font-weight:650; margin:3px 0 0; font-variant-numeric:tabular-nums }
+.app-stats { display:grid; align-items:center; gap:10px; grid-template-columns:minmax(0,2fr) repeat(3,minmax(0,1fr)); text-align:right; font-variant-numeric:tabular-nums; overflow-wrap:anywhere }
+.app-stats > :first-child { text-align:left }
+.panel .app-stats + .app-stats { border-top:1px solid var(--line) }
+.usage-event > :first-child { flex:none }
+.channel-stream-feed .usage-event { border:0; padding:8px 0; flex-wrap:wrap }
+.channel-stream-feed .usage-event .grow { min-width:125px }
+.channel-stream-feed .usage-event small { display:grid; gap:3px; justify-items:end; font-size:12px; margin-left:auto }
+.channel-stream-feed .usage-event small code { font-size:11px }
+.channel-stream-feed .thread-link { display:flex; gap:4px; align-items:center; width:fit-content; margin-left:auto; color:var(--accent); font-size:12px; font-weight:570; text-decoration:none }
+.channel-stream-feed .thread-link:hover { text-decoration:underline }
+.channel-stream-feed li.panel { display:flex; flex-direction:column-reverse; gap:4px; padding:12px var(--pad); box-shadow:none }
+@media(max-width:1050px) {
+ .question-trend .channel-trend { width:45px }
+ .memory-stamp { text-align:right }
+ .memory-stamp time { display:block }
+ .memory-stamp time::before { content:"" }
+}
+@media(max-width:760px) {
+ .question-trend .channel-trend { display:none }
+ .performance-grid { grid-template-columns:1fr; gap:10px }
+ .performance-grid > div { display:flex; align-items:center; justify-content:space-between }
+ .performance-grid dd { font-size:17px; margin:0 }
+ .app-stats { grid-template-columns:minmax(0,1.5fr) .65fr 1fr 1fr; gap:5px; font-size:12px }
+ .connection-tools .usage-period { min-height:34px }
+ .memory-row:has(.memory-stamp) { display:grid; grid-template-columns:minmax(0,1fr) auto 16px; gap:5px 9px }
+ .memory-row:has(.memory-stamp) .report-channel { max-width:100% }
+ .memory-row:has(.memory-stamp) .grow { grid-area:2/1/3/3; padding-left:30px }
+ .memory-row:has(.memory-stamp) > svg { grid-area:1/3/3/4 }
+ .workspace-overview .memory-stamp { font-size:11px }
+ .channel-stream-feed .usage-event small { justify-items:start; margin-left:35px }
+}
+@media(max-width:390px) {
+ .connection-tools:has(.usage-period) .report-search { flex:1 1 100%; order:-1 }
+ .connection-tools .usage-period { padding:6px 7px; font-size:12px; gap:5px; min-width:0 }
+ .connection-tools .usage-period svg:first-child { display:none }
+ .app-stats { font-size:11px }
+}

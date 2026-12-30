@@ -187,6 +187,7 @@ impl Failure {
 
 /// Log each dispatched tool call once with its outcome and latency.
 pub(super) struct Trace {
+    pub offer: Arc<Offer>,
     pub stats: Arc<Stats>,
     pub failure: Arc<OnceLock<Failure>>,
     pub started: Mutex<HashMap<rig_core::effect::EffectId, Instant>>,
@@ -262,6 +263,11 @@ impl AgentHook for Trace {
         }
         let start = self.started.lock().unwrap().remove(&event.id);
         let elapsed_ms = start.map(ms);
+        let record = |outcome: &'static str| {
+            if let Some((app, write)) = self.offer.activity_binding(tool) {
+                self.stats.metrics.action(app, tool, write, outcome);
+            }
+        };
         match event.tool_result().filter(|r| r.is_success()) {
             Some(r) => {
                 let structured = r.output().as_json().map(Value::to_string);
@@ -272,6 +278,7 @@ impl AgentHook for Trace {
                     r.output().as_text().or(structured.as_deref()),
                     elapsed_ms,
                 );
+                record(outcome);
                 self.stats.record_tool(tool, outcome, reason);
                 if reason.is_some() {
                     tracing::warn!(
@@ -304,6 +311,7 @@ impl AgentHook for Trace {
                     .map(|f| f.label())
                     .unwrap_or(("tool_error", None));
                 self.stats.metrics.failure(tool, reason, elapsed_ms);
+                record("error");
                 self.stats.record_tool(tool, "error", Some(reason));
                 tracing::warn!(
                     event = "tool.call",
