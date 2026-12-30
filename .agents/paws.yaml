@@ -1,6 +1,5 @@
 version: 1
 closeout:
-  test: runner
   check_results: notify
 vm:
   packages:
