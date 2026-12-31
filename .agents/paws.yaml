@@ -1,4 +1,7 @@
 version: 1
+agents:
+  implementer: { agent: codex }
+  reviewer: { agent: claude }
 closeout:
   check_results: notify
 vm:
