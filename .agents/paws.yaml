@@ -5,6 +5,7 @@ agents:
 closeout:
   check_results: notify
 vm:
+  providers: [host, boat]
   packages:
     - build-essential
     - binutils
